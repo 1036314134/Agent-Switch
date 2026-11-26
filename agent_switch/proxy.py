@@ -1,0 +1,466 @@
+"""Authenticated loopback relay with bounded, metadata-only stream inspection."""
+
+from __future__ import annotations
+
+import hmac
+import http.client
+import ipaddress
+import json
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+from .telemetry import count, utc_now
+
+
+MAX_REQUEST = 32 * 1024 * 1024
+MAX_METADATA = 8 * 1024 * 1024
+
+
+def drain_rejected_body(handler, max_bytes=64 * 1024, timeout=0.2):
+    """Drain a small declared body before closing, avoiding Windows TCP resets.
+
+    Authentication still precedes parsing. Untrusted chunked, oversized, or slow
+    bodies are never drained without a bound. Callers mark consumed bytes using
+    ``_agent_switch_body_read`` after a normal body read.
+    """
+    if handler.headers.get("Transfer-Encoding"):
+        return False
+    value = handler.headers.get("Content-Length", "0")
+    if len(value) > 10 or not value.isdecimal():
+        return False
+    remaining = int(value) - getattr(handler, "_agent_switch_body_read", 0)
+    if remaining <= 0:
+        return True
+    if remaining > max_bytes:
+        return False
+    original_timeout = handler.connection.gettimeout()
+    try:
+        handler.connection.settimeout(timeout)
+        discarded = handler.rfile.read(remaining)
+        handler._agent_switch_body_read = getattr(handler, "_agent_switch_body_read", 0) + len(discarded)
+        return len(discarded) == remaining
+    except (OSError, TimeoutError, ValueError):
+        return False
+    finally:
+        handler.connection.settimeout(original_timeout)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def validate_upstream(url: str, allow_local=False):
+    """Validate the configured endpoint; redirects are separately disabled on requests."""
+    if not isinstance(url, str) or any(ord(c) < 33 for c in url) or "\\" in url:
+        raise ValueError("服务商地址格式无效。")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in (("https", "http") if allow_local else ("https",)):
+        raise ValueError("服务商必须使用 HTTPS。")
+    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("服务商地址不能包含凭据、查询参数或片段。")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("服务商端口无效。") from exc
+    path = urllib.parse.unquote(parsed.path)
+    if ".." in path.split("/") or "\\" in path or "%" in path:
+        raise ValueError("服务商路径无效。")
+    if not allow_local:
+        hostname = parsed.hostname.rstrip(".").lower()
+        if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
+            raise ValueError("服务商地址不能指向本机或局域网。")
+        try:
+            addresses = {item[4][0] for item in socket.getaddrinfo(hostname, port or 443, type=socket.SOCK_STREAM)}
+        except socket.gaierror as exc:
+            raise ValueError("无法解析服务商域名，请检查网络。") from exc
+        for value in addresses:
+            addr = ipaddress.ip_address(value)
+            # Clash/Mihomo's documented fake-IP range is a transport route, not a LAN endpoint.
+            fake_ip = isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("198.18.0.0/15")
+            if not addr.is_global and not fake_ip:
+                raise ValueError("服务商域名解析到了本机、私网或保留地址。")
+    return parsed
+
+
+def _safe_string(value):
+    return value[:300] if isinstance(value, str) else None
+
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _codex_session_id(headers, body):
+    # Record only a UUID, never an arbitrary incoming header or request payload.
+    for value in (*[headers.get(k) for k in ("session_id", "x-session-id", "session-id", "thread-id")],
+                  _dict(body.get("metadata")).get("session_id")):
+        if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+            return value.lower()
+    return None
+
+
+class StreamMetadata:
+    """Keep only counters and routing facts; payload text is discarded after each event."""
+    def __init__(self, protocol, streaming):
+        self.protocol = protocol
+        self.streaming = streaming
+        self.values = {}
+        self.buffer = bytearray()
+        self.event_lines = []
+        self.event_bytes = 0
+        self.dropping = False
+        self.terminal = False
+        self.failed = False
+        self.incomplete = False
+
+    def _set(self, key, value):
+        if value is not None:
+            self.values[key] = value
+
+    def observe_model_header(self, headers):
+        if self.protocol != "openai" or not headers:
+            return
+        for name, value in headers.items():
+            if name.lower() != "openai-model":
+                continue
+            if isinstance(value, list):
+                value = next((v for v in value if isinstance(v, str) and v.strip()), None)
+            if isinstance(value, str) and value.strip():
+                self.values.update(response_model=value.strip()[:300], response_model_source="upstream_header")
+            return
+
+    def observe(self, obj):
+        if not isinstance(obj, dict):
+            return
+        event_type = obj.get("type")
+        if event_type in ("error", "response.failed") or obj.get("error"):
+            self.failed = True
+            self.terminal = True
+            self.values["error_code"] = "upstream_reported_error"
+        if event_type == "response.incomplete":
+            self.incomplete = True
+            self.terminal = True
+        value = _dict(obj.get("response")) or obj
+        inner = _dict(value.get("data"))
+        if not isinstance(value.get("choices"), list) and isinstance(inner.get("choices"), list):
+            value = {**inner, **{k: v for k, v in value.items() if k not in ("choices", "data") and v is not None}}
+        self._set("response_id", _safe_string(value.get("id") or value.get("responseId") or obj.get("response_id")))
+        self.observe_model_header(_dict(obj.get("headers")))
+        self.observe_model_header(_dict(value.get("headers")))
+        model = _safe_string(value.get("model") or value.get("modelVersion"))
+        if model and self.values.get("response_model_source") != "upstream_header":
+            self.values.update(response_model=model, response_model_source="upstream_response")
+        reasoning = _dict(value.get("reasoning"))
+        effort = _safe_string(reasoning.get("effort") or value.get("reasoning_effort"))
+        if effort:
+            self.values.update(response_effort=effort, response_effort_source="upstream_response")
+        if value.get("status") == "failed":
+            self.failed = self.terminal = True
+            self.values["error_code"] = "upstream_reported_error"
+        elif value.get("status") == "incomplete":
+            self.incomplete = self.terminal = True
+        elif value.get("status") == "completed" or event_type in ("response.completed", "response.done"):
+            self.terminal = True
+        usage = _dict(value.get("usage"))
+        if usage:
+            self._set("input_tokens", count(usage.get("input_tokens", usage.get("prompt_tokens"))))
+            self._set("output_tokens", count(usage.get("output_tokens", usage.get("completion_tokens"))))
+            details_in = _dict(usage.get("input_tokens_details")) or _dict(usage.get("prompt_tokens_details"))
+            details_out = _dict(usage.get("output_tokens_details")) or _dict(usage.get("completion_tokens_details"))
+            cached = [count(v) for v in (usage.get("cache_read_input_tokens"), details_in.get("cached_tokens"),
+                                          usage.get("prompt_cache_hit_tokens"))]
+            self._set("cached_input_tokens", next((v for v in cached if v), 0 if 0 in cached else None))
+            self._set("cache_write_tokens", count(usage.get("cache_write_input_tokens", usage.get("cache_write_tokens",
+                                                  usage.get("cache_creation_input_tokens", details_in.get("cache_write_tokens"))))))
+            self._set("reasoning_tokens", count(details_out.get("reasoning_tokens")))
+            self.values["usage_source"] = "upstream_usage"
+        gemini_usage = _dict(value.get("usageMetadata"))
+        if gemini_usage:
+            self._set("input_tokens", count(gemini_usage.get("promptTokenCount")))
+            self._set("cached_input_tokens", count(gemini_usage.get("cachedContentTokenCount", 0)))
+            candidates = count(gemini_usage.get("candidatesTokenCount"))
+            thoughts = count(gemini_usage.get("thoughtsTokenCount", 0))
+            if candidates is not None and thoughts is not None:
+                self._set("output_tokens", candidates + thoughts)
+            self._set("reasoning_tokens", thoughts)
+            self.values["usage_source"] = "gemini_usage_metadata"
+        choices = value.get("choices")
+        if isinstance(choices, list) and any(isinstance(c, dict) and c.get("finish_reason") is not None for c in choices):
+            self.terminal = True
+        candidates = value.get("candidates")
+        if isinstance(candidates, list) and any(isinstance(c, dict) and c.get("finishReason") for c in candidates):
+            self.terminal = True
+        if _dict(value.get("promptFeedback")).get("blockReason"):
+            self.failed = self.terminal = True
+            self.values["error_code"] = "upstream_prompt_blocked"
+        if not self.streaming and (usage or gemini_usage or isinstance(choices, list) or isinstance(candidates, list)):
+            self.terminal = True
+
+    def _event(self):
+        if not self.dropping and self.event_lines:
+            raw = b"\n".join(self.event_lines)
+            if raw.strip() == b"[DONE]":
+                self.terminal = True
+            else:
+                try:
+                    self.observe(json.loads(raw))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+        self.event_lines.clear()
+        self.event_bytes = 0
+        self.dropping = False
+
+    def feed(self, data):
+        if not self.streaming:
+            if not self.dropping:
+                if len(self.buffer) + len(data) <= MAX_METADATA:
+                    self.buffer.extend(data)
+                else:
+                    self.buffer.clear()
+                    self.dropping = True
+            return
+        self.buffer.extend(data)
+        while True:
+            index = self.buffer.find(b"\n")
+            if index < 0:
+                if len(self.buffer) > MAX_METADATA:
+                    self.buffer.clear()
+                    self.dropping = True
+                break
+            line = bytes(self.buffer[:index]).rstrip(b"\r")
+            del self.buffer[:index + 1]
+            if not line:
+                self._event()
+            elif line.startswith(b"data:") and not self.dropping:
+                content = line[5:].lstrip(b" ")
+                self.event_bytes += len(content)
+                if self.event_bytes > MAX_METADATA:
+                    self.event_lines.clear()
+                    self.dropping = True
+                else:
+                    self.event_lines.append(content)
+
+    def finish(self):
+        if self.streaming:
+            # A complete data line without its final blank separator is valid at EOF.
+            if self.buffer.startswith(b"data:") and not self.dropping:
+                self.event_lines.append(bytes(self.buffer[5:]).strip())
+            self._event()
+        elif not self.dropping:
+            try:
+                value = json.loads(self.buffer)
+                if isinstance(value, list):
+                    for item in value:
+                        self.observe(item)
+                else:
+                    self.observe(value)
+            except (ValueError, UnicodeDecodeError):
+                pass
+        self.buffer.clear()
+
+
+class Proxy:
+    def __init__(self, store, telemetry, allow_local_upstream=False):
+        self.store = store
+        self.telemetry = telemetry
+        self.allow_local_upstream = allow_local_upstream
+        self.opener = urllib.request.build_opener(NoRedirect())
+
+    @staticmethod
+    def _error(handler, code, message):
+        drain_rejected_body(handler)
+        data = json.dumps({"error": {"message": message, "type": "agent_switch_error"}}, ensure_ascii=False).encode()
+        handler.send_response(code)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(data)
+        handler.wfile.flush()
+        handler.close_connection = True
+
+    def handle(self, handler, provider_id, suffix):
+        started = time.monotonic()
+        try:
+            if not ipaddress.ip_address(handler.client_address[0]).is_loopback:
+                self._error(handler, 403, "仅允许本机连接。")
+                return
+        except ValueError:
+            self._error(handler, 403, "连接来源无效。")
+            return
+        with self.store.lock:
+            provider = next((p for p in self.store.read().get("providers", []) if p.get("id") == provider_id), None)
+            secret = self.store.get_secret("provider:" + provider_id) if provider else None
+        if not provider or not secret or not secret.get("api_key") or not secret.get("proxy_key"):
+            self._error(handler, 404, "服务商不存在或尚未设置密钥。")
+            return
+        parsed_suffix = urllib.parse.urlsplit(suffix)
+        query = urllib.parse.parse_qs(parsed_suffix.query, keep_blank_values=True)
+        auth = handler.headers.get("Authorization", "")
+        supplied = auth[7:] if auth.startswith("Bearer ") else handler.headers.get("x-goog-api-key", "")
+        supplied = supplied or query.get("key", [""])[0]
+        if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode(), str(secret["proxy_key"]).encode()):
+            self._error(handler, 401, "本地代理密钥无效。")
+            return
+        if parsed_suffix.scheme or parsed_suffix.netloc or parsed_suffix.fragment or any(k not in ("alt", "key") for k in query):
+            self._error(handler, 400, "请求路径或参数不受支持。")
+            return
+        protocol = provider.get("protocol", "openai")
+        path = parsed_suffix.path
+        method = handler.command
+        model_match = re.fullmatch(r"/(v1beta|v1)/models/([A-Za-z0-9_.-]+):(generateContent|streamGenerateContent|countTokens)", path)
+        if protocol == "openai":
+            allowed = (method == "POST" and path in ("/v1/responses", "/v1/responses/compact", "/v1/chat/completions")) or (method == "GET" and path == "/v1/models")
+        elif protocol == "gemini":
+            allowed = (method == "POST" and bool(model_match)) or (method == "GET" and path in ("/v1beta/models", "/v1/models"))
+        else:
+            allowed = False
+        if not allowed:
+            self._error(handler, 404, "此服务商不支持该接口。")
+            return
+        if "alt" in query and query["alt"] != ["sse"]:
+            self._error(handler, 400, "只支持 alt=sse。")
+            return
+        body = None
+        request_json = {}
+        if method == "POST":
+            if handler.headers.get("Transfer-Encoding"):
+                self._error(handler, 411, "请求必须提供 Content-Length。")
+                return
+            try:
+                length = int(handler.headers.get("Content-Length", "-1"))
+            except ValueError:
+                length = -1
+            if length <= 0 or length > MAX_REQUEST:
+                self._error(handler, 413 if length > MAX_REQUEST else 411, "JSON 请求大小无效，最大为 32 MiB。")
+                return
+            body = handler.rfile.read(length)
+            handler._agent_switch_body_read = len(body)
+            if len(body) != length:
+                self._error(handler, 400, "请求体不完整。")
+                return
+            try:
+                request_json = json.loads(body)
+                if not isinstance(request_json, dict):
+                    raise ValueError()
+            except (ValueError, UnicodeDecodeError):
+                self._error(handler, 400, "请求必须为 JSON 对象。")
+                return
+        requested_model = request_json.get("model")
+        forwarded_model = requested_model
+        if model_match:
+            requested_model = model_match.group(2)
+            forwarded_model = provider.get("model") or requested_model
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", forwarded_model):
+                self._error(handler, 400, "服务商模型 ID 无效。")
+                return
+            path = f"/{model_match.group(1)}/models/{forwarded_model}:{model_match.group(3)}"
+        event = dict(timestamp=utc_now(), source="proxy", provider_id=provider_id,
+                     provider_name=provider.get("name"), protocol=protocol, request_id=uuid.uuid4().hex,
+                     role="subagent" if handler.headers.get("x-openai-subagent") else "agent",
+                     request_model=_safe_string(requested_model), forwarded_model=_safe_string(forwarded_model),
+                     configured_model=provider.get("model"), prices=provider.get("prices"), status="incomplete")
+        thinking = _dict(_dict(request_json.get("generationConfig")).get("thinkingConfig"))
+        event["requested_effort"] = _safe_string(_dict(request_json.get("reasoning")).get("effort") or request_json.get("reasoning_effort") or thinking.get("thinkingLevel"))
+        event["thinking_budget"] = thinking.get("thinkingBudget")
+        event["effort_source"] = "request_json"
+        event["model_source"] = "request_json"
+        if protocol == "openai":
+            event["session_id"] = _codex_session_id(handler.headers, request_json)
+        inference = method == "POST" and not path.endswith(":countTokens")
+        try:
+            base = provider["base_url"].rstrip("/")
+            validate_upstream(base, self.allow_local_upstream)
+            if protocol == "openai":
+                target = base + (path[3:] if base.endswith("/v1") else path)
+            else:
+                base = re.sub(r"/v1(?:beta)?$", "", base)
+                target = base + path
+            if query.get("alt"):
+                target += "?alt=sse"
+        except (ValueError, KeyError):
+            self._error(handler, 400, "上游地址无效或网络解析不安全，请检查服务商设置。")
+            return
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json", "Accept-Encoding": "identity", "User-Agent": "AgentSwitch/0.1"}
+        if protocol == "gemini":
+            headers["x-goog-api-key"] = secret["api_key"]
+        else:
+            headers["Authorization"] = "Bearer " + secret["api_key"]
+        # No incoming cookies, identity headers, Google OAuth or arbitrary headers cross this boundary.
+        if protocol == "openai" and handler.headers.get("OpenAI-Beta"):
+            headers["OpenAI-Beta"] = handler.headers["OpenAI-Beta"][:300]
+        request = urllib.request.Request(target, data=body, headers=headers, method=method)
+        response_started = False
+        observed = None
+        try:
+            try:
+                response = self.opener.open(request, timeout=300)
+            except urllib.error.HTTPError as exc:
+                response = exc
+            with response:
+                code = response.status
+                event["http_status"] = code
+                if 300 <= code < 400:
+                    event["status"], event["error_code"] = "error", "upstream_redirect_blocked"
+                    self._error(handler, 502, "已阻止上游重定向，密钥未转发到其他地址。")
+                    return
+                content_type = response.headers.get("Content-Type", "application/json")
+                if response.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+                    event["status"], event["error_code"] = "error", "upstream_encoding_unsupported"
+                    self._error(handler, 502, "上游未遵守 identity 编码请求，无法安全透传。")
+                    return
+                streaming = "text/event-stream" in content_type.lower()
+                observed = StreamMetadata(protocol, streaming)
+                observed.observe_model_header(response.headers)
+                handler.send_response(code)
+                handler.send_header("Content-Type", content_type)
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("X-Agent-Switch-Request-Id", event["request_id"])
+                if observed.values.get("response_model_source") == "upstream_header":
+                    model_header = observed.values["response_model"]
+                    if model_header.isascii() and model_header.isprintable():
+                        handler.send_header("openai-model", model_header)
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                response_started = True
+                handler.close_connection = True
+                while True:
+                    data = response.read1(64 * 1024)
+                    if not data:
+                        break
+                    observed.feed(data)
+                    handler.wfile.write(data)
+                    handler.wfile.flush()
+                observed.finish()
+                event.update(observed.values)
+                if code >= 400 or observed.failed:
+                    event["status"] = "error"
+                    event.setdefault("error_code", "upstream_http_error")
+                elif observed.incomplete or (inference and not observed.terminal):
+                    event["status"] = "incomplete"
+                    event["error_code"] = "upstream_incomplete"
+                else:
+                    event["status"] = "success"
+                if event.get("response_effort"):
+                    event["effort_source"] = "request_json_and_upstream_metadata"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, ConnectionError, http.client.HTTPException):
+            if observed:
+                event.update(observed.values)
+            event["status"] = "incomplete" if response_started else "error"
+            event["error_code"] = "transport_interrupted" if response_started else "upstream_connection_failed"
+            if not response_started:
+                try:
+                    self._error(handler, 502, "连接上游失败，请检查服务商和网络设置。")
+                except OSError:
+                    pass
+        finally:
+            event["latency_ms"] = round((time.monotonic() - started) * 1000)
+            if inference:
+                self.telemetry.record(event)

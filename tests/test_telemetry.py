@@ -1,0 +1,218 @@
+import json
+import hashlib
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent_switch.telemetry import Telemetry, estimate_cost
+
+
+class TelemetryTests(unittest.TestCase):
+    def setUp(self):
+        temporary_root = Path(__file__).resolve().parents[1] / ".test-tmp"
+        temporary_root.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=temporary_root)
+        self.root = Path(self.tmp.name)
+        self.telemetry = Telemetry(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_estimate_cache_and_reasoning_are_not_double_billed(self):
+        event = dict(status="success", response_model="model-a", input_tokens=1000,
+                     cached_input_tokens=400, output_tokens=200, reasoning_tokens=150)
+        price = dict(model="model-a", input=2.0, cached_input=0.5, output=8.0)
+        self.assertAlmostEqual(estimate_cost(event, price), .003)
+        self.assertIsNone(estimate_cost(dict(event, response_model="model-b"), price))
+        self.assertIsNone(estimate_cost(dict(event, response_model=None), price))
+        self.assertIsNone(estimate_cost(dict(event, cached_input_tokens=None), price))
+        self.assertIsNone(estimate_cost(dict(event, cached_input_tokens=1001), price))
+        self.assertIsNone(estimate_cost(dict(event, status="error"), price))
+
+    def test_allowlist_and_response_duplicate(self):
+        event = dict(response_id="resp-1", provider_id="p", status="success", input_tokens=1,
+                     output_tokens=2, prompt="SECRET PROMPT", authorization="SECRET KEY", response_model="m")
+        self.telemetry.record(event)
+        self.telemetry.record(dict(event, source="codex_session"))
+        rows = self.telemetry.list_events()
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("SECRET", json.dumps(rows))
+        self.assertEqual(self.telemetry.summary()["requests"], 1)
+        self.assertEqual(self.telemetry.summary()["excluded_records"], 1)
+
+    def test_custom_provider_correlates_real_model_in_either_import_order(self):
+        proxy = dict(source="proxy", provider_id="p", response_model="served", response_effort="low",
+                     http_status=200, status="success", input_tokens=3, protocol="openai")
+        session = dict(source="codex_session", provider_id="custom", request_model="asked",
+                       requested_effort="high", input_tokens=4, output_tokens=6, status="success")
+        for i, order in enumerate(((proxy, session), (session, proxy))):
+            for event in order:
+                self.telemetry.record(dict(event, response_id=f"r-{i}", session_id="session"))
+        unrelated = self.telemetry.record(dict(session, session_id="other", response_id="r-0"))
+        standalone = self.telemetry.record(dict(session, session_id="session", response_id="separate"))
+        rows = self.telemetry.search_events("source=codex_session")["events"]
+        for entry in rows:
+            if entry["id"] in (unrelated["id"], standalone["id"]):
+                self.assertIsNone(entry["response_model"])
+                self.assertFalse(entry["excluded_from_totals"])
+            else:
+                self.assertEqual((entry["response_model"], entry["response_effort"], entry["http_status"]),
+                                 ("served", "low", 200))
+                self.assertEqual(entry["request_model"], "asked")
+                self.assertEqual(entry["response_model_source"], "matched_proxy_response")
+                self.assertTrue(entry["excluded_from_totals"])
+        summary = self.telemetry.summary()
+        self.assertEqual((summary["requests"], summary["input_tokens"], summary["output_tokens"]), (4, 14, 24))
+
+    def test_saved_rates_and_unknown_timestamp_update(self):
+        self.telemetry.set_prices("p", {"model": "m", "input": 1, "cached_input": 0, "output": 2})
+        event = dict(event_key="same", provider_id="p", status="success", response_model="m",
+                     input_tokens=100, cached_input_tokens=0, output_tokens=20)
+        self.telemetry.record(event)
+        before = self.telemetry.list_events()[0]
+        self.assertAlmostEqual(before["estimate_usd"], .00014)
+        self.assertFalse(self.telemetry.record(event)["changed"])
+        self.assertEqual(self.telemetry.list_events()[0]["timestamp"], before["timestamp"])
+
+    def test_official_session_estimate_is_explicit_api_equivalent(self):
+        self.telemetry.set_prices("model:logged-model", {"input": 2, "cached_input": .5, "output": 8})
+        self.telemetry.record(dict(source="codex_session", request_model="logged-model", requested_effort="high",
+                                   input_tokens=1000, cached_input_tokens=400, output_tokens=200, status="success"))
+        event = self.telemetry.list_events()[0]
+        self.assertAlmostEqual(event["estimate_usd"], .003)
+        self.assertEqual(event["price_source"], "api_equivalent_from_session_model")
+        self.assertEqual(event["price_model"], "logged-model")
+        self.assertIsNone(event["response_model"])
+        self.telemetry.record(dict(source="proxy", request_model="logged-model", configured_model="logged-model",
+                                   input_tokens=1000, cached_input_tokens=400, output_tokens=200, status="success"))
+        self.assertIsNone(self.telemetry.list_events()[0]["estimate_usd"])
+
+    def test_adding_price_fills_unpriced_history_without_rewriting_old_estimates(self):
+        self.telemetry.record(dict(source="codex_session", request_model="m", input_tokens=1000,
+                                   cached_input_tokens=0, output_tokens=100, status="success"))
+        self.assertIsNone(self.telemetry.list_events()[0]["estimate_usd"])
+        self.telemetry.set_prices("model:m", {"input": 2, "output": 8})
+        self.assertEqual(self.telemetry.list_events()[0]["estimate_usd"], .0028)
+        self.telemetry.set_prices("model:m", {"input": 20, "output": 80})
+        self.assertEqual(self.telemetry.list_events()[0]["estimate_usd"], .0028)
+
+    def write_log(self, rows, filename="session.jsonl", append=False):
+        path = self.root / filename
+        with path.open("a" if append else "w", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row) + "\n")
+        return path
+
+    @staticmethod
+    def token(inp, out, timestamp, cached=0, reasoning=0):
+        return dict(timestamp=timestamp, type="event_msg", payload=dict(type="token_count", info=dict(
+            total_token_usage=dict(input_tokens=inp, output_tokens=out, cached_input_tokens=cached,
+                                   reasoning_output_tokens=reasoning))))
+
+    def test_codex_cumulative_incremental_partial_lines_and_context(self):
+        path = self.write_log([
+            {"type": "session_meta", "payload": {"id": "s", "model_provider": "openai"}},
+            {"type": "turn_context", "payload": {"model": "requested-m", "effort": "xhigh", "turn_id": "t1"}},
+            self.token(0, 0, "2026-01-01T00:00:00Z"),
+            self.token(100, 20, "2026-01-01T00:00:01Z", 40, 5),
+            self.token(100, 20, "2026-01-01T00:00:02Z", 40, 5),
+            self.token(150, 30, "2026-01-01T00:00:03Z", 50, 9),
+        ])
+        result = self.telemetry.import_codex(path)
+        self.assertEqual(result["imported"], 2)
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 150)
+        event = self.telemetry.list_events()[0]
+        self.assertEqual(event["requested_effort"], "xhigh")
+        self.assertIsNone(event["response_effort"])
+        self.assertIsNone(event["response_model"])
+        self.assertEqual(event["request_model"], "requested-m")
+        self.assertEqual(self.telemetry.import_codex(path)["imported"], 0)
+        third = json.dumps(self.token(170, 35, "2026-01-01T00:00:04Z", 50, 10))
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write("bad json\n" + third[:-5])
+        first = self.telemetry.import_codex(path)
+        self.assertTrue(first["pending"])
+        self.assertEqual(first["malformed"], 1)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(third[-5:] + "\n")
+        self.assertEqual(self.telemetry.import_codex(path)["imported"], 1)
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 170)
+
+    def test_managed_proxy_imports_are_visible_but_not_double_counted(self):
+        path = self.write_log([
+            {"type": "session_meta", "payload": {"id": "s", "model_provider": "agent_switch", "source": {"subagent": {}}}},
+            self.token(100, 20, "2026-01-01T00:00:01Z"),
+        ])
+        self.telemetry.import_codex(path)
+        self.assertEqual(self.telemetry.list_events()[0]["role"], "subagent")
+        self.assertEqual(self.telemetry.summary()["requests"], 0)
+
+    def test_managed_response_precedes_proxy_and_counts_once(self):
+        imported = dict(event_key="managed", source="codex_session", provider_id="agent_switch",
+                        excluded_from_totals=True, status="success", response_id="resp-123", input_tokens=15)
+        self.telemetry.record(imported)
+        self.assertEqual(self.telemetry.summary()["requests"], 1)
+        self.telemetry.record(dict(source="proxy", provider_id="provider-uuid", status="success",
+                                   response_id="resp-123", input_tokens=15))
+        self.telemetry.record(imported)
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 15)
+        self.assertEqual(self.telemetry.summary()["by_source"]["proxy"]["requests"], 1)
+
+    def test_upgrade_keeps_old_row_id_and_excludes_replayed_snapshot(self):
+        usage = self.token(100, 5, "2026-01-01T00:00:01Z")
+        duplicate = self.token(100, 5, "2026-01-01T00:00:02Z")
+        path = self.write_log([usage, duplicate])
+        prefix = "codex:" + hashlib.sha256(str(path).encode()).hexdigest() + ":"
+        with path.open("rb") as stream:
+            stream.readline()
+            second_offset = stream.tell()
+        for offset in (0, second_offset):
+            self.telemetry.record(dict(event_key=prefix + str(offset), source="codex_session",
+                                       status="success", input_tokens=100, output_tokens=5))
+        self.assertEqual(self.telemetry.summary()["requests"], 2)
+        self.telemetry.import_codex(path)
+        self.assertEqual(self.telemetry.summary()["requests"], 1)
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 100)
+        self.assertEqual({row["id"] for row in self.telemetry.list_events()}, {1, 2})
+        self.assertEqual(self.telemetry.import_codex(path)["imported"], 0)
+
+    def test_codex_cache_writes_are_preserved_and_remain_unpriced(self):
+        first = self.token(1000, 200, "2026-01-01T00:00:01Z", 400, 100)
+        first["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] = 200
+        second = self.token(1500, 250, "2026-01-01T00:00:02Z", 500, 120)
+        second["payload"]["info"]["total_token_usage"]["cache_write_input_tokens"] = 250
+        path = self.write_log([
+            {"type": "session_meta", "payload": {"id": "s", "model_provider": "openai"}},
+            {"type": "turn_context", "payload": {"model": "m", "effort": "high"}},
+            first, second,
+        ])
+        self.telemetry.set_prices("model:m", {"input": 2, "cached_input": .5, "output": 8})
+        self.telemetry.import_codex(path)
+        events = self.telemetry.list_events()
+        self.assertEqual([event["cache_write_tokens"] for event in events], [50, 200])
+        self.assertTrue(all(event["estimate_usd"] is None for event in events))
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 1500)
+        self.assertEqual(self.telemetry.summary()["cache_write_tokens"], 250)
+
+    def test_antigravity_done_steps_update_and_do_not_infer_model(self):
+        rows = [
+            dict(type="PLANNER_RESPONSE", status="RUNNING", step_index=0, input_tokens=2),
+            dict(type="PLANNER_RESPONSE", status="DONE", step_index=1, input_tokens=80, cache_read_tokens=20, output_tokens=12,
+                 timestamp="2026-01-01T00:00:01Z"),
+        ]
+        path = self.write_log(rows, "transcript_full.jsonl")
+        self.assertEqual(self.telemetry.import_antigravity(path)["imported"], 1)
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 100)
+        self.assertIsNone(self.telemetry.list_events()[0]["response_model"])
+        self.assertEqual(self.telemetry.import_antigravity(path)["imported"], 0)
+        rows[-1]["input_tokens"] = 100
+        rows[-1]["model"] = "gemini-a"
+        self.write_log(rows, "transcript_full.jsonl")
+        self.telemetry.import_antigravity(path)
+        self.assertEqual(self.telemetry.summary()["requests"], 1)
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 120)
+        self.assertEqual(self.telemetry.list_events()[0]["response_model"], "gemini-a")
+
+
+if __name__ == "__main__":
+    unittest.main()

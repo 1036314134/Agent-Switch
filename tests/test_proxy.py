@@ -1,0 +1,463 @@
+import http.client
+import json
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from agent_switch.proxy import Proxy, StreamMetadata
+from agent_switch.telemetry import Telemetry
+
+
+class ResponseMetadataTests(unittest.TestCase):
+    def test_effective_model_from_headers_precedes_body_and_terminal_alias(self):
+        observer = StreamMetadata("openai", True)
+        observer.observe_model_header({"OpenAI-Model": "http-served", "Authorization": "PRIVATE"})
+        observer.observe({"type": "response.created", "response": {"model": "alias", "id": "r"}})
+        self.assertEqual(observer.values["response_model"], "http-served")
+        observer.observe({"type": "response.metadata", "headers": {"OPENAI-MODEL": ["stream-served"]}})
+        observer.observe({"type": "response.done", "response": {"id": "r", "model": "alias",
+                         "headers": {"openai-model":"final-served"}, "reasoning": {"effort": "high"}}})
+        self.assertEqual(observer.values["response_model"], "final-served")
+        self.assertEqual(observer.values["response_model_source"], "upstream_header")
+        self.assertEqual(observer.values["response_effort_source"], "upstream_response")
+        self.assertTrue(observer.terminal)
+        self.assertNotIn("PRIVATE", json.dumps(observer.values))
+
+    def test_compatibility_envelope_and_cache_fields(self):
+        observer = StreamMetadata("openai", False)
+        observer.observe({"data": {"id": "r", "model":"returned", "choices": [],
+                         "usage": {"prompt_tokens": 20, "completion_tokens": 10,
+                                   "cache_read_input_tokens": 0, "prompt_cache_hit_tokens": 7,
+                                   "prompt_tokens_details":{"cached_tokens":0, "cache_write_tokens":3}}}})
+        self.assertEqual(observer.values["response_model"], "returned")
+        self.assertEqual(observer.values["cached_input_tokens"], 7)
+        self.assertEqual(observer.values["cache_write_tokens"], 3)
+        self.assertIsNone(observer.values.get("response_effort"))
+
+
+class FakeStore:
+    def __init__(self, upstream):
+        self.lock = threading.RLock()
+        self.providers = [dict(id="p", name="fake", protocol="openai", base_url=upstream + "/v1", model="m",
+                               prices={"input": 2.0, "cached_input": 0.5, "output": 8.0})]
+
+    def read(self):
+        return {"providers": self.providers}
+
+    def get_secret(self, key):
+        return {"api_key": "UPSTREAM-SECRET", "proxy_key": "LOCAL-SECRET"} if key == "provider:p" else None
+
+
+class ProxyTests(unittest.TestCase):
+    def setUp(self):
+        temporary_root = Path(__file__).resolve().parents[1] / ".test-tmp"
+        temporary_root.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=temporary_root)
+        self.telemetry = Telemetry(Path(self.tmp.name))
+        self.recorded = threading.Event()
+        original_record = self.telemetry.record
+
+        def notify_record(event):
+            result = original_record(event)
+            self.recorded.set()
+            return result
+
+        self.telemetry.record = notify_record
+        self.seen = []
+        self.mode = "json"
+        self.stream_release = threading.Event()
+        self.stream_first = threading.Event()
+        self.stream_finished = threading.Event()
+        owner = self
+
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                owner.seen.append((self.path, dict(self.headers), json.loads(body)))
+                if owner.mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", owner.upstream_url + "/stolen")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if owner.mode in ("chat_stream", "gemini_stream"):
+                    if owner.mode == "chat_stream":
+                        first = {"id": "chat1", "object": "chat.completion.chunk", "model": "gemini-4-carbon",
+                                 "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
+                                     {"index": 0, "id": "call1", "type": "function",
+                                      "function": {"name": "read_file", "arguments": '{"path":'}}]},
+                                              "finish_reason": None}]}
+                        terminal = {"id": "chat1", "object": "chat.completion.chunk", "model": "gemini-4-carbon",
+                                    "choices": [{"index": 0, "delta": {"tool_calls": [
+                                        {"index": 0, "function": {"arguments": '"main.py"}'}}]},
+                                                 "finish_reason": "tool_calls"}]}
+                        usage = {"id": "chat1", "object": "chat.completion.chunk", "model": "gemini-4-carbon",
+                                 "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 30,
+                                     "prompt_tokens_details": {"cached_tokens": 25},
+                                     "completion_tokens_details": {"reasoning_tokens": 10}}}
+                        tail = [terminal, usage]
+                    else:
+                        first = {"responseId": "g2", "modelVersion": "gemini-4-carbon",
+                                 "candidates": [{"content": {"role": "model", "parts": [{"text": "hello"}]}}]}
+                        tail = [{"responseId": "g2", "modelVersion": "gemini-4-carbon",
+                                 "candidates": [{"content": {"role": "model", "parts": [{"text": " world"}]},
+                                                 "finishReason": "STOP"}],
+                                 "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 25,
+                                                   "candidatesTokenCount": 20, "thoughtsTokenCount": 10}}]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"data: " + json.dumps(first).encode() + b"\n\n")
+                    self.wfile.flush()
+                    owner.stream_first.set()
+                    owner.stream_release.wait(3)
+                    owner.stream_finished.set()
+                    for chunk in tail:
+                        self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                    if owner.mode == "chat_stream":
+                        self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if owner.mode == "gemini":
+                    data = {"modelVersion": "gemini-upstream", "responseId": "g1", "candidates": [{"finishReason": "STOP"}],
+                            "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 25,
+                                              "candidatesTokenCount": 20, "thoughtsTokenCount": 10}}
+                else:
+                    data = {"id": "r1", "model": "m", "status": "completed", "reasoning": {"effort": "high"},
+                            "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 400},
+                                      "output_tokens": 200, "output_tokens_details": {"reasoning_tokens": 150}}}
+                    if owner.mode == "cache_write":
+                        data["usage"]["cache_write_input_tokens"] = 200
+                if owner.mode in ("stream", "error", "truncated"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    first = b'data: {"type":"response.created","response":{"id":"r1","model":"m"}}\n\n'
+                    self.wfile.write(first)
+                    self.wfile.flush()
+                    owner.stream_first.set()
+                    if owner.mode == "stream":
+                        owner.stream_release.wait(3)
+                        final = {"type": "response.completed", "response": data}
+                    elif owner.mode == "error":
+                        final = {"type": "error", "error": {"message": "private upstream content"}}
+                    else:
+                        self.close_connection = True
+                        return
+                    self.wfile.write(b"data: " + json.dumps(final).encode() + b"\n\n")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                raw = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                owner.seen.append((self.path, dict(self.headers), None))
+                if owner.store.providers[0]["protocol"] == "gemini":
+                    catalog = {"models": [{"name": "models/gemini-4-carbon", "displayName": "Gemini Carbon"}]}
+                else:
+                    catalog = {"object": "list", "data": [{"id": "gemini-4-carbon", "object": "model"}]}
+                raw = json.dumps(catalog).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        self.upstream_url = f"http://127.0.0.1:{self.upstream.server_port}"
+        self.store = FakeStore(self.upstream_url)
+        self.proxy = Proxy(self.store, self.telemetry, allow_local_upstream=True)
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                owner.proxy.handle(self, "p", self.path)
+
+            do_GET = do_POST
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (self.upstream, self.server)]
+        for thread in self.threads:
+            thread.start()
+
+    def tearDown(self):
+        self.stream_release.set()
+        for server in (self.server, self.upstream):
+            server.shutdown()
+            server.server_close()
+        for thread in self.threads:
+            thread.join(2)
+        self.tmp.cleanup()
+
+    def request(self, path="/v1/responses", payload=None, headers=None, method="POST"):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        body = json.dumps(payload or {"model": "m", "reasoning": {"effort": "high"}, "input": "DO NOT LOG"})
+        hdrs = {"Authorization": "Bearer LOCAL-SECRET", "Content-Type": "application/json",
+                "Cookie": "GOOGLE-SESSION-SECRET", "X-Account-Id": "PRIVATE-ACCOUNT"}
+        if headers:
+            hdrs.update(headers)
+        connection.request(method, path, body if method == "POST" else None, hdrs)
+        return connection, connection.getresponse()
+
+    def finish(self, connection, response):
+        body = response.read()
+        connection.close()
+        # Record is committed by the handler before its thread closes the socket.
+        return body
+
+    def test_json_auth_boundary_and_accounting(self):
+        connection, response = self.request(headers={"x-openai-subagent": "collab_spawn"})
+        self.assertEqual(response.status, 200)
+        data = json.loads(self.finish(connection, response))
+        self.assertEqual(data["model"], "m")
+        sent = {k.lower(): v for k, v in self.seen[0][1].items()}
+        self.assertEqual(sent["authorization"], "Bearer UPSTREAM-SECRET")
+        self.assertNotIn("cookie", sent)
+        self.assertNotIn("x-account-id", sent)
+        event = self.telemetry.list_events()[0]
+        self.assertEqual(event["status"], "success")
+        self.assertEqual(event["role"], "subagent")
+        self.assertEqual(event["response_effort"], "high")
+        self.assertAlmostEqual(event["estimate_usd"], .003)
+        self.assertNotIn("DO NOT LOG", json.dumps(event))
+        self.assertNotIn("SECRET", json.dumps(event))
+
+    def test_wrong_key_does_not_contact_upstream(self):
+        # Exercise Windows' unread-request-data close behavior repeatedly.
+        for _ in range(25):
+            connection, response = self.request(headers={"Authorization": "Bearer REAL-GOOGLE-OAUTH"})
+            self.assertEqual(response.status, 401)
+            self.finish(connection, response)
+        self.assertEqual(self.seen, [])
+
+    def test_denied_slow_body_does_not_delay_error_indefinitely(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        connection.putrequest("POST", "/v1/responses")
+        connection.putheader("Authorization", "Bearer WRONG")
+        connection.putheader("Content-Length", "20")
+        started = time.monotonic()
+        connection.endheaders()  # Deliberately omit the body declared above.
+        response = connection.getresponse()
+        self.assertEqual(response.status, 401)
+        self.finish(connection, response)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(self.seen, [])
+
+    def test_redirect_does_not_relay_credentials(self):
+        self.mode = "redirect"
+        connection, response = self.request()
+        self.assertEqual(response.status, 502)
+        self.finish(connection, response)
+        self.assertEqual(len(self.seen), 1)
+        self.assertTrue(self.recorded.wait(3), "proxy did not persist its redirect outcome")
+        self.assertEqual(self.telemetry.list_events()[0]["error_code"], "upstream_redirect_blocked")
+
+    def test_sse_is_delivered_before_upstream_finishes(self):
+        self.mode = "stream"
+        connection, response = self.request(payload={"model": "m", "stream": True})
+        try:
+            self.assertTrue(self.stream_first.wait(1))
+            first = response.read1(4096)
+            self.assertIn(b"response.created", first)
+            self.assertFalse(self.stream_release.is_set())
+        finally:
+            self.stream_release.set()
+        tail = self.finish(connection, response)
+        self.assertIn(b"response.completed", tail)
+        self.assertEqual(self.telemetry.list_events()[0]["status"], "success")
+
+    def test_sse_error_is_not_success(self):
+        self.mode = "error"
+        connection, response = self.request()
+        self.finish(connection, response)
+        event = self.telemetry.list_events()[0]
+        self.assertEqual(event["status"], "error")
+        self.assertNotIn("private upstream content", json.dumps(event))
+
+    def test_stream_without_terminal_event_is_incomplete(self):
+        self.mode = "truncated"
+        connection, response = self.request()
+        self.finish(connection, response)
+        self.assertEqual(self.telemetry.list_events()[0]["status"], "incomplete")
+
+    def test_gemini_mapping_and_reasoning_usage(self):
+        self.mode = "gemini"
+        self.store.providers[0].update(protocol="gemini", base_url=self.upstream_url, model="gemini-upstream")
+        body = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH", "thinkingBudget": 2000}}, "contents": []}
+        connection, response = self.request("/v1beta/models/gemini-ui:streamGenerateContent?alt=sse", body)
+        self.finish(connection, response)
+        path, headers, sent = self.seen[0]
+        lower = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(path, "/v1beta/models/gemini-upstream:streamGenerateContent?alt=sse")
+        self.assertEqual(lower["x-goog-api-key"], "UPSTREAM-SECRET")
+        self.assertNotIn("authorization", lower)
+        self.assertEqual(sent, body)
+        event = self.telemetry.list_events()[0]
+        self.assertEqual(event["request_model"], "gemini-ui")
+        self.assertEqual(event["forwarded_model"], "gemini-upstream")
+        self.assertEqual(event["requested_effort"], "HIGH")
+        self.assertIsNone(event["response_effort"])
+        self.assertEqual(event["output_tokens"], 30)
+        self.assertEqual(event["reasoning_tokens"], 10)
+
+    def test_gateway_openai_chat_stream_keeps_tool_calls_and_terminal_usage(self):
+        self.mode = "chat_stream"
+        self.store.providers[0]["model"] = "gemini-4-carbon"
+        payload = {"model": "gemini-4-carbon", "stream": True, "stream_options": {"include_usage": True},
+                   "messages": [{"role": "user", "content": "DO NOT LOG"}], "reasoning_effort": "high",
+                   "tools": [{"type": "function", "function": {"name": "read_file",
+                       "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]}
+        for base_suffix in ("", "/v1"):
+            with self.subTest(base_suffix=base_suffix):
+                self.seen.clear()
+                self.recorded.clear()
+                self.stream_first.clear()
+                self.stream_finished.clear()
+                self.stream_release.clear()
+                self.store.providers[0]["base_url"] = self.upstream_url + base_suffix
+                connection, response = self.request("/v1/chat/completions", payload)
+                self.assertEqual(response.status, 200)
+                request_id = response.getheader("X-Agent-Switch-Request-Id")
+                try:
+                    self.assertTrue(self.stream_first.wait(1))
+                    first = response.readline()
+                    self.assertIn(b'"tool_calls"', first)
+                    self.assertFalse(self.stream_release.is_set())
+                    self.assertFalse(self.stream_finished.is_set())
+                finally:
+                    self.stream_release.set()
+                raw = first + self.finish(connection, response)
+                self.assertIn(b"data: [DONE]", raw)
+                chunks = [json.loads(line[6:]) for line in raw.splitlines()
+                          if line.startswith(b"data: ") and line != b"data: [DONE]"]
+                arguments = "".join(call.get("function", {}).get("arguments", "")
+                                    for chunk in chunks for choice in chunk["choices"]
+                                    for call in choice.get("delta", {}).get("tool_calls", []))
+                self.assertEqual(json.loads(arguments), {"path": "main.py"})
+                path, headers, sent = self.seen[0]
+                self.assertEqual(path, "/v1/chat/completions")
+                self.assertEqual({k.lower(): v for k, v in headers.items()}["authorization"],
+                                 "Bearer UPSTREAM-SECRET")
+                self.assertEqual(sent, payload)
+                self.assertTrue(self.recorded.wait(3))
+                event = next(e for e in self.telemetry.list_events() if e["request_id"] == request_id)
+                self.assertEqual(event["status"], "success")
+                self.assertEqual(event["request_model"], "gemini-4-carbon")
+                self.assertEqual(event["response_model"], "gemini-4-carbon")
+                self.assertEqual(event["requested_effort"], "high")
+                self.assertEqual((event["input_tokens"], event["cached_input_tokens"],
+                                  event["output_tokens"], event["reasoning_tokens"]), (100, 25, 30, 10))
+                self.assertNotIn("DO NOT LOG", json.dumps(event))
+                self.assertNotIn("SECRET", json.dumps(event))
+
+    def test_gateway_genai_bearer_stream_preserves_body_and_usage(self):
+        self.mode = "gemini_stream"
+        self.store.providers[0].update(protocol="gemini", model="gemini-4-carbon")
+        payload = {"contents": [{"role": "user", "parts": [{"text": "DO NOT LOG"}]}],
+                   "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH", "thinkingBudget": 2000}},
+                   "tools": [{"functionDeclarations": [{"name": "read_file",
+                       "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING"}}}}]}]}
+        for base_suffix in ("", "/v1", "/v1beta"):
+            with self.subTest(base_suffix=base_suffix):
+                self.seen.clear()
+                self.recorded.clear()
+                self.stream_first.clear()
+                self.stream_finished.clear()
+                self.stream_release.clear()
+                self.store.providers[0]["base_url"] = self.upstream_url + base_suffix
+                connection, response = self.request("/v1beta/models/gemini-ui:streamGenerateContent?alt=sse", payload)
+                self.assertEqual(response.status, 200)
+                request_id = response.getheader("X-Agent-Switch-Request-Id")
+                try:
+                    self.assertTrue(self.stream_first.wait(1))
+                    first = response.readline()
+                    self.assertIn(b'"hello"', first)
+                    self.assertFalse(self.stream_release.is_set())
+                    self.assertFalse(self.stream_finished.is_set())
+                finally:
+                    self.stream_release.set()
+                raw = first + self.finish(connection, response)
+                chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
+                self.assertEqual("".join(part.get("text", "") for chunk in chunks
+                                         for candidate in chunk["candidates"]
+                                         for part in candidate["content"]["parts"]), "hello world")
+                path, headers, sent = self.seen[0]
+                lower = {k.lower(): v for k, v in headers.items()}
+                self.assertEqual(path, "/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse")
+                self.assertEqual(lower["x-goog-api-key"], "UPSTREAM-SECRET")
+                self.assertNotIn("authorization", lower)
+                self.assertEqual(sent, payload)
+                self.assertTrue(self.recorded.wait(3))
+                event = next(e for e in self.telemetry.list_events() if e["request_id"] == request_id)
+                self.assertEqual(event["status"], "success")
+                self.assertEqual(event["request_model"], "gemini-ui")
+                self.assertEqual(event["forwarded_model"], "gemini-4-carbon")
+                self.assertEqual(event["response_model"], "gemini-4-carbon")
+                self.assertEqual(event["thinking_budget"], 2000)
+                self.assertEqual((event["input_tokens"], event["cached_input_tokens"],
+                                  event["output_tokens"], event["reasoning_tokens"]), (100, 25, 30, 10))
+                self.assertNotIn("DO NOT LOG", json.dumps(event))
+                self.assertNotIn("SECRET", json.dumps(event))
+
+    def test_gateway_model_catalogs_use_bearer_auth_without_inference_records(self):
+        routes = [("openai", "", "/v1/models"), ("openai", "/v1", "/v1/models"),
+                  ("gemini", "", "/v1beta/models"), ("gemini", "/v1beta", "/v1beta/models"),
+                  ("gemini", "/v1", "/v1/models")]
+        for protocol, base_suffix, path in routes:
+            with self.subTest(protocol=protocol, base_suffix=base_suffix, path=path):
+                self.seen.clear()
+                self.store.providers[0].update(protocol=protocol, base_url=self.upstream_url + base_suffix)
+                connection, response = self.request(path, method="GET")
+                self.assertEqual(response.status, 200)
+                catalog = json.loads(self.finish(connection, response))
+                upstream_path, headers, sent = self.seen[0]
+                lower = {k.lower(): v for k, v in headers.items()}
+                self.assertEqual(upstream_path, path)
+                self.assertIsNone(sent)
+                if protocol == "openai":
+                    self.assertEqual(catalog["data"][0]["id"], "gemini-4-carbon")
+                    self.assertEqual(lower["authorization"], "Bearer UPSTREAM-SECRET")
+                    self.assertNotIn("x-goog-api-key", lower)
+                else:
+                    self.assertEqual(catalog["models"][0]["name"], "models/gemini-4-carbon")
+                    self.assertEqual(lower["x-goog-api-key"], "UPSTREAM-SECRET")
+                    self.assertNotIn("authorization", lower)
+        self.assertEqual(self.telemetry.list_events(), [])
+
+    def test_reported_cache_write_keeps_cost_unknown_without_write_rate(self):
+        self.mode = "cache_write"
+        connection, response = self.request()
+        self.finish(connection, response)
+        event = self.telemetry.list_events()[0]
+        self.assertEqual(event["cache_write_tokens"], 200)
+        self.assertIsNone(event["estimate_usd"])
+
+    def test_path_traversal_rejected(self):
+        connection, response = self.request("/v1/../steal")
+        self.assertEqual(response.status, 404)
+        self.finish(connection, response)
+        self.assertFalse(self.seen)
+
+
+if __name__ == "__main__":
+    unittest.main()
