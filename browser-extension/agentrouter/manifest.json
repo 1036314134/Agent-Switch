@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "Agent Switch · 浏览器登录接入",
+  "version": "1.0.0",
+  "description": "将当前 Chrome 中所选 GitHub 或 Linux DO 登录会话一次性接入本机 Agent Switch。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8ejO9ROLdf9meIWuv+A3RIg24QWGNTtwyfPLTrmExg9Q/mwvmzIZJLjEExu+b9hSc0OBPyam2U5aNnpl+Tc4fl697h+ApQXj/XD7PWOYzz6rZ4v+oc1VmVOiXraHzhUD9ZgU66KB7NPo57yOJXL9vQRfBabEJ2iluzLzF1nKBvbd5kUvq3UCAwyIrixJPzbVSWc5eJMTFpUWXyA85wRcgaJHgCPlAbW/HI+M19gXJY8NTBXwdNxoSu3sZUE9FYsVU5ZOpero8uFDu5q+HJH7A7w94DY8cLhr7bbqPfz1g2EE4LzoYMAOPgg9RzRyC5IBn5f9WcD+ftcMdz0O+WmsvQIDAQAB",
+  "permissions": [
+    "cookies",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://github.com/*",
+    "https://*.github.com/*",
+    "https://linux.do/*",
+    "https://*.linux.do/*",
+    "https://agentrouter.org/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "protocol.js",
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:*"
+  },
+  "incognito": "not_allowed",
+  "minimum_chrome_version": "102"
+}

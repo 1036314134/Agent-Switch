@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>连接 Chrome · Agent Switch</title><link rel="stylesheet" href="/style.css"></head>
+<body><main class="browser-connect-page">
+  <h1>连接现有 Chrome 登录</h1>
+  <p id="bridge-account">AgentRouter 账号</p>
+  <p id="bridge-status" role="status">正在等待 Chrome 连接组件。安装过组件后，会自动接入当前账号的登录会话。</p>
+  <p>接入成功后，Agent Switch 会自动保存会话，并在每天的签到时间退出站点登录、重新通过所选账号登录。日常签到不需要打开这个页面。</p>
+  <details open><summary>首次添加连接组件</summary>
+    <ol><li>打开 Chrome 扩展程序管理页面，启用「开发者模式」。</li><li>选择「加载已解压的扩展程序」，选择 Agent Switch 程序文件夹中的 <code>browser-extension\agentrouter</code> 文件夹。</li><li>返回 Agent Switch，点击账号卡片上的「连接已有 Chrome」。</li></ol>
+  </details>
+  <p class="small-meta">组件仅接入所选 GitHub 或 Linux DO 账号的登录会话，提交到本机的 Agent Switch；会话由当前 Windows 用户加密保存。首次接入页面五分钟后失效。若浏览器会话已过期或出现验证码，仍需完成该次验证。</p>
+</main><script src="/browser-connect.js"></script></body></html>

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本机连接设置 · Agent Switch</title>
+  <link rel="stylesheet" href="extension.css">
+</head>
+<body>
+  <main>
+    <h1>本机连接设置</h1>
+    <p>此组件只在 Agent Switch 的账号连接页面接入所选 GitHub 或 Linux DO 登录会话。日常签到由软件自动完成。</p>
+    <form id="port-form">
+      <label for="service-port">Agent Switch 本机端口</label>
+      <input id="service-port" type="number" min="1" max="65535" step="1" value="19876" required>
+      <p class="hint">填写管理页面地址中 127.0.0.1 后的端口，默认 19876。组件只向本机这一端口发送会话。</p>
+      <button type="submit">保存本机端口</button>
+    </form>
+    <p id="option-status" role="status" aria-live="polite"></p>
+    <p class="hint">组件不读取密码或浏览历史。登录会话具有账号登录权限，只发送至本机，并由 Agent Switch 使用当前 Windows 用户加密保存。</p>
+  </main>
+  <script src="protocol.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>
