@@ -1,0 +1,325 @@
+'use strict';
+
+const { loadChromium, chromeExecutable, needsHuman } = require('./anyrouter_login.cjs');
+
+const ORIGIN = 'https://agentrouter.org';
+const PROVIDERS = new Set(['github', 'linuxdo']);
+const HUMAN_TEXT = /人机验证|安全验证|验证码|验证您是真人|verify (?:that )?you are human|captcha|turnstile/i;
+const MAX_STATE_BYTES = 512 * 1024;
+
+function result(status, code, attempted = false, extra = {}) {
+  return { status, code, attempted, ...extra };
+}
+
+function userId(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
+  return typeof value === 'string' && /^[1-9][0-9]{0,17}$/.test(value) ? value : null;
+}
+
+function providerHost(host, provider) {
+  const root = provider === 'github' ? 'github.com' : 'linux.do';
+  return host === root || host.endsWith('.' + root);
+}
+
+function permittedHost(host, provider, origin = ORIGIN) {
+  return host === new URL(origin).hostname || providerHost(host, provider);
+}
+
+function providerOrigin(url, provider) {
+  return url.protocol === 'https:' && !url.port && !url.username && !url.password
+    && providerHost(url.hostname, provider);
+}
+
+function sanitizeState(value, provider, origin = ORIGIN, freshLogin = false) {
+  if (!value || !Array.isArray(value.cookies) || !Array.isArray(value.origins)
+      || Buffer.byteLength(JSON.stringify(value)) > MAX_STATE_BYTES) return null;
+  const siteHost = new URL(origin).hostname;
+  const now = Date.now() / 1000;
+  const cookies = value.cookies.filter(cookie => {
+    if (!cookie || typeof cookie.domain !== 'string' || typeof cookie.name !== 'string'
+        || typeof cookie.value !== 'string') return false;
+    if (typeof cookie.expires === 'number' && Number.isFinite(cookie.expires)
+        && cookie.expires >= 0 && cookie.expires <= now) return false;
+    const host = cookie.domain.replace(/^\./, '').toLowerCase();
+    if (!permittedHost(host, provider, origin)) return false;
+    // Keep WAF clearance while removing the site's authentication before daily OAuth login.
+    return !freshLogin || host !== siteHost || ['acw_tc', 'cf_clearance', '__cf_bm'].includes(cookie.name);
+  });
+  const origins = value.origins.filter(entry => {
+    if (!entry || typeof entry.origin !== 'string' || !Array.isArray(entry.localStorage)) return false;
+    let url;
+    try { url = new URL(entry.origin); } catch { return false; }
+    if (url.origin !== entry.origin || (url.origin !== origin && !providerOrigin(url, provider))) return false;
+    return !freshLogin || url.origin !== origin;
+  });
+  return { cookies, origins };
+}
+
+async function readJson(response) {
+  try {
+    const body = await response.body();
+    if (body.length > 1024 * 1024) return null;
+    const value = JSON.parse(body.toString('utf8'));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch { return null; }
+}
+
+async function logoutSite(context, origin = ORIGIN, expectedId) {
+  try {
+    const endpoint = origin + '/api/user/logout';
+    const response = await context.request.get(endpoint, { maxRedirects: 0, timeout: 12000,
+      headers: expectedId ? { 'New-API-User': expectedId } : {} });
+    if (response.url() !== endpoint) return false;
+    if (response.status() === 401) return true;
+    if (response.status() !== 200) return false;
+    const value = await readJson(response);
+    return value?.success === true;
+  } catch { return false; }
+}
+
+async function restrictOAuthNetwork(context, origin, provider, onCallback, onBlocked = () => {}) {
+  let submitted = false;
+  const protectedPages = new WeakMap();
+
+  function protectPage(page) {
+    if (protectedPages.has(page)) return protectedPages.get(page);
+    const protection = (async () => {
+      const cdp = await context.newCDPSession(page);
+      cdp.on('Fetch.requestPaused', async event => {
+        const { request, requestId, responseStatusCode = 0, responseHeaders = [] } = event;
+        let blocked = false;
+        try {
+          const location = responseHeaders.find(header => header.name.toLowerCase() === 'location');
+          if (location && responseStatusCode >= 300 && responseStatusCode < 400) {
+            const source = new URL(request.url);
+            const destination = new URL(location.value, source);
+            const accountHeaders = Object.keys(request.headers).some(name => /^(authorization|new-api-user)$/i.test(name));
+            if (source.origin === origin) {
+              blocked = destination.origin !== origin && (source.pathname.startsWith('/api/oauth/')
+                || source.pathname.startsWith('/api/user/') || !['GET', 'HEAD'].includes(request.method)
+                || accountHeaders);
+            } else if (providerOrigin(source, provider) && destination.origin !== source.origin) {
+              const preservesBody = [307, 308].includes(responseStatusCode) && !['GET', 'HEAD'].includes(request.method);
+              const outsideServices = destination.origin !== origin && !providerOrigin(destination, provider);
+              blocked = preservesBody || accountHeaders || (outsideServices
+                && (event.resourceType === 'Document' || !['GET', 'HEAD'].includes(request.method)));
+            }
+          }
+        } catch { blocked = true; }
+        if (blocked) onBlocked();
+        await cdp.send(blocked ? 'Fetch.failRequest' : 'Fetch.continueRequest', blocked
+          ? { requestId, errorReason: 'BlockedByClient' } : { requestId }).catch(() => {});
+      });
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Response' }] });
+    })();
+    protectedPages.set(page, protection);
+    return protection;
+  }
+
+  context.on('page', page => protectPage(page).catch(() => {}));
+  await context.route('**/*', route => {
+    const request = route.request();
+    let url;
+    try { url = new URL(request.url()); } catch { return route.abort(); }
+    if (url.origin !== origin) {
+      if (Object.keys(request.headers()).some(name => /^(authorization|new-api-user)$/i.test(name))
+          || /(?:^|,)\s*(authorization|new-api-user)\s*(?:,|$)/i
+            .test(request.headers()['access-control-request-headers'] || '')) {
+        onBlocked(); return route.abort();
+      }
+      if (!providerOrigin(url, provider)) {
+        // Public assets and embedded challenge traffic may load without account headers.
+        let embedded = false;
+        try { embedded = !!request.frame().parentFrame(); } catch {}
+        const challenge = embedded && url.hostname === 'challenges.cloudflare.com';
+        if ((request.isNavigationRequest() && !challenge)
+            || (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && !challenge)) {
+          onBlocked(); return route.abort();
+        }
+      }
+    }
+    if (url.origin === origin && /^\/api\/oauth\/(github|linuxdo)$/.test(url.pathname)
+        && url.searchParams.has('code')) {
+      if (url.pathname !== '/api/oauth/' + provider || url.searchParams.get('mode') !== 'login'
+          || request.method() !== 'GET' || submitted) return route.abort();
+      submitted = true;
+      onCallback();
+    }
+    return route.fallback();
+  });
+  for (const page of context.pages()) await protectPage(page);
+  return protectPage;
+}
+
+async function providerBlocker(page, origin) {
+  if (page.isClosed()) return false;
+  let url;
+  try { url = new URL(page.url()); } catch { return false; }
+  if (url.origin === origin || url.protocol === 'about:') return false;
+  if (await page.locator('input[type="password"]').filter({ visible: true }).count().catch(() => 0)) return 'SESSION_EXPIRED';
+  return await page.getByRole('button', { name: /authorize|授权|允许访问|allow access/i })
+    .filter({ visible: true }).count().catch(() => 0) ? 'PROVIDER_AUTHORIZATION_REQUIRED' : null;
+}
+
+async function observeAccount(context, input, origin = ORIGIN, timeout = input.mode === 'login' ? 840000 : 60000) {
+  let attempted = false;
+  let blocked = false;
+  let callback;
+  let closed = false;
+  context.on('close', () => { closed = true; });
+  context.on('response', async response => {
+    let url;
+    try { url = new URL(response.url()); } catch { return; }
+    if (url.origin !== origin || url.pathname !== '/api/oauth/' + input.provider
+        || url.searchParams.get('mode') !== 'login' || !url.searchParams.has('code')
+        || response.request().method() !== 'GET' || callback !== undefined) return;
+    callback = { value: await readJson(response), status: response.status() };
+  });
+
+  try {
+    const protectPage = await restrictOAuthNetwork(context, origin, input.provider,
+      () => { attempted = true; }, () => { blocked = true; });
+    // The official buttons ignore window.open's return value. Keep their OAuth navigation
+    // in the protected page: a new popup can follow its first redirect before CDP attaches.
+    await context.addInitScript(siteOrigin => {
+      if (location.origin === siteOrigin) window.open = url => {
+        if (url) location.assign(String(url));
+        return window;
+      };
+    }, origin);
+    const page = await context.newPage();
+    await protectPage(page);
+    page.setDefaultTimeout(12000);
+    await page.goto(origin + '/login', { waitUntil: 'domcontentloaded', timeout: 25000 });
+    if (new URL(page.url()).origin !== origin) return result('error', 'UNEXPECTED_ORIGIN');
+    if (input.mode !== 'login' && await needsHuman(page)) {
+      return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
+    }
+    const statusResponse = await context.request.get(origin + '/api/status', { maxRedirects: 0, timeout: 12000 });
+    const status = await readJson(statusResponse);
+    const unit = status?.data?.quota_per_unit;
+    if (!statusResponse.ok() || status?.success !== true || typeof unit !== 'number'
+        || !Number.isFinite(unit) || unit <= 0) return result('error', 'SITE_CONFIGURATION_UNAVAILABLE');
+    if (status.data[input.provider + '_oauth'] !== true) return result('error', 'OAUTH_UNAVAILABLE');
+
+    const label = input.provider === 'github' ? /使用\s*GitHub\s*继续|Continue with GitHub/i
+      : /使用\s*Linux\s*DO\s*继续|Continue with Linux\s*DO/i;
+    const button = page.getByRole('button', { name: label });
+    await button.waitFor({ state: 'visible', timeout: 15000 });
+    await button.click();
+
+    const deadline = Date.now() + timeout;
+    while (callback === undefined && !closed && Date.now() < deadline) {
+      if (blocked) return result(attempted ? 'unverified' : 'error', 'UNEXPECTED_ORIGIN', attempted);
+      const pages = context.pages().filter(candidate => !candidate.isClosed());
+      if (!pages.length) return result(attempted ? 'unverified' : 'error', 'LOGIN_WINDOW_CLOSED', attempted);
+      if (input.mode !== 'login') {
+        for (const candidate of pages) {
+          if (await needsHuman(candidate).catch(() => false)) {
+            return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
+          }
+          const blocker = await providerBlocker(candidate, origin);
+          if (blocker) return result('manual_required', blocker, attempted);
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    if (!callback?.value) return result(attempted ? 'unverified' : 'error', 'LOGIN_RESULT_UNKNOWN', attempted);
+    const login = callback.value;
+    if (callback.status === 401 || callback.status === 403 || HUMAN_TEXT.test(String(login.message || ''))) {
+      return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
+    }
+    if (login.success !== true || login.message === 'bind') return result('error', 'LOGIN_FAILED', attempted);
+    const account = login.data;
+    const id = userId(account?.id);
+    if (!id || (input.expected_user_id && id !== input.expected_user_id)) {
+      return result('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
+    }
+    const profileResponse = await context.request.get(origin + '/api/user/self', { maxRedirects: 0, timeout: 12000,
+      headers: { 'New-API-User': id, 'Cache-Control': 'no-store' } });
+    const profile = await readJson(profileResponse);
+    if (!profileResponse.ok() || profile?.success !== true || !profile.data) {
+      return result('unverified', 'PROFILE_UNAVAILABLE', attempted);
+    }
+    if (userId(profile.data.id) !== id) return result('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
+    const { quota, used_quota: used, username } = profile.data;
+    if (typeof quota !== 'number' || typeof used !== 'number' || !Number.isSafeInteger(quota)
+        || !Number.isSafeInteger(used) || used < 0 || typeof username !== 'string' || !username) {
+      return result('unverified', 'PROFILE_UNAVAILABLE', attempted);
+    }
+    const state = sanitizeState(await context.storageState(), input.provider, origin);
+    if (!state?.cookies.some(cookie => cookie.name === 'session'
+        && cookie.domain.replace(/^\./, '').toLowerCase() === new URL(origin).hostname)) {
+      return result('unverified', 'SESSION_UNAVAILABLE', attempted);
+    }
+    return result('observed', 'ACCOUNT_OBSERVED', attempted, { user_id: id, username,
+      claim: account.checked_in === true || profile.data.checked_in === true ? 'accepted' : 'unknown',
+      balance: quota / unit, historicUsage: used / unit, storage_state: state });
+  } catch {
+    if (input.mode !== 'login' && !closed) {
+      for (const page of context.pages()) {
+        if (await needsHuman(page).catch(() => false)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
+      }
+    }
+    return result(attempted ? 'unverified' : 'error', 'LOGIN_RESULT_UNKNOWN', attempted);
+  }
+}
+
+async function runLogin(browser, input, original, origin = ORIGIN, timeout) {
+  let state = original ? sanitizeState(original, input.provider, origin, true) : undefined;
+  if (original?.cookies.some(cookie => cookie.name === 'session'
+      && cookie.domain.replace(/^\./, '').toLowerCase() === new URL(origin).hostname)) {
+    const previous = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block', storageState: original });
+    try {
+      if (!await logoutSite(previous, origin, input.expected_user_id)) return result('error', 'LOGOUT_FAILED');
+      state = sanitizeState(await previous.storageState(), input.provider, origin, true);
+    } finally { await previous.close().catch(() => {}); }
+  }
+  const context = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block', storageState: state });
+  return await observeAccount(context, input, origin, timeout);
+}
+
+async function main() {
+  let text = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) {
+    text += chunk;
+    if (Buffer.byteLength(text) > MAX_STATE_BYTES + 4096) return result('error', 'INVALID_INPUT');
+  }
+  let input;
+  try { input = JSON.parse(text); } catch { return result('error', 'INVALID_INPUT'); }
+  if (!input || !['login', 'checkin', 'connect'].includes(input.mode) || !PROVIDERS.has(input.provider)
+      || (input.expected_user_id !== undefined && userId(input.expected_user_id) !== input.expected_user_id)) {
+    return result('error', 'INVALID_INPUT');
+  }
+  if (input.mode === 'checkin' && (!input.expected_user_id || !input.storage_state)) {
+    return result('manual_required', 'SESSION_EXPIRED');
+  }
+  if (input.mode === 'connect' && !input.storage_state) return result('error', 'INVALID_INPUT');
+  const original = input.storage_state ? sanitizeState(input.storage_state, input.provider, ORIGIN) : undefined;
+  if (input.storage_state && !original) return result('error', 'INVALID_INPUT');
+  delete process.env.DEBUG;
+  delete process.env.PWDEBUG;
+  const chromium = loadChromium();
+  if (!chromium) return result('error', 'PLAYWRIGHT_UNAVAILABLE');
+  const executablePath = chromeExecutable();
+  if (!executablePath) return result('error', 'CHROME_UNAVAILABLE');
+  const browser = await chromium.launch({ executablePath, headless: input.mode !== 'login' }).catch(() => null);
+  if (!browser) return result('error', 'CHROME_UNAVAILABLE');
+  const terminate = () => browser.close().catch(() => {}).finally(() => process.exit(0));
+  process.once('SIGTERM', terminate);
+  process.once('SIGINT', terminate);
+  try {
+    return await runLogin(browser, input, original);
+  } finally {
+    await browser.close().catch(() => {});
+    process.removeListener('SIGTERM', terminate);
+    process.removeListener('SIGINT', terminate);
+  }
+}
+
+if (require.main === module) {
+  main().catch(() => result('error', 'LOGIN_RESULT_UNKNOWN')).then(value => process.stdout.write(JSON.stringify(value)));
+}
+
+module.exports = { observeAccount, logoutSite, restrictOAuthNetwork, runLogin, sanitizeState, userId };

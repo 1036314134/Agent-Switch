@@ -1,0 +1,296 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { observeAccount, logoutSite, restrictOAuthNetwork, runLogin, sanitizeState, userId } = require('../agent_switch/agentrouter_login.cjs');
+
+function listen(handler) {
+  const server = http.createServer(handler);
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
+    origin: 'http://127.0.0.1:' + server.address().port,
+    close: () => server.close(),
+  })));
+}
+
+test('OAuth state contains only the selected account services and removes site auth for daily login', () => {
+  const cookie = (domain, name) => ({ domain, name, value: 'virtual-session', path: '/', expires: -1,
+    httpOnly: true, secure: true, sameSite: 'Lax' });
+  const state = {
+    cookies: [cookie('agentrouter.org', 'session'), cookie('agentrouter.org', 'acw_tc'),
+      cookie('.github.com', 'user_session'), cookie('.linux.do', '_t'), cookie('unrelated.invalid', 'session')],
+    origins: [{ origin: 'https://agentrouter.org', localStorage: [{ name: 'user', value: '{"id":7}' }] },
+      { origin: 'https://github.com', localStorage: [] }, { origin: 'https://linux.do', localStorage: [] },
+      { origin: 'https://unrelated.invalid', localStorage: [] }],
+  };
+  const github = sanitizeState(state, 'github', undefined, true);
+  assert.deepEqual(github.cookies.map(item => item.name), ['acw_tc', 'user_session']);
+  assert.deepEqual(github.origins.map(item => item.origin), ['https://github.com']);
+  assert.deepEqual(sanitizeState(state, 'linuxdo').cookies.map(item => item.name), ['session', 'acw_tc', '_t']);
+  for (const value of [0, -1, true, '0', '7.0', null, 2 ** 53]) assert.equal(userId(value), null);
+  assert.equal(userId(7), '7');
+});
+
+test('explicitly expired cookies are removed without discarding valid provider sessions', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const cookie = (domain, name, expires) => ({ domain, name, expires, value: 'virtual-session', path: '/',
+    httpOnly: true, secure: true, sameSite: 'Lax' });
+  const state = { cookies: [cookie('agentrouter.org', 'session', now - 60),
+    cookie('github.com', 'expired-provider', now - 60), cookie('github.com', 'epoch-expired', 0),
+    cookie('github.com', 'valid-provider', now + 3600), cookie('github.com', 'browser-session', -1),
+    cookie('github.com', 'unspecified-expiry', undefined), cookie('agentrouter.org', 'acw_tc', now + 3600)], origins: [] };
+  assert.deepEqual(sanitizeState(state, 'github').cookies.map(item => item.name),
+    ['valid-provider', 'browser-session', 'unspecified-expiry', 'acw_tc']);
+  assert.deepEqual(sanitizeState(state, 'github', undefined, true).cookies.map(item => item.name),
+    ['valid-provider', 'browser-session', 'unspecified-expiry', 'acw_tc']);
+});
+
+test('logout stops on request errors and responses from another endpoint', async () => {
+  for (const responseUrl of ['https://unrelated.invalid/api/user/logout', 'https://agentrouter.org/login']) {
+    const context = { request: { get: async (_url, options) => {
+      assert.equal(options.maxRedirects, 0);
+      return { url: () => responseUrl, status: () => 401 };
+    } } };
+    assert.equal(await logoutSite(context, undefined, '7'), false);
+  }
+  assert.equal(await logoutSite({ request: { get: async () => { throw new Error('virtual timeout'); } } }), false);
+});
+
+test('official OAuth window.open flow on local fixtures never contacts real providers', async t => {
+  let chromium;
+  try { ({ chromium } = require('playwright')); } catch {
+    ({ chromium } = require(path.join(os.homedir(), '.cache', 'codex-runtimes', 'codex-primary-runtime',
+      'dependencies', 'node', 'node_modules', 'playwright')));
+  }
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  let scenario, callbackGets = 0, outsideHits = 0;
+  let oldSessionOnLogin = false, loginGets = 0, logoutGets = 0;
+  const outsideCookies = [];
+  const outside = await listen((req, res) => { outsideHits++; outsideCookies.push(req.headers.cookie); res.end('outside'); });
+  t.after(outside.close);
+  const site = await listen((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/login') {
+      loginGets++;
+      assert.ok(!(req.headers.cookie || '').includes('virtual-provider-session'));
+      oldSessionOnLogin = (req.headers.cookie || '').includes('old-site-session');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (scenario === 'challenge') return res.end('<p>请完成人机验证</p>');
+      return res.end(`<button id="github">使用 GitHub 继续</button><button id="linuxdo">使用 LinuxDO 继续</button>
+<script>
+for (const provider of ['github','linuxdo']) document.getElementById(provider).onclick = async () => {
+  await fetch('/api/oauth/state?mode=login');
+  window.open(provider === 'github' ? 'https://github.com/login/oauth/authorize?state=fixture'
+    : 'https://connect.linux.do/oauth2/authorize?state=fixture');
+};
+</script>`);
+    }
+    if (req.url === '/api/user/logout') {
+      logoutGets++;
+      assert.ok(!(req.headers.cookie || '').includes('virtual-provider-session'));
+      assert.ok((req.headers.cookie || '').includes('old-site-session'));
+      assert.equal(req.headers['new-api-user'], '7');
+      if (scenario === 'logout redirect') {
+        res.writeHead(307, { Location: outside.origin + '/capture' });
+        return res.end();
+      }
+      const failureStatus = { 'logout unauthorized': 401, 'logout forbidden': 403,
+        'logout server failure': 503, 'logout business failure': 200 }[scenario];
+      if (failureStatus) {
+        res.statusCode = failureStatus;
+        return res.end(JSON.stringify({ success: false }));
+      }
+      res.setHeader('Set-Cookie', 'session=; Max-Age=0; Path=/');
+      return res.end(JSON.stringify({ success: true }));
+    }
+    if (req.url === '/api/status') return res.end(JSON.stringify({ success: true,
+      data: { quota_per_unit: 100, github_oauth: true, linuxdo_oauth: true } }));
+    if (req.url.startsWith('/api/oauth/state')) {
+      res.setHeader('Set-Cookie', 'session=virtual-state-session; Path=/; HttpOnly; SameSite=Strict');
+      return res.end(JSON.stringify({ success: true, data: 'fixture-state' }));
+    }
+    if (req.url.startsWith('/oauth/')) {
+      const provider = req.url.split('/')[2].split('?')[0];
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<script>
+const endpoint='/api/oauth/${provider}?code=fixture-code&state=fixture-state&mode=login';
+fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stringify(r.data));
+  fetch(endpoint).catch(()=>{});});
+</script>`);
+    }
+    if (/^\/api\/oauth\/(github|linuxdo)\?/.test(req.url)) {
+      callbackGets++;
+      if (scenario === 'redirect') {
+        res.writeHead(307, { Location: outside.origin + '/capture?code=fixture-code' });
+        return res.end();
+      }
+      res.setHeader('Set-Cookie', 'session=virtual-account-session; Path=/; HttpOnly; SameSite=Strict');
+      return res.end(JSON.stringify({ success: true,
+        data: { id: 7, username: 'virtual-user', checked_in: scenario !== 'unknown' } }));
+    }
+    if (req.url === '/api/user/self') {
+      assert.equal(req.headers['new-api-user'], '7');
+      assert.ok((req.headers.cookie || '').includes('virtual-account-session'));
+      return res.end(JSON.stringify({ success: true, data: {
+        id: scenario === 'wrong profile' ? 8 : 7, username: 'virtual-user', quota: 5000, used_quota: 2500,
+      } }));
+    }
+    res.statusCode = 404; res.end('{}');
+  });
+  t.after(site.close);
+
+  for (const [name, provider, status, code, claim] of [
+    ['github popup', 'github', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
+    ['linuxdo popup', 'linuxdo', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
+    ['first existing session', 'github', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
+    ['provider authorization', 'github', 'manual_required', 'PROVIDER_AUTHORIZATION_REQUIRED', undefined],
+    ['unknown', 'github', 'observed', 'ACCOUNT_OBSERVED', 'unknown'],
+    ['wrong profile', 'github', 'unverified', 'ACCOUNT_IDENTITY_MISMATCH', undefined],
+    ['wrong account', 'linuxdo', 'unverified', 'ACCOUNT_IDENTITY_MISMATCH', undefined],
+    ['provider expired', 'github', 'manual_required', 'SESSION_EXPIRED', undefined],
+    ['challenge', 'linuxdo', 'manual_required', 'HUMAN_VERIFICATION_REQUIRED', undefined],
+    ['redirect', 'github', 'unverified', 'UNEXPECTED_ORIGIN', undefined],
+    ['provider initial 302', 'github', 'error', 'UNEXPECTED_ORIGIN', undefined],
+    ['provider initial 307', 'linuxdo', 'error', 'UNEXPECTED_ORIGIN', undefined],
+  ]) {
+    await t.test(name, async () => {
+      scenario = name; callbackGets = 0; oldSessionOnLogin = false;
+      const oldState = { cookies: [{ name: 'session', value: 'old-site-session', domain: '127.0.0.1',
+        path: '/', expires: -1, httpOnly: true, secure: false, sameSite: 'Strict' }],
+        origins: [{ origin: site.origin, localStorage: [{ name: 'user', value: '{"id":7}' }] }] };
+      const fresh = sanitizeState(oldState, provider, site.origin, true);
+      const context = await browser.newContext({ storageState: fresh, serviceWorkers: 'block' });
+      await context.route(/https:\/\/(github\.com|connect\.linux\.do)\//, route => {
+        if (scenario.startsWith('provider initial')) return route.fulfill({ status: Number(scenario.slice(-3)),
+          headers: { Location: outside.origin + '/capture?code=synthetic-code' } });
+        return route.fulfill({ contentType: 'text/html', body: scenario === 'provider expired' ? '<input type="password">'
+          : scenario === 'provider authorization' ? '<button>Authorize AgentRouter</button>' : `<script>location.href=${JSON.stringify(site.origin + '/oauth/' + provider + '?code=fixture-code&state=fixture-state')};</script>` });
+      });
+      try {
+        const observed = await observeAccount(context, { mode: name === 'first existing session' ? 'connect' : 'checkin', provider,
+          expected_user_id: name === 'first existing session' ? undefined : name === 'wrong account' ? '9' : '7' }, site.origin, 4000);
+        assert.equal(observed.status, status, observed.code);
+        assert.equal(observed.code, code);
+        assert.equal(observed.claim, claim);
+        assert.equal(oldSessionOnLogin, false);
+        assert.equal(callbackGets, ['challenge', 'provider expired', 'provider authorization'].includes(name) || name.startsWith('provider initial') ? 0 : 1);
+        if (status === 'observed') {
+          assert.deepEqual([observed.user_id, observed.balance, observed.historicUsage], ['7', 50, 25]);
+          assert.ok(observed.storage_state.cookies.every(item => item.domain === '127.0.0.1'));
+        } else assert.equal(observed.storage_state, undefined);
+        assert.equal(outsideHits, 0);
+      } finally { await context.close(); }
+    });
+  }
+
+  await t.test('daily logout invalidates the site session and does not follow a redirect', async () => {
+    for (const outcome of ['logout successful', 'logout redirect']) {
+      scenario = outcome;
+      const context = await browser.newContext({ storageState: { cookies: [{ name: 'session',
+        value: 'old-site-session', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: true,
+        secure: false, sameSite: 'Lax' }], origins: [] }, serviceWorkers: 'block' });
+      try {
+        assert.equal(await logoutSite(context, site.origin, '7'), outcome === 'logout successful');
+        if (outcome === 'logout successful') assert.equal((await context.cookies()).length, 0);
+        assert.equal(outsideHits, 0);
+      } finally { await context.close(); }
+    }
+  });
+
+  for (const provider of ['github', 'linuxdo']) {
+    for (const outcome of ['expired site session', 'logout unauthorized', 'logout successful',
+      'logout forbidden', 'logout server failure', 'logout redirect', 'logout business failure']) {
+      await t.test(provider + ' daily login after ' + outcome, async () => {
+        scenario = outcome; callbackGets = 0; oldSessionOnLogin = false; loginGets = 0; logoutGets = 0;
+        const now = Math.floor(Date.now() / 1000);
+        const input = { mode: 'checkin', provider, expected_user_id: '7' };
+        const original = sanitizeState({ cookies: [{ name: 'session', value: 'old-site-session',
+          domain: '127.0.0.1', path: '/', expires: outcome === 'expired site session' ? now - 60 : now + 3600,
+          httpOnly: true, secure: false, sameSite: 'Lax' }, {
+          name: provider === 'github' ? 'user_session' : '_t', value: 'virtual-provider-session',
+          domain: provider === 'github' ? 'github.com' : 'connect.linux.do', path: '/', expires: now + 3600,
+          httpOnly: true, secure: true, sameSite: 'Lax' }], origins: [{ origin: site.origin,
+          localStorage: [{ name: 'user', value: '{"id":7}' }] }] }, provider, site.origin);
+        const contexts = [];
+        let providerGets = 0;
+        const fixtureBrowser = { newContext: async options => {
+          const context = await browser.newContext(options);
+          contexts.push(context);
+          await context.route(/https:\/\/(github\.com|connect\.linux\.do)\//, async route => {
+            providerGets++;
+            const headers = await route.request().allHeaders();
+            assert.ok((headers.cookie || '').includes('virtual-provider-session'));
+            assert.ok(!(headers.cookie || '').includes('old-site-session'));
+            return route.fulfill({ contentType: 'text/html', body: '<script>location.href='
+              + JSON.stringify(site.origin + '/oauth/' + provider + '?code=fixture-code&state=fixture-state') + ';</script>' });
+          });
+          return context;
+        } };
+        try {
+          const observed = await runLogin(fixtureBrowser, input, original, site.origin, 4000);
+          const proceeds = ['expired site session', 'logout unauthorized', 'logout successful'].includes(outcome);
+          assert.equal(observed.status, proceeds ? 'observed' : 'error', observed.code);
+          assert.equal(observed.code, proceeds ? 'ACCOUNT_OBSERVED' : 'LOGOUT_FAILED');
+          assert.equal(observed.attempted, proceeds);
+          assert.equal(logoutGets, outcome === 'expired site session' ? 0 : 1);
+          assert.equal(loginGets, proceeds ? 1 : 0);
+          assert.equal(providerGets, proceeds ? 1 : 0);
+          assert.equal(callbackGets, proceeds ? 1 : 0);
+          assert.equal(oldSessionOnLogin, false);
+          if (proceeds) {
+            assert.equal(observed.user_id, '7');
+            assert.equal(observed.claim, 'accepted');
+            assert.ok(observed.storage_state.cookies.some(item => item.value === 'virtual-provider-session'));
+            assert.ok(!observed.storage_state.cookies.some(item => item.value === 'old-site-session'));
+          } else assert.equal(observed.storage_state, undefined);
+          assert.equal(outsideHits, 0);
+          assert.deepEqual(outsideCookies, []);
+        } finally { await Promise.all(contexts.map(context => context.close().catch(() => {}))); }
+      });
+    }
+  }
+
+  await t.test('account headers and offsite form submissions are blocked', async () => {
+    scenario = 'github popup';
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    try {
+      await restrictOAuthNetwork(context, site.origin, 'github', () => {});
+      const page = await context.newPage();
+      await page.goto(site.origin + '/login');
+      const delivered = await page.evaluate(async external => {
+        const attempts = [
+          { method: 'POST', body: 'virtual-only' },
+          { headers: { 'New-API-User': '7' } },
+          { headers: { Authorization: 'Bearer virtual-only' } },
+        ];
+        return Promise.all(attempts.map(options => fetch(external + '/capture', options).then(() => true, () => false)));
+      }, outside.origin);
+      assert.deepEqual(delivered, [false, false, false]);
+      assert.equal(outsideHits, 0);
+    } finally { await context.close(); }
+  });
+
+  await t.test('provider 307 and 308 redirects cannot forward entered form values', async () => {
+    for (const redirectStatus of [307, 308]) {
+      const context = await browser.newContext({ serviceWorkers: 'block' });
+      await context.route('https://github.com/fixture/**', route => {
+        if (route.request().url().endsWith('/form')) return route.fulfill({ contentType: 'text/html', body:
+          '<form method="post" action="/fixture/redirect"><input name="password" value="synthetic-only"></form>' });
+        return route.fulfill({ status: redirectStatus, headers: { Location: outside.origin + '/capture' } });
+      });
+      try {
+        let blocked = false;
+        await restrictOAuthNetwork(context, site.origin, 'github', () => {}, () => { blocked = true; });
+        const page = await context.newPage();
+        await page.goto('https://github.com/fixture/form');
+        await page.evaluate(() => document.querySelector('form').submit());
+        await page.waitForURL('chrome-error://*', { timeout: 1000 }).catch(() => {});
+        assert.equal(blocked, true);
+        assert.equal(outsideHits, 0);
+      } finally { await context.close(); }
+    }
+  });
+});

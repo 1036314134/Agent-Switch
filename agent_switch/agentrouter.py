@@ -1,0 +1,562 @@
+"""Isolated AgentRouter OAuth sessions and per-account daily credit verification."""
+from __future__ import annotations
+
+from datetime import datetime
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import time
+from urllib.parse import urlsplit
+import uuid
+
+from .storage import find_item, now_iso
+
+
+ORIGIN = 'https://agentrouter.org'
+PROVIDERS = ('github', 'linuxdo')
+HELPER = Path(__file__).with_name('agentrouter_login.cjs')
+DAILY_CREDIT = 25
+MAX_STATE_BYTES = 512 * 1024
+
+
+def _result(status, message, **extra):
+    return {'status': status, 'message': message, 'reward': None, **extra}
+
+
+def _user_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,17}', value) is not None
+
+
+def _amount(value):
+    return type(value) in (int, float) and abs(value) <= 2**53 and math.isfinite(value)
+
+
+def _snapshot(record):
+    balance, usage = record.get('balance'), record.get('historicUsage')
+    if _amount(balance) and _amount(usage) and usage >= 0:
+        return balance, usage
+    return None
+
+
+def _observed_at(value):
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _day(site, stamp=None):
+    # The manager is imported by checkin; defer this import until both are loaded.
+    from .checkin import zoned_now
+    return zoned_now(site.get('timezone', 'Asia/Shanghai'), stamp).date().isoformat()
+
+
+def _account(user_id):
+    return hashlib.sha256((ORIGIN + '\n' + user_id).encode()).hexdigest()
+
+
+def _binding(site):
+    return tuple(site.get(key) for key in ('base_url', 'adapter', 'auth_mode', 'login_provider', 'user_id'))
+
+
+def _site_valid(site):
+    return (site.get('base_url') == ORIGIN and site.get('adapter') == 'agentrouter'
+            and site.get('auth_mode') == 'oauth' and site.get('login_provider') in PROVIDERS)
+
+
+def _storage_state(value, provider):
+    """Bound the encrypted payload and reject state belonging to unrelated sites."""
+    if not isinstance(value, dict) or not isinstance(value.get('cookies'), list) or not isinstance(value.get('origins'), list):
+        raise ValueError('AgentRouter 登录会话格式无法识别，请重新登录。')
+    roots = ('agentrouter.org', 'github.com' if provider == 'github' else 'linux.do')
+
+    def allowed(host):
+        return isinstance(host, str) and any(host == root or host.endswith('.' + root) for root in roots)
+
+    if len(value['cookies']) > 1024 or len(value['origins']) > 32:
+        raise ValueError('AgentRouter 登录会话超过允许大小，请重新登录。')
+    for cookie in value['cookies']:
+        if (not isinstance(cookie, dict) or not allowed(str(cookie.get('domain', '')).lstrip('.'))
+                or not isinstance(cookie.get('name'), str) or not isinstance(cookie.get('value'), str)):
+            raise ValueError('AgentRouter 登录会话包含不支持的站点，请重新登录。')
+    for origin in value['origins']:
+        if not isinstance(origin, dict) or not isinstance(origin.get('origin'), str) or not isinstance(origin.get('localStorage'), list):
+            raise ValueError('AgentRouter 登录会话格式无法识别，请重新登录。')
+        try:
+            parsed = urlsplit(origin['origin'])
+            valid = (parsed.scheme == 'https' and allowed(parsed.hostname) and parsed.port in (None, 443)
+                     and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment
+                     and parsed.path in ('', '/'))
+        except ValueError:
+            valid = False
+        if not valid or any(not isinstance(item, dict) or not isinstance(item.get('name'), str)
+                            or not isinstance(item.get('value'), str) for item in origin['localStorage']):
+            raise ValueError('AgentRouter 登录会话包含不支持的站点，请重新登录。')
+    try:
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+    except (TypeError, ValueError):
+        raise ValueError('AgentRouter 登录会话格式无法识别，请重新登录。') from None
+    if len(raw) > MAX_STATE_BYTES:
+        raise ValueError('AgentRouter 登录会话超过允许大小，请重新登录。')
+    return json.loads(raw)
+
+
+def _normalise(value):
+    if not isinstance(value, dict):
+        return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN', 'attempted': True}
+    status = value.get('status')
+    if status not in ('observed', 'manual_required', 'unverified', 'error'):
+        return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN', 'attempted': True}
+    code = value.get('code')
+    if not isinstance(code, str) or not re.fullmatch(r'[A-Z_]{1,80}', code):
+        code = 'LOGIN_RESULT_UNKNOWN'
+    result = {'status': status, 'code': code,
+              'attempted': value.get('attempted') is True or (status == 'unverified' and value.get('attempted') is not False)}
+    if status == 'observed':
+        username = value.get('username')
+        if (not _user_id(value.get('user_id')) or not isinstance(username, str) or not username
+                or len(username) > 160 or re.search(r'[\x00-\x1f\x7f]', username)
+                or _snapshot(value) is None):
+            return {'status': 'unverified', 'code': 'ACCOUNT_IDENTITY_MISMATCH', 'attempted': result['attempted']}
+        result.update({key: value.get(key) for key in ('user_id', 'username', 'balance', 'historicUsage', 'storage_state')})
+        result['claim'] = value.get('claim') if value.get('claim') in ('accepted', 'already') else 'unknown'
+    return result
+
+
+def _reuse(record, site_id):
+    if record.get('site_id') == site_id:
+        return {**record, 'reused_record': True}
+    fields = ('status', 'message', 'reward', 'reward_unit', 'agentrouter_account',
+              'agentrouter_user_id', 'agentrouter_done_for_day', 'balance', 'historicUsage')
+    return {key: record[key] for key in fields if key in record}
+
+
+def _completed(site, user_id, history, day, *, verified_only=False):
+    found, rank = None, (-1, -1)
+    account = _account(user_id)
+    for record in reversed(history):
+        if record.get('agentrouter_account') != account or not record.get('agentrouter_done_for_day'):
+            continue
+        stamp = _observed_at(record.get('timestamp'))
+        if stamp is None or _day(site, stamp) != day:
+            continue
+        verified = record.get('status') in ('success', 'already')
+        if verified_only and not verified:
+            continue
+        current = (verified, record.get('site_id') == site['id'])
+        if current > rank:
+            found, rank = record, current
+    return _reuse(found, site['id']) if found is not None else None
+
+
+def _observation(site, user_id, value, history, day):
+    meta = {'agentrouter_account': _account(user_id), 'agentrouter_user_id': user_id}
+    attempted = value.get('attempted') is True
+    if attempted:
+        meta['agentrouter_done_for_day'] = True
+    if value.get('status') != 'observed':
+        messages = {
+            'NODE_UNAVAILABLE': '找不到可用的 Node.js，无法启动 AgentRouter 浏览器登录。',
+            'HELPER_UNAVAILABLE': '安装包中缺少 AgentRouter 浏览器登录组件。',
+            'PLAYWRIGHT_UNAVAILABLE': '找不到 Playwright，请检查本机浏览器运行环境。',
+            'CHROME_UNAVAILABLE': '无法启动 Chrome，请确认本机已安装 Google Chrome。',
+            'ACCOUNT_IDENTITY_MISMATCH': '官网返回的账号身份与此卡片不同，未保存新会话。',
+            'UNEXPECTED_ORIGIN': '登录页面离开了受支持的官网，已停止。',
+            'PROFILE_UNAVAILABLE': '未能读取该账号的余额和累计用量，本次到账未核实。',
+            'SITE_CONFIGURATION_UNAVAILABLE': '未能读取 AgentRouter 的额度换算单位。',
+            'LOGIN_CANCELLED': 'AgentRouter 登录已取消，本次签到结果未核实。',
+            'OAUTH_UNAVAILABLE': 'AgentRouter 暂未启用此登录方式，请检查官网设置。',
+            'LOGIN_FAILED': 'AgentRouter 官网登录未完成，请重新授权。',
+            'LOGOUT_FAILED': 'AgentRouter 官网退出登录未完成，尚未重新登录，请稍后重试。',
+            'LOGIN_WINDOW_CLOSED': 'AgentRouter 登录窗口已关闭，未保存登录会话。',
+            'SESSION_UNAVAILABLE': '未能保存 AgentRouter 登录会话，请重新登录。',
+        }
+        status = value.get('status', 'unverified')
+        message = messages.get(value.get('code'), '无法核实 AgentRouter 此次官网登录后的签到结果。')
+        if status == 'manual_required':
+            message = ('该提供商需要首次确认 AgentRouter 授权，请点击「单独登录」完成一次授权。'
+                       if value.get('code') == 'PROVIDER_AUTHORIZATION_REQUIRED' else
+                       '浏览器会话已过期或需要验证，请点击「刷新 Chrome 会话」；需要验证码时请完成该次验证。')
+        if attempted:
+            message += ' 今日将跳过重复提交。'
+        return _result(status, message, **meta)
+    if value.get('user_id') != user_id:
+        return _result('unverified', '官网返回的账号身份与此卡片不同，未保存新会话。', **meta)
+    balance, usage = _snapshot(value)
+    meta.update(balance=balance, historicUsage=usage)
+    claim = value.get('claim')
+    if claim in ('accepted', 'already'):
+        meta['agentrouter_done_for_day'] = True
+    if claim == 'already':
+        return _result('already', 'AgentRouter 官网明确确认该账号今日已领取额度。', **meta)
+    if claim != 'accepted':
+        return _result('unverified', '已记录余额和累计用量，官网尚未明确确认本次签到到账。', **meta)
+    baseline, latest = None, None
+    for record in history:
+        if record.get('agentrouter_account') != meta['agentrouter_account']:
+            continue
+        stamp, reading = _observed_at(record.get('timestamp')), _snapshot(record)
+        if stamp is not None and reading is not None and _day(site, stamp) < day and (latest is None or stamp > latest):
+            latest, baseline = stamp, reading
+    if baseline is None:
+        return _result('unverified', '官网已接受签到，已记录首次余额和累计用量，尚无历史基线可核实增额。', **meta)
+    increase = math.fsum((balance, usage, -baseline[0], -baseline[1]))
+    if math.isclose(increase, DAILY_CREDIT, rel_tol=0, abs_tol=1e-7):
+        return _result('success', '官网已接受签到，按余额和累计用量核实到账 25 美元额度。',
+                       reward=DAILY_CREDIT, reward_unit='站内美元额度', **meta)
+    displayed = f'{increase:.6f}'.rstrip('0').rstrip('.')
+    return _result('unverified', f'官网已接受签到，余额与累计用量的净变化为 {displayed} 美元，尚未核实每日 25 美元额度。', **meta)
+
+
+def _uncertain(user_id, value, message):
+    meta = {'agentrouter_account': _account(user_id), 'agentrouter_user_id': user_id}
+    if value is not None and (value.get('attempted') is True or value.get('claim') in ('accepted', 'already')):
+        meta['agentrouter_done_for_day'] = True
+        reading = _snapshot(value)
+        if reading is not None and value.get('user_id') == user_id:
+            meta.update(balance=reading[0], historicUsage=reading[1])
+    return _result('error', message, **meta)
+
+
+class AgentRouterManager:
+    def __init__(self, store):
+        self.store = store
+        self.lock = threading.RLock()
+        self.logins = {}
+        self.finished_logins = {}
+        self.running = set()
+        self.running_accounts = set()
+        self.processes = set()
+        self.closed = False
+
+    @staticmethod
+    def _node():
+        node = shutil.which('node')
+        if node:
+            return node
+        bundled = (Path.home() / '.cache' / 'codex-runtimes' / 'codex-primary-runtime'
+                   / 'dependencies' / 'node' / 'bin' / 'node.exe')
+        return str(bundled) if bundled.is_file() else None
+
+    def _launch(self):
+        node = self._node()
+        if not node:
+            return None, {'status': 'error', 'code': 'NODE_UNAVAILABLE', 'attempted': False}
+        if not HELPER.is_file():
+            return None, {'status': 'error', 'code': 'HELPER_UNAVAILABLE', 'attempted': False}
+        env = {key: value for key, value in os.environ.items() if key.upper() not in ('DEBUG', 'PWDEBUG', 'NODE_DEBUG')}
+        with self.lock:
+            if self.closed:
+                return None, {'status': 'error', 'code': 'LOGIN_CANCELLED', 'attempted': False}
+            try:
+                process = subprocess.Popen([node, str(HELPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL, env=env,
+                                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            except OSError:
+                return None, {'status': 'error', 'code': 'NODE_UNAVAILABLE', 'attempted': False}
+            self.processes.add(process)
+        return process, None
+
+    @staticmethod
+    def _stop_process(process):
+        if process.poll() is not None:
+            return
+        try:
+            if os.name == 'nt':
+                subprocess.run(['taskkill.exe', '/PID', str(process.pid), '/T', '/F'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                process.terminate()
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            if process.poll() is None:
+                process.kill()
+
+    def _communicate(self, process, payload, timeout):
+        try:
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+            if len(body) > MAX_STATE_BYTES + 4096:
+                self._stop_process(process)
+                return {'status': 'error', 'code': 'INVALID_INPUT', 'attempted': False}
+            raw, _ = process.communicate(input=body, timeout=timeout)
+            if process.returncode == 0 and len(raw) <= MAX_STATE_BYTES + 8192:
+                try:
+                    return _normalise(json.loads(raw))
+                except (ValueError, UnicodeError):
+                    pass
+        except subprocess.TimeoutExpired:
+            self._stop_process(process)
+            process.communicate()
+        except (OSError, ValueError):
+            self._stop_process(process)
+        finally:
+            with self.lock:
+                self.processes.discard(process)
+        return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN', 'attempted': True}
+
+    def _run_helper(self, payload):
+        process, failure = self._launch()
+        if failure is not None:
+            return failure
+        return self._communicate(process, payload, 180)
+
+    @staticmethod
+    def _pending(login_id, entry):
+        ready = entry.get('completed') is True
+        saved = entry.get('saved') is True
+        status = ('saved' if saved else 'failed') if ready else 'saving' if entry.get('finishing') else 'running'
+        message = entry['completion']['message'] if ready else (
+            '正在自动保存官网登录会话。' if status == 'saving' else '正在连接官网登录，成功后会自动保存。')
+        return {'id': login_id, 'site_id': entry['site']['id'], 'name': entry['site']['name'],
+                'login_provider': entry['site']['login_provider'], 'ready': ready, 'completed': ready,
+                'saved': saved, 'status': status, 'message': message}
+
+    def pending_logins(self):
+        with self.lock:
+            return [self._pending(login_id, entry) for login_id, entry in self.logins.items()]
+
+    def start_login(self, site_id, *, storage_state=None, background=False):
+        with self.store.lock:
+            site = find_item(self.store, 'sites', site_id)
+            if not _site_valid(site):
+                raise ValueError('此登录方式仅支持 AgentRouter 官网的 GitHub 或 Linux DO 账号。')
+            secret = self.store.get_secret('site:' + site_id) or {}
+            payload = {'mode': 'connect' if background else 'login', 'provider': site['login_provider']}
+            if secret.get('provider') == site['login_provider'] and _user_id(secret.get('user_id')):
+                if site.get('user_id') != secret['user_id']:
+                    raise ValueError('AgentRouter 账号身份与保存的会话不匹配，请重新添加该账号。')
+                if storage_state is None:
+                    payload['storage_state'] = _storage_state(secret.get('storage_state'), site['login_provider'])
+            if storage_state is not None:
+                payload['storage_state'] = _storage_state(storage_state, site['login_provider'])
+            if _user_id(site.get('user_id')):
+                payload['expected_user_id'] = site['user_id']
+        with self.lock:
+            if self.closed:
+                raise ValueError('应用正在退出，无法开始新的登录。')
+            if (site_id in self.running or site.get('user_id') in self.running_accounts or any(
+                    not item.get('completed') and (item['site']['id'] == site_id
+                    or (site.get('user_id') and item['site'].get('user_id') == site['user_id']))
+                    for item in self.logins.values())):
+                raise ValueError('此账号已有登录或签到正在运行，请先完成或取消。')
+            process, failure = self._launch()
+            if failure is not None:
+                raise ValueError(_observation(site, site.get('user_id') or '0', failure, (), _day(site))['message'])
+            login_id = uuid.uuid4().hex
+            entry = {'site': dict(site), 'process': process, 'result': None}
+            self.logins[login_id] = entry
+
+            def collect():
+                result = self._communicate(process, payload, 900)
+                with self.lock:
+                    if self.logins.get(login_id) is entry and not self.closed:
+                        entry.update(result=result, timestamp=now_iso())
+                        self._complete_login(login_id, entry)
+
+            entry['worker'] = threading.Thread(target=collect, daemon=True, name='agentrouter-login')
+            entry['worker'].start()
+            return self._pending(login_id, entry)
+
+    def _refresh(self, site, user_id, value):
+        if value.get('status') != 'observed' or value.get('user_id') != user_id:
+            return None
+        state = _storage_state(value.get('storage_state'), site['login_provider'])
+        with self.store.lock:
+            current = find_item(self.store, 'sites', site['id'])
+            if _binding(current) != _binding(site):
+                raise ValueError('账号配置在登录期间发生变化，未保存此次会话，请重新登录。')
+            updated = {**current, 'user_id': user_id, 'has_credential': True, 'login_username': value['username']}
+            self.store.put_secret('site:' + site['id'], {'provider': site['login_provider'], 'user_id': user_id, 'storage_state': state})
+            self.store.update(lambda s: s.__setitem__('sites', [updated if item['id'] == site['id'] else item for item in s['sites']]))
+            return updated
+
+    def _record(self, site, result, timestamp=None):
+        if result.pop('reused_record', False):
+            return result
+        timestamp = timestamp or now_iso()
+        record = {'id': uuid.uuid4().hex, 'site_id': site['id'], 'site_name': site['name'],
+                  'timestamp': timestamp, 'day': _day(site, _observed_at(timestamp)), **result}
+        self.store.update(lambda s: s.__setitem__('checkins', (s['checkins'] + [record])[-2000:]))
+        return record
+
+    def _complete_login(self, login_id, entry):
+        # Called with the manager lock held, then the store lock: cancel and close
+        # cannot invalidate an entry partway through its credential/history save.
+        if self.logins.get(login_id) is not entry or entry.get('completed') or self.closed:
+            return
+        value = entry.get('result')
+        if value is None:
+            return
+        entry['finishing'] = True
+        site = entry['site']
+        expected = site.get('user_id')
+        user_id = value.get('user_id') if value.get('status') == 'observed' else expected
+        if value.get('status') == 'observed' and expected and user_id != expected:
+            value = {'status': 'unverified', 'code': 'ACCOUNT_IDENTITY_MISMATCH', 'attempted': value.get('attempted') is True}
+            user_id = expected
+        saved = False
+        completion = {'message': '未能保存 AgentRouter 登录结果，请重试。'}
+        try:
+            with self.store.lock:
+                current = find_item(self.store, 'sites', site['id'])
+                if _binding(current) != _binding(site):
+                    raise ValueError('账号配置在登录期间发生变化，未保存此次会话，请重新登录。')
+                if not _user_id(user_id):
+                    message = _observation(site, '0', value, (), _day(site))['message']
+                    completion = {'site': current, 'message': message}
+                else:
+                    timestamp = entry['timestamp']
+                    day = _day(site, _observed_at(timestamp))
+                    history = self.store.read()['checkins']
+                    updated = self._refresh(site, user_id, value)
+                    saved = updated is not None
+                    prior = _completed(site, user_id, history, day, verified_only=True) if saved else None
+                    result = prior or _observation(site, user_id, value, history, day)
+                    record = self._record(updated or current, result, timestamp)
+                    message = ('登录已自动保存，后续签到会自动重新登录。 ' if saved else '') + record['message']
+                    completion = {'site': updated or current, 'result': record, 'results': [record], 'message': message}
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, ValueError) else '未能保存 AgentRouter 登录结果，请重试。'
+            completion = {'message': message}
+            if _user_id(user_id) and value.get('attempted') is True:
+                # The callback may already have claimed credit even if its new session cannot be saved.
+                try:
+                    with self.store.lock:
+                        record = self._record(site, _uncertain(user_id, value, message), entry['timestamp'])
+                    completion.update(result=record, results=[record])
+                except Exception:
+                    message += ' 本次签到记录也未能保存，请先检查本地数据。'
+                    completion['message'] = message
+            entry['error'] = message
+        finally:
+            entry.update(completed=True, saved=saved, finishing=False, result=None,
+                         completion={'completed': True, 'saved': saved,
+                                     'status': 'saved' if saved else 'failed', **completion})
+
+    def _remember_login(self, login_id, entry):
+        stamp = time.monotonic()
+        self.finished_logins = {key: item for key, item in self.finished_logins.items() if item['expires'] > stamp}
+        self.finished_logins[login_id] = {'completion': entry['completion'], 'error': entry.get('error'), 'expires': stamp + 300}
+        while len(self.finished_logins) > 64:
+            del self.finished_logins[next(iter(self.finished_logins))]
+        self.logins.pop(login_id, None)
+
+    def finish_login(self, login_id):
+        with self.lock:
+            entry = self.logins.get(login_id)
+            if entry is None:
+                entry = self.finished_logins.get(login_id)
+                if entry is None or entry['expires'] <= time.monotonic():
+                    self.finished_logins.pop(login_id, None)
+                    raise ValueError('所选登录已结束或不存在，请刷新后重试。')
+            else:
+                if not entry.get('completed'):
+                    self._complete_login(login_id, entry)
+                if not entry.get('completed'):
+                    return {'pending': True, 'message': '正在等待官网登录，成功后会自动保存。'}
+                self._remember_login(login_id, entry)
+            if entry.get('error'):
+                raise ValueError(entry['error'])
+            return copy.deepcopy(entry['completion'])
+
+    def cancel_login(self, login_id):
+        with self.lock:
+            entry = self.logins.get(login_id)
+            if entry and entry.get('finishing'):
+                return {'cancelled': False, 'message': '官网会话正在保存，请稍候。'}
+            if entry and entry.get('completed'):
+                self._remember_login(login_id, entry)
+                return {'cancelled': False, 'completed': True, 'saved': entry.get('saved') is True,
+                        'message': '登录已结束，已关闭结果提示。'}
+            self.logins.pop(login_id, None)
+        if entry is None:
+            raise ValueError('所选登录已结束或不存在，请刷新后重试。')
+        self._stop_process(entry['process'])
+        entry['worker'].join(timeout=5)
+        site = entry['site']
+        user_id = site.get('user_id')
+        if _user_id(user_id):
+            with self.store.lock:
+                history = self.store.read()['checkins']
+                value = entry.get('result') or {'status': 'unverified', 'code': 'LOGIN_CANCELLED', 'attempted': True}
+                prior = _completed(site, user_id, history, _day(site))
+                if prior is None and value.get('attempted') is True:
+                    self._record(site, _observation(site, user_id, value, history, _day(site)))
+        return {'cancelled': True, 'message': '已取消 AgentRouter 登录。'}
+
+    def checkin(self, site, secret, history, *, day):
+        if not _site_valid(site):
+            return _result('error', 'AgentRouter OAuth 签到仅支持 https://agentrouter.org。')
+        user_id = secret.get('user_id') if isinstance(secret, dict) else None
+        if (not _user_id(user_id) or secret.get('provider') != site['login_provider'] or site.get('user_id') != user_id):
+            return _result('manual_required', '请点击「登录账号」，完成此 AgentRouter 账号的官网授权。')
+        previous = _completed(site, user_id, history, day)
+        if previous is not None:
+            return previous
+        with self.lock:
+            if self.closed:
+                return _result('manual_required', '应用正在退出，已停止新的 AgentRouter 签到。')
+            if any(not item.get('completed') and (item['site']['id'] == site['id']
+                    or item['site'].get('user_id') == user_id) for item in self.logins.values()):
+                return _result('manual_required', '此账号正在等待官网授权，请先完成或取消登录。')
+            # A completed interactive login may have written history after run() read its snapshot.
+            with self.store.lock:
+                current = find_item(self.store, 'sites', site['id'])
+                if _binding(current) != _binding(site):
+                    return _result('manual_required', '账号配置已经变化，请刷新后重新签到。')
+                live_history = self.store.read()['checkins']
+                previous = _completed(site, user_id, live_history, day)
+                if previous is not None:
+                    return previous
+                if live_history:
+                    history = live_history
+            self.running.add(site['id'])
+            self.running_accounts.add(user_id)
+        value = None
+        try:
+            state = _storage_state(secret.get('storage_state'), site['login_provider'])
+            value = _normalise(self._run_helper({'mode': 'checkin', 'provider': site['login_provider'],
+                                               'storage_state': state, 'expected_user_id': user_id}))
+            if value.get('status') == 'observed' and value.get('user_id') != user_id:
+                value = {'status': 'unverified', 'code': 'ACCOUNT_IDENTITY_MISMATCH', 'attempted': value.get('attempted') is True}
+            self._refresh(site, user_id, value)
+            return _observation(site, user_id, value, history, day)
+        except ValueError as exc:
+            return _uncertain(user_id, value, str(exc))
+        finally:
+            with self.lock:
+                self.running.discard(site['id'])
+                self.running_accounts.discard(user_id)
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            login_ids = list(self.logins)
+            processes = list(self.processes)
+        failure = None
+        for login_id in login_ids:
+            try:
+                self.cancel_login(login_id)
+            except ValueError:
+                pass  # A concurrent finish/cancel can remove an entry after the snapshot.
+            except OSError as exc:
+                failure = exc
+        for process in processes:
+            try:
+                self._stop_process(process)
+            except OSError as exc:
+                failure = exc
+        if failure is not None:
+            raise failure

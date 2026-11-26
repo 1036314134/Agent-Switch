@@ -1,0 +1,219 @@
+"""AnyRouter's official browser sign-in and per-account credit verification."""
+from __future__ import annotations
+
+from datetime import datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+from .storage import local_now
+
+
+ORIGIN = 'https://anyrouter.top'
+HELPER = Path(__file__).with_name('anyrouter_login.cjs')
+DAILY_CREDIT = 25
+
+
+def _result(status, message, **extra):
+    return {'status': status, 'message': message, 'reward': None, **extra}
+
+
+def _amount(value):
+    return type(value) in (int, float) and abs(value) <= 2**53 and math.isfinite(value)
+
+
+def _snapshot(record):
+    balance, usage = record.get('balance'), record.get('historicUsage')
+    if _amount(balance) and _amount(usage) and usage >= 0:
+        # The original daily ledger recorded each USD amount to the nearest cent.
+        return math.floor(balance * 100 + 0.5) / 100, math.floor(usage * 100 + 0.5) / 100
+    return None
+
+
+def _observed_at(text):
+    if isinstance(text, str):
+        try:
+            stamp = datetime.fromisoformat(text)
+            if stamp.tzinfo is not None:
+                return stamp.astimezone()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def _old_records(username, ledger_link):
+    if ledger_link is None:
+        return []
+    try:
+        binding = json.loads(Path(ledger_link).read_text(encoding='utf-8-sig'))
+        if not isinstance(binding, dict) or not isinstance(binding.get('accounts'), list):
+            raise ValueError('invalid ledger binding')
+        if not all(isinstance(name, str) and name for name in binding['accounts']):
+            raise ValueError('invalid ledger accounts')
+        if username not in binding['accounts']:
+            return []
+        path = binding.get('path')
+        if not isinstance(path, str) or not Path(path).is_absolute() or path.startswith(('\\\\', '//')):
+            raise ValueError('invalid ledger path')
+        ledger = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        return []
+    if not isinstance(ledger, dict):
+        raise ValueError('invalid legacy ledger')
+    records = []
+    for day in ledger.values():
+        accounts = day.get('accounts') if isinstance(day, dict) else None
+        if not isinstance(accounts, dict):
+            raise ValueError('invalid ledger entries')
+        if username not in accounts:
+            continue
+        item = accounts[username]
+        if not isinstance(item, dict) or item.get('username') != username:
+            raise ValueError('invalid account entry')
+        if item.get('login') == 'success':
+            stamp = _observed_at(item.get('checkedAtUtc'))
+            if not stamp:
+                raise ValueError('invalid entry timestamp')
+            records.append((stamp, item))
+    return records
+
+
+def _login(username, password):
+    node = shutil.which('node')
+    if not node:
+        bundled = (Path.home() / '.cache' / 'codex-runtimes' / 'codex-primary-runtime'
+                   / 'dependencies' / 'node' / 'bin' / 'node.exe')
+        if not bundled.is_file():
+            return {'status': 'error', 'code': 'NODE_UNAVAILABLE'}
+        node = str(bundled)
+    if not HELPER.is_file():
+        return {'status': 'error', 'code': 'HELPER_UNAVAILABLE'}
+    try:
+        response = subprocess.run(
+            [node, str(HELPER)], input=json.dumps({'username': username, 'password': password}).encode(),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    except OSError:
+        return {'status': 'error', 'code': 'NODE_UNAVAILABLE'}
+    except subprocess.TimeoutExpired:
+        return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'}
+    if response.returncode == 0 and len(response.stdout) <= 8192:
+        try:
+            result = json.loads(response.stdout)
+            if isinstance(result, dict):
+                return result
+        except (ValueError, UnicodeError):
+            pass
+    return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'}
+
+
+def _reuse(record, site_id):
+    if record.get('site_id') == site_id:
+        return {**record, 'reused_record': True}
+    # Each card keeps its own history even when two cards use the same account.
+    fields = ('status', 'message', 'reward', 'reward_unit', 'anyrouter_account',
+              'anyrouter_done_for_day', 'balance', 'historicUsage')
+    return {key: record[key] for key in fields if key in record}
+
+
+def browser_checkin(site, secret, history, *, ledger_link=None):
+    if site.get('base_url', '').rstrip('/') != ORIGIN:
+        return _result('error', 'AnyRouter 浏览器签到只支持 https://anyrouter.top。')
+    username = secret.get('username')
+    password = secret.get('password')
+    if not isinstance(username, str) or not username or not isinstance(password, str) or not password:
+        return _result('manual_required', '请在此站点账号中填写 AnyRouter 用户名和密码。')
+
+    # Associate changes and completed claims with an account even after a card is edited.
+    account = hashlib.sha256((ORIGIN + '\n' + username).encode()).hexdigest()
+    today = local_now().date()
+    baseline = None
+    latest = None
+    completed = None
+    best = (-1, -1)
+    for record in reversed(history):
+        if record.get('anyrouter_account') != account:
+            continue
+        stamp = _observed_at(record.get('timestamp'))
+        if not stamp:
+            continue
+        if stamp.date() == today and record.get('anyrouter_done_for_day'):
+            rank = (record.get('status') in ('success', 'already'), record.get('site_id') == site['id'])
+            if rank > best:
+                best, completed = rank, record
+        reading = _snapshot(record)
+        if reading and stamp.date() < today and (latest is None or stamp > latest):
+            latest, baseline = stamp, reading
+    if completed is not None and completed.get('status') in ('success', 'already'):
+        return _reuse(completed, site['id'])
+    meta = {'anyrouter_account': account}
+    try:
+        old = _old_records(username, ledger_link)
+    except (OSError, ValueError):
+        if completed is not None:
+            return _reuse(completed, site['id'])
+        return _result('error', '本机绑定的 AnyRouter 每日账本或绑定配置无法读取，暂缓登录以免重复领取。')
+    for stamp, item in sorted(old, key=lambda entry: entry[0], reverse=True):
+        reading = _snapshot(item)
+        if stamp.date() == today:
+            if reading:
+                meta.update(balance=reading[0], historicUsage=reading[1])
+            meta['anyrouter_done_for_day'] = True
+            if item.get('verifiedIncrease') == DAILY_CREDIT and item.get('netCreditChange') == DAILY_CREDIT:
+                return _result('already', '原每日账本已核实该账号今天到账 25 美元额度。',
+                               reward=DAILY_CREDIT, reward_unit='站内美元额度', **meta)
+            if item.get('creditStatus') == 'already_claimed':
+                return _result('already', '原每日账本记录官网已确认该账号今天领过额度。', **meta)
+            if completed is not None:
+                return _reuse(completed, site['id'])
+            return _result('unverified', '原每日账本显示该账号今天已登录，额度到账未核实。', **meta)
+        if reading and stamp.date() < today and (latest is None or stamp > latest):
+            latest, baseline = stamp, reading
+    if completed is not None:
+        return _reuse(completed, site['id'])
+
+    result = _login(username, password)
+    status = result.get('status')
+    if status == 'manual_required':
+        return _result('manual_required', 'AnyRouter 官网要求人工验证。请打开官网完成验证后重试。', **meta)
+    if status == 'error':
+        messages = {
+            'INVALID_INPUT': '用户名或密码格式无效，请检查该账号的配置。',
+            'LOGIN_FAILED': 'AnyRouter 登录被拒绝，请检查此账号的用户名和密码。',
+            'NODE_UNAVAILABLE': '找不到可用的 Node.js，无法启动 AnyRouter 浏览器签到。',
+            'HELPER_UNAVAILABLE': '安装包中缺少 AnyRouter 浏览器签到组件。',
+            'PLAYWRIGHT_UNAVAILABLE': '找不到 Playwright，请检查本机 AnyRouter 浏览器运行环境。',
+            'CHROME_UNAVAILABLE': '无法启动 Chrome，请确认本机已安装 Google Chrome。',
+            'UNEXPECTED_ORIGIN': '登录页面离开了 AnyRouter 官网，已停止。',
+            'SITE_CONFIGURATION_UNAVAILABLE': '未能读取 AnyRouter 的额度换算单位。',
+        }
+        return _result('error', messages.get(result.get('code'), '无法完成 AnyRouter 网页登录。'), **meta)
+
+    meta['anyrouter_done_for_day'] = True
+    reading = _snapshot(result)
+    if status != 'observed' or reading is None:
+        messages = {
+            'ACCOUNT_IDENTITY_MISMATCH': '官网返回的账号身份与预期不同，本次到账未核实。',
+            'PROFILE_UNAVAILABLE': '未能读取该账号的余额和累计用量，本次到账未核实。',
+            'UNEXPECTED_ORIGIN': '登录后离开了 AnyRouter 官网，本次到账未核实。',
+        }
+        message = messages.get(result.get('code'), '无法核实此次官网登录后的签到结果。')
+        return _result('unverified', message + ' 今天将跳过重复登录。', **meta)
+    balance, usage = reading
+    meta.update(balance=balance, historicUsage=usage)
+    claim = result.get('claim')
+    if claim == 'already':
+        return _result('already', 'AnyRouter 官网确认该账号今天已领取额度。', **meta)
+    if claim != 'accepted':
+        return _result('unverified', '登录成功，已记录余额和累计用量，官网未确认签到结果。', **meta)
+    if baseline is None:
+        return _result('unverified', '官网已接受签到，已记录首次余额和累计用量，尚无历史基线可核实增额。', **meta)
+    increase = round(balance + usage - baseline[0] - baseline[1], 2)
+    if increase == DAILY_CREDIT:
+        return _result('success', '官网已接受签到，按余额和累计用量核实到账 25 美元额度。',
+                       reward=DAILY_CREDIT, reward_unit='站内美元额度', **meta)
+    return _result('unverified', f'官网已接受签到，余额与累计用量的净变化为 {increase:g} 美元，尚未核实每日 25 美元额度。', **meta)

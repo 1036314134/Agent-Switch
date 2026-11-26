@@ -1,0 +1,290 @@
+"""Site-specific, verifiable daily check-in with encrypted credentials."""
+from __future__ import annotations
+
+from datetime import datetime, timezone, timedelta
+import hashlib
+import http.cookiejar
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import urllib.request
+import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .anyrouter import browser_checkin
+from .agentrouter import AgentRouterManager, ORIGIN as AGENTROUTER_ORIGIN, PROVIDERS as AGENTROUTER_PROVIDERS
+from .network import NoRedirect, json_request, validate_url
+from .storage import find_item, local_now, now_iso
+
+
+def zoned_now(name, instant=None):
+    value = instant or datetime.now(timezone.utc)
+    try:
+        return value.astimezone(ZoneInfo(name))
+    except ZoneInfoNotFoundError:
+        # Windows Python without tzdata still supports the built-in app defaults.
+        if name in ('UTC', 'Asia/Shanghai'):
+            return value.astimezone(timezone(timedelta(hours=8 if name == 'Asia/Shanghai' else 0)))
+        if name == 'America/Los_Angeles':
+            year = value.year
+            march = datetime(year, 3, 8, 10, tzinfo=timezone.utc)
+            start = march + timedelta(days=(6 - march.weekday()) % 7)
+            november = datetime(year, 11, 1, 9, tzinfo=timezone.utc)
+            end = november + timedelta(days=(6 - november.weekday()) % 7)
+            return value.astimezone(timezone(timedelta(hours=-7 if start <= value < end else -8)))
+        raise ValueError('此时区缺少本机时区数据。可使用 UTC、Asia/Shanghai 或 America/Los_Angeles。') from None
+
+
+class CheckinManager:
+    def __init__(self, store, allow_local=False):
+        self.store = store
+        self.allow_local = allow_local
+        self.lock = threading.Lock()
+        self.agentrouter = AgentRouterManager(store)
+
+    def close(self):
+        self.agentrouter.close()
+
+    def save_site(self, data):
+        with self.store.lock:
+            return self._save_site(data)
+
+    def _save_site(self, data):
+        old = find_item(self.store, 'sites', data['id']) if data.get('id') else {}
+        adapter = data.get('adapter', old.get('adapter', 'newapi'))
+        mode = data.get('auth_mode', old.get('auth_mode', 'oauth' if adapter == 'agentrouter' else 'cookie'))
+        if adapter not in ('newapi', 'wududu', 'anyrouter', 'anyrouter-script', 'agentrouter') or mode not in ('cookie', 'bearer', 'password', 'script', 'oauth'):
+            raise ValueError('不支持此签到适配器或认证方式。')
+        if (adapter == 'agentrouter') != (mode == 'oauth'):
+            raise ValueError('AgentRouter 账号请使用 GitHub 或 Linux DO 官网授权。')
+        name = str(data.get('name', '')).strip()
+        if not name or len(name) > 80:
+            raise ValueError('请输入签到账号名称。')
+        base_url = validate_url(data.get('base_url', old.get('base_url', AGENTROUTER_ORIGIN if adapter == 'agentrouter' else '')), self.allow_local)
+        provider = data.get('login_provider', old.get('login_provider', 'github')) if adapter == 'agentrouter' else None
+        if adapter == 'agentrouter' and (base_url != AGENTROUTER_ORIGIN or provider not in AGENTROUTER_PROVIDERS):
+            raise ValueError('AgentRouter 仅支持 https://agentrouter.org 的 GitHub 或 Linux DO 登录。')
+        path = ('/api/oauth/' + provider if adapter == 'agentrouter' else data.get('checkin_path') or
+                ('/api/user/sign_in' if adapter == 'anyrouter' else '/api/user/checkin'))
+        if not re.fullmatch(r'/api/[A-Za-z0-9_/-]+', path) or '..' in path:
+            raise ValueError('签到路径必须是站内 /api/ 路径。')
+        tz = str(data.get('timezone') or old.get('timezone') or 'Asia/Shanghai')
+        zoned_now(tz)
+        sid = old.get('id', uuid.uuid4().hex)
+        secret = self.store.get_secret('site:' + sid) or {}
+        # Changing a destination must never silently send old credentials to a new host.
+        sensitive_change = old and (old.get('base_url') != base_url or old.get('auth_mode') != mode
+                                   or old.get('adapter') != adapter
+                                   or (adapter == 'agentrouter' and old.get('login_provider') != provider))
+        credential = str(data.get('credential', '')).strip()
+        password = str(data.get('password', ''))
+        if '\r' in credential or '\n' in credential:
+            raise ValueError('凭据不能包含换行。')
+        if sensitive_change:
+            secret = {}
+        if credential and adapter != 'agentrouter':
+            secret['credential'] = credential
+        if password and adapter != 'agentrouter':
+            secret['password'] = password
+        if data.get('username') and adapter != 'agentrouter':
+            secret['username'] = str(data['username'])
+        if adapter == 'agentrouter':
+            has_credential = (secret.get('provider') == provider and isinstance(secret.get('storage_state'), dict)
+                              and isinstance(secret.get('user_id'), str) and secret['user_id'].isdigit())
+        elif adapter == 'anyrouter-script':
+            mode = 'script'
+            script = Path(data.get('script_path') or old.get('script_path', '')).expanduser().resolve()
+            if script.name != 'run.cjs' or not script.is_file():
+                raise ValueError('请选择现有 AnyRouter 脚本中的 run.cjs 文件。')
+            source = script.read_bytes()
+            if b'anyrouter.top' not in source or b'verifiedCreditCount' not in source:
+                raise ValueError('文件不是受支持的 AnyRouter 签到脚本。')
+            secret = {'script_sha256': hashlib.sha256(source).hexdigest()}
+        elif mode == 'password':
+            if adapter != 'anyrouter' or not secret.get('username') or not secret.get('password'):
+                raise ValueError('账号密码模式目前仅支持 AnyRouter，请填写用户名和密码。')
+        elif not secret.get('credential'):
+            raise ValueError('请输入站点登录凭据；模型 API key 通常不能用于签到。')
+        item = {'id': sid, 'name': name, 'base_url': base_url, 'adapter': adapter, 'auth_mode': mode,
+                'user_id': str(data.get('user_id', old.get('user_id', ''))).strip(), 'checkin_path': path,
+                'timezone': tz, 'enabled': data.get('enabled', old.get('enabled', True)) is True,
+                'has_credential': has_credential if adapter == 'agentrouter' else True}
+        if adapter == 'agentrouter':
+            item['login_provider'] = provider
+            item['user_id'] = secret['user_id'] if has_credential else ''
+            if has_credential and old.get('login_username'):
+                item['login_username'] = old['login_username']
+        if item['user_id'] and not item['user_id'].isdigit():
+            raise ValueError('用户 ID 必须是数字。')
+        if adapter == 'anyrouter-script':
+            item['script_path'] = str(script)
+        if secret or sensitive_change:
+            self.store.put_secret('site:' + sid, secret)
+        self.store.update(lambda s: s.__setitem__('sites', [v for v in s['sites'] if v['id'] != sid] + [item]))
+        return {'site': item}
+
+    @staticmethod
+    def _result(status, message, reward=None, **extra):
+        return {'status': status, 'message': message, 'reward': reward, **extra}
+
+    def _request_result(self, value):
+        if value.get('_status') in (401, 403) or value.get('_error') == 'human_verification_or_invalid_response':
+            return self._result('manual_required', '登录已失效或站点要求人机验证。请在站点完成登录后更新凭据。')
+        if value.get('_error'):
+            return self._result('error', '站点请求未完成（' + value['_error'] + '）。未自动重试提交。')
+        message = str(value.get('message', ''))
+        if re.search(r'已.*签到|already.*(?:sign|check)|今日.*领取', message, re.I):
+            return self._result('already', '站点确认今日已签到。')
+        if re.search(r'captcha|turnstile|人机|验证|登录|unauth', message, re.I):
+            return self._result('manual_required', '站点要求登录或人工验证，请在网站完成后重试。')
+        if value.get('success') is True:
+            data = value.get('data') or {}
+            reward = data.get('quota_awarded', data.get('quota')) if isinstance(data, dict) else None
+            if not isinstance(reward, (int, float)) or isinstance(reward, bool) or not math.isfinite(reward) or reward < 0:
+                reward = None
+            return self._result('success', '站点已确认签到成功。奖励以站内原始额度为单位。', reward)
+        return self._result('unverified', '站点未确认签到成功；请查看网页状态。')
+
+    def _http_checkin(self, site, secret):
+        validate_url(site['base_url'], self.allow_local)
+        headers = {}
+        if site.get('user_id'):
+            headers['New-API-User'] = site['user_id']
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+        if site['auth_mode'] == 'password':
+            login = json_request(site['base_url'] + '/api/user/login', 'POST', headers,
+                                 {'username': secret['username'], 'password': secret['password']}, opener)
+            if login.get('success') is not True:
+                result = self._request_result(login)
+                if result['status'] == 'success':
+                    result = self._result('unverified', '登录结果无法核实。')
+                return result
+            account = login.get('data') or {}
+            if not isinstance(account, dict) or account.get('username') != secret['username'] or not account.get('id'):
+                return self._result('error', '站点返回的账号身份不匹配，已停止。')
+            headers['New-API-User'] = str(account['id'])
+        elif site['auth_mode'] == 'cookie':
+            headers['Cookie'] = secret['credential']
+        else:
+            headers['Authorization'] = 'Bearer ' + secret['credential'].removeprefix('Bearer ')
+        endpoint = site['base_url'] + site['checkin_path']
+        if site['adapter'] != 'anyrouter':
+            status_url = endpoint + '?month=' + zoned_now(site['timezone']).strftime('%Y-%m')
+            state = json_request(status_url, headers=headers, opener=opener)
+            if state.get('_error'):
+                # A missing GET route is tolerated; expired login and challenges are not.
+                if state.get('_status') != 404 and state.get('_status') != 405:
+                    return self._request_result(state)
+            elif state.get('success') is False:
+                return self._request_result(state)
+            elif state.get('success') is True:
+                data = state.get('data') or {}
+                stats = (data.get('stats') or {}) if isinstance(data, dict) else {}
+                if not isinstance(stats, dict):
+                    return self._result('unverified', '站点签到状态格式无法识别，未提交签到。')
+                if isinstance(data, dict) and (data.get('checked_in') is True or data.get('checked_in_today') is True or stats.get('checked_in_today') is True):
+                    return self._result('already', '站点确认今日已签到。')
+        # Never retry a POST after an uncertain network outcome.
+        response = json_request(endpoint, 'POST', headers, {}, opener)
+        return self._request_result(response)
+
+    def _script_checkin(self, site, secret):
+        script = Path(site['script_path'])
+        if not script.is_file() or hashlib.sha256(script.read_bytes()).hexdigest() != secret.get('script_sha256'):
+            return self._result('error', '外部脚本已变更或缺失，请重新选择并保存以确认版本。')
+        node = shutil.which('node.exe') or shutil.which('node')
+        if not node:
+            return self._result('error', '未找到 Node.js；现有 AnyRouter 脚本需要此运行时。')
+        try:
+            result = subprocess.run([node, str(script)], cwd=script.parent, capture_output=True, timeout=600,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        except subprocess.TimeoutExpired:
+            return self._result('unverified', '脚本执行超时，请检查原签到账本；不自动重跑。')
+        lines = result.stdout.decode('utf-8', errors='replace').splitlines()
+        records = []
+        for line in lines:
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    records.append(item)
+            except ValueError:
+                pass
+        summary = next((x for x in reversed(records) if 'verifiedCreditCount' in x or x.get('status') == 'not_due'), {})
+        if summary.get('status') == 'not_due':
+            return self._result('unverified', '现有脚本尚未到本机 08:00 执行时间。')
+        count = summary.get('verifiedCreditCount', 0)
+        if not isinstance(count, int) or isinstance(count, bool) or not 0 <= count <= 10000:
+            return self._result('unverified', '原脚本返回的到账计数格式无法识别。')
+        if summary.get('status') == 'already_processed' and summary.get('dailyStatus') == 'complete':
+            return self._result('already', f'现有账本确认今日 {count} 个账号已完成。', verified_accounts=count)
+        if result.returncode == 0 and count > 0:
+            reward = summary.get('verifiedTotalIncrease')
+            if not isinstance(reward, (int, float)) or isinstance(reward, bool) or not math.isfinite(reward):
+                reward = None
+            return self._result('success', f'现有脚本核实 {count} 个账号额度到账。',
+                                reward, verified_accounts=count, reward_unit='站内美元额度')
+        return self._result('unverified', f'现有脚本核实 {count} 个账号到账；其余结果请查看原脚本报告。', verified_accounts=count)
+
+    def run(self, site_id=None, all_sites=False, *, start_if=None):
+        if not self.lock.acquire(blocking=False):
+            if start_if is not None:
+                return {'results': []}
+            raise ValueError('已有签到任务运行中，请等待完成。')
+        try:
+            if start_if is not None and not start_if():
+                return {'results': []}
+            sites = [s for s in self.store.read()['sites'] if s.get('enabled', True)] if all_sites else [find_item(self.store, 'sites', site_id)]
+            results = []
+            for site in sites:
+                with self.store.lock:
+                    # URL and credential must come from the same version of a site.
+                    site = find_item(self.store, 'sites', site['id'])
+                    if all_sites and not site.get('enabled', True):
+                        continue
+                    history = self.store.read()['checkins']
+                    browser_login = (site['adapter'] == 'anyrouter' and site['auth_mode'] == 'password'
+                                     and site['base_url'].rstrip('/') == 'https://anyrouter.top')
+                    agentrouter_login = site['adapter'] == 'agentrouter' and site['auth_mode'] == 'oauth'
+                    local_day = browser_login or site['adapter'] == 'anyrouter-script'
+                    day = (local_now() if local_day else zoned_now(site['timezone'])).date().isoformat()
+                    if not browser_login and not agentrouter_login:
+                        recent = next((r for r in reversed(history) if r['site_id'] == site['id']
+                                       and r['day'] == day and r['status'] in ('success', 'already')), None)
+                        if recent:
+                            results.append({**recent, 'message': '本地记录今日已完成，已跳过。'})
+                            continue
+                    secret = self.store.get_secret('site:' + site['id'])
+                if not secret and not agentrouter_login:
+                    result = self._result('manual_required', '尚未保存站点凭据。')
+                else:
+                    try:
+                        if browser_login:
+                            result = browser_checkin(site, secret, history,
+                                                    ledger_link=self.store.root / 'anyrouter-ledger.json')
+                            if result.pop('reused_record', False):
+                                results.append(result)
+                                continue
+                        elif agentrouter_login:
+                            result = self.agentrouter.checkin(site, secret, history, day=day)
+                            if result.pop('reused_record', False):
+                                results.append(result)
+                                continue
+                        elif site['adapter'] == 'anyrouter-script':
+                            result = self._script_checkin(site, secret)
+                        else:
+                            result = self._http_checkin(site, secret)
+                    except (OSError, KeyError, ValueError):
+                        result = self._result('error', '签到配置或响应无法处理，请检查站点信息。')
+                record = {'id': uuid.uuid4().hex, 'site_id': site['id'], 'site_name': site['name'],
+                          'timestamp': now_iso(), 'day': day, **result}
+                self.store.update(lambda s: s.__setitem__('checkins', (s['checkins'] + [record])[-2000:]))
+                results.append(record)
+            return {'results': results}
+        finally:
+            self.lock.release()
