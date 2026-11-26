@@ -1,0 +1,147 @@
+# Agent Switch
+
+当前版本：0.6.0。
+
+Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
+
+## 启动
+
+下载便携版后解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.6.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+
+点击窗口的关闭按钮会隐藏到系统托盘，代理和自动签到继续运行。托盘菜单可重新打开窗口或退出程序；**退出程序会停止代理和自动签到**。如果托盘不可用，窗口关闭会直接退出，避免留下无法重新打开的后台程序。官方账号登录仍按客户端自身流程打开授权页面。
+
+从源码启动，先在本目录准备项目虚拟环境：
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-desktop.txt
+.\.venv\Scripts\python.exe -m agent_switch
+```
+
+环境准备好后，也可双击 **Start Agent Switch.cmd**。桌面启动和打包细节见 [桌面说明](docs/desktop.md)。
+
+桌面版提供原生文件选择、CSV 另存为和打开数据目录。「打开站点」会在默认浏览器中打开已保存的签到站点。
+
+```powershell
+# 指定自己的数据位置或端口
+.\.venv\Scripts\python.exe -m agent_switch --data-dir "D:\AgentSwitchData" --port 19876
+# 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
+.\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
+# 生成桌面目录和可选便携压缩包
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.6.0" -Zip
+```
+
+`--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
+
+## 功能与支持范围
+
+| 功能 | 当前实现 |
+|---|---|
+| Codex 官方多账号 | 保存文件登录态；通过官方 CLI 在独立目录登录新账号；加密快照和切换 |
+| Codex 第三方 API | 一键切换 Responses 兼容服务商，支持直连或通过本地代理。写入前加密备份，失败时恢复 |
+| 公益站签到 | NewAPI / wududu 支持登录 Cookie 或账户令牌。AnyRouter 支持官网登录；AgentRouter 可接入 Chrome 中已登录的 GitHub / Linux DO 会话，后台退出并重新登录。官网账号核对额度到账，可单独签到或一键签到 |
+| 已有 AnyRouter 五账号 | 接入原 `run.cjs`，复用其 DPAPI 凭据和每日账本，保留到账核验与本机 08:00 限制 |
+| 定时签到 | 在「公益签到 → 自动签到」设置每日时间，跟随 Windows 本机时区。默认关闭，软件运行期间生效 |
+| Antigravity 官方多账号 | Windows 指定凭据条目快照、切换前备份、回存更新后的凭据、运行中拒绝切换 |
+| Antigravity CLI 第三方 | 使用官方 Gemini API 模式、每服务商独立配置目录、仅子进程环境变量；需要已安装 `agy` CLI |
+| Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
+| 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
+| 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
+| 估价 | 用户填写美元/百万 token 报价；区分缓存输入与输出，推理 token 不重复计费；官方日志可显示 API 等价估价 |
+
+## Codex
+
+1. 在“Codex”保存当前官方账号，或点击“登录新账号”，完成官方浏览器授权后点“完成登录”。独立登录不覆盖当前账号。若当前登录由系统凭据库管理，采用新账号登录流程保存文件快照。
+2. 添加第三方服务商，填写该站的 Responses API 地址、密钥、模型 ID 和可选默认思考强度。保存时不会发送模型请求。
+3. 在 Codex 页选择「切换账号」或「启用服务商」。软件会备份当前文件并应用选择。已打开的 Codex 客户端请重新启动以读取新配置。
+4. 在“设置”的备份列表可恢复配置及凭据；恢复前也会备份当前版本。
+
+操作作用于 `CODEX_HOME`（默认 `~/.codex`）中的 `config.toml` / `auth.json`，不会代替另一个独立桌面账号系统的登录操作。已经运行的会话可能继续使用旧凭据并回写。项目级配置、命名 profile、命令行参数和会话选择可以覆盖默认模型和强度。已配置的登录方式/工作区限制发生冲突时停止切换，不会移除这些限制。
+
+第三方服务商默认直连。直连时，Codex 从本机 `config.toml` 读取服务商密钥。需要采集服务端返回的模型、强度或 HTTP 状态时，在「API 服务商」把连接方式改为「通过本地代理」，再启用目标服务商。代理模式只向 Codex 配置写入本地代理密钥，并要求 Agent Switch 保持运行。两种模式均要求服务商兼容 Responses API。
+
+## 公益站
+
+`wududu.edu.kg` 与常见 NewAPI 站点使用站点登录 Cookie 或站点账户 Bearer 凭据，通常还需要用户 ID。**模型推理 API key 与站点账户凭据用途不同**。凭据只在本地软件表单中输入，不要粘贴到聊天或提交到 Git。站点改变认证流程、开启人机验证或凭据过期时显示需人工处理。
+
+已保存的 AnyRouter 官网用户名和密码可直接用于「签到」和「一键签到」。软件在独立的后台 Chrome 会话中逐个登录，由官网自动签到，并核对余额与累计用量。官网确认签到且两者之和比上次增加 25 美元时，记录到账 25 美元。首次没有余额基线时，软件保存本次读数并显示「到账未确认」。官网明确提示已领取时显示「当日已签」。
+
+每个 AnyRouter 官网账号按本机日期去重。已关联旧签到任务的账号也会读取原账本，当天已核实到账就跳过登录。遇到人机验证时，可点账号卡片的「打开站点」在官网处理。使用 Cookie 或 Bearer 凭据的站点仍按其签到接口和站点时区处理。
+
+### AgentRouter
+
+[AgentRouter](https://agentrouter.org/login) 通过每日退出后重新完成 GitHub 或 Linux DO 登录领取额度。当前 Chrome 已登录这两个提供商时，可以将已有会话接入 Agent Switch。
+
+1. 在「添加站点账号」选择「AgentRouter」，分别保存 GitHub 和 Linux DO 账号卡片。
+2. 首次连接需在保存提供商登录的 Chrome 中安装程序附带的连接组件：打开扩展程序管理页面，启用「开发者模式」，选择「加载已解压的扩展程序」，再选择程序目录中的 browser-extension\agentrouter 文件夹。
+3. 返回 Agent Switch，分别点击两张卡片的「连接已有 Chrome」。组件会自动将所选登录方式的会话发送至本机；软件在后台完成官网 OAuth 登录，核对返回的账号身份后自动加密保存并更新卡片状态。
+4. 使用「签到」、「一键签到」，或在「自动签到」中设置每日时间。软件需要保持运行，可以隐藏到托盘。
+
+日常签到会先请求官网退出，再通过所选 GitHub 或 Linux DO 会话重新完成 OAuth 登录。初次接入后的正常签到无需重复打开连接页面。每个账号按官网身份及站点时区去重，默认 Asia/Shanghai；两个登录方式若关联同一官网账号，当天只执行一次。
+
+到账由官网签到结果和额度变化共同核实：官网明确确认签到，且余额与累计使用量之和较此前基线增加 25 美元时，记录到账 25 美元。首次缺少此前基线时显示「到账未确认」；登录成功和会话接入成功不会直接记为额度到账。
+
+GitHub / Linux DO 会话失效、新增授权或出现验证码时，需完成当次官网验证。可在原 Chrome 窗口处理后重新点击「连接已有 Chrome」，也可使用「单独登录」或「单独重新登录」。官网登录成功后，软件仍会自动保存会话。连接组件的安装和端口设置见[组件说明](browser-extension/agentrouter/README.md)。
+
+需要继续按原脚本整组签到时，点击「添加站点账号」，在「站点类型」选择「AnyRouter 现有五账号脚本」。选择原 `run.cjs` 后，软件沿用其凭据、账本和本机 08:00 的运行门槛。请避免同时启用覆盖相同账号的两套任务。
+
+## Antigravity
+
+桌面 API 服务商切换需要 Antigravity App **2.15.0 或更新版本**。软件读取程序版本后选择原生 Gateway 配置路径：2.15–2.29 使用 `~/.antigravity/settings.json`，2.30 起使用 `~/.gemini/config/config.json`。桌面应用支持 OpenAI Chat Completions 兼容协议和 Gemini 原生协议。
+
+1. 在「Antigravity → API 服务商」添加服务商，填写协议、API 地址、API 密钥和准确的模型 ID。保存只写入本机数据，不会请求模型。
+2. 完全退出 Antigravity 桌面应用，在本软件中选择「桌面应用」及服务商。
+3. 选择连接方式，再点击「启用到桌面应用」，或点击「应用配置并启动」。软件会备份并保存 Gateway、默认模型和模型列表；应用重新启动后读取新设置。
+4. 要返回 Google 订阅登录，完全退出 Antigravity，再点击「恢复官方连接」。这会恢复启用前保存的官方模型设置；配置备份还可在「设置」中恢复。
+
+**本地转发（默认）**：API 密钥保留在 Windows 加密存储，Antigravity 配置只包含代理的本机密钥。Agent Switch 必须保持运行，调用明细可记录经代理的请求、模型和用量。
+
+**客户端直连**：Antigravity 自己连接服务商，Agent Switch 无需保持运行。按原生配置要求，上游 API 密钥会写入 Antigravity 的本机 JSON 文件。直连请求不会经过 Agent Switch 的代理，因此代理用量明细不包含这些请求。
+
+AnyRouter 的示例模型 ID 为 `gemini-4-carbon`，服务商地址可填写 `https://anyrouter.top`。协议应按该令牌及模型对应的站方说明选择；OpenAI 兼容令牌使用「OpenAI Chat Completions」。站方若限定该模型仅供 Antigravity App 使用，可选择「客户端直连」让 App 直接连接。Carbon 的真实通道、令牌分组和客户端限制尚未通过模型调用验证，能保存配置不代表站点已接受请求。
+
+管理员 Gateway 设置优先于用户文件，软件会提示相关覆盖并停止应用配置。已继承的 Gateway 环境变量也可能影响手动启动的 App；通过 Agent Switch 启动会只为该子进程清理或设置这些变量。修改前会备份完整原文件；配置损坏时，可以从有效备份恢复原始内容。
+
+官方账号只读写 Windows Generic Credential 中明确匹配的 `gemini:antigravity` 条目。保存当前账号后，在 Antigravity 官方登录界面登录另一个账号并再次保存，即可在软件中切回。切换官方账号前必须关闭 Antigravity / agy 进程，避免旧会话回写。
+
+第三方 CLI 模式需要另行安装官方 [Antigravity CLI](https://antigravity.google/docs/getting-started/)。软件探测 `%LOCALAPPDATA%\agy\bin` 和 `PATH`，CLI 只接受 Gemini 兼容服务商，并使用独立的服务商设置目录。模型显示名可选，实际转发使用服务商模型 ID；`--effort` 支持的档位取决于 CLI 和模型。
+
+Antigravity 官方模式的历史用量需要客户端已经导出对应的 `transcript_full.jsonl`；界面显示实际找到的日志。
+
+## 模型、思考强度和计费含义
+
+“总览”和“调用明细”共用调用时间范围。默认显示全部历史，可选择今天、最近 24 小时、最近 7 / 14 / 30 天，或按本地时间自定义起止日期。“调用明细”的 Token 柱状图分段显示输入和输出，跟随时间、关键词、来源和状态筛选。悬停可查看数值，翻页保留整个筛选范围的统计。
+
+打开“调用明细”即可查看本机已有历史。程序启动后优先读取近期活动会话，随后在后台补齐归档，每轮完成后约 30 秒检查一次新增用量。首次同步较大的历史目录需要一些时间，页面显示已处理的文件数。也可点击“立即同步”，或用“导入其他日志”选择自定义文件或目录。
+
+Codex 使用当前 `CODEX_HOME` 下的 `sessions` 与 `archived_sessions`。有逐响应记录时按响应标识统计，旧版会话从可区分的用量快照还原。日志缺少用量的请求或失败尝试可能仅在本地代理记录中可见。Antigravity 默认查找桌面与 CLI 各自 `brain` 目录下的 `transcript_full.jsonl`。界面会显示找到的日志份数。
+
+- **请求模型**来自发送的 JSON 或历史会话上下文；**转发模型**显示发生的显式路由映射；**返回模型**来自服务商的响应字段。第三方返回的名称不是对底层权重身份的独立证明。
+- **请求强度**记录 OpenAI `reasoning.effort` / `reasoning_effort` 或 Gemini `thinkingLevel`；Gemini `thinkingBudget` 单独记录。**返回强度**仅在上游显式提供时显示。不能用耗时、模型名称后缀或推理 token 数推断远端真实采用的档位。
+- 列表优先显示有来源的返回模型和返回强度。仅有会话日志时，模型和强度分别标为「会话模型」和「会话设置」。打开调用详情可分别核对请求、返回值、来源和 HTTP 状态。
+- 费用是用户报价下的估算。订阅登录显示的 API 等价估价不代表订阅实际账单；未定价、返回模型不同或缺少必要计数时保留为未计价。价格不随网络自动更新。
+- OpenAI 输出 token 通常已经包含推理 token；Gemini 单独返回候选输出与思考 token 时合并为计费输出。缓存输入先从总输入中扣除，不重复相加。
+- 本地代理记录与明确标识为本代理的导入记录避免重复汇总。旧版客户端未记录 provider 时无法保证跨来源识别；导入结果仍保留来源供核对。
+
+## 数据与安全
+
+默认数据目录为 `%LOCALAPPDATA%\AgentSwitch`，与程序和便携压缩包分开保存。`state.json` 是账号名称、服务商地址和配置等元数据；`secrets/*.dpapi` 是 Windows 当前用户加密的凭据和备份；`usage.sqlite3` 是元数据用量数据库。界面不会收到已保存的上游密钥或官方 OAuth token。选择 Antigravity 客户端直连时，上游密钥按原生要求保存在其本机 JSON 配置中。UI 管理 API 使用随机会话令牌、同源检查和 Host 检查，代理使用每个服务商独立的本地密钥。
+
+DPAPI 文件与 Windows 用户绑定，复制到其他用户或机器通常无法解密；本版本没有跨机器凭据导出。请保留原 Windows 账户或重新登录。不要将应用数据放进公开目录或版本控制。官方客户端自身仍可能把它需要的登录凭据保存在其标准文件位置。
+
+## Git 与隐私
+
+源码仓库不包含运行数据、账号凭据、浏览器资料、虚拟环境及便携构建产物。提交前检查与初始历史说明见 [版本管理与隐私](docs/version-control.md)。克隆后需按该说明启用本地提交钩子。
+
+## 验证与开发
+
+```powershell
+python -m unittest discover -s tests -v
+python -m compileall -q agent_switch
+node --check web/app.js
+node --test tests/browser_session_extension.test.cjs
+```
+
+测试使用隔离文件、虚拟凭据或临时 DPAPI 数据，以及仅本机的假上游。覆盖配置恢复、并发变更、流式透传、认证隔离、重定向、用量去重、思考字段、计费和签到状态；不需要真实 API key，不触发付费模型调用。浏览器验收也使用独立的 Codex 配置目录，已验证服务商保存、切换预览、应用和备份恢复。
+
+调研来源、与 ccauth / cc-switch 的差异和协议支持依据见 [调研记录](docs/research.md)。
