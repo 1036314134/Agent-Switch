@@ -1,0 +1,12 @@
+#!/bin/sh
+# Check staged Git content before creating any commit.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+for interpreter in .venv/Scripts/python.exe .venv/bin/python python3 python; do
+    if command -v "$interpreter" >/dev/null 2>&1; then
+        exec "$interpreter" -X utf8 scripts/check-secrets.py --staged
+    fi
+done
+printf '%s
+' 'Python 3.11+ is required for the repository privacy check; commit blocked.' >&2
+exit 1

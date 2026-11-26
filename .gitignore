@@ -1,0 +1,72 @@
+# Local runtime state, credentials, browser data and task artifacts
+.runtime/
+.scratch/
+.task-tmp/
+.test-tmp/
+.test-ui/
+secrets/
+backups/
+profiles/
+browser-profile/
+browser-profiles/
+user-data/
+auth.json
+state.json
+credentials.json
+accounts.json
+.instance.lock
+Local State
+Login Data
+Cookies
+History
+Web Data
+.env
+.env.*
+!.env.example
+!.env.sample
+config.local.*
+*.dpapi
+*.sqlite*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.jsonl
+*.jsonl.zst
+*.zst
+*.har
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+
+# Virtual environments, caches and generated packages
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+node_modules/
+*.exe
+*.dll
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# Machine-specific editor and agent files
+.idea/
+.vscode/
+.codex/
+.claude/
+.DS_Store
+Thumbs.db
