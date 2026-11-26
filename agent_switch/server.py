@@ -1,0 +1,467 @@
+"""Authenticated loopback dashboard and isolated upstream relay."""
+from __future__ import annotations
+
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import mimetypes
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import os
+import threading
+from urllib.parse import urlsplit
+import uuid
+
+from . import __version__
+from .antigravity import AntigravityManager
+from .checkin import CheckinManager
+from .browser_session import BridgeManager, EXTENSION_ORIGIN
+from .codex import CodexManager
+from .history_sync import HistorySync
+from .network import validate_url
+from .proxy import Proxy, drain_rejected_body
+from .storage import find_item, local_now
+from .telemetry import Telemetry
+
+
+class Application:
+    def __init__(self, store, origin, *, codex_home=None, gemini_home=None, allow_local_upstream=False):
+        self.store = store
+        self.origin = origin
+        self.token = secrets.token_urlsafe(32)
+        self.telemetry = Telemetry(store.root)
+        self.codex = CodexManager(store, origin, codex_home)
+        self.antigravity = AntigravityManager(store, origin)
+        self.checkin = CheckinManager(store, allow_local_upstream)
+        self.browser_sessions = BridgeManager(store, self.checkin.agentrouter, origin)
+        self.proxy = Proxy(store, self.telemetry, allow_local_upstream)
+        self.allow_local = allow_local_upstream
+        self.stop = threading.Event()
+        self.history = HistorySync(self.telemetry, self.codex.home, gemini_home or Path.home() / '.gemini', self.stop)
+        self.scheduler_thread = None
+        for provider in store.read()['providers']:
+            self.telemetry.set_prices(provider['id'], {'model': provider.get('model'), **provider.get('prices', {})})
+        for model, prices in store.read()['settings'].get('model_prices', {}).items():
+            self.telemetry.set_prices('model:' + model, prices)
+
+    def state(self):
+        s = self.store.read()
+        return {'version': __version__, **{k: s[k] for k in ('providers', 'codex_accounts', 'antigravity_accounts', 'sites', 'active', 'settings')},
+                'codex': self.codex.status(), 'antigravity': self.antigravity.status(),
+                'summary': self.telemetry.summary(), 'events': self.telemetry.list_events(5),
+                'usage_sync': self.history.snapshot(),
+                'checkins': list(reversed(s['checkins'][-100:])), 'proxy_origin': self.origin,
+                'data_dir': str(self.store.root), 'checkin_running': self.checkin.lock.locked(),
+                'pending_site_logins': self.checkin.agentrouter.pending_logins() + self.browser_sessions.pending_logins(),
+                'pending_logins': [{'id': key, 'name': value['name'],
+                                    'message': '完成官方浏览器授权后，点击完成登录。'} for key, value in list(self.codex.logins.items())]}
+
+    def save_provider(self, data):
+        with self.store.lock:
+            old = find_item(self.store, 'providers', data['id']) if data.get('id') else {}
+            name = str(data.get('name', '')).strip()
+            if not name or len(name) > 80:
+                raise ValueError('请输入 1–80 字符的服务商名称。')
+            protocol = data.get('protocol', old.get('protocol', 'openai'))
+            if protocol not in ('openai', 'gemini'):
+                raise ValueError('请选择受支持的 API 协议。')
+            url = validate_url(data.get('base_url', old.get('base_url', '')), self.allow_local)
+            if protocol == 'openai' and not url.endswith('/v1'):
+                url += '/v1'
+            if protocol == 'gemini':
+                url = re.sub(r'/v1(?:beta)?$', '', url)
+            if url.startswith(self.origin + '/') or url == self.origin:
+                raise ValueError('上游不能指向 Agent Switch 自身。')
+            model = str(data.get('model', old.get('model', ''))).strip()
+            if not model or len(model) > 160 or not re.fullmatch(r'[A-Za-z0-9._:/-]+', model):
+                raise ValueError('请填写合法的模型 ID（字母、数字、点、斜线、横线或下划线）。')
+            effort = str(data.get('effort', old.get('effort', ''))).strip()
+            if effort and not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', effort):
+                raise ValueError('思考强度应为服务商支持的档位名。')
+            prices = {}
+            for key in ('input', 'cached_input', 'output'):
+                value = data.get('prices', old.get('prices', {})).get(key)
+                if value is None or value == '':
+                    prices[key] = None
+                else:
+                    try:
+                        number = float(value)
+                    except (ValueError, TypeError):
+                        raise ValueError('价格必须是非负数字或留空。') from None
+                    if not math.isfinite(number) or number < 0 or number > 1000000:
+                        raise ValueError('价格超出允许范围。')
+                    prices[key] = number
+            pid = old.get('id', uuid.uuid4().hex)
+            secret = self.store.get_secret('provider:' + pid) or {}
+            key = str(data.get('api_key', '')).strip()
+            if old and (old.get('base_url') != url or old.get('protocol') != protocol):
+                if not key:
+                    raise ValueError('服务地址或协议已改变，请重新填写该站密钥，避免误发旧密钥。')
+                secret = {'proxy_key': secret.get('proxy_key')}
+            if key:
+                if re.search(r'[\x00-\x20\x7f]', key) or len(key) > 8192:
+                    raise ValueError('密钥格式无效。')
+                secret['api_key'] = key
+            if not secret.get('api_key'):
+                raise ValueError('请输入该服务商的 API 密钥。')
+            secret['proxy_key'] = secret.get('proxy_key') or secrets.token_urlsafe(32)
+            item = {'id': pid, 'name': name, 'base_url': url, 'protocol': protocol, 'model': model,
+                    'effort': effort, 'prices': prices, 'has_key': True,
+                    'antigravity_model': str(data.get('antigravity_model', old.get('antigravity_model', '')))[:160]}
+            self.store.put_secret('provider:' + pid, secret)
+            self.store.update(lambda s: s.__setitem__('providers', [p for p in s['providers'] if p['id'] != pid] + [item]))
+            self.telemetry.set_prices(pid, {'model': model, **prices})
+            return {'provider': item, 'message': '服务商已保存；尚未发起任何模型调用。'}
+
+    def save_settings(self, data):
+        data = data.get('settings', data)
+        changes = {}
+        if 'codex_proxy_enabled' in data:
+            if not isinstance(data['codex_proxy_enabled'], bool):
+                raise ValueError('请选择有效的 Codex 服务商连接方式。')
+            changes['codex_proxy_enabled'] = data['codex_proxy_enabled']
+        if 'antigravity_proxy_enabled' in data:
+            if not isinstance(data['antigravity_proxy_enabled'], bool):
+                raise ValueError('请选择有效的 Antigravity 服务商连接方式。')
+            changes['antigravity_proxy_enabled'] = data['antigravity_proxy_enabled']
+        if 'checkin_enabled' in data:
+            if not isinstance(data['checkin_enabled'], bool):
+                raise ValueError('自动签到开关必须是布尔值。')
+            changes['checkin_enabled'] = data['checkin_enabled']
+        if 'checkin_time' in data:
+            if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', str(data['checkin_time'])):
+                raise ValueError('签到时间必须为 HH:MM。')
+            changes['checkin_time'] = data['checkin_time']
+        settings = self.store.update(lambda s: s['settings'].update(changes))['settings']
+        if changes.keys() == {'antigravity_proxy_enabled'}:
+            return {'settings': settings, 'message': '连接方式已保存，下次应用或启动 Antigravity 桌面服务商时生效。'}
+        if changes.keys() == {'codex_proxy_enabled'}:
+            return {'settings': settings, 'message': '连接方式已保存，下次启用 Codex 服务商时生效。'}
+        return {'settings': settings, 'message': '设置已保存。定时签到仅在本软件运行期间执行。'}
+
+    def post(self, path, data):
+        if path == '/api/desktop/show':
+            callback = getattr(self, 'desktop_show', None)
+            if callback is None:
+                raise ValueError('此实例没有桌面窗口。')
+            callback()
+            return {'shown': True}
+        if path == '/api/prices/save':
+            model = str(data.get('model', '')).strip()
+            if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,160}', model):
+                raise ValueError('请输入合法的模型 ID。')
+            prices = {'model': model}
+            for key in ('input', 'cached_input', 'output'):
+                value = data.get(key)
+                prices[key] = None if value is None or value == '' else float(value)
+            self.telemetry.set_prices('model:' + model, prices)
+            self.store.update(lambda s: s['settings'].setdefault('model_prices', {}).__setitem__(model, prices))
+            return {'prices': prices, 'message': '模型报价已保存，后续导入和调用按此报价估算。'}
+        if path == '/api/providers/save':
+            return self.save_provider(data)
+        if path == '/api/codex/save':
+            return self.codex.save_account(data.get('name', ''))
+        if path == '/api/codex/plan':
+            return self.codex.plan(data.get('kind'), data.get('id'))
+        if path == '/api/codex/activate':
+            return self.codex.activate(data.get('plan_id'))
+        if path == '/api/codex/switch':
+            with self.store.lock:
+                plan = self.codex.plan(data.get('kind'), data.get('id'))
+                return self.codex.activate(plan['plan_id'])
+        if path == '/api/codex/login':
+            return self.codex.login(data.get('name', ''))
+        if path == '/api/codex/login-finish':
+            return self.codex.finish_login(data.get('id'))
+        if path == '/api/antigravity/save':
+            return self.antigravity.save_account(data.get('name', ''))
+        if path == '/api/antigravity/switch':
+            return self.antigravity.switch_account(data.get('id'))
+        if path == '/api/antigravity/configure':
+            return self.antigravity.configure_desktop(data.get('mode'), **{k: data[k] for k in ('provider_id', 'executable') if k in data})
+        if path == '/api/antigravity/launch':
+            return self.antigravity.launch(**{k: data[k] for k in ('mode', 'account_id', 'provider_id', 'executable', 'surface') if k in data})
+        if path == '/api/sites/save':
+            return self.checkin.save_site(data)
+        if path == '/api/sites/browser-login':
+            self.browser_sessions.origin = self.origin
+            pending = self.browser_sessions.start(data.get('id'))
+            try:
+                self._open_browser_connect(pending['url'])
+            except (OSError, ValueError):
+                self.browser_sessions.cancel(pending['id'])
+                raise ValueError('无法打开已安装的 Chrome，请检查浏览器安装后重试。') from None
+            return {key: value for key, value in pending.items() if key != 'url'}
+        if path == '/api/sites/browser-login-cancel':
+            return self.browser_sessions.cancel(data.get('id'))
+        if path == '/api/sites/login':
+            pending = self.checkin.agentrouter.start_login(data.get('id'))
+            self.browser_sessions.clear_after_start(data.get('id'))
+            return pending
+        if path == '/api/sites/login-finish':
+            return self.checkin.agentrouter.finish_login(data.get('id'))
+        if path == '/api/sites/login-cancel':
+            return self.checkin.agentrouter.cancel_login(data.get('id'))
+        if path == '/api/checkin/run':
+            return self.checkin.run(data.get('id'), data.get('all') is True)
+        if path == '/api/settings/save':
+            return self.save_settings(data)
+        if path == '/api/usage/sync':
+            return self.history.request()
+        if path == '/api/usage/import':
+            if data.get('source') == 'antigravity':
+                path = Path(data.get('path') or self.history.gemini_home)
+                return self.telemetry.import_antigravity(path)
+            if data.get('source') not in (None, 'codex'):
+                raise ValueError('未知日志来源。')
+            if not data.get('path'):
+                self.history.request()
+                return {'message': '已请求同步本机默认会话目录。可在调用明细中查看进度。'}
+            return self.telemetry.import_codex(Path(data['path']), stop=self.stop)
+        if path == '/api/backups/restore':
+            bid = data.get('id')
+            item = find_item(self.store, 'backups', bid)
+            payload = self.store.load_backup(bid)
+            if item['kind'] == 'codex':
+                return self.codex.restore_backup(payload)
+            if item['kind'] == 'antigravity-credential':
+                return self.antigravity.restore_backup(payload)
+            if item['kind'] == 'antigravity-desktop-config':
+                return self.antigravity.restore_desktop_backup(payload)
+            raise ValueError('该备份类型暂不支持自动恢复。')
+        raise ValueError('未知操作。')
+
+    @staticmethod
+    def _due_checkin_dates(state, current):
+        cfg = state['settings']
+        if not cfg['checkin_enabled'] or current.strftime('%H:%M') < cfg['checkin_time']:
+            return None
+        day = current.date().isoformat()
+        days = state.get('scheduler_attempt', [])
+        if isinstance(days, str):
+            # Older versions recorded one attempt as "Area/City:YYYY-MM-DD".
+            days = [days.rsplit(':', 1)[-1]]
+        if day in days:
+            return None
+        # Keep recent dates so changing Windows timezones cannot repeat yesterday's attempt.
+        return [*days[-2:], day]
+
+    def _run_due_checkins(self):
+        current = local_now()
+        if self._due_checkin_dates(self.store.read(), current) is None:
+            return
+
+        def claim():
+            # Called with the check-in lock held, before any request is sent.
+            with self.store.lock:
+                days = self._due_checkin_dates(self.store.read(), current)
+                if days is None:
+                    return False
+                self.store.update(lambda s: s.__setitem__('scheduler_attempt', days))
+                return True
+
+        self.checkin.run(all_sites=True, start_if=claim)
+
+    def start_scheduler(self):
+        self.history.start()
+        def loop():
+            while not self.stop.wait(20):
+                try:
+                    self._run_due_checkins()
+                except (ValueError, OSError):
+                    continue
+        self.scheduler_thread = threading.Thread(target=loop, daemon=True, name='checkin-scheduler')
+        self.scheduler_thread.start()
+
+    @staticmethod
+    def _open_browser_connect(url):
+        roots = [os.environ.get('PROGRAMFILES', ''), os.environ.get('PROGRAMFILES(X86)', ''),
+                 os.environ.get('LOCALAPPDATA', '')]
+        for root in roots:
+            if not root:
+                continue
+            executable = Path(root) / 'Google' / 'Chrome' / 'Application' / 'chrome.exe'
+            if executable.is_file():
+                subprocess.Popen([str(executable), url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                return
+        raise ValueError('找不到已安装的 Chrome。')
+
+    def close(self):
+        self.stop.set()
+        self.browser_sessions.close()
+        try:
+            self.checkin.close()
+        finally:
+            self.history.close()
+        if self.scheduler_thread and self.scheduler_thread is not threading.current_thread():
+            self.scheduler_thread.join(timeout=5)
+
+
+def handler_class(app):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        server_version = 'AgentSwitch'
+
+        def log_message(self, *args):
+            pass  # Never log URLs, headers, bodies, OAuth or query strings.
+
+        def _host_ok(self):
+            return self.headers.get('Host') == urlsplit(app.origin).netloc
+
+        def _authorized(self):
+            supplied = self.headers.get('X-Agent-Switch-Token', '')
+            return hmac.compare_digest(supplied.encode(), app.token.encode())
+
+        def _origin_ok(self):
+            return self.headers.get('Origin') in (None, app.origin)
+
+        def json(self, status, value):
+            if status >= 400:
+                drain_rejected_body(self)
+            payload = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            if self.headers.get('Origin') == EXTENSION_ORIGIN and urlsplit(self.path).path == '/api/sites/browser-import':
+                self.send_header('Access-Control-Allow-Origin', EXTENSION_ORIGIN)
+                self.send_header('Vary', 'Origin')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+        def _route(self):
+            path = urlsplit(self.path).path
+            if path == '/api/sites/browser-import' and self.command == 'POST':
+                self._browser_import()
+                return
+            if not self._host_ok() or not self._origin_ok():
+                self.json(403, {'error': '仅允许本机同源访问。'})
+                return
+            path = urlsplit(self.path).path
+            match = re.fullmatch(r'/proxy/([a-f0-9]{32})(/.*)', path)
+            if match:
+                app.proxy.handle(self, match.group(1), match.group(2) + ('?' + urlsplit(self.path).query if urlsplit(self.path).query else ''))
+                return
+            if path.startswith('/api/'):
+                if not self._authorized():
+                    self.json(401, {'error': '管理会话已失效，请使用启动时打开的管理页面。'})
+                    return
+                if self.command == 'GET':
+                    if path == '/api/state':
+                        self.json(200, app.state())
+                    elif path == '/api/usage/events':
+                        self.json(200, app.telemetry.search_events(urlsplit(self.path).query))
+                    elif path == '/api/backups':
+                        self.json(200, {'backups': list(reversed(app.store.read()['backups']))})
+                    else:
+                        self.json(404, {'error': '接口不存在。'})
+                    return
+                if self.command == 'POST':
+                    if self.headers.get('Transfer-Encoding'):
+                        self.json(400, {'error': '管理请求不支持分块请求体。'})
+                        return
+                    try:
+                        length = int(self.headers.get('Content-Length', '0'))
+                    except ValueError:
+                        length = -1
+                    if not 0 < length <= 1024 * 1024:
+                        self.json(413, {'error': '请求体大小无效。'})
+                        return
+                    if self.headers.get_content_type() != 'application/json':
+                        self.json(415, {'error': '请求必须使用 JSON。'})
+                        return
+                    raw = self.rfile.read(length)
+                    self._agent_switch_body_read = len(raw)
+                    data = json.loads(raw)
+                    if not isinstance(data, dict):
+                        raise ValueError('请求必须是 JSON 对象。')
+                    self.json(200, app.post(path, data))
+                    return
+            if self.command == 'GET' and path in ('/', '/index.html', '/app.js', '/style.css', '/codex.png', '/antigravity.svg', '/browser-connect', '/browser-connect.js'):
+                filename = 'index.html' if path == '/' else 'browser-connect.html' if path == '/browser-connect' else path[1:]
+                file = Path(__file__).parent.parent / 'web' / filename
+                content = file.read_bytes()
+                self.send_response(200)
+                content_type = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+                if filename.endswith(('.html', '.js', '.css')):
+                    content_type += '; charset=utf-8'
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(len(content)))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+                self.send_header('Referrer-Policy', 'no-referrer')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                self.wfile.write(content)
+                return
+            self.json(404, {'error': '路径不存在。'})
+
+        def _browser_import(self):
+            if not self._host_ok() or self.headers.get('Origin') != EXTENSION_ORIGIN:
+                self.json(403, {'error': '仅允许本机 Chrome 连接组件提交会话。'})
+                return
+            if self.headers.get('Transfer-Encoding'):
+                self.json(400, {'error': '浏览器接入请求不支持分块请求体。'})
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                length = -1
+            if not 0 < length <= 512 * 1024 + 4096:
+                self.json(413, {'error': '浏览器会话超过允许大小。'})
+                return
+            if self.headers.get_content_type() != 'application/json':
+                self.json(415, {'error': '请求必须使用 JSON。'})
+                return
+            raw = self.rfile.read(length)
+            self._agent_switch_body_read = len(raw)
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError('请求必须是 JSON 对象。')
+            self.json(200, app.browser_sessions.accept(data))
+
+        def _dispatch(self):
+            self.connection.settimeout(30)
+            try:
+                self._route()
+            except (ValueError, json.JSONDecodeError) as exc:
+                # Only our own validation messages are returned. JSON parsers include no body excerpts.
+                self.json(400, {'error': str(exc) if type(exc) is ValueError else 'JSON 格式无效。'})
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                self.close_connection = True
+            except Exception:
+                self.json(500, {'error': '本地操作未完成。请检查配置、文件权限及兼容性；未输出敏感诊断信息。'})
+
+        do_GET = _dispatch
+        do_POST = _dispatch
+
+        def do_OPTIONS(self):
+            headers = {name.strip().lower() for name in self.headers.get('Access-Control-Request-Headers', '').split(',') if name.strip()}
+            if (self._host_ok() and urlsplit(self.path).path == '/api/sites/browser-import'
+                    and self.headers.get('Origin') == EXTENSION_ORIGIN
+                    and self.headers.get('Access-Control-Request-Method') == 'POST'
+                    and headers <= {'content-type'}):
+                self.send_response(204)
+                self.send_header('Access-Control-Allow-Origin', EXTENSION_ORIGIN)
+                self.send_header('Access-Control-Allow-Methods', 'POST')
+                self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+                self.send_header('Vary', 'Origin')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            self.json(403, {'error': '不允许跨站请求。'})
+    return Handler
+
+
+def make_server(app, port):
+    server = ThreadingHTTPServer(('127.0.0.1', port), handler_class(app))
+    server.daemon_threads = True
+    return server

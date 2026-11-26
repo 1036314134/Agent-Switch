@@ -1,0 +1,519 @@
+"""Exercise the actual dashboard handler against isolated state and fake clients."""
+import http.client
+from datetime import datetime
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from agent_switch.server import Application, make_server
+from agent_switch.browser_session import EXTENSION_ORIGIN
+from agent_switch.storage import Store
+
+
+class TestCipher:
+    def encrypt(self, raw):
+        return b"test-only:" + raw
+
+    def decrypt(self, raw):
+        return raw[len(b"test-only:"):]
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        temporary_root = Path(__file__).resolve().parents[1] / ".test-tmp"
+        temporary_root.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=temporary_root)
+        self.root = Path(self.tmp.name)
+        self.store = Store(self.root / "store", cipher=TestCipher())
+        with patch("agent_switch.server.AntigravityManager", return_value=SimpleNamespace(status=lambda: {"supported": False})):
+            self.app = Application(self.store, "http://127.0.0.1:0", codex_home=self.root / "codex",
+                                   gemini_home=self.root / "gemini", allow_local_upstream=True)
+        self.server = make_server(self.app, 0)
+        self.app.origin = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.app.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(2)
+        self.tmp.cleanup()
+
+    def call(self, path, data=None, *, headers=None, authorized=True, raw=None, method=None):
+        client = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        hdrs = {"Content-Type": "application/json"}
+        if authorized:
+            hdrs["X-Agent-Switch-Token"] = self.app.token
+        if headers:
+            hdrs.update(headers)
+        payload = raw if raw is not None else json.dumps(data) if data is not None else None
+        client.request(method or ("POST" if payload is not None else "GET"), path, payload, hdrs)
+        response = client.getresponse()
+        body = response.read()
+        result = response.status, dict(response.getheaders()), body
+        client.close()
+        return result
+
+    def test_management_requires_secret_and_same_host_origin(self):
+        self.assertEqual(self.call("/api/state", authorized=False)[0], 401)
+        for _ in range(10):
+            self.assertEqual(self.call("/api/settings/save", data={"unused": "body"}, authorized=False)[0], 401)
+        self.assertEqual(self.call("/api/state", headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.call("/api/state", headers={"Host": "evil.example"})[0], 403)
+        status, _, body = self.call("/api/state", headers={"Origin": self.app.origin})
+        self.assertEqual(status, 200)
+        self.assertIn("providers", json.loads(body))
+
+    def test_codex_connection_choice_and_switch_via_dashboard(self):
+        provider = self.app.save_provider({"name": "Fixture", "protocol": "openai",
+                                           "base_url": "https://fixture.example/v1",
+                                           "model": "fixture-model", "api_key": "fixture-key"})["provider"]
+        code, _, _ = self.call("/api/settings/save", {"codex_proxy_enabled": "false"})
+        self.assertEqual(code, 400)
+        for relay in (False, True):
+            with self.subTest(relay=relay):
+                code, _, body = self.call("/api/settings/save", {"codex_proxy_enabled": relay})
+                self.assertEqual(code, 200)
+                self.assertIs(json.loads(body)["settings"]["codex_proxy_enabled"], relay)
+                code, _, body = self.call("/api/codex/switch", {"kind": "provider", "id": provider["id"]})
+                self.assertEqual(code, 200, body)
+                self.assertNotIn(b"fixture-key", body)
+                self.assertEqual(self.store.read()["active"]["codex"]["id"], provider["id"])
+                text = self.app.codex.config.read_text(encoding="utf-8")
+                self.assertIn("127.0.0.1" if relay else "fixture.example", text)
+
+    def isolated_antigravity(self):
+        from agent_switch.antigravity import AntigravityManager
+        executable = self.root / "local/Programs/antigravity/Antigravity.exe"
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.write_bytes(b"test fixture, not a real application")
+        self.app.antigravity = AntigravityManager(self.store, self.app.origin,
+            credential_store=SimpleNamespace(supported=False), process_checker=lambda: [],
+            launcher=lambda *args, **kwargs: SimpleNamespace(pid=4321),
+            environment={"PATH": "", "LOCALAPPDATA": str(self.root / "local"), "PROGRAMDATA": str(self.root / "admin")},
+            home=self.root, version_reader=lambda _: "2.35.2")
+        return self.app.antigravity
+
+    def test_antigravity_desktop_configuration_and_launch_via_dashboard(self):
+        manager = self.isolated_antigravity()
+        code, _, body = self.call("/api/providers/save", {"name": "AnyRouter fixture", "protocol": "openai",
+                              "base_url": "https://anyrouter.top", "model": "gemini-4-carbon", "api_key": "fixture-api-key"})
+        self.assertEqual(code, 200, body)
+        provider = json.loads(body)["provider"]
+        code, _, _ = self.call("/api/antigravity/configure", {"mode": "provider", "provider_id": provider["id"]}, authorized=False)
+        self.assertEqual(code, 401)
+        path = self.root / ".gemini/config/config.json"
+        self.assertFalse(path.exists())
+        code, _, body = self.call("/api/antigravity/configure", {"mode": "provider", "provider_id": provider["id"]})
+        self.assertEqual(code, 200, body)
+        result = json.loads(body)
+        self.assertTrue(result["restart_required"])
+        config = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(config["gateway"]["url"], self.app.origin + "/proxy/" + provider["id"])
+        self.assertNotIn("fixture-api-key", path.read_text(encoding="utf-8"))
+        self.assertNotIn(config["gateway"]["apiKey"].encode(), body)
+        code, _, body = self.call("/api/state")
+        self.assertEqual(code, 200)
+        self.assertNotIn(b"fixture-api-key", body)
+        self.assertNotIn(config["gateway"]["apiKey"].encode(), body)
+        self.assertEqual(json.loads(body)["antigravity"]["desktop"]["gateway"]["provider_id"], provider["id"])
+        code, _, body = self.call("/api/antigravity/launch", {"mode": "provider", "surface": "desktop", "provider_id": provider["id"]})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["pid"], 4321)
+        code, _, body = self.call("/api/backups/restore", {"id": result["backup_id"]})
+        self.assertEqual(code, 200, body)
+        self.assertFalse(path.exists())
+
+    def test_antigravity_connection_setting_and_official_restore_via_dashboard(self):
+        self.isolated_antigravity()
+        provider = self.app.save_provider({"name": "Fixture", "protocol": "openai", "base_url": "https://fixture.example/v1",
+                                          "model": "gemini-4-carbon", "api_key": "fixture-api-key"})["provider"]
+        code, _, _ = self.call("/api/settings/save", {"antigravity_proxy_enabled": "false"})
+        self.assertEqual(code, 400)
+        code, _, body = self.call("/api/settings/save", {"antigravity_proxy_enabled": False})
+        self.assertEqual(code, 200, body)
+        self.assertIs(json.loads(body)["settings"]["antigravity_proxy_enabled"], False)
+        code, _, body = self.call("/api/antigravity/configure", {"mode": "provider", "provider_id": provider["id"]})
+        self.assertEqual(code, 200, body)
+        self.assertNotIn(b"fixture-api-key", body)
+        path = self.root / ".gemini/config/config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(config["gateway"]["url"], "https://fixture.example")
+        self.assertEqual(config["gateway"]["apiKey"], "fixture-api-key")
+        code, _, body = self.call("/api/antigravity/configure", {"mode": "official"})
+        self.assertEqual(code, 200, body)
+        self.assertNotIn("gateway", json.loads(path.read_text(encoding="utf-8")))
+        self.assertEqual(self.store.read()["active"]["antigravity"]["mode"], "official")
+
+    def test_antigravity_missing_or_invalid_mode_is_a_client_error(self):
+        self.isolated_antigravity()
+        for data in ({}, {"mode": []}, {"mode": "unexpected"}):
+            code, _, _ = self.call("/api/antigravity/configure", data)
+            self.assertEqual(code, 400)
+        self.assertFalse((self.root / ".gemini/config/config.json").exists())
+
+    def test_agentrouter_login_routes_and_public_pending_state(self):
+        status, _, body = self.call('/api/sites/save', {'name': 'AgentRouter GitHub fixture',
+                                                      'adapter': 'agentrouter', 'auth_mode': 'oauth',
+                                                      'login_provider': 'github', 'base_url': 'https://agentrouter.org'})
+        self.assertEqual(status, 200)
+        site = json.loads(body)['site']
+        self.assertFalse(site['has_credential'])
+        pending = {'id': 'login-fixture', 'site_id': site['id'], 'name': site['name'],
+                   'login_provider': 'github', 'ready': False, 'status': 'running', 'message': 'fixture waiting'}
+        with patch.object(self.app.checkin.agentrouter, 'start_login', return_value=pending) as start, \
+                patch.object(self.app.checkin.agentrouter, 'pending_logins', return_value=[pending]), \
+                patch.object(self.app.checkin.agentrouter, 'finish_login', return_value={'pending': True, 'message': 'fixture waiting'}) as finish, \
+                patch.object(self.app.checkin.agentrouter, 'cancel_login', return_value={'cancelled': True}) as cancel:
+            status, _, body = self.call('/api/sites/login', {'id': site['id']})
+            self.assertEqual((status, json.loads(body)), (200, pending))
+            start.assert_called_once_with(site['id'])
+            public = json.loads(self.call('/api/state')[2])
+            self.assertEqual(public['pending_site_logins'], [pending])
+            self.assertNotIn('storage_state', json.dumps(public))
+            self.assertEqual(self.call('/api/sites/login-finish', {'id': pending['id']})[0], 200)
+            finish.assert_called_once_with(pending['id'])
+            self.assertEqual(self.call('/api/sites/login-cancel', {'id': pending['id']})[0], 200)
+            cancel.assert_called_once_with(pending['id'])
+
+    def test_browser_connection_opens_chrome_without_public_pair_token(self):
+        site = self.app.checkin.save_site({'name': 'Browser fixture', 'adapter': 'agentrouter',
+                                          'auth_mode': 'oauth', 'login_provider': 'github',
+                                          'base_url': 'https://agentrouter.org'})['site']
+        with patch.object(self.app, '_open_browser_connect') as opened:
+            code, _, body = self.call('/api/sites/browser-login', {'id': site['id']})
+        self.assertEqual(code, 200, body)
+        pending = json.loads(body)
+        self.assertEqual(pending['source'], 'chrome')
+        self.assertNotIn('url', pending)
+        self.assertNotIn('token', pending)
+        self.assertTrue(opened.call_args.args[0].startswith(self.app.origin + '/browser-connect?'))
+        pair_token = opened.call_args.args[0].split('#')[1]
+        public = self.call('/api/state')[2].decode()
+        self.assertNotIn(pair_token, public)
+        self.assertNotIn('storage_state', public)
+        code, _, _ = self.call('/api/sites/browser-login-cancel', {'id': pending['id']})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.app.browser_sessions.pending_logins(), [])
+
+    def test_browser_import_uses_only_the_extension_and_one_time_pair(self):
+        site = self.app.checkin.save_site({'name': 'Browser fixture', 'adapter': 'agentrouter',
+                                          'auth_mode': 'oauth', 'login_provider': 'linuxdo',
+                                          'base_url': 'https://agentrouter.org'})['site']
+        self.app.browser_sessions.origin = self.app.origin
+        pair = self.app.browser_sessions.start(site['id'])
+        payload = {'id': pair['id'], 'token': pair['url'].split('#')[1],
+                   'storage_state': {'cookies': [{'name': '_t', 'value': 'synthetic-only',
+                     'domain': '.linux.do', 'path': '/', 'expires': -1, 'httpOnly': True,
+                     'secure': True, 'sameSite': 'Lax'}], 'origins': []}}
+        for origin in (None, self.app.origin, 'https://unrelated.example',
+                       'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'):
+            headers = {'Origin': origin} if origin else {}
+            self.assertEqual(self.call('/api/sites/browser-import', payload, headers=headers,
+                                       authorized=False)[0], 403)
+        with patch.object(self.app.checkin.agentrouter, 'start_login', return_value={'id': 'f' * 32}) as login:
+            code, headers, body = self.call('/api/sites/browser-import', payload,
+                                           headers={'Origin': EXTENSION_ORIGIN}, authorized=False)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(headers['Access-Control-Allow-Origin'], EXTENSION_ORIGIN)
+        self.assertTrue(json.loads(body)['success'])
+        self.assertEqual(json.loads(body)['login_id'], 'f' * 32)
+        self.assertNotIn(b'synthetic-only', body)
+        self.assertNotIn(payload['token'].encode(), body)
+        login.assert_called_once_with(site['id'], storage_state=payload['storage_state'], background=True)
+        self.assertEqual(self.call('/api/sites/browser-import', payload,
+                                   headers={'Origin': EXTENSION_ORIGIN}, authorized=False)[0], 400)
+        self.assertEqual(self.call('/api/state', headers={'Origin': EXTENSION_ORIGIN}, authorized=False)[0], 403)
+        self.assertEqual(self.call('/api/sites/login', {'id': site['id']},
+                                   headers={'Origin': EXTENSION_ORIGIN})[0], 403)
+
+    def test_direct_login_success_revokes_only_that_cards_old_browser_pair(self):
+        sites = [self.app.checkin.save_site({'name': provider + ' browser fixture', 'adapter': 'agentrouter',
+                                            'auth_mode': 'oauth', 'login_provider': provider,
+                                            'base_url': 'https://agentrouter.org'})['site']
+                 for provider in ('github', 'linuxdo')]
+        self.app.browser_sessions.origin = self.app.origin
+        pairs = [self.app.browser_sessions.start(site['id']) for site in sites]
+        pending = {'id': '0123456789abcdef0123456789abcdef', 'site_id': sites[0]['id'],
+                   'name': sites[0]['name'], 'login_provider': 'github', 'ready': False,
+                   'status': 'running', 'message': 'fixture waiting'}
+        with patch.object(self.app.checkin.agentrouter, 'start_login', return_value=pending) as start:
+            code, _, body = self.call('/api/sites/login', {'id': sites[0]['id']})
+        self.assertEqual((code, json.loads(body)), (200, pending))
+        start.assert_called_once_with(sites[0]['id'])
+        self.assertEqual([pair['id'] for pair in self.app.browser_sessions.pending_logins()], [pairs[1]['id']])
+        old_payload = {'id': pairs[0]['id'], 'token': pairs[0]['url'].split('#')[1],
+                       'storage_state': {'cookies': [{'name': 'user_session', 'value': 'synthetic-only',
+                         'domain': '.github.com', 'path': '/', 'expires': -1, 'httpOnly': True,
+                         'secure': True, 'sameSite': 'Lax'}], 'origins': []}}
+        with patch.object(self.app.checkin.agentrouter, 'start_login') as start:
+            self.assertEqual(self.call('/api/sites/browser-import', old_payload,
+                                       headers={'Origin': EXTENSION_ORIGIN}, authorized=False)[0], 400)
+        start.assert_not_called()
+        self.assertEqual([pair['id'] for pair in self.app.browser_sessions.pending_logins()], [pairs[1]['id']])
+
+    def test_direct_login_failure_keeps_pending_browser_pair_available(self):
+        site = self.app.checkin.save_site({'name': 'Browser fixture', 'adapter': 'agentrouter',
+                                          'auth_mode': 'oauth', 'login_provider': 'github',
+                                          'base_url': 'https://agentrouter.org'})['site']
+        pair = self.app.browser_sessions.start(site['id'])
+        with patch.object(self.app.checkin.agentrouter, 'start_login', side_effect=ValueError('fixture-only')):
+            self.assertEqual(self.call('/api/sites/login', {'id': site['id']})[0], 400)
+        self.assertEqual([pending['id'] for pending in self.app.browser_sessions.pending_logins()], [pair['id']])
+
+    def test_browser_import_preflight_is_narrow(self):
+        headers = {'Origin': EXTENSION_ORIGIN, 'Access-Control-Request-Method': 'POST',
+                   'Access-Control-Request-Headers': 'content-type'}
+        code, returned, _ = self.call('/api/sites/browser-import', headers=headers,
+                                     authorized=False, method='OPTIONS')
+        self.assertEqual(code, 204)
+        self.assertEqual(returned['Access-Control-Allow-Origin'], EXTENSION_ORIGIN)
+        for changes, path in (({'Access-Control-Request-Method': 'GET'}, '/api/sites/browser-import'),
+                              ({'Access-Control-Request-Headers': 'x-agent-switch-token'}, '/api/sites/browser-import'),
+                              ({'Host': 'unrelated.example'}, '/api/sites/browser-import'),
+                              ({}, '/api/state')):
+            self.assertEqual(self.call(path, headers={**headers, **changes}, authorized=False,
+                                       method='OPTIONS')[0], 403)
+
+    def test_browser_connection_page_has_no_management_session(self):
+        code, headers, body = self.call('/browser-connect', authorized=False)
+        self.assertEqual(code, 200)
+        self.assertIn(b'bridge-status', body)
+        self.assertNotIn(self.app.token.encode(), body)
+        self.assertIn("frame-ancestors 'none'", headers['Content-Security-Policy'])
+        self.assertEqual(headers['Referrer-Policy'], 'no-referrer')
+        self.assertEqual(self.call('/browser-connect.js', authorized=False)[0], 200)
+
+    def test_failed_chrome_launch_revokes_browser_pair(self):
+        site = self.app.checkin.save_site({'name': 'Browser fixture', 'adapter': 'agentrouter',
+                                          'auth_mode': 'oauth', 'login_provider': 'github',
+                                          'base_url': 'https://agentrouter.org'})['site']
+        with patch.object(self.app, '_open_browser_connect', side_effect=OSError('fixture-only')):
+            self.assertEqual(self.call('/api/sites/browser-login', {'id': site['id']})[0], 400)
+        self.assertEqual(self.app.browser_sessions.pending_logins(), [])
+
+    def test_local_schedule_keeps_legacy_time_and_attempt_without_repeating(self):
+        self.store.update(lambda s: s.update(settings={"checkin_enabled": True, "checkin_time": "08:00",
+                                                      "timezone": "America/Los_Angeles", "model_prices": {}},
+                                            scheduler_attempt="America/Los_Angeles:2026-11-01"))
+        status, _, body = self.call("/api/settings/save", data={"timezone": "UTC"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["settings"],
+                         {"checkin_enabled": True, "checkin_time": "08:00", "model_prices": {}})
+        times = [datetime(2026, 11, 1, 12), datetime(2026, 11, 2, 7, 59),
+                 datetime(2026, 11, 2, 8), datetime(2026, 11, 1, 23)]
+        with patch("agent_switch.server.local_now", side_effect=times), patch.object(
+                self.app.checkin, "run", wraps=self.app.checkin.run) as run:
+            for expected_calls in (0, 0, 1, 1):
+                self.app._run_due_checkins()
+                self.assertEqual(run.call_count, expected_calls)
+            self.assertTrue(run.call_args.kwargs["all_sites"])
+
+    def test_local_schedule_handles_spring_forward_and_repeated_autumn_hour(self):
+        self.app.save_settings({"checkin_enabled": True, "checkin_time": "02:30"})
+        with patch.object(self.app.checkin, "run", wraps=self.app.checkin.run) as run:
+            with patch("agent_switch.server.local_now", side_effect=[datetime(2026, 3, 8, 1, 59),
+                                                                     datetime(2026, 3, 8, 3)]):
+                self.app._run_due_checkins()
+                run.assert_not_called()
+                self.app._run_due_checkins()
+                run.assert_called_once()
+            self.app.save_settings({"checkin_time": "01:30"})
+            with patch("agent_switch.server.local_now", side_effect=[datetime(2026, 11, 1, 1, 30),
+                                                                     datetime(2026, 11, 1, 1, 30, fold=1)]):
+                self.app._run_due_checkins()
+                self.app._run_due_checkins()
+                self.assertEqual(run.call_count, 2)
+
+    def test_manual_run_winning_the_lock_leaves_automatic_attempt_due(self):
+        self.app.save_settings({"checkin_enabled": True, "checkin_time": "08:00"})
+        manager = self.app.checkin
+        site = manager.save_site({"name": "fixture", "base_url": "http://127.0.0.1:9",
+                                  "credential": "test-session"})["site"]
+        real_run = manager.run
+        manual_entered, finish_manual = threading.Event(), threading.Event()
+
+        def pause_request(*_):
+            manual_entered.set()
+            self.assertTrue(finish_manual.wait(5))
+            return {"status": "unverified", "message": "test", "reward": None}
+
+        def let_manual_take_lock(**kwargs):
+            manual.start()
+            self.assertTrue(manual_entered.wait(5))
+            return real_run(**kwargs)
+
+        manual = threading.Thread(target=real_run, args=(site["id"],))
+        with patch("agent_switch.server.local_now", return_value=datetime(2026, 11, 2, 8)), \
+                patch.object(manager, "_http_checkin", side_effect=pause_request) as request:
+            try:
+                with patch.object(manager, "run", side_effect=let_manual_take_lock):
+                    self.app._run_due_checkins()
+                self.assertNotIn("scheduler_attempt", self.store.read())
+            finally:
+                finish_manual.set()
+                manual.join(5)
+            self.assertFalse(manual.is_alive())
+            self.app._run_due_checkins()
+            self.app._run_due_checkins()
+            self.assertEqual(request.call_count, 2)  # One manual and one automatic request.
+            self.assertEqual(self.store.read()["scheduler_attempt"], ["2026-11-02"])
+
+    def test_startup_and_immediate_sync_read_default_client_histories(self):
+        history = self.root / "codex" / "archived_sessions" / "history.jsonl"
+        history.parent.mkdir(parents=True)
+        def token(response):
+            return json.dumps({"type": "token_usage_record", "payload": {"response_id": response,
+                               "usage": {"input_tokens": 10, "output_tokens": 4}}}) + "\n"
+        history.write_text(token("first"), encoding="utf-8")
+        agy = self.root / "gemini/antigravity/brain/thread/.system_generated/logs/transcript_full.jsonl"
+        agy.parent.mkdir(parents=True)
+        agy.write_text(json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 0,
+                                   "input_tokens": 8, "output_tokens": 3}) + "\n", encoding="utf-8")
+        self.app.history.interval = 3600
+        self.app.start_scheduler()
+
+        def wait_for_calls(target):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                state = json.loads(self.call("/api/state")[2])
+                if state["summary"]["requests"] == target and state["usage_sync"]["phase"] == "idle":
+                    return state
+                time.sleep(.02)
+            self.fail(f"Automatic history sync did not reach {target} requests")
+
+        state = wait_for_calls(2)
+        self.assertEqual(state["usage_sync"]["files"], 2)
+        with history.open("a", encoding="utf-8") as stream:
+            stream.write(token("second"))
+        self.assertEqual(self.call("/api/usage/sync", data={})[0], 200)
+        self.assertEqual(wait_for_calls(3)["summary"]["input_tokens"], 28)
+
+    def test_usage_search_filter_and_page_across_all_history(self):
+        # Put the matching calls beyond the old latest-200 window.
+        with self.app.telemetry._connect() as db:
+            for i in range(205):
+                archive = i < 2
+                source = "codex_session" if archive else "proxy"
+                event = {"source": source, "status": "success", "response_model": "Old%_Model" if archive else "test",
+                         "input_tokens": 20, "output_tokens": 3, "excluded_from_totals": i == 1}
+                db.execute("INSERT INTO events(event_key,timestamp,source,payload) VALUES (?,?,?,?)",
+                           (str(i), "2026-01-01T00:00:00Z", source, json.dumps(event)))
+        base = "/api/usage/events"
+        first = json.loads(self.call(base + "?size=200")[2])
+        self.assertEqual((first["total"], first["pages"], len(first["events"])), (205, 2, 200))
+        self.app.telemetry.record({"source": "proxy", "status": "error"})
+        last = json.loads(self.call(base + f'?page=2&size=200&through={first["through"]}')[2])
+        self.assertEqual(len(last["events"]), 5)
+        self.assertEqual(last["total"], 205)
+        self.assertEqual(last["summary"]["requests"], 204)
+        self.assertFalse({row["id"] for row in first["events"]} & {row["id"] for row in last["events"]})
+        result = json.loads(self.call(base + "?q=%25_model&source=codex_session&status=success")[2])
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(result["summary"]["requests"], 1)
+        self.assertEqual(result["summary"]["input_tokens"], 20)
+        self.assertEqual(result["summary"]["unpriced_requests"], 1)
+        self.assertEqual(json.loads(self.call(base + "?q=old&status=error")[2])["total"], 0)
+        self.assertEqual(self.call(base, authorized=False)[0], 401)
+        for invalid in ("size=201", "page=-1", "q=" + "x" * 201, "status=x", "q=a&q=b"):
+            self.assertEqual(self.call(base + "?" + invalid)[0], 400)
+
+    def test_usage_date_range_uses_instants_for_rows_order_and_totals(self):
+        # One millisecond on the local calendar, including mixed historical encodings.
+        start = "2026-11-26T00:00:00.250+08:00"
+        end = "2026-11-25T16:00:00.251Z"
+        events = [
+            ("before", "2026-11-25T16:00:00.249999Z"),
+            ("at-start", "2026-11-26T00:00:00.250+08:00"),
+            ("middle", "2026-11-25T16:00:00.250401Z"),
+            ("exclude-duplicate", "2026-11-25 16:00:00.250500"),
+            ("latest", "2026-11-25T11:00:00.250999-05:00"),
+            ("at-end", "2026-11-26T05:45:00.251+13:45"),
+            ("no-time", "2026-11-25Tunknown"),
+        ]
+        for name, stamp in events:
+            self.app.telemetry.record(dict(timestamp=stamp, request_id=name, response_model="test-model",
+                                           source="codex_session", status="success", input_tokens=10,
+                                           excluded_from_totals=(name == "exclude-duplicate")))
+        self.app.telemetry.record(dict(timestamp=start, source="proxy", status="error"))
+        base = "/api/usage/events?"
+        filters = {"from": start, "to": end, "q": "test-model", "source": "codex_session", "status": "success", "size": 2}
+        first = json.loads(self.call(base + urlencode(filters))[2])
+        self.assertEqual(first["total"], 4)
+        self.assertEqual(first["summary"]["requests"], 3)
+        self.assertEqual(first["summary"]["input_tokens"], 30)
+        self.assertEqual([e["request_id"] for e in first["events"]], ["latest", "exclude-duplicate"])
+        self.app.telemetry.record(dict(timestamp=end, source="proxy", status="success"))
+        self.app.telemetry.record(dict(timestamp=start, source="codex_session", status="success", response_model="test-model"))
+        second = json.loads(self.call(base + urlencode(dict(filters, through=first["through"], page=2)))[2])
+        self.assertEqual([e["request_id"] for e in second["events"]], ["middle", "at-start"])
+        self.assertEqual(second["summary"], first["summary"])
+        self.app.telemetry.record(dict(timestamp="20261126T000000.250+08:00", request_id="compact",
+                                       source="codex_session", status="success", response_model="test-model"))
+        compact = json.loads(self.call(base + urlencode(dict(filters, q="compact")))[2])
+        self.assertEqual([e["request_id"] for e in compact["events"]], ["compact"])
+        overview = json.loads(self.call("/api/state")[2])
+        latest = json.loads(self.call(base + "size=5")[2])
+        self.assertEqual([e["id"] for e in overview["events"]], [e["id"] for e in latest["events"]])
+        none = json.loads(self.call(base + urlencode({"from": "1999-01-01T00:00:00Z", "to": "1999-01-02T00:00:00Z"}))[2])
+        self.assertEqual((none["total"], none["events"], none["summary"]["requests"]), (0, [], 0))
+        for invalid in ({"from": start}, {"to": end}, {"from": end, "to": start},
+                        {"from": "", "to": ""}, {"from": "2026-11-25T00:00:00", "to": end}):
+            self.assertEqual(self.call(base + urlencode(invalid))[0], 400)
+
+    def test_bad_json_never_echoes_secret_or_traceback(self):
+        status, _, body = self.call("/api/providers/save", raw='{"api_key":"DO-NOT-ECHO", broken}')
+        self.assertEqual(status, 400)
+        self.assertNotIn(b"DO-NOT-ECHO", body)
+        self.assertNotIn(b"Traceback", body)
+        self.assertIn("error", json.loads(body))
+        status, _, body = self.call("/api/providers/save", data=["secret"])
+        self.assertEqual(status, 400)
+
+    def test_provider_save_is_local_and_public_state_hides_keys(self):
+        # Port 9 has no fake inference service: creation must never probe it.
+        status, _, body = self.call("/api/providers/save", data={"name": "fixture", "base_url": "http://127.0.0.1:9",
+                                   "model": "m", "api_key": "UPSTREAM-DO-NOT-ECHO", "protocol": "openai"})
+        self.assertEqual(status, 200, body)
+        provider = json.loads(body)["provider"]
+        self.assertEqual(provider["base_url"], "http://127.0.0.1:9/v1")
+        public = self.call("/api/state")[2]
+        self.assertNotIn(b"UPSTREAM-DO-NOT-ECHO", public)
+        secret = self.store.get_secret("provider:" + provider["id"])
+        self.assertNotIn(secret["proxy_key"].encode(), public)
+        # Editing the destination cannot silently reuse the old destination's key.
+        status, _, _ = self.call("/api/providers/save", data={**provider, "base_url": "http://127.0.0.1:10"})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.store.read()["providers"][0]["base_url"], provider["base_url"])
+
+    def test_proxy_requires_its_own_key_even_with_management_token(self):
+        provider = {"name": "fixture", "base_url": "http://127.0.0.1:9", "model": "m", "api_key": "fixture-key", "protocol": "openai"}
+        saved = json.loads(self.call("/api/providers/save", data=provider)[2])["provider"]
+        status, _, body = self.call(f'/proxy/{saved["id"]}/v1/responses', data={"model": "m"})
+        self.assertEqual(status, 401)
+        self.assertIn("error", json.loads(body))
+
+    def test_static_assets_are_allowlisted_and_have_csp(self):
+        status, headers, _ = self.call("/")
+        self.assertEqual(status, 200)
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertEqual(self.call("/../agent_switch/storage.py")[0], 404)
+        self.assertEqual(self.call("/state.json")[0], 404)
+
+    def test_unexpected_internal_error_is_redacted(self):
+        with patch.object(self.app, "post", side_effect=RuntimeError("SECRET-INTERNAL-PATH")):
+            status, _, body = self.call("/api/settings/save", data={})
+        self.assertEqual(status, 500)
+        self.assertNotIn(b"SECRET-INTERNAL-PATH", body)
+        self.assertNotIn(b"Traceback", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

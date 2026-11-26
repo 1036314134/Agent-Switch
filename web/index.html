@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light">
+  <title>Agent Switch</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%236b63e8'/%3E%3Cpath d='M17 24h30l-8-8M47 40H17l8 8' stroke='white' stroke-width='5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="Agent Switch 总览"><span class="brand-mark" aria-hidden="true">⇄</span><span>Agent Switch<small>账号与用量管理</small></span></a>
+      <div class="nav-label">工作台</div>
+      <nav aria-label="主导航">
+        <button class="nav-item active" data-page="overview" aria-label="总览" title="总览" aria-current="page"><span class="nav-icon" aria-hidden="true">◫</span><span>总览</span></button>
+        <!-- Codex artwork: OpenAI.Codex 26.1120.6357.0, webview/assets/codex-app-ga-logo.dfddfb85d7.png. -->
+        <button class="nav-item" data-page="codex" aria-label="Codex" title="Codex"><img class="nav-icon product-icon" src="/codex.png" alt=""><span>Codex</span></button>
+        <!-- Antigravity artwork: https://antigravity.google/press (Icon - Full Color). -->
+        <button class="nav-item" data-page="antigravity" aria-label="Antigravity" title="Antigravity"><img class="nav-icon product-icon" src="/antigravity.svg" alt=""><span>Antigravity</span></button>
+        <div class="nav-group">
+          <button class="nav-item" id="checkin-menu" aria-label="公益签到" title="公益签到" aria-controls="checkin-submenu" aria-expanded="false"><span class="nav-icon" aria-hidden="true">✓</span><span>公益签到</span></button>
+          <div class="nav-submenu" id="checkin-submenu" role="group" aria-label="公益签到" hidden>
+            <button class="nav-subitem" data-page="checkin">站点管理</button>
+            <button class="nav-subitem" data-page="checkin-auto">自动签到</button>
+          </div>
+        </div>
+        <button class="nav-item" data-page="usage" aria-label="调用明细" title="调用明细"><span class="nav-icon" aria-hidden="true">▥</span><span>调用明细</span></button>
+        <button class="nav-item" data-page="settings" aria-label="设置与恢复" title="设置与恢复"><span class="nav-icon" aria-hidden="true">⚙</span><span>设置与恢复</span></button>
+      </nav>
+      <div class="sidebar-bottom"><span class="local-dot"></span><div>仅在本机运行<small id="sidebar-version">Agent Switch</small></div><span class="lock-icon" aria-hidden="true">⌑</span></div>
+    </aside>
+    <div class="main-shell">
+      <header class="topbar"><div class="breadcrumb"><strong id="breadcrumb-current">总览</strong><span class="environment-label" id="environment-label">本地运行</span></div><div class="topbar-actions"><span id="connection" class="connection connecting"><i></i><span>正在连接</span></span><button id="refresh-button" class="button subtle compact" title="刷新工作台"><span aria-hidden="true">↻</span> 刷新</button></div></header>
+      <main id="main" tabindex="-1">
+        <div id="connection-error" class="notice danger" hidden></div>
+        <section id="page-overview" class="page" aria-labelledby="title-overview">
+          <div class="page-heading"><div><h1 id="title-overview">总览</h1><p>账号状态、签到与调用记录。</p></div><button class="button primary" data-action="provider-add"><span aria-hidden="true">＋</span> 添加服务商</button></div>
+          <div class="stats-grid" id="overview-stats"></div>
+          <div class="two-columns client-overview" id="overview-clients"></div>
+          <div class="panel"><div class="panel-heading"><div><h2>最近调用</h2><p>模型与思考强度分别保留请求值和返回值。</p></div><button class="button subtle" data-go="usage">查看全部 <span aria-hidden="true">↗</span></button></div><div id="overview-events"></div></div>
+          <div class="two-columns lower-overview"><div class="panel"><div class="panel-heading"><div><h2>最近签到</h2><p>以各站配置的时区判断签到日。</p></div><button class="button subtle" data-go="checkin">管理站点 ↗</button></div><div id="overview-checkins"></div></div><div class="panel info-panel"><span class="info-icon" aria-hidden="true">◎</span><h2>看见调用的依据</h2><p>请求模型来自本地请求，返回模型来自服务端响应。思考强度展示实际请求参数和服务端回传值；缺少证据的字段显示“未知”。</p><p class="muted">返回的模型名称由服务商声明，无法单凭名称独立验证底层模型。Token 与费用也会注明数据来源。</p><button class="button subtle" data-go="usage">查看调用明细 ↗</button></div></div>
+        </section>
+        <section id="page-codex" class="page" aria-labelledby="title-codex" hidden>
+          <div class="page-heading"><div><h1 id="title-codex">Codex</h1><p>在官方账号与第三方 Responses API 之间切换。</p></div><div class="heading-actions"><button class="button" id="codex-login-button">登录新账号</button><button class="button primary" id="codex-save-button">保存当前账号</button></div></div>
+          <div id="codex-status"></div><div id="codex-logins"></div>
+          <div class="section-heading"><div><h2>官方账号</h2><p>使用 Codex 自身的登录流程，保存账号后可快速切回。</p></div></div><div class="cards-grid" id="codex-accounts"></div>
+          <div class="section-heading"><div><h2>API 服务商</h2><p>连接方式在启用服务商时生效。本地代理可记录响应模型和用量。</p></div><div class="heading-actions"><label class="field-inline">连接方式 <select id="codex-route"><option value="direct">直连服务商</option><option value="proxy">通过本地代理</option></select></label><button class="button" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></div></div><div class="cards-grid" id="codex-providers"></div>
+          <div class="notice">切换前会自动备份当前配置。切换后请重新启动 Codex，以便客户端重新读取账号。</div>
+        </section>
+        <section id="page-antigravity" class="page" aria-labelledby="title-antigravity" hidden>
+          <div class="page-heading"><div><h1 id="title-antigravity">Antigravity</h1><p>管理桌面应用的 API 连接、模型与官方账号。</p></div><button class="button primary" id="agy-save-button">保存当前账号</button></div>
+          <div id="agy-status"></div>
+          <div class="section-heading"><div><h2>API 服务商</h2><p>桌面应用支持 OpenAI Chat Completions 与 Gemini 原生协议。</p></div><div class="heading-actions"><button class="button" id="agy-restore-button">恢复官方连接</button><button class="button" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></div></div><div class="cards-grid" id="agy-providers"></div>
+          <div class="notice">启用后请重新启动 Antigravity。Agent Switch 内的 API 密钥加密保存；添加或切换配置不会发起模型调用。</div>
+          <div class="section-heading"><div><h2>官方账号</h2><p>保存客户端支持的登录凭据。使用官方账号前，可在上方恢复官方连接。</p></div></div><div class="cards-grid" id="agy-accounts"></div>
+          <div class="panel launch-panel"><div class="panel-heading"><div><h2>启动 Antigravity</h2><p>保存桌面连接并启动；也可在上方仅启用配置。CLI 使用独立的 Gemini 配置。</p></div><span class="tag neutral">桌面 / CLI</span></div><form id="agy-launch-form"><div class="form-grid"><label>客户端<select name="surface"><option value="desktop">桌面应用</option><option value="cli">CLI（agy）</option></select></label><label>运行方式<select name="mode"><option value="official">官方 Google 登录</option><option value="provider">第三方 API</option></select></label><label id="agy-account-field">官方账号<select name="account_id" id="agy-launch-account"><option value="">当前登录账号</option></select></label><label id="agy-provider-field" hidden>API 服务商<select name="provider_id" id="agy-launch-provider"></select></label><label>桌面 API 连接方式<select name="route" id="agy-route"><option value="proxy">本地转发（记录用量）</option><option value="direct">客户端直连</option></select><small id="agy-route-help">本地转发可记录用量；启用后请保持 Agent Switch 运行。</small></label><div class="path-field"><label for="agy-executable">程序路径（可选）</label><div class="path-input-row"><input name="executable" id="agy-executable" placeholder="留空自动检测；或选择客户端 .exe 路径" autocomplete="off"><button type="button" class="button native-control" id="agy-browse-button" hidden>浏览…</button></div></div></div><div class="form-footer"><p class="muted" id="agy-launch-help">首次使用官方账号时，请在 Antigravity 自身完成登录。</p><button class="button primary" type="submit">保存并启动 <span aria-hidden="true">↗</span></button></div></form></div>
+        </section>
+        <section id="page-checkin" class="page" aria-labelledby="title-checkin" hidden>
+          <div class="page-heading"><div><h1 id="title-checkin">站点管理</h1><p>按账号签到，查看各站点的签到记录与到账信息。</p></div><div class="heading-actions"><button class="button" id="site-add-button">＋ 添加站点账号</button><button class="button primary" id="checkin-all-button">✓ 一键签到</button></div></div>
+          <div id="checkin-schedule"></div><div class="cards-grid" id="checkin-sites"></div>
+          <div class="panel"><div class="panel-heading"><div><h2>签到记录</h2><p>登录成功与确认到账分开判断；需要人机验证时转为手动处理。</p></div></div><div id="checkin-history"></div></div>
+        </section>
+        <section id="page-checkin-auto" class="page" aria-labelledby="title-checkin-auto" hidden>
+          <div class="page-heading"><div><h1 id="title-checkin-auto">自动签到</h1><p>Agent Switch 运行期间，会按设定时间为当天尚未签到的账号执行签到。</p></div></div>
+          <div class="panel"><form id="checkin-schedule-form">
+            <label class="toggle-row"><input type="checkbox" name="checkin_enabled"><span><strong>启用每日自动签到</strong></span></label>
+            <div class="form-grid"><label>每日签到时间（本机时间）<input name="checkin_time" type="time" value="08:00" required></label></div>
+            <div class="form-footer"><p class="muted">签到日期按各站点配置的时区计算。</p><button class="button primary" type="submit">保存设置</button></div>
+          </form></div>
+        </section>
+        <section id="page-usage" class="page" aria-labelledby="title-usage" hidden>
+          <div class="page-heading"><div><h1 id="title-usage">调用明细</h1><p>追踪模型、思考强度、Token 与估算费用。</p></div><div class="heading-actions"><button class="button" id="usage-export-button" disabled>导出本页 CSV</button><button class="button" id="usage-import-button">导入其他日志</button><button class="button primary" id="usage-sync-button">立即同步</button></div></div>
+          <div class="usage-time-controls" id="usage-time-controls" role="group" aria-label="调用时间范围">
+            <div class="usage-period-row">
+              <label for="usage-period">调用时间范围</label>
+              <select id="usage-period">
+                <option value="all">全部时间</option>
+                <option value="today">今天</option>
+                <option value="24h">近 24 小时</option>
+                <option value="7d">近 7 天</option>
+                <option value="14d">近 14 天</option>
+                <option value="30d">近 30 天</option>
+                <option value="custom">自定义</option>
+              </select>
+              <button type="button" class="button subtle compact" id="usage-clear-period" hidden>清除时间筛选</button>
+            </div>
+            <div class="usage-custom-range" id="usage-custom-range" hidden>
+              <div class="usage-date-fields">
+                <label><span id="usage-from-label">开始日期</span><input id="usage-from" type="date" aria-describedby="usage-time-hint usage-time-error"></label>
+                <label><span id="usage-to-label">结束日期</span><input id="usage-to" type="date" aria-describedby="usage-time-hint usage-time-error"></label>
+                <label class="usage-whole-days"><input id="usage-whole-days" type="checkbox" checked>整天</label>
+              </div>
+              <p class="usage-time-hint" id="usage-time-hint"></p>
+              <p class="usage-time-error" id="usage-time-error" role="status" hidden></p>
+            </div>
+          </div>
+          <div class="stats-grid" id="usage-stats"></div>
+          <section class="panel token-trend" aria-labelledby="token-trend-title">
+            <div class="panel-heading"><h2 id="token-trend-title">Token 用量趋势</h2><div class="trend-legend"><span class="trend-input-key">输入</span><span class="trend-output-key">输出</span></div></div>
+            <div id="usage-trend"></div>
+          </section>
+          <p class="notice" id="usage-sync-status" role="status">正在读取本机同步状态…</p>
+          <div class="notice subtle-notice"><strong>费用是估算值。</strong> 按服务商填写的美元单价计算，未配置价格或返回模型不匹配时显示“未计价”。官方订阅会话的 Token 不等同于实际账单。</div>
+          <div class="panel"><div class="table-toolbar"><label class="search-field"><span aria-hidden="true">⌕</span><input id="usage-search" type="search" maxlength="200" placeholder="搜索模型、服务商、会话或思考强度" aria-label="搜索调用"></label><div class="filter-group"><select id="usage-source" aria-label="数据来源"><option value="">全部来源</option><option value="proxy">本地转发</option><option value="codex_session">Codex 日志</option><option value="antigravity_session">Antigravity 日志</option></select><select id="usage-status" aria-label="调用状态"><option value="">全部状态</option><option value="success">成功</option><option value="error">失败</option><option value="incomplete">未完成</option></select></div></div><div id="usage-events"></div><div class="table-footer usage-pagination"><span id="usage-count" aria-live="polite"></span><div class="heading-actions" aria-label="调用记录分页"><button class="button subtle" id="usage-prev" disabled>上一页</button><button class="button subtle" id="usage-next" disabled>下一页</button></div></div></div>
+          <div class="notice">思考 Token 数量不能反推出 low / high 等强度。服务端未回传强度时，只能确认请求携带的参数。</div>
+        </section>
+        <section id="page-settings" class="page" aria-labelledby="title-settings" hidden>
+          <div class="page-heading"><div><h1 id="title-settings">设置与恢复</h1><p>管理模型价格，查看本地运行信息与配置备份。</p></div></div>
+          <div class="panel native-control" id="desktop-panel" hidden><div class="panel-heading"><div><h2>桌面运行</h2><p id="desktop-run-description">关闭窗口后隐藏到系统托盘，代理转发和自动签到继续运行。</p></div><span class="tag purple">桌面应用</span></div><div class="desktop-settings-content"><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">−</span><div><strong>关闭窗口</strong><p id="desktop-close-description">窗口隐藏到托盘，不会停止本地服务。</p></div></div><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">×</span><div><strong>退出程序</strong><p>在系统托盘菜单选择“退出”才会停止代理和自动签到。使用第三方路由的客户端需要先切回其他路由。</p></div></div></div></div>
+          <div class="panel"><div class="panel-heading"><div><h2>模型价目表</h2><p>用于会话日志的 API 等价估价，不代表官方订阅账单。单价单位为美元 / 百万 Token。</p></div><button class="button" id="price-add-button">＋ 添加模型价格</button></div><div id="price-list"></div></div>
+          <div class="panel"><div class="panel-heading"><div><h2>配置备份</h2><p>恢复前也会保存当前配置。请先关闭相关客户端，避免其写回旧状态。</p></div><button class="button" id="backups-refresh-button">刷新备份</button></div><div id="backup-list"></div></div>
+          <div class="panel"><div class="panel-heading"><div><h2>本地信息</h2><p>账号凭据、签到信息与调用记录均保存在本机。</p></div><button type="button" class="button native-control" id="open-data-folder-button" hidden>打开数据目录</button></div><div id="local-info"></div></div>
+        </section>
+      </main>
+      <footer class="app-footer"><span>Agent Switch</span><span id="runtime-footer">本地服务</span><span id="last-update">尚未同步</span></footer>
+    </div>
+  </div>
+  <dialog id="modal"><div class="modal-shell"><div class="modal-heading"><div><h2 id="modal-title"></h2><p id="modal-description"></p></div><button class="icon-button" id="modal-close" aria-label="关闭对话框">×</button></div><div id="modal-content"></div></div></dialog>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <datalist id="effort-list"><option value="none"><option value="minimal"><option value="low"><option value="medium"><option value="high"><option value="xhigh"><option value="max"><option value="ultra"></datalist>
+  <datalist id="timezone-list"><option value="America/Los_Angeles"><option value="Asia/Shanghai"><option value="UTC"><option value="Asia/Tokyo"></datalist>
+</body>
+</html>

@@ -1,36 +1,25 @@
+"""Isolated regression checks for credentials, Codex switching and check-ins."""
 import base64
-
 from datetime import datetime, timezone
-
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
 import http.client
-
 import json
-
 import os
-
 from pathlib import Path
-
 import tempfile
-
 import threading
-
 import tomllib
-
 import unittest
-
 from unittest.mock import patch
-
 from urllib.parse import parse_qs, urlsplit
-
 from zoneinfo import ZoneInfoNotFoundError
 
+from agent_switch.checkin import CheckinManager, zoned_now
 from agent_switch.codex import CodexManager, patch_config
-
 from agent_switch.storage import DPAPI, SecretError, Store
-
+from agent_switch.server import Application, make_server
 from agent_switch.instance import InstanceGuard
+
 
 class TestCipher:
     """Deterministic test-only cipher; production DPAPI is tested separately."""
@@ -42,10 +31,12 @@ class TestCipher:
             raise SecretError("invalid test ciphertext")
         return base64.b64decode(value[10:])
 
+
 def official(account="account-a", email="alice@example.test", token="fixture-old"):
     payload = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).rstrip(b"=").decode()
     return {"auth_mode": "chatgpt", "tokens": {"account_id": account, "id_token": "x." + payload + ".x",
                                                "access_token": token, "refresh_token": token + "-refresh"}}
+
 
 class TemporaryStoreCase(unittest.TestCase):
     def setUp(self):
@@ -55,6 +46,7 @@ class TemporaryStoreCase(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
 
 class StorageTests(TemporaryStoreCase):
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI integration")
@@ -92,6 +84,7 @@ class StorageTests(TemporaryStoreCase):
         with self.assertRaises(ValueError):
             self.store.load_backup("../../something")
 
+
 class ConfigTests(unittest.TestCase):
     def test_multiline_toml_and_quoted_keys_preserved(self):
         unrelated = 'instructions = """line one\n[not_a_table]\nmodel = "keep in text"\n"""\n'
@@ -120,6 +113,7 @@ class ConfigTests(unittest.TestCase):
     def test_foreign_provider_collision_rejected(self):
         with self.assertRaises(ValueError):
             patch_config('[model_providers.agent_switch]\nname="User original"\n', {"model": "new"}, {"name": "Agent Switch local relay"})
+
 
 class CodexTests(TemporaryStoreCase):
     def setUp(self):
@@ -341,6 +335,192 @@ class CodexTests(TemporaryStoreCase):
         self.assertIsInstance(result, dict)
         self.assertNotEqual(result.get("auth_mode"), "official")
 
+
+class CheckinTests(TemporaryStoreCase):
+    def setUp(self):
+        super().setUp()
+        self.calls, self.routes = [], {}
+        owner = self
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def handle_request(self):
+                size = int(self.headers.get("Content-Length", "0"))
+                data = self.rfile.read(size) if size else b""
+                owner.calls.append((self.command, self.path, dict(self.headers), data))
+                status, body, headers = owner.routes.get((self.command, urlsplit(self.path).path), (404, {"success": False}, {}))
+                content = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(content)))
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(content)
+
+            do_GET = do_POST = handle_request
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.worker = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.worker.start()
+        self.base = "http://127.0.0.1:" + str(self.httpd.server_port)
+        self.manager = CheckinManager(self.store, allow_local=True)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.worker.join(2)
+        super().tearDown()
+
+    def site(self, **extra):
+        data = {"name": "Fixture", "base_url": self.base, "adapter": "newapi", "auth_mode": "cookie",
+                "credential": "session=test-only", "timezone": "Asia/Shanghai", **extra}
+        return self.manager.save_site(data)["site"]
+
+    def route(self, method, path, body, status=200, headers=None):
+        self.routes[method, path] = status, body, headers or {}
+
+    def test_newapi_success_then_local_idempotence(self):
+        site = self.site()
+        self.route("GET", "/api/user/checkin", {"success": True, "data": {"checked_in_today": False}})
+        self.route("POST", "/api/user/checkin", {"success": True, "data": {"quota_awarded": 12}})
+        first = self.manager.run(site["id"])["results"][0]
+        self.assertEqual(first["status"], "success")
+        self.assertEqual(first["reward"], 12)
+        second = self.manager.run(site["id"])["results"][0]
+        self.assertIn("跳过", second["message"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn("session=test-only", json.dumps(self.store.read()))
+
+    def test_newapi_nested_stats_already_does_not_post(self):
+        site = self.site()
+        self.route("GET", "/api/user/checkin", {"success": True, "data": {"stats": {"checked_in_today": True}}})
+        result = self.manager.run(site["id"])["results"][0]
+        self.assertEqual(result["status"], "already")
+        self.assertEqual([row[0] for row in self.calls], ["GET"])
+
+    def test_get_challenge_does_not_submit_checkin(self):
+        site = self.site()
+        self.route("GET", "/api/user/checkin", {"success": False, "message": "captcha required"})
+        self.route("POST", "/api/user/checkin", {"success": True})
+        result = self.manager.run(site["id"])["results"][0]
+        self.assertEqual(result["status"], "manual_required")
+        self.assertEqual([row[0] for row in self.calls], ["GET"])
+
+    def test_html_challenge_is_manual(self):
+        site = self.site()
+        self.route("GET", "/api/user/checkin", b"<html>Verify human</html>")
+        self.assertEqual(self.manager.run(site["id"])["results"][0]["status"], "manual_required")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_redirect_does_not_forward_credentials(self):
+        site = self.site()
+        self.route("GET", "/api/user/checkin", {}, status=302, headers={"Location": self.base + "/other"})
+        self.route("GET", "/other", {"success": True})
+        result = self.manager.run(site["id"])["results"][0]
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_anyrouter_login_success_is_not_checkin_success(self):
+        site = self.site(adapter="anyrouter", auth_mode="password", username="alice", password="fixture-password")
+        self.route("POST", "/api/user/login", {"success": True, "data": {"username": "alice", "id": 3}},
+                   headers={"Set-Cookie": "session=logged-in; Path=/"})
+        self.route("POST", "/api/user/sign_in", {"success": False, "message": "not credited"})
+        result = self.manager.run(site["id"])["results"][0]
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("session=logged-in", self.calls[1][2]["Cookie"])
+        self.assertEqual(self.calls[1][2]["New-Api-User"], "3")
+
+    def test_official_anyrouter_batch_uses_browser_per_enabled_account(self):
+        sites = [self.site(adapter="anyrouter", base_url="https://anyrouter.top", auth_mode="password",
+                           username=name, password="test-only", enabled=name != "disabled")
+                 for name in ("alice", "bob", "disabled")]
+        wududu = self.site(adapter="wududu")
+        self.route("GET", "/api/user/checkin", {"success": True, "data": {"checked_in_today": True}})
+        observed = {"status": "unverified", "message": "Test observation", "reward": None}
+        with patch("agent_switch.checkin.browser_checkin", return_value=observed) as browser, \
+                patch("agent_switch.checkin.local_now", return_value=datetime(2026, 11, 26, 8, 20)):
+            results = self.manager.run(all_sites=True)["results"]
+            self.assertEqual([c.args[1]["username"] for c in browser.call_args_list], ["alice", "bob"])
+            self.assertEqual([r["day"] for r in results[:2]], ["2026-11-26"] * 2)
+            self.assertEqual([r["site_id"] for r in results], [sites[0]["id"], sites[1]["id"], wududu["id"]])
+            self.assertEqual(results[-1]["status"], "already")
+            browser.return_value = {**results[1], "reused_record": True}
+            self.assertEqual(self.manager.run(sites[1]["id"])["results"], [results[1]])
+            self.assertEqual(len(self.store.read()["checkins"]), 3)
+            self.assertEqual(len(self.calls), 1)
+
+    def test_anyrouter_login_identity_mismatch_stops(self):
+        site = self.site(adapter="anyrouter", auth_mode="password", username="alice", password="fixture-password")
+        self.route("POST", "/api/user/login", {"success": True, "data": {"username": "bob", "id": 3}})
+        self.assertEqual(self.manager.run(site["id"])["results"][0]["status"], "error")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_changing_site_origin_requires_new_credentials(self):
+        site = self.site()
+        with self.assertRaises(ValueError):
+            self.manager.save_site({**site, "base_url": "http://127.0.0.1:9"})
+        self.assertEqual(self.store.read()["sites"][0]["base_url"], self.base)
+
+    def test_plain_http_is_rejected_without_test_override(self):
+        real_manager = CheckinManager(self.store)
+        with self.assertRaises(ValueError):
+            real_manager.save_site({"name": "Fixture", "base_url": self.base, "credential": "fixture"})
+
+    def test_malformed_newapi_stats_does_not_break_batch(self):
+        site = self.site()
+        self.route("GET", "/api/user/checkin", {"success": True, "data": {"stats": ["unexpected"]}})
+        self.route("POST", "/api/user/checkin", {"success": False, "message": "unverified"})
+        result = self.manager.run(site["id"])["results"][0]
+        self.assertIn(result["status"], {"error", "unverified"})
+
+    def test_malformed_anyrouter_login_does_not_break_batch(self):
+        site = self.site(adapter="anyrouter", auth_mode="password", username="alice", password="fixture-password")
+        self.route("POST", "/api/user/login", {"success": True, "data": ["unexpected"]})
+        result = self.manager.run(site["id"])["results"][0]
+        self.assertIn(result["status"], {"error", "unverified"})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_checkin_month_uses_each_site_timezone(self):
+        instant = datetime(2026, 12, 1, 1, 0, tzinfo=timezone.utc)
+        self.route("GET", "/api/user/checkin", {"success": True, "data": {"stats": {"checked_in_today": True}}})
+        cases = [("Asia/Shanghai", "2026-12", "2026-12-01"),
+                 ("America/Los_Angeles", "2026-11", "2026-11-30")]
+        for zone, expected_month, expected_day in cases:
+            with self.subTest(timezone=zone):
+                site = self.site(timezone=zone, adapter="wududu")
+                with patch("agent_switch.checkin.zoned_now", side_effect=lambda name: zoned_now(name, instant)):
+                    result = self.manager.run(site["id"])["results"][0]
+                request = self.calls[-1]
+                self.assertEqual(request[0], "GET")
+                self.assertEqual(parse_qs(urlsplit(request[1]).query), {"month": [expected_month]})
+                self.assertEqual(result["day"], expected_day)
+                self.assertEqual(result["status"], "already")
+
+    def test_nonfinite_reward_is_unknown_and_does_not_break_record(self):
+        self.route("GET", "/api/user/checkin", {"success": True, "data": {"stats": {"checked_in_today": False}}})
+        for reward in (float("nan"), float("inf"), -1):
+            with self.subTest(reward=str(reward)):
+                site = self.site()
+                self.route("POST", "/api/user/checkin", {"success": True, "data": {"quota_awarded": reward}})
+                result = self.manager.run(site["id"])["results"][0]
+                self.assertEqual(result["status"], "success")
+                self.assertIsNone(result["reward"])
+        json.dumps(self.store.read(), allow_nan=False)
+
+    def test_malformed_stats_does_not_prevent_following_site(self):
+        first = self.site(name="Malformed stats", checkin_path="/api/user/first")
+        second = self.site(name="Valid site", checkin_path="/api/user/second")
+        self.route("GET", "/api/user/first", {"success": True, "data": {"stats": ["unexpected"]}})
+        self.route("POST", "/api/user/first", {"success": False, "message": "unverified"})
+        self.route("GET", "/api/user/second", {"success": True, "data": {"stats": {"checked_in_today": True}}})
+        records = self.manager.run(all_sites=True)["results"]
+        self.assertEqual([row["site_id"] for row in records], [first["id"], second["id"]])
+        self.assertIn(records[0]["status"], {"error", "unverified"})
+        self.assertEqual(records[1]["status"], "already")
+
+
 class InstanceGuardTests(TemporaryStoreCase):
     def test_two_instances_are_exclusive_and_close_releases_once(self):
         first, second, third = [InstanceGuard(self.store.root) for _ in range(3)]
@@ -374,6 +554,93 @@ class InstanceGuardTests(TemporaryStoreCase):
         finally:
             first.close()
             second.close()
+
+
+class TimezoneTests(unittest.TestCase):
+    def test_day_boundary_is_per_site(self):
+        instant = datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc)
+        self.assertEqual(zoned_now("Asia/Shanghai", instant).date().isoformat(), "2026-11-25")
+        self.assertEqual(zoned_now("America/Los_Angeles", instant).date().isoformat(), "2026-11-24")
+
+    def test_windows_fallback_dst_transition(self):
+        with patch("agent_switch.checkin.ZoneInfo", side_effect=ZoneInfoNotFoundError):
+            before = zoned_now("America/Los_Angeles", datetime(2026, 3, 8, 9, 59, tzinfo=timezone.utc))
+            after = zoned_now("America/Los_Angeles", datetime(2026, 3, 8, 10, 0, tzinfo=timezone.utc))
+            self.assertEqual((before.hour, before.minute), (1, 59))
+            self.assertEqual((after.hour, after.minute), (3, 0))
+            november = zoned_now("America/Los_Angeles", datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc))
+            self.assertEqual(november.hour, 1)
+            with self.assertRaises(ValueError):
+                zoned_now("Unknown/Timezone", datetime(2026, 1, 1, tzinfo=timezone.utc))
+
+
+class DashboardTests(TemporaryStoreCase):
+    def setUp(self):
+        super().setUp()
+        self.app = Application(self.store, "http://127.0.0.1:0", codex_home=self.root / "codex", allow_local_upstream=True)
+        self.httpd = make_server(self.app, 0)
+        self.app.origin = "http://127.0.0.1:" + str(self.httpd.server_port)
+        self.worker = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.worker.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.worker.join(2)
+        super().tearDown()
+
+    def request(self, path="/api/backups", method="GET", body=None, **overrides):
+        connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
+        headers = {"X-Agent-Switch-Token": self.app.token, **overrides}
+        if body is not None:
+            headers.setdefault("Content-Type", "application/json")
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        payload = response.read()
+        status = response.status
+        connection.close()
+        return status, json.loads(payload)
+
+    def test_api_rejects_wrong_token(self):
+        status, _ = self.request(**{"X-Agent-Switch-Token": "wrong"})
+        self.assertEqual(status, 401)
+
+    def test_api_rejects_cross_origin_and_host(self):
+        for headers in ({"Origin": "https://malicious.invalid"}, {"Host": "malicious.invalid"}):
+            status, _ = self.request(**headers)
+            self.assertEqual(status, 403)
+
+    def test_backups_do_not_return_encrypted_payload_or_secret(self):
+        self.store.backup("codex", {"auth": "fixture-super-secret"})
+        status, payload = self.request()
+        self.assertEqual(status, 200)
+        self.assertNotIn("fixture-super-secret", json.dumps(payload))
+        self.assertEqual(len(payload["backups"]), 1)
+        self.assertNotIn("payload", payload["backups"][0])
+
+    def test_api_rejects_non_json_and_invalid_json(self):
+        status, _ = self.request("/api/settings/save", "POST", "{}", **{"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+        status, payload = self.request("/api/settings/save", "POST", "{bad-sensitive-test-text")
+        self.assertEqual(status, 400)
+        self.assertNotIn("sensitive-test-text", json.dumps(payload))
+
+    def test_provider_edit_origin_requires_new_key(self):
+        saved = self.app.save_provider({"name": "Fixture", "base_url": "https://example.test/v1", "protocol": "openai",
+                                        "model": "test-model", "api_key": "fixture-key"})["provider"]
+        with self.assertRaises(ValueError):
+            self.app.save_provider({**saved, "base_url": "https://other.test/v1"})
+        self.assertEqual(self.store.read()["providers"][0]["base_url"], "https://example.test/v1")
+
+    def test_provider_rejects_invalid_prices_and_header_injection(self):
+        data = {"name": "Fixture", "base_url": "https://example.test/v1", "protocol": "openai",
+                "model": "test-model", "api_key": "fixture-key"}
+        with self.assertRaises(ValueError):
+            self.app.save_provider({**data, "prices": {"input": float("nan")}})
+        with self.assertRaises(ValueError):
+            self.app.save_provider({**data, "api_key": "fixture\r\nInjected: value"})
+        self.assertFalse(self.store.read()["providers"])
+
 
 if __name__ == "__main__":
     unittest.main()

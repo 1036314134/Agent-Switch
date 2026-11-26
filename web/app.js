@@ -1,0 +1,1468 @@
+"use strict";
+
+(() => {
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const pageNames = { overview: "总览", codex: "Codex", antigravity: "Antigravity", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
+  const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, antigravity: {}, summary: {} };
+  const pendingLogins = new Map();
+  const pendingSiteLogins = new Map();
+  let currentPage = "overview";
+  let overviewUsageRequest = 0;
+  let refreshing = false;
+  let connected = false;
+  let scheduleDirty = false;
+  let token = "";
+  let lastError = "";
+  let localCheckinRunning = false;
+  let codexRouteSave = null;
+  let codexSwitching = false;
+  let desktopReady = false;
+  let desktopInfo = null;
+  let agyLaunchInitialized = false;
+  let agyRouteSave = null;
+  let nativePathSequence = 0;
+  let usagePage = 1;
+  let usageThrough = null;
+  let usageSnapshotBounds = null;
+  let usageResult = null;
+  let usageRequest = null;
+  let usageDebounce = null;
+  const nativePathKinds = new Set(["codex_log", "antigravity_log", "anyrouter_script", "antigravity_executable"]);
+
+  // The bridge is usable only after the host announces that its API is ready.
+  window.addEventListener("pywebviewready", async () => {
+    if (!window.pywebview?.api || desktopReady) return;
+    try {
+      const info = await window.pywebview.api.desktop_info();
+      if (!info || info.desktop !== true) return;
+      desktopInfo = info;
+      desktopReady = true;
+      document.body.classList.add("is-desktop");
+      $$(".native-control").forEach((node) => { node.hidden = false; });
+      $("#environment-label").textContent = "桌面应用";
+      $("#runtime-footer").textContent = info.close_to_tray ? "关闭窗口后保留托盘运行" : "本地桌面服务";
+      if (!info.close_to_tray) {
+        $("#desktop-run-description").textContent = "本地代理与自动签到随本程序运行。";
+        $("#desktop-close-description").textContent = "当前运行方式未启用关闭到托盘；关闭窗口会退出程序。";
+      }
+      renderSettings();
+    } catch (_) {
+      toast("桌面功能暂未就绪，仍可手动填写本地路径。", "warning");
+    }
+  });
+
+  try {
+    const fragment = new URLSearchParams(location.hash.slice(1));
+    token = fragment.get("token") || sessionStorage.getItem("agent-switch-token") || "";
+    if (fragment.has("token")) {
+      sessionStorage.setItem("agent-switch-token", token);
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  } catch (_) {
+    token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+    if (token) history.replaceState(null, "", location.pathname + location.search);
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function append(parent, ...nodes) {
+    nodes.flat().filter(Boolean).forEach((node) => parent.append(node));
+    return parent;
+  }
+
+  function replace(selector, ...nodes) { $(selector).replaceChildren(...nodes.flat().filter(Boolean)); }
+  function arr(value) { return Array.isArray(value) ? value : value && typeof value === "object" ? Object.values(value) : []; }
+  function known(value) { return value !== null && value !== undefined && value !== ""; }
+  function display(value, fallback = "未知") { return known(value) ? String(value) : fallback; }
+  function number(value) { return known(value) && Number.isFinite(Number(value)) ? Number(value).toLocaleString("zh-CN") : "—"; }
+  function shortNumber(value) {
+    if (!known(value) || !Number.isFinite(Number(value))) return "—";
+    const n = Number(value);
+    if (n >= 1e6) return (n / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 }) + "M";
+    if (n >= 1e4) return (n / 1e3).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "K";
+    return number(n);
+  }
+  function money(value, fallback = "未计价") {
+    return known(value) && Number.isFinite(Number(value)) ? "$" + Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 }) : fallback;
+  }
+  function date(value, options) {
+    if (!known(value)) return "—";
+    let input = value;
+    if (typeof value === "number" && value < 1e12) input *= 1000;
+    const d = new Date(input);
+    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString("zh-CN", options || { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  }
+  function dayInTimezone(timezone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone === "local" ? undefined : timezone || "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+      const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+      return `${values.year}-${values.month}-${values.day}`;
+    } catch (_) { return null; }
+  }
+  function tag(text, kind = "neutral") { return el("span", "tag " + kind, text); }
+  function sourceName(source) { return ({ proxy: "本地转发", codex_session: "Codex 日志", antigravity_session: "Antigravity 日志" })[source] || display(source); }
+  function button(text, action, className = "button") {
+    const b = el("button", className, text);
+    b.type = "button";
+    if (action) b.addEventListener("click", (event) => Promise.resolve(action(event, b)).catch(showError));
+    return b;
+  }
+  function notice(message, kind = "") { return el("div", "notice " + kind, message); }
+  function empty(title, subtitle, action, actionText) {
+    const box = append(el("div", "empty"), el("div", "empty-icon", "◇"), el("strong", "", title), el("p", "", subtitle));
+    if (action) box.append(button(actionText || "开始设置", action));
+    return box;
+  }
+  function detail(label, value) { return append(el("div", "detail-line"), el("span", "", label), el("span", "", display(value))); }
+  function kv(entries, className = "key-values") {
+    const list = el("dl", className);
+    for (const [key, value] of entries) append(list, el("dt", "", key), el("dd", "", display(value)));
+    return list;
+  }
+
+  function toast(message, kind = "") {
+    const node = el("div", "toast " + kind, message);
+    $("#toast-region").append(node);
+    setTimeout(() => node.remove(), kind === "error" ? 11000 : 6500);
+  }
+  function showError(error) { toast(error instanceof Error ? error.message : String(error), "error"); }
+
+  async function api(path, body, timeout = 180000) {
+    if (!token) throw new Error("缺少本地连接令牌。请使用启动程序打开的工作台地址重新连接。");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetch(path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "X-Agent-Switch-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+      });
+      const type = response.headers.get("content-type") || "";
+      const result = type.includes("application/json") ? await response.json() : null;
+      if (!response.ok) throw new Error(result?.error || (response.status === 401 || response.status === 403 ? "连接令牌无效或已过期，请重新打开启动程序提供的地址。" : `请求失败（HTTP ${response.status}）。`));
+      if (result?.error) throw new Error(result.error);
+      return result || {};
+    } catch (error) {
+      if (error.name === "AbortError") throw new Error("等待操作结果超时。服务器可能仍在处理，请先刷新记录，避免重复提交。");
+      if (error instanceof TypeError) throw new Error("无法连接本地服务。请确认 Agent Switch 仍在运行。");
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
+
+  async function busy(target, action, message = "处理中") {
+    if (!target || target.disabled) return;
+    const original = [...target.childNodes];
+    target.disabled = true;
+    target.setAttribute("aria-busy", "true");
+    target.replaceChildren(el("span", "busy-spinner"), document.createTextNode(message));
+    try { return await action(); }
+    finally {
+      target.replaceChildren(...original);
+      target.disabled = false;
+      target.removeAttribute("aria-busy");
+    }
+  }
+
+  function connection(ok, message) {
+    const indicator = $("#connection");
+    indicator.className = "connection " + (ok ? "" : "error");
+    $("span", indicator).textContent = ok ? "本地已连接" : "连接中断";
+    const errorBox = $("#connection-error");
+    errorBox.hidden = ok;
+    if (!ok) errorBox.textContent = message;
+    connected = ok;
+  }
+
+  async function refresh({ silent = false } = {}) {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const data = await api("/api/state", undefined, 20000);
+      Object.assign(state, data);
+      if (Array.isArray(data.pending_logins)) {
+        const activeLoginIds = new Set(data.pending_logins.map((login) => login.id));
+        for (const id of pendingLogins.keys()) if (!activeLoginIds.has(id)) pendingLogins.delete(id);
+        data.pending_logins.forEach((login) => { if (login.id) pendingLogins.set(login.id, login); });
+      }
+      if (Array.isArray(data.pending_site_logins)) {
+        const activeLoginIds = new Set(data.pending_site_logins.map((login) => login.id));
+        for (const id of pendingSiteLogins.keys()) if (!activeLoginIds.has(id)) pendingSiteLogins.delete(id);
+        data.pending_site_logins.forEach((login) => { if (login.id) pendingSiteLogins.set(login.id, login); });
+      }
+      for (const login of [...pendingSiteLogins.values()].filter((item) => item.ready && item.source !== "chrome")) {
+        try { await finishSiteLogin(login); }
+        catch (error) {
+          pendingSiteLogins.delete(login.id);
+          toast(error.message || login.message || "此次账号登录未完成。", "warning");
+        }
+      }
+      ["providers", "codex_accounts", "antigravity_accounts", "sites", "events", "checkins"].forEach((key) => { state[key] = arr(state[key]); });
+      state.summary ||= {};
+      state.settings ||= {};
+      state.codex ||= {};
+      state.antigravity ||= {};
+      state.active ||= {};
+      connection(true);
+      lastError = "";
+      render();
+      $("#last-update").textContent = "最近同步 " + date(Date.now(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+      $("#sidebar-version").textContent = state.version ? "v" + state.version : "本地服务";
+    } catch (error) {
+      connection(false, error.message);
+      if (!silent && error.message !== lastError) showError(error);
+      lastError = error.message;
+    } finally { refreshing = false; }
+  }
+
+  function expandCheckinMenu(expanded) {
+    $("#checkin-menu").setAttribute("aria-expanded", String(expanded));
+    $("#checkin-submenu").hidden = !expanded;
+  }
+
+  function navigate(page) {
+    if (typeof page !== "string" || !Object.hasOwn(pageNames, page)) return false;
+    currentPage = page;
+    $$(".page").forEach((section) => { section.hidden = section.id !== "page-" + page; });
+    $$("nav [data-page]").forEach((nav) => {
+      nav.classList.toggle("active", nav.dataset.page === page);
+      if (nav.dataset.page === page) nav.setAttribute("aria-current", "page"); else nav.removeAttribute("aria-current");
+    });
+    const inCheckin = page === "checkin" || page === "checkin-auto";
+    $("#checkin-menu").classList.toggle("in-section", inCheckin);
+    expandCheckinMenu(inCheckin);
+    $("#breadcrumb-current").textContent = pageNames[page];
+    document.title = pageNames[page] + " · Agent Switch";
+    if (page === "overview" || page === "usage") {
+      $("#" + page + "-stats").before($("#usage-time-controls"));
+    }
+    if (page === "overview") renderOverviewUsage(true);
+    if (page === "settings") loadBackups().catch(showError);
+    if (page === "usage") renderUsage();
+    $("#main").scrollTo({ top: 0 });
+    window.scrollTo({ top: 0 });
+    return true;
+  }
+
+  Object.defineProperty(window, "AgentSwitchDesktop", {
+    value: Object.freeze({ navigate: (page) => navigate(page) }),
+    writable: false,
+    configurable: false,
+  });
+
+  async function chooseNativePath(input, kind) {
+    if (!desktopReady || !window.pywebview?.api || !nativePathKinds.has(kind)) return false;
+    const selected = await window.pywebview.api.choose_path(kind);
+    if (selected === null || selected === "") return false;
+    if (typeof selected !== "string") throw new Error("文件选择器没有返回有效路径。");
+    input.value = selected;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  function renderStats(selector, summary = state.summary) {
+    const rows = [
+      ["已记录调用", summary.requests, "次", "成功 " + number(summary.successes) + " · 失败 " + number(summary.errors), "↗"],
+      ["已知输入 Token", summary.input_tokens, "", "其中缓存读取 " + number(summary.cached_input_tokens), "⇥"],
+      ["已知输出 Token", summary.output_tokens, "", "已知推理 Token " + number(summary.reasoning_tokens), "⇤"],
+      ["估算费用", summary.estimated_cost_usd, "USD", number(summary.unpriced_requests) + " 次调用未计价", "$"],
+    ];
+    replace(selector, rows.map(([label, value, unit, note, icon], i) => {
+      const card = el("div", "stat");
+      const unpriced = i === 3 && summary.requests > 0 && summary.unpriced_requests === summary.requests;
+      const main = el("div", "stat-value", unpriced ? "未计价" : i === 3 ? money(value, "—") : shortNumber(value));
+      if (unit && !unpriced) main.append(el("span", "stat-unit", unit));
+      return append(card, append(el("div", "stat-label"), document.createTextNode(label), el("span", "stat-icon", icon)), main, el("div", "stat-note", note));
+    }));
+  }
+
+  function activeId(client) {
+    const active = client === "codex" && Object.hasOwn(state.codex, "active") ? state.codex.active : state.active?.[client];
+    return typeof active === "string" ? active : active?.id || active?.account_id || active?.provider_id || "";
+  }
+
+  function codexConnection(status) {
+    if (status.connection === "official") {
+      return status.auth_mode === "official" ? "官方账号" : status.auth_mode === "api" ? "OpenAI API 密钥" : "未配置登录";
+    }
+    return ({ direct: "直连服务商", proxy: "本地代理" })[status.connection] ||
+      ({ official: "官方账号", api: "API 服务商" })[status.auth_mode] || "未识别";
+  }
+
+  async function renderOverviewUsage(clear = false) {
+    if (currentPage !== "overview") return;
+    const request = ++overviewUsageRequest;
+    const bounds = usageTimeBounds();
+    if (!bounds) {
+      renderStats("#overview-stats");
+      replace("#overview-events", eventTable(state.events.slice(0, 5), true));
+      return;
+    }
+    if (bounds.error || !token) {
+      renderStats("#overview-stats", {});
+      replace("#overview-events", notice(bounds.error || "等待连接本地服务。"));
+      return;
+    }
+    if (clear) {
+      renderStats("#overview-stats", {});
+      replace("#overview-events", notice("正在查询该时间范围的调用…"));
+    }
+    try {
+      const params = new URLSearchParams({ ...bounds, size: "5" });
+      const result = await api("/api/usage/events?" + params, undefined, 20000);
+      if (request !== overviewUsageRequest || currentPage !== "overview") return;
+      renderStats("#overview-stats", result.summary);
+      replace("#overview-events", result.events.length ? eventTable(result.events, true) : empty("该时间范围没有调用", "可以调整调用时间范围。"));
+    } catch (error) {
+      if (request !== overviewUsageRequest || currentPage !== "overview") return;
+      renderStats("#overview-stats", {});
+      replace("#overview-events", empty("无法读取调用记录", error.message, () => renderOverviewUsage(true), "重试"));
+    }
+  }
+
+  function renderOverview() {
+    renderOverviewUsage();
+    const codex = state.codex;
+    const agy = state.antigravity;
+    const gateway = agy.desktop?.gateway || {};
+    const agyProvider = gateway.mode === "provider" ? state.providers.find((provider) => provider.id === gateway.provider_id) : null;
+    const agyConnection = agyDesktopConnection(gateway);
+    const clientCards = [
+      { title: "Codex", subtitle: "OpenAI · 账号与 API", logo: "⌘", className: "", ready: ["official", "api"].includes(codex.auth_mode), status: codex.auth_mode === "official" ? "已识别官方登录" : codex.auth_mode === "api" ? "已检测服务商配置" : "未识别登录方式", left: ["默认模型（配置）", codex.model], right: ["当前模式", codexConnection(codex)], count: `${state.codex_accounts.length} 个账号 · ${state.providers.filter((p) => p.protocol === "openai").length} 个服务商`, page: "codex" },
+      { title: "Antigravity", subtitle: "Google · 账号与 API", logo: "△", className: "agy", ready: gateway.mode === "provider" && gateway.configured || !!agy.credential?.compatible, status: gateway.mode === "provider" && gateway.configured ? "已配置桌面 API" : agy.credential?.compatible ? "已识别官方账号" : agy.cli?.installed || agy.desktop?.installed ? "已检测客户端" : "未检测客户端", left: agyProvider ? ["桌面模型（配置）", agyProvider.model] : ["官方账号", agy.credential?.email || (agy.credential?.available ? "凭据格式待适配" : "未读取")], right: ["桌面连接", agyConnection], count: `${state.antigravity_accounts.length} 个账号 · ${state.providers.filter((p) => ["openai", "gemini"].includes(p.protocol)).length} 个服务商`, page: "antigravity" },
+    ];
+    replace("#overview-clients", clientCards.map((item) => {
+      const card = el("article", "client-card");
+      const head = append(el("div", "client-card-head"), el("div", "client-logo " + item.className, item.logo), append(el("div"), el("h2", "", item.title), el("p", "", item.subtitle)), tag(item.status, item.ready ? "good" : "neutral"));
+      const info = append(el("div", "client-info"), ...[item.left, item.right].map(([label, value]) => append(el("div"), el("small", "", label), el("strong", "", display(value, "未配置")))));
+      const foot = append(el("div", "client-card-foot"), el("span", "", item.count), button("管理配置 ↗", () => navigate(item.page), "button subtle compact"));
+      return append(card, head, info, foot);
+    }));
+    const checkins = state.checkins.slice(0, 4);
+    replace("#overview-checkins", checkins.length ? checkins.map((record) => {
+      const status = checkinStatus(record.status);
+      return append(el("div", "checkin-row"), el("div", "checkin-avatar", (record.site_name || "S").slice(0, 1).toUpperCase()), append(el("div"), el("h3", "", record.site_name || "站点账号"), el("p", "", `${record.day || date(record.timestamp)} · ${record.message || status[0]}`)), tag(status[0], status[1]));
+    }) : empty("尚无签到记录", "添加站点账号后，可以手动签到或启用每日检查。", () => navigate("checkin"), "添加站点"));
+  }
+
+  function renderCodex() {
+    const status = state.codex;
+    const strip = el("div", "status-strip");
+    append(strip, append(el("div"), el("h3", "", "当前本地配置"), el("p", "", status.home || "等待读取 Codex 配置")), append(el("div", "status-details"), ...[["当前模式", codexConnection(status)], ["模型", status.model], ["思考强度（配置）", status.effort]].map(([key, value]) => append(el("div", "detail"), el("small", "", key), el("span", "", display(value))))));
+    const warnings = arr(status.warnings).map((warning) => notice(typeof warning === "string" ? warning : JSON.stringify(warning), "warning"));
+    if (status.error) warnings.unshift(notice(status.error, "danger"));
+    replace("#codex-status", strip, warnings);
+    replace("#codex-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, "codex")) : empty("尚未保存官方账号", "保存当前登录账号，或通过 Codex 官方流程登录新账号。", () => nameDialog("codex-save"), "保存当前账号"));
+    const providers = state.providers.filter((provider) => provider.protocol === "openai");
+    const route = $("#codex-route");
+    if (!route.disabled) route.value = state.settings.codex_proxy_enabled ? "proxy" : "direct";
+    replace("#codex-providers", providers.length ? providers.map((provider) => providerCard(provider, "codex")) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog(null, "openai"), "添加服务商"));
+    renderLogins();
+  }
+
+  function accountCard(account, client) {
+    const active = client === "codex" ? activeId(client) === account.id : state.antigravity.desktop?.gateway?.mode === "official" && !!account.email && account.email === state.antigravity.credential?.email;
+    const card = el("article", "account-card" + (active ? " is-active" : ""));
+    const title = append(el("div", "card-title"), el("h3", "", account.name || "未命名账号"), tag(active ? "当前选择" : "官方账号", active ? "purple" : "neutral"));
+    const sub = el("p", "card-subtitle", account.email || account.account_id || "已保存的本地登录态");
+    const details = append(el("div", "card-details"), detail("保存时间", date(account.saved_at || account.created_at || account.updated_at)), detail("存储", "本机加密"));
+    const actions = el("div", "card-actions");
+    actions.append(button("切换账号", (_, b) => client === "codex" ? busy(b, () => switchCodex("official", account.id), "切换中") : confirmAgySwitch(account), "button"));
+    return append(card, title, sub, details, actions);
+  }
+
+  function agyDesktopConnection(gateway = {}) {
+    if (gateway.mode === "provider") {
+      const provider = state.providers.find((row) => row.id === gateway.provider_id);
+      return provider ? "API · " + provider.name : "Agent Switch API";
+    }
+    return ({ official: "官方 Google 登录", external: "外部网关配置", unknown: "配置待检查" })[gateway.mode] || "等待读取";
+  }
+
+  function providerCard(provider, client) {
+    const gateway = state.antigravity.desktop?.gateway || {};
+    const active = client === "codex" ? activeId(client) === provider.id : gateway.mode === "provider" && gateway.configured && gateway.provider_id === provider.id;
+    const protocolLabel = provider.protocol === "gemini" ? "Gemini API" : client === "antigravity" ? "Chat Completions" : "Responses API";
+    const card = el("article", "provider-card" + (active ? " is-active" : ""));
+    const title = append(el("div", "card-title"), el("h3", "", provider.name), tag(active ? client === "antigravity" ? gateway.stale ? "配置待更新" : "桌面已配置" : "当前选择" : protocolLabel, active ? gateway.stale && client === "antigravity" ? "warn" : "purple" : "neutral"));
+    const sub = el("p", "card-subtitle", provider.base_url);
+    const details = append(el("div", "card-details"), detail("请求模型", provider.model), detail("思考强度", provider.effort || "使用客户端参数"), detail("API 密钥", provider.has_key ? "已加密保存" : "未配置"));
+    if (provider.protocol === "gemini" && provider.antigravity_model) details.append(detail("CLI 模型显示名", provider.antigravity_model));
+    const price = provider.prices || {};
+    details.append(el("div", "small-meta", `单价 / 百万 Token：输入 ${money(price.input, "未设置")} · 输出 ${money(price.output, "未设置")}`));
+    const actions = append(el("div", "card-actions"), button("编辑", () => providerDialog(provider, provider.protocol, client), "button subtle"));
+    if (client === "codex") actions.append(button("启用服务商", (_, b) => busy(b, () => switchCodex("provider", provider.id), "切换中"), "button"));
+    else {
+      const configure = button("启用到桌面应用", () => configureAgyDialog(provider), "button primary");
+      configure.dataset.agyConfigure = "provider";
+      actions.append(configure, button("选为启动服务商", () => {
+        const form = $("#agy-launch-form");
+        form.elements.mode.value = "provider";
+        if (form.elements.surface.value === "cli" && provider.protocol !== "gemini") form.elements.surface.value = "desktop";
+        updateAgyLaunch();
+        form.elements.provider_id.value = provider.id;
+        updateAgyLaunch();
+        form.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, "button subtle"));
+    }
+    return append(card, title, sub, details, actions);
+  }
+
+  function renderAgy() {
+    const status = state.antigravity;
+    const desktop = status.desktop || {};
+    const gateway = desktop.gateway || {};
+    const route = $("#agy-route");
+    if (!route.disabled) route.value = state.settings.antigravity_proxy_enabled !== false ? "proxy" : "direct";
+    const form = $("#agy-launch-form");
+    if (!agyLaunchInitialized && gateway.mode) {
+      if (gateway.mode === "provider") form.elements.mode.value = "provider";
+      agyLaunchInitialized = true;
+    }
+    const strip = el("div", "status-strip");
+    append(strip, append(el("div"), el("h3", "", "桌面应用连接"), el("p", "", desktop.config_path || "尚未读取桌面配置路径")), append(el("div", "status-details"), ...[["当前配置", agyDesktopConnection(gateway)], ["API 连接", gateway.mode === "provider" ? gateway.proxy_enabled === false ? "客户端直连" : "本地转发" : "—"], ["桌面版本", desktop.version || (desktop.installed ? "待识别" : "未检测到")]].map(([key, value]) => append(el("div", "detail"), el("small", "", key), el("span", "", display(value))))), append(el("div", "tag-list"), tag(desktop.installed ? "桌面已安装" : "桌面未检测到", desktop.installed ? "good" : "neutral"), tag(status.cli?.installed ? "CLI 已安装" : "CLI 未检测到", "neutral")));
+    const notices = [];
+    if (desktop.config_supported === false && desktop.installed) notices.push(notice(desktop.config_reason || desktop.reason || "此桌面版本不支持保存网关配置；可填写其他支持网关的桌面程序路径。", "warning"));
+    if (gateway.error) notices.push(notice(gateway.error, "danger"));
+    if (gateway.stale) notices.push(notice("服务商或连接方式已修改，桌面配置需要更新。请重新启用此服务商，或通过下方保存并启动。", "warning"));
+    if (gateway.environment_override) notices.push(notice("检测到外部网关环境设置，可能覆盖桌面配置。请通过 Agent Switch 启动，并检查客户端实际连接。", "warning"));
+    if (status.credential?.error) notices.push(notice(status.credential.error, "warning"));
+    replace("#agy-status", strip, notices);
+    replace("#agy-accounts", state.antigravity_accounts.length ? state.antigravity_accounts.map((account) => accountCard(account, "antigravity")) : empty("尚未保存 Google 账号", "在 Antigravity 中完成官方登录后，保存当前账号。", () => nameDialog("agy-save"), "保存当前账号"));
+    const providers = state.providers.filter((provider) => ["openai", "gemini"].includes(provider.protocol));
+    replace("#agy-providers", providers.length ? providers.map((provider) => providerCard(provider, "antigravity")) : empty("尚未添加 API 服务商", "填写服务商的地址、API 密钥和精确模型 ID，再启用到桌面应用。", () => providerDialog(null, "openai", "antigravity"), "添加服务商"));
+    const accountSelect = $("#agy-launch-account");
+    const accountValue = accountSelect.value;
+    accountSelect.replaceChildren(new Option("当前登录账号", ""), ...state.antigravity_accounts.map((account) => new Option(account.name, account.id)));
+    if ([...accountSelect.options].some((option) => option.value === accountValue)) accountSelect.value = accountValue;
+    updateAgyLaunch();
+  }
+
+  function updateAgyLaunch() {
+    const form = $("#agy-launch-form");
+    const providerMode = form.elements.mode.value === "provider";
+    const surface = form.elements.surface.value;
+    const support = state.antigravity?.[surface] || {};
+    const desktop = state.antigravity.desktop || {};
+    const providers = state.providers.filter((provider) => surface === "cli" ? provider.protocol === "gemini" : ["openai", "gemini"].includes(provider.protocol));
+    const providerSelect = form.elements.provider_id;
+    const previousProvider = providerSelect.value;
+    providerSelect.replaceChildren(...(providers.length ? providers.map((provider) => new Option(provider.name + " · " + provider.model, provider.id)) : [new Option(surface === "cli" ? "请先添加 Gemini 服务商" : "请先添加 API 服务商", "")]));
+    const configuredProvider = desktop.gateway?.mode === "provider" ? desktop.gateway.provider_id : "";
+    const selectedProvider = providers.some((provider) => provider.id === previousProvider) ? previousProvider : providers.some((provider) => provider.id === configuredProvider) ? configuredProvider : providers[0]?.id || "";
+    providerSelect.value = selectedProvider;
+    $("#agy-account-field").hidden = providerMode;
+    $("#agy-provider-field").hidden = !providerMode;
+    form.elements.provider_id.required = providerMode;
+    const proxyEnabled = $("#agy-route").value === "proxy";
+    $("#agy-route-help").textContent = proxyEnabled ? "本地转发可记录用量；启用后请保持 Agent Switch 运行。连接方式在下次启用或启动桌面服务商时生效。" : "直连时 API 密钥会写入 Antigravity 本机配置；Agent Switch 内仍加密保存。连接方式在下次启用或启动桌面服务商时生效。";
+    const customExecutable = !!form.elements.executable.value.trim();
+    const unsupported = !customExecutable && (providerMode ? support.provider_supported === false : support.official_supported === false);
+    const missingProvider = providerMode && !form.elements.provider_id.value;
+    $("button[type=submit]", form).disabled = unsupported || missingProvider;
+    let help = "首次使用官方账号时，请在客户端完成登录。";
+    if (unsupported) help = support.reason || "未找到支持此方式的客户端，请填写程序路径。";
+    else if (missingProvider) help = surface === "cli" ? "agy CLI 需要 Gemini 原生 API 服务商。" : "请先添加并选择 API 服务商。";
+    else if (providerMode) help = surface === "desktop" ? proxyEnabled ? "保存所选 API 连接并启动桌面应用。请先完整退出 Antigravity，并保持 Agent Switch 运行。" : "保存客户端直连配置并启动。请先完整退出 Antigravity；API 密钥会写入其本机配置。" : "通过 Gemini 原生接口启动 agy CLI；Agent Switch 需保持运行。";
+    else if (surface === "desktop") help = "保存官方 Google 连接并启动。首次使用请在 Antigravity 中完成登录。";
+    $("#agy-launch-help").textContent = help;
+    $("#agy-launch-help").classList.toggle("warning-inline", unsupported || missingProvider);
+    const configureUnsupported = desktop.installed && desktop.config_supported === false && !customExecutable;
+    $$("[data-agy-configure]").forEach((node) => {
+      node.disabled = configureUnsupported;
+      node.title = configureUnsupported ? desktop.config_reason || desktop.reason || "当前桌面版本不支持保存网关配置；可填写其他桌面程序路径。" : "";
+    });
+    const restore = $("#agy-restore-button");
+    restore.disabled = configureUnsupported || desktop.gateway?.mode === "official" && !desktop.gateway?.environment_override;
+  }
+
+  function checkinStatus(status) {
+    return ({ success: ["签到成功", "good"], already: ["当日已签", "good"], manual_required: ["需要手动处理", "warn"], error: ["签到失败", "bad"], unverified: ["到账未确认", "warn"], running: ["进行中", "purple"] })[status] || ["尚未签到", "neutral"];
+  }
+
+  function usesAnyRouterLogin(site) {
+    return site.adapter === "anyrouter" && site.auth_mode === "password" &&
+      (site.base_url || "").replace(/\/+$/, "") === "https://anyrouter.top";
+  }
+
+  function siteLoginProvider(site) {
+    return ({ github: "GitHub", linuxdo: "Linux DO" })[site.login_provider] || "第三方账号";
+  }
+
+  async function startSiteBrowserLogin(site) {
+    const login = await api("/api/sites/browser-login", { id: site.id });
+    if (login.id) pendingSiteLogins.set(login.id, login);
+    renderCheckins();
+    toast(login.message || "正在连接现有 Chrome 登录。接入后会自动保存，供每天后台签到使用。");
+    await refresh({ silent: true });
+  }
+
+  async function startSiteLogin(site) {
+    const login = await api("/api/sites/login", { id: site.id });
+    if (login.id) pendingSiteLogins.set(login.id, login);
+    renderCheckins();
+    toast(login.message || `在独立窗口完成首次 ${siteLoginProvider(site)} 授权。成功后自动保存，后续由软件后台签到。`, "warning");
+    await refresh({ silent: true });
+  }
+
+  async function finishSiteLogin(login) {
+    const result = await api("/api/sites/login-finish", { id: login.id });
+    if (result.pending) return;
+    pendingSiteLogins.delete(login.id);
+    if (result.site?.id) state.sites = arr(state.sites).map((site) => site.id === result.site.id ? result.site : site);
+    if (result.result?.id && result.result.site_id) state.checkins = [result.result, ...arr(state.checkins).filter((record) => record.id !== result.result.id)];
+    toast(result.message || result.result?.message || login.message || "官网登录会话已自动保存。", ["unverified", "manual_required", "error", "failed"].includes(result.result?.status || result.status) ? "warning" : "");
+  }
+
+  async function cancelSiteLogin(login) {
+    const result = await api(login.source === "chrome" ? "/api/sites/browser-login-cancel" : "/api/sites/login-cancel", { id: login.id });
+    pendingSiteLogins.delete(login.id);
+    renderCheckins();
+    toast(result.message || "已取消此次登录。");
+    await refresh({ silent: true });
+  }
+
+  function renderCheckins() {
+    const settings = state.settings;
+    const form = $("#checkin-schedule-form");
+    if (!scheduleDirty && !form.contains(document.activeElement)) {
+      form.elements.checkin_enabled.checked = !!settings.checkin_enabled;
+      form.elements.checkin_time.value = settings.checkin_time || "08:00";
+    }
+    const scheduleMessage = settings.checkin_enabled ? `自动签到已启用，每天本机时间 ${settings.checkin_time || "08:00"} 执行。` : "自动签到未启用。";
+    replace("#checkin-schedule", append(notice(scheduleMessage), button("设置自动签到", () => navigate("checkin-auto"), "button subtle compact")));
+    replace("#checkin-sites", state.sites.length ? state.sites.map((site) => {
+      const oauth = site.adapter === "agentrouter";
+      const record = state.checkins.find((item) => item.site_id === site.id && (!oauth || (site.user_id && item.agentrouter_user_id === site.user_id)));
+      const login = [...pendingSiteLogins.values()].find((item) => item.site_id === site.id);
+      const localDay = usesAnyRouterLogin(site) || site.adapter === "anyrouter-script";
+      const today = dayInTimezone(localDay ? "local" : site.timezone);
+      const status = login ? [login.source === "chrome" ? "正在连接 Chrome" : login.ready ? "登录处理完成" : "正在完成登录", "purple"] : oauth && !site.has_credential ? ["待接入会话", "warn"] : record && record.day === today ? checkinStatus(record.status) : ["今日未签到", "neutral"];
+      const card = el("article", "site-card");
+      card.dataset.siteId = site.id;
+      const title = append(el("div", "card-title"), el("h3", "", site.name), tag(status[0], status[1]));
+      const sub = el("p", "card-subtitle", site.base_url);
+      const method = usesAnyRouterLogin(site) ? "AnyRouter 官网登录签到" : ({ newapi: "NewAPI 签到接口", anyrouter: "AnyRouter 签到接口", agentrouter: "AgentRouter 官网登录签到", wududu: "wududu 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
+      const auth = oauth ? `${siteLoginProvider(site)} 登录` : ({ cookie: "Cookie 会话", bearer: "访问令牌", password: "账号密码", script: "沿用原脚本凭据" })[site.auth_mode] || site.auth_mode;
+      const details = append(el("div", "card-details"), detail("适配方式", method), detail("账号认证", auth), detail("签到日时区", localDay ? "本机时区" : site.timezone || "未设置"));
+      if (oauth && site.user_id) details.append(detail("登录账号", site.login_username || `用户 ${site.user_id}`));
+      if (oauth) details.append(detail("自动登录", site.has_credential ? "每天签到前自动重新登录" : "首次接入后每天自动重新登录"));
+      if (login) details.append(el("p", "small-meta", login.message || "正在接入登录会话，成功后自动保存。"));
+      if (record) {
+        details.append(detail("最近签到", date(record.timestamp)));
+        if (known(record.reward)) details.append(detail("确认奖励", rewardText(record.reward, record.reward_unit)));
+        if (record.message) details.append(el("p", "small-meta", record.message));
+      }
+      const run = button("签到", (_, b) => busy(b, () => checkin(site.id), "签到中"), "button site-checkin-button");
+      run.disabled = !!state.checkin_running || localCheckinRunning || (oauth && (!site.has_credential || !!login));
+      const edit = button("编辑", () => siteDialog(site), "button subtle");
+      edit.disabled = !!login;
+      const actions = append(el("div", "card-actions"), edit, button("打开站点 ↗", () => openSite(site), "button subtle"));
+      if (oauth && login) {
+        actions.append(button(login.source === "chrome" ? "取消连接" : "取消登录", (_, b) => busy(b, () => cancelSiteLogin(login), "取消中"), "button subtle site-login-cancel"));
+      } else if (oauth) {
+        const start = button(site.has_credential ? "刷新 Chrome 会话" : "连接已有 Chrome", (_, b) => busy(b, () => startSiteBrowserLogin(site), "连接 Chrome"), "button site-login-button site-browser-login-button");
+        const separate = button(site.has_credential ? "单独重新登录" : "单独登录", (_, b) => busy(b, () => startSiteLogin(site), "打开登录"), "button subtle site-independent-login-button");
+        start.disabled = separate.disabled = !!state.checkin_running || localCheckinRunning;
+        append(actions, start, separate);
+      }
+      actions.append(run);
+      return append(card, title, sub, details, actions);
+    }) : empty("添加你的公益站账号", "支持 wududu、AnyRouter、AgentRouter 与提供签到接口的 NewAPI 站点。", () => siteDialog(), "添加站点账号"));
+    $("#checkin-all-button").disabled = !state.sites.length || !!state.checkin_running || localCheckinRunning;
+    replace("#checkin-history", checkinTable(state.checkins));
+  }
+
+  function rewardText(value, unit) {
+    if (typeof value === "number") return value.toLocaleString("zh-CN") + (unit ? " " + unit : "（站点返回单位）");
+    if (typeof value === "object") return JSON.stringify(value);
+    return String(value);
+  }
+
+  function checkinTable(records) {
+    if (!records.length) return empty("还没有签到记录", "签到结果会显示在这里。未核实的到账不会记为成功奖励。");
+    const table = el("table", "data-table");
+    const header = el("tr");
+    ["时间", "站点账号", "签到日", "状态", "奖励 / 说明"].forEach((name) => header.append(el("th", "", name)));
+    table.append(append(el("thead"), header));
+    const body = el("tbody");
+    records.forEach((record) => {
+      const status = checkinStatus(record.status);
+      const message = el("td");
+      if (known(record.reward)) message.append(el("div", "reward", rewardText(record.reward, record.reward_unit)));
+      message.append(el("div", known(record.reward) ? "secondary-text" : "", record.message || "—"));
+      append(body, append(el("tr"), el("td", "", date(record.timestamp)), el("td", "primary-text", record.site_name || record.site_id), el("td", "", record.day || "—"), append(el("td"), tag(status[0], status[1])), message));
+    });
+    table.append(body);
+    return append(el("div", "table-scroll"), table);
+  }
+
+  function statusTag(event) {
+    const mapping = { success: ["成功", "good"], error: ["失败", "bad"], incomplete: ["未完成", "warn"] };
+    const [name, kind] = mapping[event.status] || [display(event.status), "neutral"];
+    return tag(name, kind);
+  }
+
+  function responseNote(event) {
+    if (event.source !== "proxy") return "日志未记录";
+    if (event.http_status >= 400) return `请求失败（HTTP ${event.http_status}）`;
+    if (event.status === "error" || event.status === "incomplete") return "响应未完成";
+    return "服务端未回传";
+  }
+
+  function responseSourceLabel(source, event) {
+    return ({ upstream_response: "服务端响应", upstream_header: "响应头", codex_response_metadata: "会话响应元数据",
+      matched_proxy_response: "同一响应的代理记录" })[source] || (event.source === "proxy" ? "服务端响应" : "导出日志");
+  }
+
+  function callField(event, response, request, source, isModel) {
+    const cell = el("td");
+    const fallback = isModel ? event.forwarded_model || request : request;
+    const label = event.source === "codex_session" ? (isModel ? "会话模型" : "会话设置")
+      : isModel && event.forwarded_model && event.forwarded_model !== request ? "转发模型" : "请求参数";
+    append(cell, el("div", "primary-text model-pair", response || fallback || "—"),
+      el("div", "secondary-text model-pair", response ? responseSourceLabel(source, event) : fallback ? label : responseNote(event)));
+    if (response && request && response !== request) cell.append(el("div", "secondary-text model-pair", "请求 " + request));
+    cell.title = `请求：${request || "未记录"}\n返回：${response || responseNote(event)}`;
+    return cell;
+  }
+
+  function eventTable(events, compact = false) {
+    if (!events.length) {
+      const scanning = ["scanning", "waiting"].includes(state.usage_sync?.phase);
+      return empty(scanning ? "正在同步本机会话" : "尚无调用记录",
+        scanning ? "已读取的调用会陆续显示。" : "Codex 会话和 Antigravity 已导出的日志会自动同步。也可以选择其他日志目录。",
+        compact ? () => navigate("usage") : () => importDialog(), compact ? "查看同步状态" : "导入其他日志");
+    }
+    const table = el("table", "data-table");
+    const headers = compact ? ["时间 / 来源", "模型", "思考强度", "输入 / 输出", "估算费用", "状态"] : ["时间 / 来源", "模型", "思考强度", "输入 Token", "输出 Token", "推理 Token", "估算费用", "状态", ""];
+    const header = el("tr");
+    headers.forEach((name) => header.append(el("th", "", name)));
+    table.append(append(el("thead"), header));
+    const body = el("tbody");
+    for (const event of events) {
+      const row = el("tr");
+      const timeCell = append(el("td"), el("div", "primary-text", date(event.timestamp)), el("div", "secondary-text", event.provider_name || sourceName(event.source)));
+      const model = callField(event, event.response_model, event.request_model, event.response_model_source, true);
+      const effort = callField(event, event.response_effort, event.requested_effort, event.response_effort_source, false);
+      if (known(event.thinking_budget)) effort.append(el("div", "secondary-text", "预算 " + number(event.thinking_budget)));
+      append(row, timeCell, model, effort);
+      if (compact) row.append(append(el("td", "numeric"), el("div", "primary-text", `${number(event.input_tokens)} / ${number(event.output_tokens)}`), el("div", "secondary-text", "推理 " + number(event.reasoning_tokens))));
+      else {
+        const input = append(el("td", "numeric"), el("div", "primary-text", number(event.input_tokens)), el("div", "secondary-text", "缓存 " + number(event.cached_input_tokens)));
+        append(row, input, el("td", "numeric", number(event.output_tokens)), el("td", "numeric", number(event.reasoning_tokens)));
+      }
+      const cost = append(el("td", "numeric"), el("div", known(event.estimate_usd) ? "primary-text" : "unknown", money(event.estimate_usd)));
+      if (event.excluded_from_totals) cost.append(el("div", "secondary-text", "重复来源，未计入汇总"));
+      append(row, cost, append(el("td"), statusTag(event)));
+      if (!compact) row.append(append(el("td"), button("详情", () => eventDialog(event), "text-link")));
+      body.append(row);
+    }
+    table.append(body);
+    return append(el("div", "table-scroll"), table);
+  }
+
+  function localDayString(value) {
+    const month = String(value.getMonth() + 1).padStart(2, "0");
+    const day = String(value.getDate()).padStart(2, "0");
+    return String(value.getFullYear()).padStart(4, "0") + "-" + month + "-" + day;
+  }
+
+  function nextLocalMidnight(value) {
+    const result = new Date(value);
+    result.setDate(result.getDate() + 1);
+    result.setHours(0, 0, 0, 0);
+    return result;
+  }
+
+  function usageTimeBounds(now = new Date()) {
+    const period = $("#usage-period").value;
+    if (period === "all") return null;
+    let from, to;
+    if (period === "custom") {
+      const allDay = $("#usage-whole-days").checked;
+      const values = [$("#usage-from").value, $("#usage-to").value];
+      if (values.some((value) => !value)) return { error: "请填写完整的开始和结束日期。" };
+      const dates = values.map((value) => new Date(allDay ? value + "T00:00" : value));
+      const valid = dates.every((date, index) => {
+        if (!Number.isFinite(date.getTime()) || localDayString(date) !== values[index].slice(0, 10)) return false;
+        return allDay || (date.getHours() === Number(values[index].slice(11, 13)) && date.getMinutes() === Number(values[index].slice(14, 16)));
+      });
+      if (!valid) return { error: "所选日期或时刻在本地时区无效，请重新选择。" };
+      from = dates[0];
+      to = allDay ? nextLocalMidnight(dates[1]) : dates[1];
+      if (from >= to) return { error: allDay ? "结束日期不能早于开始日期。" : "结束时间须晚于开始时间。" };
+    } else {
+      to = now;
+      if (period === "today") {
+        from = new Date(now);
+        from.setHours(0, 0, 0, 0);
+      } else {
+        const hours = { "24h": 24, "7d": 168, "14d": 336, "30d": 720 }[period];
+        from = new Date(now.getTime() - hours * 3600000);
+      }
+      // At exactly midnight the "today" interval still needs a distinct upper bound.
+      if (+from === +to) to = new Date(+to + 1);
+    }
+    return { from: from.toISOString(), to: to.toISOString() };
+  }
+
+  function notifyUsageRange() {
+    const custom = $("#usage-period").value === "custom";
+    $("#usage-custom-range").hidden = !custom;
+    $("#usage-clear-period").hidden = $("#usage-period").value === "all";
+    const allDay = $("#usage-whole-days").checked;
+    $("#usage-from-label").textContent = allDay ? "开始日期" : "开始时间";
+    $("#usage-to-label").textContent = allDay ? "结束日期" : "结束时间";
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    $("#usage-time-hint").textContent = "本地时间" + (zone ? " · " + zone : "") + (allDay ? " · 包含结束日期当天。" : " · 截至结束时刻之前。");
+    const error = usageTimeBounds()?.error || "";
+    $("#usage-time-error").textContent = error;
+    $("#usage-time-error").hidden = !error;
+    for (const input of [$("#usage-from"), $("#usage-to")]) input.setAttribute("aria-invalid", String(Boolean(error)));
+    document.dispatchEvent(new Event("usage-range-change"));
+  }
+
+  function switchUsageDayMode() {
+    const allDay = $("#usage-whole-days").checked;
+    const from = $("#usage-from"), to = $("#usage-to");
+    const first = from.value.slice(0, 10);
+    let last = to.value.slice(0, 10);
+    if (allDay && to.value.endsWith("T00:00") && first < last) {
+      // Midnight is exclusive for a precise interval; show its last included local day.
+      last = localDayString(new Date(new Date(to.value).getTime() - 1));
+    }
+    from.type = to.type = allDay ? "date" : "datetime-local";
+    from.value = !first || allDay ? first : first + "T00:00";
+    to.value = !last || allDay ? last : localDayString(nextLocalMidnight(new Date(last + "T00:00"))) + "T00:00";
+    notifyUsageRange();
+  }
+
+  function clearUsageFilters() {
+    for (const id of ["usage-search", "usage-source", "usage-status"]) $("#" + id).value = "";
+    $("#usage-period").value = "all";
+    notifyUsageRange();
+  }
+
+  function renderTokenTrend(trend) {
+    const points = trend?.buckets || [];
+    if (!points.length || !trend.known_fields) {
+      const message = points.length ? "匹配的调用未记录 Token 用量。"
+        : trend?.missing_time ? "匹配的调用缺少有效时间，无法绘制趋势。" : "当前筛选范围没有可绘制的调用。";
+      replace("#usage-trend", el("p", "trend-message", message));
+      return;
+    }
+    const svg = (name, attrs, text) => {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+      Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, value));
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+    const granularity = { hour: "按小时", day: "按日", month: "按月", year: "按年" }[trend.unit];
+    const max = Math.max(1, ...points.map(p => p.input_tokens + p.output_tokens));
+    const magnitude = 10 ** Math.floor(Math.log10(max));
+    const ceiling = [1, 2, 4, 6, 8, 10].find(n => n * magnitude >= max) * magnitude;
+    const axis = el("div", "trend-axis");
+    [ceiling, ceiling / 2, 0].forEach(n => axis.append(el("span", "", shortNumber(n))));
+    const plot = svg("svg", { class: "trend-plot", role: "group", "aria-label": "输入与输出 Token 堆叠柱状图" });
+    [0, 50, 100].forEach(y => plot.append(svg("line", { x1: 0, x2: "100%", y1: y + "%", y2: y + "%", class: "trend-gridline" })));
+    const labels = svg("svg", { class: "trend-labels", "aria-hidden": "true" });
+    const meta = [granularity + " · 本地时间"];
+    if (trend.partial) meta.push(number(trend.partial) + " 次调用缺少完整用量，仅汇总已知值");
+    if (trend.missing_time) meta.push(number(trend.missing_time) + " 次调用缺少有效时间");
+    const readout = el("p", "trend-readout", meta.join(" · "));
+    const step = 100 / points.length;
+    const tickEvery = Math.max(1, Math.ceil((points.length - 1) / 4));
+    points.forEach((p, i) => {
+      const full = trend.unit === "hour" ? p.period.replace("T", " ") : p.period;
+      const values = p.requests === 0 ? full + "　无调用" : full
+        + "　输入 " + (p.input_reports ? number(p.input_tokens) : "未记录")
+        + "　输出 " + (p.output_reports ? number(p.output_tokens) : "未记录")
+        + (p.partial ? "　已知合计 " : "　合计 ") + (p.input_reports || p.output_reports ? number(p.input_tokens + p.output_tokens) : "—");
+      const group = svg("g", { class: "trend-point", tabindex: 0, role: "img", "aria-label": values });
+      const slot = svg("svg", { x: i * step + "%", width: step + "%", height: "100%", "aria-hidden": "true" });
+      let bottom = 100;
+      for (const [type, count] of [["input", p.input_tokens], ["output", p.output_tokens]]) {
+        const height = 100 * count / ceiling;
+        bottom -= height;
+        slot.append(svg("rect", { class: "trend-bar-" + type, y: bottom + "%", height: height + "%" }));
+      }
+      group.append(slot);
+      group.append(svg("rect", { class: "trend-hit", x: i * step + "%", y: 0, width: step + "%", height: "100%" }));
+      group.addEventListener("mouseenter", () => { readout.textContent = values; });
+      group.addEventListener("mouseleave", () => { if (!plot.contains(document.activeElement)) readout.textContent = meta.join(" · "); });
+      group.addEventListener("focus", () => { readout.textContent = values; });
+      group.addEventListener("blur", () => { readout.textContent = meta.join(" · "); });
+      plot.append(group);
+      if ((i % tickEvery === 0 && (points.length - 1 - i >= tickEvery / 2 || i === 0)) || i === points.length - 1) {
+        const label = trend.unit === "hour" ? p.period.slice(11, 16) : trend.unit === "day" ? p.period.slice(5) : p.period;
+        const first = i === 0, last = i === points.length - 1;
+        const single = points.length === 1;
+        labels.append(svg("text", { x: (single ? 50 : first ? 0 : last ? 100 : (i + .5) * step) + "%",
+          y: 15, "text-anchor": single ? "middle" : first ? "start" : last ? "end" : "middle" }, label));
+      }
+    });
+    const chart = append(el("div", "trend-chart"), axis, plot, labels);
+    replace("#usage-trend", chart, readout);
+  }
+
+  function changeUsagePage(page, delay = 0, keepSnapshot = false) {
+    clearTimeout(usageDebounce);
+    usageDebounce = null;
+    usagePage = page;
+    if (!keepSnapshot) {
+      usageThrough = null;
+      usageSnapshotBounds = null;
+    }
+    usageResult = null;
+    usageRequest = null;
+    renderStats("#usage-stats", {});
+    if (!keepSnapshot) replace("#usage-trend", el("p", "trend-message", "正在查询用量…"));
+    $("#usage-count").textContent = "";
+    replace("#usage-events", notice("正在查询调用记录…"));
+    for (const selector of ["#usage-export-button", "#usage-prev", "#usage-next"]) $(selector).disabled = true;
+    if (delay) {
+      usageDebounce = setTimeout(() => { usageDebounce = null; renderUsage(); }, delay);
+    } else {
+      renderUsage(keepSnapshot);
+    }
+  }
+
+  async function renderUsage(keepSnapshot = false) {
+    if (currentPage !== "usage" || !token || usageDebounce !== null || usageRequest) return;
+    const params = new URLSearchParams({
+      q: $("#usage-search").value.trim(), source: $("#usage-source").value,
+      status: $("#usage-status").value, page: String(usagePage),
+      trend_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    });
+    const pinned = (keepSnapshot || usagePage > 1) && usageThrough !== null;
+    const bounds = pinned ? usageSnapshotBounds : usageTimeBounds();
+    if (bounds?.error) {
+      replace("#usage-events", empty("时间范围无效", bounds.error));
+      replace("#usage-trend", el("p", "trend-message", bounds.error));
+      return;
+    }
+    if (bounds) {
+      params.set("from", bounds.from);
+      params.set("to", bounds.to);
+    }
+    if (pinned) params.set("through", String(usageThrough));
+    usageRequest = params;
+    try {
+      const result = await api("/api/usage/events?" + params, undefined, 20000);
+      if (usageRequest !== params) return;
+      const previousTrend = usageResult?.trend;
+      usageResult = result;
+      usagePage = result.page;
+      usageThrough = result.through;
+      usageSnapshotBounds = bounds;
+      const events = result.events;
+      const filtered = bounds || params.get("q") || params.get("source") || params.get("status");
+      renderStats("#usage-stats", result.summary || (filtered ? {} : state.summary));
+      if (!previousTrend || JSON.stringify(previousTrend) !== JSON.stringify(result.trend)) renderTokenTrend(result.trend);
+      replace("#usage-events", events.length ? eventTable(events) : filtered ? empty("没有匹配的调用", "可调整时间范围、关键词、来源或状态。", clearUsageFilters, "清除全部筛选") : eventTable([]));
+      $("#usage-count").textContent = `共 ${number(result.total)} 条记录 · 第 ${number(result.page)} / ${number(result.pages)} 页`;
+      $("#usage-prev").disabled = result.page <= 1;
+      $("#usage-next").disabled = result.page >= result.pages;
+      $("#usage-export-button").disabled = !events.length;
+    } catch (error) {
+      if (usageRequest !== params) return;
+      $("#usage-count").textContent = "调用记录查询失败";
+      if (!usageResult) {
+        replace("#usage-events", empty("无法读取调用记录", error.message, renderUsage, "重试"));
+        replace("#usage-trend", el("p", "trend-message", "无法读取 Token 用量。"));
+      }
+    } finally {
+      if (usageRequest === params) usageRequest = null;
+    }
+  }
+
+  function renderSettings() {
+    replace("#local-info", kv([["程序版本", desktopInfo?.version || state.version], ["运行方式", desktopReady ? "独立桌面窗口" : "本地网页界面"], ["本地转发地址", state.proxy_origin], ["数据目录", state.data_dir || state.root], ["Codex 配置目录", state.codex.home], ["凭据存储", state.secret_storage || "Windows DPAPI（当前用户）"], ["元数据采集", "记录模型、强度、Token 和状态，不保存请求与回复正文。"]]));
+    const prices = state.settings.model_prices || {};
+    const models = Object.keys(prices);
+    replace("#price-list", models.length ? models.map((model) => append(el("div", "backup-row"), append(el("div"), el("h3", "", model), el("p", "", `输入 ${money(prices[model].input)} · 缓存输入 ${money(prices[model].cached_input)} · 输出 ${money(prices[model].output)}`)), button("编辑", () => priceDialog(model, prices[model]), "button"))) : empty("尚未设置模型价格", "填写当前报价后，可对日志中的会话模型进行 API 等价估价。"));
+  }
+
+  function renderSync() {
+    const sync = state.usage_sync;
+    if (!sync) return;
+    const running = sync.phase === "scanning" || sync.phase === "waiting";
+    const parts = [];
+    if (running) parts.push(sync.files && sync.phase === "scanning" ? `正在同步会话日志（${number(sync.processed)} / ${number(sync.files)} 个文件）` : "正在检查本机会话日志");
+    else if (sync.phase === "error") parts.push("本次同步中断，将自动重试");
+    else parts.push("上次同步 " + date(sync.last_completed));
+    if (sync.files || !running) {
+      parts.push(`发现 ${number(sync.codex_files)} 份 Codex 日志`);
+      parts.push(sync.antigravity_files ? `${number(sync.antigravity_files)} 份 Antigravity 导出日志` : "未发现 Antigravity 导出日志");
+    }
+    if (sync.errors) parts.push(`${number(sync.errors)} 项读取失败，将自动重试`);
+    if (sync.malformed) parts.push(`${number(sync.malformed)} 行格式异常`);
+    $("#usage-sync-status").textContent = parts.join(" · ");
+    $("#usage-sync-button").disabled = running;
+  }
+
+  function render() {
+    renderOverview();
+    renderCodex();
+    renderAgy();
+    renderCheckins();
+    renderSync();
+    renderUsage();
+    renderSettings();
+  }
+
+  function openModal(title, description, content) {
+    $("#modal-title").textContent = title;
+    $("#modal-description").textContent = description || "";
+    replace("#modal-content", content);
+    if (!$("#modal").open) $("#modal").showModal();
+  }
+
+  function closeModal() {
+    $("#modal").close();
+    $$("input[type=password], textarea[data-secret]", $("#modal-content")).forEach((input) => { input.value = ""; });
+    replace("#modal-content");
+  }
+
+  function field(labelText, name, { type = "text", value = "", placeholder = "", required = false, help, options, full = false } = {}) {
+    const label = el("label", full ? "full-width" : "");
+    label.append(document.createTextNode(labelText));
+    let input;
+    if (options) {
+      input = el("select");
+      options.forEach(([optionValue, text]) => input.append(new Option(text, optionValue)));
+    } else if (type === "textarea") input = el("textarea");
+    else { input = el("input"); input.type = type; }
+    input.name = name;
+    input.value = known(value) ? value : "";
+    if (placeholder) input.placeholder = placeholder;
+    input.required = required;
+    input.autocomplete = type === "password" ? "new-password" : "off";
+    if (type === "number") { input.min = "0"; input.step = "any"; }
+    if (name === "effort") input.setAttribute("list", "effort-list");
+    if (name === "timezone") input.setAttribute("list", "timezone-list");
+    label.append(input);
+    if (help) label.append(el("small", "", help));
+    return label;
+  }
+
+  function pathField(labelText, name, kind, options = {}) {
+    const wrapper = el("div", "path-field" + (options.full ? " full-width" : ""));
+    const id = "native-path-" + ++nativePathSequence;
+    const label = el("label", "", labelText);
+    label.htmlFor = id;
+    const input = el("input");
+    input.id = id;
+    input.name = name;
+    input.type = "text";
+    input.autocomplete = "off";
+    input.value = options.value || "";
+    input.placeholder = options.placeholder || "";
+    input.required = !!options.required;
+    const browse = button("浏览…", (_, b) => busy(b, () => chooseNativePath(input, typeof kind === "function" ? kind() : kind), "选择中"), "button native-control");
+    browse.hidden = !desktopReady;
+    append(wrapper, label, append(el("div", "path-input-row"), input, browse));
+    if (options.help) wrapper.append(el("small", "field-help", options.help));
+    return wrapper;
+  }
+
+  function modalForm(submitLabel, onSubmit) {
+    const form = el("form", "modal-form");
+    form.noValidate = false;
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const submit = $("button[type=submit]", form);
+      const errorBox = $(".modal-error", form);
+      if (errorBox) errorBox.remove();
+      await busy(submit, async () => {
+        try { await onSubmit(form); }
+        catch (error) {
+          const box = notice(error.message, "danger modal-error");
+          box.setAttribute("role", "alert");
+          form.insertBefore(box, $(".form-footer", form));
+        }
+      }, "正在提交");
+    });
+    const footer = append(el("div", "form-footer"), button("取消", closeModal));
+    const submit = el("button", "button primary", submitLabel);
+    submit.type = "submit";
+    footer.append(submit);
+    return { form, footer };
+  }
+
+  function formObject(form) { return Object.fromEntries(new FormData(form).entries()); }
+
+  function providerDialog(provider = null, protocol = "openai", client = currentPage) {
+    const data = provider || { protocol, prices: {} };
+    const { form, footer } = modalForm("保存服务商", async (formNode) => {
+      const values = formObject(formNode);
+      const payload = { ...values, prices: { input: values.price_input === "" ? null : Number(values.price_input), cached_input: values.price_cached === "" ? null : Number(values.price_cached), output: values.price_output === "" ? null : Number(values.price_output) } };
+      ["price_input", "price_cached", "price_output"].forEach((key) => delete payload[key]);
+      if (provider) payload.id = provider.id;
+      if (!payload.api_key) delete payload.api_key;
+      await api("/api/providers/save", payload);
+      formNode.elements.api_key.value = "";
+      closeModal();
+      toast("服务商已保存；配置保存不会发起模型调用。");
+      await refresh({ silent: true });
+    });
+    const agy = client === "antigravity";
+    const grid = append(el("div", "form-grid"), field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }), field("协议", "protocol", { value: data.protocol, options: [["openai", agy ? "OpenAI Chat Completions" : "OpenAI Responses API"], ["gemini", "Gemini 原生 API"]] }), field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "按服务商说明选择协议。OpenAI 可填写 API 根地址或带 /v1 的地址；Gemini 填写 /v1beta 前的根地址。" : "使用 HTTPS。OpenAI 地址包含 /v1；Gemini 地址为 /v1beta 前的根路径。" }), field("模型 ID", "model", { value: data.model, placeholder: agy ? "例如 gemini-4-carbon" : "填写服务商提供的精确模型名", required: true }), field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置", help: "可自由输入；支持的档位取决于模型与客户端。" }), field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存；留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }));
+    const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "填写 agy CLI 模型菜单中的显示名称", full: true, help: "仅供 Gemini 服务商的 agy CLI 启动使用；桌面应用使用上方 API 模型 ID。" });
+    grid.append(agyField);
+    const protocolInput = $("[name=protocol]", grid);
+    function updateProtocol() { agyField.hidden = protocolInput.value !== "gemini"; }
+    protocolInput.addEventListener("change", updateProtocol);
+    updateProtocol();
+    const priceGrid = append(el("div", "prices-grid"), field("输入 / 百万 Token", "price_input", { type: "number", value: data.prices?.input, placeholder: "USD" }), field("缓存输入 / 百万 Token", "price_cached", { type: "number", value: data.prices?.cached_input, placeholder: "USD" }), field("输出 / 百万 Token", "price_output", { type: "number", value: data.prices?.output, placeholder: "USD" }));
+    append(form, grid, el("h3", "", "估算单价（美元，可留空）"), priceGrid, notice("按返回模型匹配价格。缺少价格或模型不匹配时显示“未计价”，不代填为零。"), footer);
+    openModal(provider ? "编辑服务商" : "添加服务商", "密钥只发送到本机服务，不会在列表或日志中回显。", form);
+  }
+
+  function nameDialog(action) {
+    const modes = {
+      "codex-save": { title: "保存当前 Codex 账号", description: "读取当前官方登录态并保存为一个本地加密账号。", route: "/api/codex/save", submit: "保存账号" },
+      "codex-login": { title: "登录新的 Codex 账号", description: "启动 Codex 官方授权流程。完成浏览器登录后返回工作台保存。", route: "/api/codex/login", submit: "开始登录" },
+      "agy-save": { title: "保存当前 Antigravity 账号", description: "保存受支持的 Google 官方登录凭据，供后续切换。", route: "/api/antigravity/save", submit: "保存账号" },
+    };
+    const mode = modes[action];
+    const { form, footer } = modalForm(mode.submit, async (formNode) => {
+      const values = formObject(formNode);
+      const result = await api(mode.route, values);
+      if (action === "codex-login") {
+        const id = result.id || result.login_id;
+        if (id) pendingLogins.set(id, { ...result, name: values.name });
+        closeModal();
+        toast(result.message || "已启动官方登录，请在打开的窗口中完成授权。", "warning");
+        renderLogins();
+        navigate("codex");
+      } else {
+        closeModal();
+        toast(result.message || "账号已加密保存。");
+        await refresh({ silent: true });
+      }
+    });
+    append(form, field("账号名称", "name", { placeholder: "例如 工作账号 / 个人账号", required: true }), footer);
+    openModal(mode.title, mode.description, form);
+  }
+
+  function renderLogins() {
+    replace("#codex-logins", [...pendingLogins.entries()].map(([id, login]) => append(el("div", "login-row"), append(el("div"), el("strong", "", "正在登录：" + login.name), el("p", "", login.message || "在官方授权窗口完成后，点击右侧按钮读取并保存登录态。")), button("我已完成登录", (_, b) => busy(b, async () => {
+      const result = await api("/api/codex/login-finish", { id });
+      if (result.pending || result.status === "pending") { toast(result.message || "登录尚未完成，请继续在官方窗口授权。", "warning"); return; }
+      pendingLogins.delete(id);
+      toast(result.message || "新账号已保存，可以进行切换。");
+      await refresh({ silent: true });
+      renderLogins();
+    }, "读取登录"), "button"))));
+  }
+
+  async function switchCodex(kind, id) {
+    if (codexSwitching) return;
+    codexSwitching = true;
+    try {
+      if (codexRouteSave) await codexRouteSave;
+      const result = await api("/api/codex/switch", { kind, id });
+      toast(result.message || "已切换。请重新启动 Codex 读取新配置。");
+      await refresh({ silent: true });
+    } finally {
+      codexSwitching = false;
+    }
+  }
+
+  function configureAgyDialog(provider = null) {
+    const desktop = state.antigravity.desktop || {};
+    const mode = provider ? "provider" : "official";
+    const proxyEnabled = $("#agy-route").value === "proxy";
+    const { form, footer } = modalForm(provider ? "备份并启用" : "备份并恢复", async (formNode) => {
+      if (agyRouteSave) await agyRouteSave;
+      const values = formObject(formNode);
+      const payload = { mode };
+      if (provider) payload.provider_id = provider.id;
+      if (values.executable.trim()) payload.executable = values.executable.trim();
+      const result = await api("/api/antigravity/configure", payload);
+      if (values.executable.trim()) $("#agy-executable").value = values.executable.trim();
+      const launchForm = $("#agy-launch-form");
+      launchForm.elements.surface.value = "desktop";
+      launchForm.elements.mode.value = mode;
+      agyLaunchInitialized = true;
+      updateAgyLaunch();
+      if (provider) launchForm.elements.provider_id.value = provider.id;
+      closeModal();
+      toast(result.message || (provider ? "桌面 API 连接已保存，请重新启动 Antigravity。" : "已恢复官方连接，请重新启动 Antigravity。"), result.restart_required ? "warning" : "");
+      await refresh({ silent: true });
+    });
+    const details = provider ? [["服务商", provider.name], ["API 地址", provider.base_url], ["模型 ID", provider.model], ["协议", provider.protocol === "openai" ? "OpenAI Chat Completions" : "Gemini 原生 API"], ["连接方式", proxyEnabled ? "本地转发（记录用量）" : "客户端直连"]] : [["连接方式", "官方 Google 登录"]];
+    if (desktop.config_path) details.push(["桌面配置", desktop.config_path]);
+    const restartHelp = provider ? proxyEnabled ? "请先完整退出 Antigravity。当前网关配置会备份；保存后重新启动桌面应用，并保持 Agent Switch 运行以转发 API 调用。" : "请先完整退出 Antigravity。当前网关配置会备份；直连时 API 密钥会写入 Antigravity 本机配置，Agent Switch 内仍加密保存。保存后重新启动桌面应用。" : "请先完整退出 Antigravity。当前网关配置会备份；保存后重新启动桌面应用，在客户端继续使用官方账号。";
+    const executable = $("#agy-launch-form").elements.surface.value === "desktop" ? $("#agy-executable").value : "";
+    append(form, el("p", "", provider ? "将桌面应用的 API 连接切换到「" + provider.name + "」。" : "将桌面应用切回官方 Google 登录连接。"), kv(details), pathField("桌面程序路径（可选）", "executable", "antigravity_executable", { value: executable, placeholder: "留空自动检测 Antigravity.exe", help: "未自动检测到桌面应用时，请选择其程序文件。" }), notice(restartHelp, "warning"), footer);
+    openModal(provider ? "启用 API 到桌面应用" : "恢复官方连接", "保存到 Antigravity 的桌面配置，后续从正常快捷方式启动也会使用此连接。", form);
+  }
+
+  function confirmAgySwitch(account) {
+    const content = append(el("div", "modal-body-text"), el("p", "", `切换到官方账号「${account.name}」。请先退出 Antigravity，以免客户端写回旧登录态。`), notice("切换前会保存当前凭据的加密备份。切换完成后重新启动客户端。", "warning"));
+    append(content, append(el("div", "modal-actions"), button("取消", closeModal), button("备份并切换", (_, b) => busy(b, async () => {
+      const result = await api("/api/antigravity/switch", { id: account.id });
+      closeModal();
+      toast(result.message || "官方账号已切换，请重新启动 Antigravity。");
+      await refresh({ silent: true });
+    }, "正在切换"), "button primary")));
+    openModal("切换 Antigravity 账号", "只修改明确支持的凭据条目。", content);
+  }
+
+  function siteDialog(site = null) {
+    const data = site || { adapter: "newapi", auth_mode: "cookie" };
+    const { form, footer } = modalForm("保存站点账号", async (formNode) => {
+      const values = formObject(formNode);
+      if (site) values.id = site.id;
+      if (!values.credential) delete values.credential;
+      if (!values.password) delete values.password;
+      if (values.adapter === "agentrouter") {
+        values.auth_mode = "oauth";
+        values.base_url = "https://agentrouter.org";
+        for (const name of ["credential", "username", "password", "user_id", "script_path", "checkin_path"]) delete values[name];
+      }
+      else if (values.adapter === "anyrouter-script") { values.auth_mode = "script"; delete values.credential; delete values.password; delete values.username; }
+      else if (values.auth_mode === "password") delete values.credential;
+      else { delete values.username; delete values.password; }
+      if (values.adapter !== "agentrouter") delete values.login_provider;
+      const result = await api("/api/sites/save", values);
+      closeModal();
+      toast(values.adapter === "agentrouter" ? result.site?.has_credential ? "站点账号已保存。" : "站点账号已保存。点击「连接已有 Chrome」接入会话，登录成功后会自动保存。" : "站点账号已保存。点击签到后才会提交签到请求。");
+      await refresh({ silent: true });
+    });
+    const authField = field("认证方式", "auth_mode", { value: data.auth_mode || "cookie", options: [["cookie", "Cookie 会话"], ["bearer", "访问令牌（Bearer）"], ["password", "用户名和密码"], ["script", "沿用已有脚本凭据"], ["oauth", "第三方官网登录"]] });
+    const userField = field("用户 ID（如站点要求）", "user_id", { value: data.user_id, placeholder: "New-Api-User 对应的数字 ID" });
+    const grid = append(el("div", "form-grid"), field("站点 / 账号名称", "name", { value: data.name, placeholder: "例如 AgentRouter · GitHub", required: true }), field("站点类型", "adapter", { value: data.adapter, options: [["newapi", "NewAPI 签到接口"], ["wududu", "wududu"], ["anyrouter", "AnyRouter 登录领额度"], ["agentrouter", "AgentRouter（GitHub / Linux DO 登录）"], ["anyrouter-script", "AnyRouter 现有五账号脚本"]] }), field("站点地址", "base_url", { type: "url", value: data.base_url, placeholder: "https://example.com", required: true, full: true }), authField, userField);
+    const providerField = field("官网登录方式", "login_provider", { value: data.login_provider || "github", options: [["github", "GitHub"], ["linuxdo", "Linux DO"]], help: "每个账号单独保存。保存后在账号卡片中登录，无需填写第三方账号密码。" });
+    const credentialField = field("Cookie / 访问令牌", "credential", { type: "password", placeholder: site ? "留空保留已保存凭据" : "保存在本机加密存储中", full: true, help: "只填写此站点的凭据。站点会话过期后需要更新。" });
+    const usernameField = field("用户名", "username", { value: data.username, placeholder: site ? "留空保留已保存用户名" : "站点登录用户名" });
+    const passwordField = field("密码", "password", { type: "password", placeholder: site ? "留空保留已保存密码" : "站点登录密码" });
+    const checkinPathField = field("签到接口路径", "checkin_path", { value: data.checkin_path || (data.adapter === "anyrouter" ? "/api/user/sign_in" : "/api/user/checkin"), placeholder: "/api/user/checkin", help: "AnyRouter 为 /api/user/sign_in。不同站点可能采用不同路径。" });
+    const scriptField = pathField("现有脚本路径", "script_path", "anyrouter_script", { value: data.script_path, placeholder: "已有 AnyRouter 脚本目录中的 run.cjs", full: true, help: "复用原脚本的五账号凭据与账本；仅本机 08:00 后运行。保存后点击签到才执行。" });
+    const timezoneField = field("签到日时区", "timezone", { value: data.timezone || "Asia/Shanghai", required: true, help: "按该时区判断是否已签到。" });
+    append(grid, providerField, credentialField, usernameField, passwordField, scriptField, checkinPathField, timezoneField);
+    const auth = $("[name=auth_mode]", grid);
+    const baseUrl = $("[name=base_url]", grid);
+    let previousAdapter = data.adapter;
+    let otherBaseUrl = data.adapter === "agentrouter" ? "" : data.base_url || "";
+    const accountHelp = notice("");
+    function updateAuth() {
+      const adapter = $("[name=adapter]", grid).value;
+      const scriptMode = adapter === "anyrouter-script";
+      const oauthMode = adapter === "agentrouter";
+      auth.querySelector('option[value="script"]').disabled = !scriptMode;
+      auth.querySelector('option[value="password"]').disabled = adapter !== "anyrouter";
+      auth.querySelector('option[value="oauth"]').disabled = !oauthMode;
+      if (scriptMode) auth.value = "script";
+      else if (oauthMode) auth.value = "oauth";
+      else if (auth.selectedOptions[0]?.disabled) auth.value = "cookie";
+      baseUrl.readOnly = oauthMode;
+      if (oauthMode) baseUrl.value = "https://agentrouter.org";
+      const passwordMode = auth.value === "password";
+      const browserLogin = usesAnyRouterLogin({adapter, auth_mode: auth.value, base_url: baseUrl.value});
+      providerField.hidden = !oauthMode;
+      $("select", providerField).disabled = !oauthMode;
+      credentialField.hidden = passwordMode || scriptMode || oauthMode;
+      usernameField.hidden = !passwordMode || scriptMode || oauthMode;
+      passwordField.hidden = !passwordMode || scriptMode || oauthMode;
+      scriptField.hidden = !scriptMode;
+      checkinPathField.hidden = scriptMode || browserLogin || oauthMode;
+      userField.hidden = scriptMode || browserLogin || oauthMode;
+      timezoneField.hidden = scriptMode || browserLogin;
+      $("input", timezoneField).disabled = timezoneField.hidden;
+      authField.hidden = scriptMode || oauthMode;
+      $("input", credentialField).required = !scriptMode && !passwordMode && !oauthMode && !site;
+      $("input", usernameField).required = !scriptMode && passwordMode && !oauthMode && !site;
+      $("input", passwordField).required = !scriptMode && passwordMode && !oauthMode && !site;
+      $("input", scriptField).required = scriptMode;
+      accountHelp.textContent = oauthMode ? "连接已有 Chrome 后，会接入所选 GitHub 或 Linux DO 会话并自动保存。首次连接需要本地 Chrome 连接组件。后续签到会先退出 AgentRouter，再自动重新登录并核对额度；官网要求验证或会话失效时需刷新 Chrome 会话。" : "第三方站点可能要求验证码或浏览器登录；遇到此类要求会标记为手动处理。登录成功本身不代表额度已到账。";
+    }
+    auth.addEventListener("change", updateAuth);
+    $("[name=base_url]", grid).addEventListener("input", updateAuth);
+    $("[name=adapter]", grid).addEventListener("change", () => {
+      const adapter = $("[name=adapter]", grid).value;
+      $("input", checkinPathField).value = adapter === "anyrouter" ? "/api/user/sign_in" : "/api/user/checkin";
+      if (adapter === "agentrouter" && previousAdapter !== "agentrouter") otherBaseUrl = baseUrl.value;
+      else if (previousAdapter === "agentrouter" && adapter !== "agentrouter") baseUrl.value = otherBaseUrl;
+      if (adapter === "anyrouter") auth.value = "password";
+      previousAdapter = adapter;
+      updateAuth();
+    });
+    updateAuth();
+    append(form, grid, accountHelp, footer);
+    openModal(site ? "编辑站点账号" : "添加站点账号", "每个账号单独保存，支持同站点多账号。", form);
+  }
+
+  function openSite(site) {
+    if (window.pywebview?.api?.open_checkin_site) return window.pywebview.api.open_checkin_site(site.id);
+    const url = new URL(site.base_url);
+    if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("站点地址无效。");
+    if (site.adapter === "wududu") url.pathname = "/profile";
+    else if (["https://anyrouter.top", "https://agentrouter.org"].includes(url.origin)) url.pathname = "/login";
+    window.open(url.href, "_blank", "noopener,noreferrer");
+  }
+
+  async function checkin(id) {
+    if (localCheckinRunning || state.checkin_running) throw new Error("已有签到任务运行中，请等待完成。");
+    localCheckinRunning = true;
+    renderCheckins();
+    try {
+    toast(id ? "正在提交该账号签到，请等待返回结果。" : "正在依次处理站点账号，请等待结果。", "warning");
+    const count = id ? 1 : state.sites.filter(site => site.enabled !== false).length;
+    const result = await api("/api/checkin/run", id ? { id } : { all: true }, Math.max(600000, count * 150000));
+    const records = arr(result.results || result.checkins || (result.status ? [result] : []));
+    const successful = records.filter((r) => r.status === "success" || r.status === "already").length;
+    const attention = records.filter((r) => !["success", "already"].includes(r.status)).length;
+    toast(result.message || (records.length ? `${records.length} 个账号已处理：${successful} 个成功或已签，${attention} 个需要查看结果。` : "签到处理完成，请查看签到记录。"), attention ? "warning" : "");
+    await refresh({ silent: true });
+    } finally { localCheckinRunning = false; renderCheckins(); }
+  }
+
+  function eventDialog(event) {
+    const content = el("div");
+    const facts = [
+      ["时间", date(event.timestamp, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })],
+      ["来源", sourceName(event.source)], ["服务商", event.provider_name || event.provider_id], ["协议", event.protocol], ["代理角色", event.role],
+      [event.source === "codex_session" ? "会话请求模型" : "请求模型", event.request_model], ["转发模型", event.forwarded_model], ["服务端返回模型", event.response_model || responseNote(event)],
+      ...(event.response_model ? [["返回模型来源", responseSourceLabel(event.response_model_source, event)]] : []),
+      ["请求思考强度", event.requested_effort], ["服务端返回强度", event.response_effort || responseNote(event)],
+      ...(event.response_effort ? [["返回强度来源", responseSourceLabel(event.response_effort_source, event)]] : []),
+      ["思考预算", known(event.thinking_budget) ? number(event.thinking_budget) : null],
+      ["输入 Token", number(event.input_tokens)], ["缓存输入 Token", number(event.cached_input_tokens)], ["输出 Token", number(event.output_tokens)], ["推理 Token", number(event.reasoning_tokens)], ["用量数据来源", event.usage_source],
+      ["估算费用", money(event.estimate_usd)], ["费用依据", ({ api_equivalent_from_session_model: "会话模型的 API 等价估价，不是订阅账单", api_equivalent_from_returned_model: "按服务端返回模型的 API 等价估价", user_configured_usd_per_million: "按服务商保存的美元单价估算" })[event.price_source] || event.price_source], ["计价模型", event.price_model], ["汇总计入", event.excluded_from_totals ? "未计入（来源去重）" : "已计入 / 无需去重"],
+      ["HTTP 状态", event.http_status], ["耗时", known(event.latency_ms) ? number(event.latency_ms) + " ms" : null], ["错误代码", event.error_code || "无"],
+      ["会话 ID", event.session_id], ["请求 ID", event.request_id], ["响应 ID", event.response_id],
+    ];
+    append(content, kv(facts, "key-values event-detail"), notice("服务商返回的模型名称是其声明，无法据此独立验证底层模型。未知强度不会根据推理 Token 数量推断。"), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
+    openModal("调用详情", "分别展示请求参数、转发路由与响应数据。", content);
+  }
+
+  function importDialog() {
+    const { form, footer } = modalForm("导入日志", async (formNode) => {
+      const path = formNode.elements.path.value.trim();
+      const payload = { source: formNode.elements.source.value };
+      if (path) payload.path = path;
+      const result = await api("/api/usage/import", payload, 300000);
+      closeModal();
+      let message = result.message;
+      if (!message) {
+        const added = result.imported ?? result.inserted ?? result.added;
+        message = known(added) ? `日志导入完成，新增 ${number(added)} 条记录。` : "日志导入完成，请查看调用明细。";
+        if (result.errors || result.malformed) message += " 部分记录无法解析，详见返回统计。";
+      }
+      toast(message);
+      await refresh({ silent: true });
+      if (result.errors || result.malformed) {
+        const detail = append(el("div", "modal-body-text"), el("p", "", "导入结果"), el("pre", "code-block", JSON.stringify(result, null, 2)), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
+        openModal("日志导入统计", "无法解析的记录不会补造模型或用量数据。", detail);
+      }
+    });
+    append(form, field("日志来源", "source", { value: "codex", options: [["codex", "Codex 会话日志"], ["antigravity", "Antigravity 官方日志"]] }), el("div", "small-meta", " "), pathField("会话目录或日志文件（可选）", "path", () => form.elements.source.value === "antigravity" ? "antigravity_log" : "codex_log", { placeholder: "留空使用所选客户端的默认目录", help: "只读导入；重复导入会按记录去重。" }), notice("导入历史日志可获取已记录的模型、思考强度和 Token；日志未包含的服务端响应信息保持未知。"), footer);
+    openModal("导入客户端历史", "读取本机已有会话日志，不会向模型服务商发起请求。", form);
+  }
+
+  function priceDialog(model = "", price = {}) {
+    const { form, footer } = modalForm("保存模型价格", async (formNode) => {
+      const values = formObject(formNode);
+      const payload = { model: values.model };
+      ["input", "cached_input", "output"].forEach((key) => { payload[key] = values[key] === "" ? null : Number(values[key]); });
+      await api("/api/prices/save", payload);
+      closeModal();
+      toast("模型价格已保存。");
+      await refresh({ silent: true });
+    });
+    append(form, field("精确模型 ID", "model", { value: model, placeholder: "与日志中的模型名一致", required: true }), el("h3", "", "美元 / 百万 Token"), append(el("div", "prices-grid"), field("输入", "input", { type: "number", value: price.input, placeholder: "USD" }), field("缓存输入", "cached_input", { type: "number", value: price.cached_input, placeholder: "USD" }), field("输出", "output", { type: "number", value: price.output, placeholder: "USD" })), notice("会话日志使用此价目表计算 API 等价费用，不能视为订阅账单。请依据你使用的服务商当前报价填写。"), footer);
+    openModal("模型价格", "价格由你维护；未填写的字段保持未知。", form);
+  }
+
+  async function exportCSV() {
+    const events = usageResult?.events;
+    if (!events?.length) return;
+    const fields = ["timestamp", "source", "provider_name", "role", "request_model", "forwarded_model", "response_model", "response_model_source", "requested_effort", "response_effort", "response_effort_source", "thinking_budget", "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "estimate_usd", "price_source", "price_model", "status", "http_status", "error_code", "usage_source", "model_source", "effort_source", "session_id", "request_id", "response_id", "excluded_from_totals"];
+    const quote = (value) => {
+      let text = known(value) ? String(value) : "";
+      if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
+      return '"' + text.replaceAll('"', '""') + '"';
+    };
+    const content = [fields.join(","), ...events.map((event) => fields.map((key) => quote(event[key])).join(","))].join("\r\n");
+    const suggestedName = "agent-switch-usage-" + new Date().toISOString().slice(0, 10) + "-page-" + usageResult.page + ".csv";
+    if (desktopReady && window.pywebview?.api) {
+      const saved = await window.pywebview.api.export_csv("\ufeff" + content, suggestedName);
+      if (saved === true) toast(`已保存本页 ${events.length} 条记录。`);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob(["\ufeff", content], { type: "text/csv;charset=utf-8" }));
+    const a = el("a");
+    a.href = url;
+    a.download = suggestedName;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast(`已导出本页 ${events.length} 条记录。`);
+  }
+
+  async function loadBackups() {
+    if (!token) return;
+    const result = await api("/api/backups");
+    const backups = arr(result.backups || result.items || result);
+    replace("#backup-list", backups.length ? backups.map((backup) => append(el("div", "backup-row"), append(el("div"), el("h3", "", backup.kind || backup.name || "配置备份"), el("p", "", `${date(backup.timestamp || backup.created_at)} · ${backup.id}`)), button("恢复…", () => restoreDialog(backup), "button"))) : empty("尚无配置备份", "执行账号切换时会自动创建备份。"));
+  }
+
+  function restoreDialog(backup) {
+    const content = append(el("div", "modal-body-text"), el("p", "", `恢复备份「${backup.kind || backup.name || backup.id}」，时间 ${date(backup.timestamp || backup.created_at)}。`), notice("请先关闭相关客户端。恢复将写回该备份对应的配置；当前配置也会另行备份。", "warning"));
+    append(content, append(el("div", "modal-actions"), button("取消", closeModal), button("确认恢复", (_, b) => busy(b, async () => {
+      const result = await api("/api/backups/restore", { id: backup.id });
+      closeModal();
+      toast(result.message || "备份已恢复，请重新启动相关客户端。");
+      await refresh({ silent: true });
+      await loadBackups();
+    }, "恢复中"), "button primary")));
+    openModal("恢复配置备份", "备份凭据不会在工作台中展示。", content);
+  }
+
+  $$("[data-page]").forEach((node) => node.addEventListener("click", () => navigate(node.dataset.page)));
+  $("#checkin-menu").addEventListener("click", () => {
+    if ($("#checkin-submenu").hidden && currentPage !== "checkin-auto") navigate("checkin");
+    else expandCheckinMenu($("#checkin-submenu").hidden);
+  });
+  $$("[data-go]").forEach((node) => node.addEventListener("click", () => navigate(node.dataset.go)));
+  $(".brand").addEventListener("click", (event) => { event.preventDefault(); navigate("overview"); });
+  $$("[data-action=provider-add]").forEach((node) => node.addEventListener("click", () => providerDialog(null, node.dataset.protocol || "openai")));
+  $("#refresh-button").addEventListener("click", (event) => busy(event.currentTarget, () => refresh(), "刷新中").catch(showError));
+  $("#codex-save-button").addEventListener("click", () => nameDialog("codex-save"));
+  $("#codex-login-button").addEventListener("click", () => nameDialog("codex-login"));
+  $("#codex-route").addEventListener("change", async (event) => {
+    const select = event.currentTarget;
+    select.disabled = true;
+    try {
+      codexRouteSave = api("/api/settings/save", { codex_proxy_enabled: select.value === "proxy" });
+      const saved = await codexRouteSave;
+      state.settings = saved.settings;
+      toast(saved.message);
+    } catch (error) {
+      select.value = state.settings.codex_proxy_enabled ? "proxy" : "direct";
+      showError(error);
+    } finally {
+      codexRouteSave = null;
+      select.disabled = false;
+    }
+  });
+  $("#agy-save-button").addEventListener("click", () => nameDialog("agy-save"));
+  $("#site-add-button").addEventListener("click", () => siteDialog());
+  $("#checkin-all-button").addEventListener("click", (event) => busy(event.currentTarget, () => checkin(), "签到中").catch(showError));
+  $("#usage-import-button").addEventListener("click", importDialog);
+  $("#usage-sync-button").addEventListener("click", async () => {
+    const target = $("#usage-sync-button");
+    target.disabled = true;
+    try {
+      state.usage_sync = await api("/api/usage/sync", {});
+      renderSync();
+      await refresh({ silent: true });
+    } catch (error) { target.disabled = false; showError(error); }
+  });
+  $("#usage-export-button").addEventListener("click", (event) => busy(event.currentTarget, exportCSV, "导出中").catch(showError));
+  $("#usage-prev").addEventListener("click", () => changeUsagePage(usagePage - 1, 0, true));
+  $("#usage-next").addEventListener("click", () => changeUsagePage(usagePage + 1, 0, true));
+  $("#usage-period").addEventListener("change", () => {
+    if ($("#usage-period").value === "custom" && !$("#usage-from").value && !$("#usage-to").value) {
+      const now = new Date();
+      const today = localDayString(now);
+      const allDay = $("#usage-whole-days").checked;
+      $("#usage-from").value = allDay ? today : today + "T00:00";
+      $("#usage-to").value = allDay ? today : localDayString(nextLocalMidnight(now)) + "T00:00";
+    }
+    notifyUsageRange();
+  });
+  $("#usage-clear-period").addEventListener("click", () => {
+    $("#usage-period").value = "all";
+    notifyUsageRange();
+  });
+  $("#usage-whole-days").addEventListener("change", switchUsageDayMode);
+  for (const id of ["usage-from", "usage-to"]) $("#" + id).addEventListener("input", notifyUsageRange);
+  document.addEventListener("usage-range-change", () => changeUsagePage(1));
+  $("#usage-search").addEventListener("input", () => changeUsagePage(1, 225));
+  for (const selector of ["#usage-source", "#usage-status"]) $(selector).addEventListener("change", () => changeUsagePage(1));
+  $("#backups-refresh-button").addEventListener("click", (event) => busy(event.currentTarget, loadBackups, "刷新中").catch(showError));
+  $("#price-add-button").addEventListener("click", () => priceDialog());
+  $("#agy-browse-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
+    await chooseNativePath($("#agy-executable"), "antigravity_executable");
+    updateAgyLaunch();
+  }, "选择中").catch(showError));
+  $("#agy-restore-button").addEventListener("click", () => configureAgyDialog());
+  $("#agy-route").addEventListener("change", async (event) => {
+    const select = event.currentTarget;
+    select.disabled = true;
+    updateAgyLaunch();
+    try {
+      agyRouteSave = api("/api/settings/save", { antigravity_proxy_enabled: select.value === "proxy" });
+      const saved = await agyRouteSave;
+      state.settings = saved.settings;
+      toast(saved.message || "连接方式已保存，将在下次启用或启动服务商时生效。");
+    } catch (error) {
+      select.value = state.settings.antigravity_proxy_enabled !== false ? "proxy" : "direct";
+      showError(error);
+    } finally {
+      agyRouteSave = null;
+      select.disabled = false;
+      updateAgyLaunch();
+    }
+  });
+  $("#open-data-folder-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
+    if (!desktopReady || !window.pywebview?.api) return;
+    const opened = await window.pywebview.api.open_data_folder();
+    if (opened !== true) throw new Error("未能打开数据目录，请查看下方路径。");
+  }, "打开中").catch(showError));
+  $("#modal-close").addEventListener("click", closeModal);
+  $("#modal").addEventListener("cancel", (event) => { event.preventDefault(); closeModal(); });
+  $("#modal").addEventListener("click", (event) => { if (event.target === $("#modal")) { const bounds = $("#modal").getBoundingClientRect(); if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeModal(); } });
+  $("#agy-launch-form").addEventListener("change", updateAgyLaunch);
+  $("#agy-launch-form [name=executable]").addEventListener("input", updateAgyLaunch);
+  $("#agy-launch-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("button[type=submit]", form), async () => {
+      if (agyRouteSave) await agyRouteSave;
+      const values = formObject(form);
+      delete values.route;
+      ["account_id", "provider_id", "executable"].forEach((key) => { if (!values[key]) delete values[key]; });
+      if (values.mode === "provider") delete values.account_id; else delete values.provider_id;
+      const result = await api("/api/antigravity/launch", values);
+      toast(result.message || "已请求启动客户端。请在客户端窗口继续操作。");
+      await refresh({ silent: true });
+    }, "正在启动").catch(showError);
+  });
+  $("#checkin-schedule-form").addEventListener("input", () => { scheduleDirty = true; });
+  $("#checkin-schedule-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    busy($("button[type=submit]", form), async () => {
+      const settings = { checkin_enabled: form.elements.checkin_enabled.checked, checkin_time: form.elements.checkin_time.value };
+      await api("/api/settings/save", { settings });
+      scheduleDirty = false;
+      toast("自动签到设置已保存。");
+      await refresh({ silent: true });
+    }, "保存中").catch(showError);
+  });
+
+  // Poll only when the tab is visible. Forms and pending login controls are not reset.
+  setInterval(() => { if (!document.hidden) refresh({ silent: true }); }, 15000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh({ silent: true }); });
+  document.addEventListener("usage-range-change", () => renderOverviewUsage(true));
+  $("#overview-stats").before($("#usage-time-controls"));
+  render();
+  refresh({ silent: false });
+})();
