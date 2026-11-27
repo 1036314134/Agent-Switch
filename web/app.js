@@ -344,12 +344,15 @@
     const agyProvider = gateway.mode === "provider" ? providersFor("antigravity").find((provider) => provider.id === gateway.provider_id) : null;
     const agyConnection = agyDesktopConnection(gateway);
     const clientCards = [
-      { title: "Codex", subtitle: "OpenAI · 账号与 API", logo: "⌘", className: "", ready: ["official", "api"].includes(codex.auth_mode), status: codex.auth_mode === "official" ? "已识别官方登录" : codex.auth_mode === "api" ? "已检测服务商配置" : "未识别登录方式", left: ["默认模型（配置）", codex.model], right: ["当前模式", codexConnection(codex)], count: `${state.codex_accounts.length} 个账号 · ${providersFor("codex").length} 个服务商`, page: "codex" },
-      { title: "Antigravity", subtitle: "Google · 账号与 API", logo: "△", className: "agy", ready: gateway.mode === "provider" && gateway.configured || !!agy.credential?.compatible, status: gateway.mode === "provider" && gateway.configured ? "已配置桌面 API" : agy.credential?.compatible ? "已识别官方账号" : agy.cli?.installed || agy.desktop?.installed ? "已检测客户端" : "未检测客户端", left: agyProvider ? ["桌面模型（配置）", agyProvider.model] : ["官方账号", agy.credential?.email || (agy.credential?.available ? "凭据格式待适配" : "未读取")], right: ["桌面连接", agyConnection], count: `${state.antigravity_accounts.length} 个账号 · ${providersFor("antigravity").length} 个服务商`, page: "antigravity" },
+      { title: "Codex", subtitle: "OpenAI · 账号与 API", logo: "/codex.png", ready: ["official", "api"].includes(codex.auth_mode), status: codex.auth_mode === "official" ? "已识别官方登录" : codex.auth_mode === "api" ? "已检测服务商配置" : "未识别登录方式", left: ["默认模型（配置）", codex.model], right: ["当前模式", codexConnection(codex)], count: `${state.codex_accounts.length} 个账号 · ${providersFor("codex").length} 个服务商`, page: "codex" },
+      { title: "Antigravity", subtitle: "Google · 账号与 API", logo: "/antigravity.svg", ready: gateway.mode === "provider" && gateway.configured || !!agy.credential?.compatible, status: gateway.mode === "provider" && gateway.configured ? "已配置桌面 API" : agy.credential?.compatible ? "已识别官方账号" : agy.cli?.installed || agy.desktop?.installed ? "已检测客户端" : "未检测客户端", left: agyProvider ? ["桌面模型（配置）", agyProvider.model] : ["官方账号", agy.credential?.email || (agy.credential?.available ? "凭据格式待适配" : "未读取")], right: ["桌面连接", agyConnection], count: `${state.antigravity_accounts.length} 个账号 · ${providersFor("antigravity").length} 个服务商`, page: "antigravity" },
     ];
     replace("#overview-clients", clientCards.map((item) => {
       const card = el("article", "client-card");
-      const head = append(el("div", "client-card-head"), el("div", "client-logo " + item.className, item.logo), append(el("div"), el("h2", "", item.title), el("p", "", item.subtitle)), tag(item.status, item.ready ? "good" : "neutral"));
+      const logo = el("img", "client-logo");
+      logo.src = item.logo;
+      logo.alt = "";
+      const head = append(el("div", "client-card-head"), logo, append(el("div"), el("h2", "", item.title), el("p", "", item.subtitle)), tag(item.status, item.ready ? "good" : "neutral"));
       const info = append(el("div", "client-info"), ...[item.left, item.right].map(([label, value]) => append(el("div"), el("small", "", label), el("strong", "", display(value, "未配置")))));
       const addProvider = button("添加服务商", () => providerDialog(item.page), "button compact");
       addProvider.setAttribute("aria-label", "添加 " + item.title + " 服务商");
@@ -608,7 +611,7 @@
     $("#agy-provider-field").hidden = !providerMode;
     form.elements.provider_id.required = providerMode;
     const proxyEnabled = $("#agy-route").value === "proxy";
-    $("#agy-route-help").textContent = proxyEnabled ? "本地转发可记录用量；启用后请保持 Agent Switch 运行。连接方式在下次启用或启动桌面服务商时生效。" : "直连时 API 密钥会写入 Antigravity 本机配置；Agent Switch 内仍加密保存。连接方式在下次启用或启动桌面服务商时生效。";
+    $("#agy-route-help").textContent = (proxyEnabled ? "启用后请保持 Agent Switch 运行，以转发请求并记录用量。" : "直连时 API 密钥会写入 Antigravity 本机配置。服务商要求完整模型强度后缀，或使用 AnyRouter 的 Gemini 桌面对话时，请选「本地转发」。") + "连接方式在下次启用或启动桌面服务商时生效。";
     const customExecutable = !!form.elements.executable.value.trim();
     const unsupported = !customExecutable && (providerMode ? support.provider_supported === false : support.official_supported === false);
     const missingProvider = providerMode && !form.elements.provider_id.value;
@@ -647,8 +650,8 @@
     return ({ github: "GitHub", linuxdo: "Linux DO" })[site.login_provider] || "第三方账号";
   }
 
-  async function startSiteBrowserLogin(site, profile = false) {
-    const login = await api(profile ? "/api/sites/chrome-login" : "/api/sites/browser-login", { id: site.id });
+  async function startSiteBrowserLogin(site) {
+    const login = await api("/api/sites/browser-login", { id: site.id });
     if (login.id) pendingSiteLogins.set(login.id, login);
     renderCheckins();
     toast(login.message || "请在 Chrome 中连接账号，并在官网授权窗口完成登录。成功后会自动保存会话。");
@@ -739,14 +742,7 @@
         const start = button(site.has_credential ? "刷新 Chrome 会话" : "连接已有 Chrome", (_, b) => busy(b, () => startSiteBrowserLogin(site), "连接 Chrome"), "button site-login-button site-browser-login-button");
         const separate = button(site.has_credential ? "单独重新登录" : "单独登录", (_, b) => busy(b, () => startSiteLogin(site), "打开登录"), "button subtle site-independent-login-button");
         start.disabled = separate.disabled = !!state.checkin_running || localCheckinRunning;
-        if (site.login_provider === "linuxdo") {
-          const profile = button("在当前 Chrome 登录", (_, b) => busy(b, () => startSiteBrowserLogin(site, true), "打开官网"), "button site-profile-login-button");
-          profile.disabled = start.disabled;
-          quick.append(profile);
-          actions.append(start);
-        } else {
-          (site.has_credential ? actions : quick).append(start);
-        }
+        (site.login_provider === "linuxdo" || site.has_credential ? actions : quick).append(start);
         actions.append(separate);
       }
       append(quick, run, manage);

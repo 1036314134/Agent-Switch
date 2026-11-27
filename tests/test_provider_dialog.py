@@ -66,6 +66,13 @@ class ProviderDialogTest(unittest.TestCase):
                 ids = {}
                 for client, short, label in (("codex", "codex", "Codex"), ("antigravity", "agy", "Antigravity")):
                     host = f"#{short}-providers"
+                    wait(f"""(() => {{
+                        const card = [...document.querySelectorAll('#overview-clients article')]
+                            .find(item => item.querySelector('h2').textContent === '{label}');
+                        const icons = [card?.querySelector('img'), document.querySelector('nav [data-page="{client}"] img'),
+                            document.querySelector('#page-{client} .switch-product img')];
+                        return icons.every(icon => icon?.naturalWidth > 0 && icon.currentSrc === icons[0].currentSrc);
+                    }})()""")
                     click(f'#overview-clients [aria-label="添加 {label} 服务商"]')
                     self.assertEqual(js("document.querySelector('#modal-title').textContent"), f"添加 {label} 服务商")
                     protocols = js("[...document.querySelector('#modal [name=protocol]').options].map(x=>x.value)")

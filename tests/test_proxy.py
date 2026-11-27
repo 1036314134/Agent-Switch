@@ -1,4 +1,6 @@
+from copy import deepcopy
 import http.client
+import io
 import json
 import tempfile
 import threading
@@ -6,6 +8,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_switch.proxy import Proxy, StreamMetadata, gemini_tool_pricing
 from agent_switch.telemetry import Telemetry
@@ -354,6 +357,33 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(event["output_tokens"], 30)
         self.assertEqual(event["reasoning_tokens"], 10)
 
+    def test_desktop_chat_routes_stripped_model_ids_and_records_the_original_request(self):
+        default = "gemini-4-neon-xhigh"
+        extra = ["gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-neon-high",
+                 "gemini-4-carbon-xhigh", "gemini-4-carbon"]
+        self.store.providers[0].update(client="antigravity", model=default, extra_models=extra)
+        for requested, effort, expected in (
+            ("gemini-4-neon", None, default),
+            ("gemini-4-hydrogen", None, "gemini-4-hydrogen-high"),
+            ("gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"),
+            ("gemini-4-hydrogen-xhigh", "high", "gemini-4-hydrogen-xhigh"),
+            ("gemini-4-carbon", "xhigh", "gemini-4-carbon"),
+            ("client-private-alias", None, default),
+        ):
+            with self.subTest(requested=requested, effort=effort):
+                body = {"model": requested, "messages": [{"role": "user", "content": "hi"}], "stream": False}
+                if effort:
+                    body["reasoning_effort"] = effort
+                self.recorded.clear()
+                conn, resp = self.request("/v1/chat/completions", body)
+                self.finish(conn, resp)
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(self.seen[-1][2], {**body, "model": expected})
+                self.assertTrue(self.recorded.wait(2))
+                event = next(item for item in self.telemetry.list_events()
+                             if item["request_id"] == resp.getheader("X-Agent-Switch-Request-Id"))
+                self.assertEqual((event["request_model"], event["forwarded_model"]), (requested, expected))
+
     def test_gemini_selected_extra_model_keeps_its_real_id_and_cli_alias_maps_to_default(self):
         self.mode = "gemini"
         self.store.providers[0].update(client="antigravity", protocol="gemini", base_url=self.upstream_url, model="gemini-a", extra_models=["gemini-b"])
@@ -362,6 +392,57 @@ class ProxyTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.finish(conn, resp)
             self.assertEqual(self.seen[-1][0], "/v1beta/models/" + forwarded + ":generateContent")
+
+    def test_anyrouter_normalizes_only_native_function_schema_limits_on_the_wire(self):
+        literal = {"minLength": "1", "properties": {"x": {"maxItems": "12"}}}
+        schema = {"type": "OBJECT", "minProperties": "0", "maxProperties": str(2**53 - 1),
+                  "default": literal, "example": literal, "properties": {
+                      "minLength": {"type": "ARRAY", "minItems": "1", "maxItems": "12", "items": {
+                          "anyOf": [{"type": "STRING", "minLength": "1", "maxLength": str(2**53),
+                                     "enum": ["001", "12"]}, {"type": "STRING", "maxLength": "80"}]}},
+                      "precision": {"type": "INTEGER", "default": 2**53 + 1}}}
+        declaration = {"name": "lookup", "parameters": schema, "response": {"type": "STRING", "maxLength": "6"}}
+        standard = {"name": "alternate", "parametersJsonSchema": {"type": "object", "example": literal}}
+        contents = [{"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": literal}}]}]
+        payload = {"tools": [{"functionDeclarations": [declaration, standard]}], "contents": contents,
+                   "systemInstruction": {"parts": [{"text": "instruction"}]}, "generationConfig": {"maxOutputTokens": 65536}}
+        expected = deepcopy(payload)
+        converted = expected["tools"][0]["functionDeclarations"][0]["parameters"]
+        converted.update(minProperties=0, maxProperties=2**53 - 1)
+        array = converted["properties"]["minLength"]
+        array.update(minItems=1, maxItems=12)
+        variants = array["items"]["anyOf"]
+        variants[0]["minLength"] = 1
+        variants[1]["maxLength"] = 80
+
+        with patch.object(self.proxy.opener, "open") as send:
+            for host, protocol, body, normalized in (
+                ("anyrouter.top", "gemini", payload, True),
+                ("anyrouter.top.example", "gemini", payload, False),
+                ("anyrouter.top", "openai", {"model": "demo", **payload}, False),
+                ("anyrouter.top", "gemini", {"contents": contents}, False),
+            ):
+                with self.subTest(host=host, protocol=protocol, tools="tools" in body):
+                    self.store.providers[0].update(client="antigravity", protocol=protocol, model="demo",
+                                                   base_url="https://" + host)
+                    if protocol == "gemini":
+                        path = "/v1beta/models/demo:streamGenerateContent?alt=sse"
+                        chunk = {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}
+                    else:
+                        path = "/v1/chat/completions"
+                        chunk = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+                    reply = io.BytesIO(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                    reply.status, reply.headers = 200, {"Content-Type": "text/event-stream"}
+                    send.return_value = reply
+                    conn, resp = self.request(path, body)
+                    self.finish(conn, resp)
+                    self.assertEqual(resp.status, 200)
+                    outgoing = send.call_args.args[0]
+                    self.assertEqual(outgoing.full_url, "https://" + host + path)
+                    if normalized:
+                        self.assertEqual(json.loads(outgoing.data), expected)
+                    else:
+                        self.assertEqual(outgoing.data, json.dumps(body).encode())
 
     def test_desktop_gemini_stream_adapts_json_and_diagnoses_empty_or_invalid_replies(self):
         model = "gemini-4-neon"

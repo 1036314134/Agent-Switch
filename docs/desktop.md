@@ -20,12 +20,12 @@ Agent Switch 使用 pywebview 的 Windows 原生窗口和 WebView2 渲染中文�
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-desktop.txt
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.2"
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.3"
 # 同时生成可分发的 ZIP
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.2" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.3" -Zip
 ```
 
-依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，此版本输出为 `dist\Agent Switch 0.8.2\Agent Switch.exe`；ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 0.8.2.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
+依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，此版本输出为 `dist\Agent Switch 0.8.3\Agent Switch.exe`；ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 0.8.3.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
 
 目录版保留明确的资源位置和依赖文件，便于检查和更新。PyInstaller 将 Python 解释器一同打包。界面从 `web/index.html`、`web/app.js`、`web/style.css`、`web/browser-connect.html`、`web/browser-connect.js` 与两个图标文件收集，不扫描仓库中的运行数据。构建脚本将整个 `browser-extension/agentrouter` 复制到便携包根目录的同名位置，供 Chrome 加载连接组件。构建发布步骤拒绝含 `state.json`、`auth.json`、DPAPI 文件或用量数据库的产物。依赖随附的许可文本收集在 `_internal/third_party_licenses` 中；项目图标由 `scripts/make-icon.py` 按双箭头几何生成。[PyInstaller spec 文件说明](https://pyinstaller.org/en/stable/spec-files.html)。
 
@@ -38,8 +38,6 @@ pywebview 的 `start()` 必须在主线程。Windows 上 pystray 的 `Icon.run()
 桌面界面继续使用仅监听回环地址的管理服务与会话令牌校验。嵌入网页并不替代后端对身份、来源和 Host 的检查。导航只允许本应用的本机地址，阻止第三方页面获得本地窗口和桥接能力；新窗口、下载和开发工具按用途单独约束。[pywebview 安全说明](https://pywebview.flowrl.com/guide/security.html)。
 
 原生桥通过 `window.expose()` 提供桌面状态、文件选择、CSV 导出、打开数据目录和打开签到站点。每次调用都检查当前窗口来源。`open_checkin_site` 仅接受已保存的站点 ID，由后端校验 HTTPS 地址后交给系统浏览器。账号凭据只在后端读取。
-
-Linux DO 卡片的「在当前 Chrome 登录」在现有浏览器配置中打开 AgentRouter 官网。完成 Linux DO 授权并进入控制台后，组件核对官网账号，桌面卡片保存账号 ID、用户名和核对时间。会话保留在当前 Chrome 配置中。
 
 桌面后台签到使用单独的本机会话。需要此功能时，可在 GitHub 卡片或 Linux DO 卡片的「管理」中选择「连接已有 Chrome」，再在独立窗口完成授权。首次使用两种方式均需安装程序附带的扩展，步骤见[连接组件说明](../browser-extension/agentrouter/README.md)。
 

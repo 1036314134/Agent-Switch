@@ -99,6 +99,49 @@ def _dict(value):
     return value if isinstance(value, dict) else {}
 
 
+def _antigravity_chat_model(provider, requested, effort):
+    # Desktop can send the base ID after stripping the selected model's effort suffix.
+    default = provider["model"]
+    models = [default, *provider.get("extra_models", [])]
+    if requested in models:
+        return requested
+    variants = []
+    for model in models:
+        base, _, suffix = model.rpartition("-")
+        if base == requested and suffix in {"low", "medium", "high", "xhigh", "max"}:
+            if suffix == effort:
+                return model
+            variants.append(model)
+    return variants[0] if variants else default
+
+
+def _normalize_anyrouter_tool_limits(tools):
+    # Antigravity emits these int64 schema fields as ProtoJSON strings. AnyRouter
+    # accepts JSON numbers and can close the response without an event for strings.
+    if not isinstance(tools, list):
+        return False
+    schemas = []
+    for tool in tools:
+        declarations = _dict(tool).get("functionDeclarations")
+        if isinstance(declarations, list):
+            schemas.extend(_dict(declaration).get("parameters") for declaration in declarations)
+    changed = False
+    while schemas:
+        schema = schemas.pop()
+        if not isinstance(schema, dict):
+            continue
+        for key in ("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"):
+            value = schema.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value) and int(value) < 2**53:
+                schema[key] = int(value)
+                changed = True
+        schemas.extend(_dict(schema.get("properties")).values())
+        schemas.append(schema.get("items"))
+        if isinstance(schema.get("anyOf"), list):
+            schemas.extend(schema["anyOf"])
+    return changed
+
+
 def gemini_json_events(response):
     """Adapt a buffered Gemini JSON response to the SSE requested by the desktop client."""
     raw = response.read(MAX_REQUEST + 1)
@@ -470,9 +513,11 @@ class Proxy:
             if not secret.get('api_key'):
                 self._error(handler, 404, "此聚合服务商缺少 API 密钥。")
                 return
-            if forwarded_model != requested_model:
-                request_json['model'] = forwarded_model
-                body = json.dumps(request_json, ensure_ascii=False).encode()
+        elif client == "antigravity" and path == "/v1/chat/completions" and isinstance(requested_model, str):
+            forwarded_model = _antigravity_chat_model(provider, requested_model, request_json.get("reasoning_effort"))
+        if forwarded_model != requested_model:
+            request_json["model"] = forwarded_model
+            body = json.dumps(request_json, ensure_ascii=False).encode()
         if model_match:
             requested_model = model_match.group(2)
             # agy CLI can send its own model alias. Keep declared API model IDs intact.
@@ -491,6 +536,8 @@ class Proxy:
                      configured_model=provider.get("model"), prices=provider.get("prices"), status="incomplete")
         if urllib.parse.urlsplit(provider["base_url"]).hostname == "anyrouter.top":
             event["pricing_origin"] = "anyrouter.top"
+            if model_match and _normalize_anyrouter_tool_limits(request_json.get("tools")):
+                body = json.dumps(request_json, separators=(",", ":")).encode()
         if protocol == "gemini" and request_json.get("tools"):
             event["tool_pricing"] = gemini_tool_pricing(request_json["tools"])
         thinking = _dict(_dict(request_json.get("generationConfig")).get("thinkingConfig"))
