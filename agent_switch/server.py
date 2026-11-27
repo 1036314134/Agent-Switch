@@ -12,24 +12,27 @@ import secrets
 import subprocess
 import os
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 import uuid
 
 from . import __version__
+from .aggregation import MODEL_ID, aggregation_capabilities, model_list
 from .antigravity import AntigravityManager
 from .checkin import CheckinManager
 from .browser_session import BridgeManager, EXTENSION_ORIGIN
 from .codex import CodexManager
 from .history_sync import HistorySync
-from .network import validate_url
-from .proxy import Proxy, drain_rejected_body
+from .network import json_request, validate_url
+from .proxy import Proxy, drain_rejected_body, validate_upstream
 from .storage import find_item, local_now
 from .telemetry import Telemetry
+from .pricing import ANYROUTER, ANYROUTER_DEFAULT, CATALOG, VERIFIED
 
 
 class Application:
     def __init__(self, store, origin, *, codex_home=None, gemini_home=None, allow_local_upstream=False):
         self.store = store
+        store.finish_provider_deletions()
         self.origin = origin
         self.token = secrets.token_urlsafe(32)
         self.telemetry = Telemetry(store.root)
@@ -52,7 +55,8 @@ class Application:
         return {'version': __version__, **{k: s[k] for k in ('providers', 'codex_accounts', 'antigravity_accounts', 'sites', 'active', 'settings')},
                 'codex': self.codex.status(), 'antigravity': self.antigravity.status(),
                 'summary': self.telemetry.summary(), 'events': self.telemetry.list_events(5),
-                'usage_sync': self.history.snapshot(),
+                'usage_sync': self.history.snapshot(), 'official_prices': {'verified': VERIFIED, 'models': CATALOG,
+                    'anyrouter': ANYROUTER_DEFAULT, 'anyrouter_source': ANYROUTER},
                 'checkins': list(reversed(s['checkins'][-100:])), 'proxy_origin': self.origin,
                 'data_dir': str(self.store.root), 'checkin_running': self.checkin.lock.locked(),
                 'pending_site_logins': self.checkin.agentrouter.pending_logins() + self.browser_sessions.pending_logins(),
@@ -78,6 +82,10 @@ class Application:
             model = str(data.get('model', old.get('model', ''))).strip()
             if not model or len(model) > 160 or not re.fullmatch(r'[A-Za-z0-9._:/-]+', model):
                 raise ValueError('请填写合法的模型 ID（字母、数字、点、斜线、横线或下划线）。')
+            extra_models = model_list(model, data.get('extra_models', old.get('extra_models', [])))[1:]
+            if protocol == 'gemini' and any(not re.fullmatch(r'[A-Za-z0-9_.-]+', mid) for mid in [model, *extra_models]):
+                raise ValueError('Gemini 原生接口的模型 ID 仅支持字母、数字、点、横线和下划线。')
+            capabilities = aggregation_capabilities(data.get('aggregation_capabilities', old.get('aggregation_capabilities', {})))
             effort = str(data.get('effort', old.get('effort', ''))).strip()
             if effort and not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', effort):
                 raise ValueError('思考强度应为服务商支持的档位名。')
@@ -109,12 +117,59 @@ class Application:
                 raise ValueError('请输入该服务商的 API 密钥。')
             secret['proxy_key'] = secret.get('proxy_key') or secrets.token_urlsafe(32)
             item = {'id': pid, 'name': name, 'base_url': url, 'protocol': protocol, 'model': model,
+                    'extra_models': extra_models, 'aggregation_capabilities': capabilities,
                     'effort': effort, 'prices': prices, 'has_key': True,
                     'antigravity_model': str(data.get('antigravity_model', old.get('antigravity_model', '')))[:160]}
             self.store.put_secret('provider:' + pid, secret)
             self.store.update(lambda s: s.__setitem__('providers', [p for p in s['providers'] if p['id'] != pid] + [item]))
             self.telemetry.set_prices(pid, {'model': model, **prices})
             return {'provider': item, 'message': '服务商已保存；尚未发起任何模型调用。'}
+
+    def delete_provider(self, pid):
+        with self.store.lock:
+            state = self.store.read()
+            if pid in state.get('pending_provider_deletions', []):
+                pending = self.store.finish_provider_deletions()
+            else:
+                find_item(self.store, 'providers', pid)
+                active = state['active']
+                codex = active.get('codex') or {}
+                if codex.get('kind') == 'aggregation' and pid in codex.get('members', []):
+                    raise ValueError('这家服务商正在 Codex 聚合中使用。请先调整成员并重新启用聚合，或恢复启用前的配置备份。')
+                status = self.codex.status()
+                current = status.get('active') or {}
+                if ((current.get('kind') == 'provider' and current.get('id') == pid)
+                        or (codex.get('id') == pid and not current and status.get('connection') in ('unknown', 'direct'))):
+                    raise ValueError('Codex 当前使用这家服务商。请先切换到其他服务商、官方账号或恢复启用前的配置。')
+                agy = active.get('antigravity') or {}
+                gateway = self.antigravity.status().get('desktop', {}).get('gateway', {})
+                hidden_gateway = gateway.get('mode') == 'unknown' or gateway.get('environment_override') or gateway.get('admin_override')
+                if (gateway.get('provider_id') == pid or
+                        (agy.get('provider_id') == pid and agy.get('surface') == 'desktop' and hidden_gateway)):
+                    raise ValueError('Antigravity 桌面配置正在使用这家服务商。请先切换服务商或恢复官方连接。')
+                if agy.get('provider_id') == pid and agy.get('surface') == 'cli' and any(
+                        p.lower() == 'agy.exe' for p in self.antigravity.process_checker()):
+                    raise ValueError('Antigravity CLI 正在使用这家服务商。请先退出对应的 CLI。')
+
+                def remove(s):
+                    s['providers'] = [p for p in s['providers'] if p['id'] != pid]
+                    s.setdefault('pending_provider_deletions', []).append(pid)
+                    selection = s['settings'].get('codex_aggregation', {})
+                    if pid in selection.get('members', []):
+                        selection['members'].remove(pid)
+                        if not selection['members']:
+                            s['settings'].pop('codex_aggregation')
+                        elif selection.get('default_id') == pid:
+                            selection['default_id'] = selection['members'][0]
+                    if codex.get('kind') == 'provider' and codex.get('id') == pid:
+                        s['active'].pop('codex', None)
+                    if agy.get('provider_id') == pid:
+                        s['active'].pop('antigravity', None)
+                self.store.update(remove)
+                pending = self.store.finish_provider_deletions()
+            message = ('已移除服务商。密钥文件正被占用，程序下次启动时会重试清理。' if pid in pending
+                       else '服务商及本地保存的服务商密钥已删除。')
+            return {'deleted': True, 'message': message}
 
     def save_settings(self, data):
         data = data.get('settings', data)
@@ -162,10 +217,51 @@ class Application:
             return {'prices': prices, 'message': '模型报价已保存，后续导入和调用按此报价估算。'}
         if path == '/api/providers/save':
             return self.save_provider(data)
+        if path == '/api/providers/delete':
+            return self.delete_provider(data.get('id'))
+        if path == '/api/providers/models':
+            with self.store.lock:
+                row = find_item(self.store, 'providers', data.get('id'))
+                secret = self.store.get_secret('provider:' + row['id']) or {}
+                if not secret.get('api_key'):
+                    raise ValueError('请先保存服务商及其密钥。')
+            validate_upstream(row['base_url'], self.allow_local)
+            gemini = row['protocol'] == 'gemini'
+            headers = {'x-goog-api-key': secret['api_key']} if gemini else {'Authorization': 'Bearer ' + secret['api_key']}
+            endpoint = row['base_url'].rstrip('/') + ('/v1beta/models' if gemini else '/models')
+            url = endpoint
+            models, tokens = set(), set()
+            while True:
+                reply = json_request(url, headers=headers)
+                entries = reply.get('models' if gemini else 'data')
+                if not isinstance(entries, list):
+                    status = reply.get('_status')
+                    raise ValueError(f'无法获取模型列表（HTTP {status}）。可手动填写模型 ID。' if status
+                                     else '服务商未返回可识别的模型列表。可手动填写模型 ID。')
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    model = entry.get('name' if gemini else 'id')
+                    if not isinstance(model, str):
+                        continue
+                    if gemini:
+                        model = model.removeprefix('models/')
+                        if not re.fullmatch(r'[A-Za-z0-9_.-]+', model):
+                            continue
+                    if MODEL_ID.fullmatch(model):
+                        models.add(model)
+                token = reply.get('nextPageToken') if gemini else None
+                if not token:
+                    break
+                if not isinstance(token, str) or len(token) > 4096 or token in tokens or len(tokens) >= 10:
+                    raise ValueError('模型目录分页异常；可手动填写模型 ID。')
+                tokens.add(token)
+                url = endpoint + '?' + urlencode({'pageToken': token})
+            return {'models': sorted(models)}
         if path == '/api/codex/save':
             return self.codex.save_account(data.get('name', ''))
         if path == '/api/codex/plan':
-            return self.codex.plan(data.get('kind'), data.get('id'))
+            return self.codex.plan(data.get('kind'), data.get('id'), data.get('selection'))
         if path == '/api/codex/activate':
             return self.codex.activate(data.get('plan_id'))
         if path == '/api/codex/switch':
@@ -178,6 +274,10 @@ class Application:
             return self.codex.finish_login(data.get('id'))
         if path == '/api/antigravity/save':
             return self.antigravity.save_account(data.get('name', ''))
+        if path == '/api/antigravity/last-request':
+            provider = find_item(self.store, 'providers', data.get('id'))
+            models = model_list(provider['model'], provider.get('extra_models', []))
+            return {'event': self.telemetry.latest_model_proxy_event(provider['id'], models)}
         if path == '/api/antigravity/switch':
             return self.antigravity.switch_account(data.get('id'))
         if path == '/api/antigravity/configure':
@@ -346,9 +446,10 @@ def handler_class(app):
                 self.json(403, {'error': '仅允许本机同源访问。'})
                 return
             path = urlsplit(self.path).path
-            match = re.fullmatch(r'/proxy/([a-f0-9]{32})(/.*)', path)
+            match = re.fullmatch(r'/(proxy|aggregate)/([a-f0-9]{32})(/.*)', path)
             if match:
-                app.proxy.handle(self, match.group(1), match.group(2) + ('?' + urlsplit(self.path).query if urlsplit(self.path).query else ''))
+                suffix = match.group(3) + ('?' + urlsplit(self.path).query if urlsplit(self.path).query else '')
+                app.proxy.handle(self, match.group(2), suffix, aggregate=match.group(1) == 'aggregate')
                 return
             if path.startswith('/api/'):
                 if not self._authorized():

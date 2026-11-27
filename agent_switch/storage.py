@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import threading
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 import uuid
 
 
@@ -147,6 +148,30 @@ class Store:
             encrypted = self.cipher.encrypt(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
             atomic_write(self._secret_path(key), encrypted)
 
+    def finish_provider_deletions(self):
+        """Finish unlinking keys after their provider rows have been removed atomically."""
+        with self.lock:
+            state = self.read()
+            pending = state.get('pending_provider_deletions', [])
+            if not pending:
+                return []
+            remaining = []
+            for pid in pending:
+                if any(p['id'] == pid for p in state['providers']):
+                    continue
+                try:
+                    self._secret_path('provider:' + pid).unlink(missing_ok=True)
+                except OSError:
+                    remaining.append(pid)
+            if remaining != pending:
+                def record(s):
+                    if remaining:
+                        s['pending_provider_deletions'] = remaining
+                    else:
+                        s.pop('pending_provider_deletions', None)
+                self.update(record)
+            return remaining
+
     def backup(self, kind, payload):
         bid = uuid.uuid4().hex
         self.put_secret('backup:' + bid, payload)
@@ -160,6 +185,27 @@ class Store:
         if payload is None:
             raise ValueError('备份不存在。')
         return payload
+
+    def check_backup_relay(self, url, active=None):
+        """A restored local endpoint needs the provider(s) referenced by the snapshot."""
+        try:
+            route = urlsplit(url or '')
+            if route.scheme != 'http' or route.hostname not in ('127.0.0.1', 'localhost', '::1'):
+                return
+        except (ValueError, TypeError):
+            return
+        match = re.fullmatch(r'/(proxy|aggregate)/([a-f0-9]{32})(?:/v1)?/?', route.path)
+        if not match:
+            return
+        if match[1] == 'proxy':
+            required = [match[2]]
+        elif isinstance(active, dict) and active.get('id') == match[2]:
+            required = active.get('members', [])
+        else:
+            return
+        available = {p['id'] for p in self.read()['providers']}
+        if any(pid not in available for pid in required):
+            raise ValueError('该备份的本地代理依赖已删除的服务商。请选择其他备份，或重新配置服务商。')
 
 
 def file_snapshot(path: Path):

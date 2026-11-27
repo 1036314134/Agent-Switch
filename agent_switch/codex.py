@@ -7,12 +7,14 @@ import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import time
 import tomllib
 import uuid
 
+from .aggregation import build_group, model_catalog, provider_routes
 from .codex_config import MODEL_FIELDS, official_defaults, patch_config, route_config
 from .storage import atomic_write, decode_snapshot, file_snapshot, find_item, now_iso
 
@@ -86,6 +88,12 @@ class CodexManager:
             token = auth.get('OPENAI_API_KEY')
         if not isinstance(token, str) or not token or not url:
             return None
+        active = state['active'].get('codex') or {}
+        if (active.get('kind') == 'aggregation'
+                and url == f'{self.proxy_origin}/aggregate/{active["id"]}/v1'):
+            saved = self.store.get_secret('aggregate:' + active['id']) or {}
+            if hmac.compare_digest(token.encode(), saved.get('proxy_key', '').encode()):
+                return {'kind': 'aggregation', 'id': active['id']}
         matches = []
         for row in state['providers']:
             if row.get('protocol') != 'openai':
@@ -144,7 +152,9 @@ class CodexManager:
                     'error': '现有配置或凭据格式无法读取；切换已禁用。', 'warnings': []}
         custom = selector != 'openai' or bool(url)
         connection = 'official' if not custom else 'unknown'
-        if active and active['kind'] == 'provider' and url == self.proxy_origin + '/proxy/' + active['id'] + '/v1':
+        if active and active['kind'] == 'aggregation':
+            connection = 'aggregation'
+        elif active and active['kind'] == 'provider' and url == self.proxy_origin + '/proxy/' + active['id'] + '/v1':
             connection = 'proxy'
         elif custom and url.startswith('https://'):
             connection = 'direct'
@@ -190,7 +200,7 @@ class CodexManager:
         return {'proxy': state['settings'].get('codex_proxy_enabled') is True,
                 'preserve': self._preserve_login()}
 
-    def plan(self, kind, item_id):
+    def plan(self, kind, item_id, selection=None):
         with self.store.lock:
             snapshot = self._snapshot()
             raw_config = decode_snapshot(snapshot['config']) if snapshot['config'] else b''
@@ -206,7 +216,9 @@ class CodexManager:
                 raise ValueError('此配置使用系统凭据库或临时登录。请在 Codex 中选择文件凭据后再切换。')
             route = None
             defaults = {}
-            proxied = kind == 'provider' and settings['proxy']
+            group = None
+            catalog = None
+            proxied = kind == 'aggregation' or (kind == 'provider' and settings['proxy'])
             if kind == 'official':
                 item = find_item(self.store, 'codex_accounts', item_id)
                 secret = self.store.get_secret('codex:' + item_id)
@@ -223,11 +235,15 @@ class CodexManager:
                             or self.store.get_secret('codex:official_defaults') or {})
                 if on_official and auth is live_auth:
                     defaults = official_defaults(config)
-            elif kind == 'provider':
-                item = find_item(self.store, 'providers', item_id)
+            elif kind in ('provider', 'aggregation'):
+                if kind == 'aggregation':
+                    item_id = uuid.uuid4().hex
+                    group = build_group(state, selection, item_id)
+                provider_id = group['default_id'] if group else item_id
+                item = find_item(self.store, 'providers', provider_id)
                 if item['protocol'] != 'openai':
                     raise ValueError('Codex 需要 OpenAI Responses 兼容服务商。')
-                secret = self.store.get_secret('provider:' + item_id) or {}
+                secret = self.store.get_secret('provider:' + provider_id) or {}
                 key = secret.get('proxy_key' if proxied else 'api_key')
                 if not key or not secret.get('api_key'):
                     raise ValueError('该服务商尚未保存有效的 API 密钥。')
@@ -242,7 +258,18 @@ class CodexManager:
                 if config.get('forced_login_method') == 'chatgpt' and not _official(auth):
                     raise ValueError('当前配置要求保留 ChatGPT 登录，目标缺少官方文件登录态。')
                 defaults = {'model': item['model'], 'model_reasoning_effort': item.get('effort') or None}
-                route = {'name': 'custom', 'base_url': (self.proxy_origin + '/proxy/' + item_id + '/v1') if proxied else item['base_url'],
+                catalog = model_catalog(group['routes'] if group else provider_routes(item))
+                catalog_name = item_id if group else 'provider-' + _digest(catalog)
+                catalog_path = self.store.root / 'catalogs' / (catalog_name + '.json')
+                defaults['model_catalog_json'] = str(catalog_path)
+                base_url = (self.proxy_origin + '/proxy/' + item_id + '/v1') if proxied else item['base_url']
+                if group or len(catalog['models']) > 1:
+                    # Each selected model takes its reasoning default from the catalog.
+                    defaults['model_reasoning_effort'] = None
+                if group:
+                    base_url = f'{self.proxy_origin}/aggregate/{item_id}/v1'
+                    key = secrets.token_urlsafe(32)
+                route = {'name': 'custom', 'base_url': base_url,
                          'wire_api': 'responses', 'experimental_bearer_token': key,
                          'requires_openai_auth': login_on_disk}
                 if proxied:
@@ -254,6 +281,10 @@ class CodexManager:
                                              'experimental_bearer_token', 'disable_response_storage')})
             values['model_provider'] = 'custom' if route else None
             patched = route_config(text, values, defaults, route, self.proxy_origin)
+            if catalog:
+                profile = config.get('profiles', {}).get(config.get('profile'), {})
+                if any(key in profile for key in ('model_catalog_json', 'model')):
+                    raise ValueError('当前 Codex profile 覆盖模型或模型目录，请先调整该 profile。')
             auth_action = 'keep' if auth is live_auth or auth == live_auth else 'write' if auth is not None else 'remove'
             plan_id = uuid.uuid4().hex
             self.plans = {pid: p for pid, p in self.plans.items() if time.monotonic() - p['created'] <= 300}
@@ -261,16 +292,23 @@ class CodexManager:
                                    'expected': _digest(snapshot), 'config': patched, 'auth': auth, 'auth_action': auth_action,
                                    'kind': kind, 'id': item_id, 'settings': settings,
                                    'target_version': _digest({'item': item, 'secret': secret})}
+            if catalog:
+                self.plans[plan_id].update(catalog=catalog, catalog_path=catalog_path)
+            if group:
+                self.plans[plan_id].update(group=group, group_key=key)
             warnings = ['执行时先加密备份配置及凭据，可在设置中恢复。',
                         '已打开的客户端可能仍使用旧配置。切换后请重启需要使用新账号的客户端。']
             if proxied:
                 warnings.append('本次使用本地代理，需要 Agent Switch 保持运行。')
+            if catalog:
+                warnings.append('模型列表在客户端启动时读取。桌面版请完全退出并重开，CLI 使用托管守护进程时需重启该进程。')
             if auth_action == 'remove':
                 warnings.append('将清除 auth.json 中的旧登录文件，原文件包含在加密备份内。')
             fields = ('model_provider', 'model', 'model_reasoning_effort')
-            return {'plan_id': plan_id, 'summary': f'切换 Codex 到 {item["name"]}', 'proxy_enabled': proxied,
+            return {'plan_id': plan_id, 'summary': '启用 Codex 模型聚合' if group else f'切换 Codex 到 {item["name"]}', 'proxy_enabled': proxied,
+                    'models': list(group['routes'].values()) if group else [],
                     'changes': [{'key': k, 'before': config.get(k), 'after': values[k]} for k in fields],
-                    'files': [str(self.config)] + ([str(self.auth)] if auth_action != 'keep' else []),
+                    'files': [str(self.config)] + ([str(catalog_path)] if catalog else []) + ([str(self.auth)] if auth_action != 'keep' else []),
                     'warnings': warnings}
 
     def _restore_files(self, snapshot, *, restore_auth=True):
@@ -291,9 +329,13 @@ class CodexManager:
             if _digest(self._snapshot()) != plan['expected']:
                 raise ValueError('Codex 配置在预览后发生了变化；未写入，请重新预览。')
             collection = 'codex_accounts' if plan['kind'] == 'official' else 'providers'
-            item = find_item(self.store, collection, plan['id'])
-            secret = self.store.get_secret(('codex:' if plan['kind'] == 'official' else 'provider:') + plan['id'])
             state = self.store.read()
+            group = plan.get('group')
+            if group and build_group(state, group, plan['id']) != group:
+                raise ValueError('聚合成员或模型已改变，请重新预览。')
+            target_id = group['default_id'] if group else plan['id']
+            item = find_item(self.store, collection, target_id)
+            secret = self.store.get_secret(('codex:' if plan['kind'] == 'official' else 'provider:') + target_id)
             if (_digest({'item': item, 'secret': secret}) != plan['target_version']
                     or self._settings_for_switch(state) != plan['settings']):
                 raise ValueError('目标账号、服务商或代理设置已改变，请重新预览。')
@@ -313,22 +355,40 @@ class CodexManager:
             if _digest(self._snapshot()) != plan['expected']:
                 raise ValueError('Codex 文件在备份期间发生了变化，请重新预览。')
             try:
+                if plan.get('catalog'):
+                    # Catalogs are immutable so a backup restores its exact model list.
+                    atomic_write(plan['catalog_path'], json.dumps(plan['catalog'], ensure_ascii=False).encode())
+                if group:
+                    self.store.put_secret('aggregate:' + plan['id'], {'proxy_key': plan['group_key']})
                 if plan['auth_action'] == 'write':
                     atomic_write(self.auth, json.dumps(plan['auth'], indent=2).encode())
                 elif plan['auth_action'] == 'remove':
                     self.auth.unlink(missing_ok=True)
                 atomic_write(self.config, plan['config'].encode('utf-8'))
-                self.store.update(lambda s: s['active'].__setitem__('codex', {'kind': plan['kind'], 'id': plan['id']}))
+                def save_active(s):
+                    s['active']['codex'] = group or {'kind': plan['kind'], 'id': plan['id']}
+                    if group:
+                        s['settings']['codex_aggregation'] = {k: group[k] for k in ('members', 'default_id')}
+                self.store.update(save_active)
             except Exception:
                 self._restore_files(snapshot, restore_auth=plan['auth_action'] != 'keep')
                 raise
             self.plans.pop(plan_id, None)
-            return {'backup_id': backup, 'restart_required': True, 'message': '切换完成。请重启目标客户端或新建会话。'}
+            message = '模型聚合已启用。请彻底重启 Codex 以加载模型列表。' if group else '切换完成。请重启目标客户端或新建会话。'
+            return {'backup_id': backup, 'restart_required': True, 'message': message}
 
     def restore_backup(self, payload):
         if Path(payload.get('home', '')).resolve() != self.home:
             raise ValueError('备份所属 CODEX_HOME 与当前不一致，未恢复。')
         with self.store.lock:
+            if payload.get('config'):
+                try:
+                    config = tomllib.loads(decode_snapshot(payload['config']).decode('utf-8-sig'))
+                    table = config.get('model_providers', {}).get(config.get('model_provider'), {})
+                except (ValueError, AttributeError, TypeError):
+                    table = {}
+                if isinstance(table, dict):
+                    self.store.check_backup_relay(table.get('base_url'), payload.get('active'))
             current = self._snapshot()
             backup = self.store.backup('codex', {'home': str(self.home), **current, 'active': self.store.read()['active'].get('codex')})
             try:

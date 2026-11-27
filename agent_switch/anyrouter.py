@@ -116,7 +116,7 @@ def _reuse(record, site_id):
         return {**record, 'reused_record': True}
     # Each card keeps its own history even when two cards use the same account.
     fields = ('status', 'message', 'reward', 'reward_unit', 'anyrouter_account',
-              'anyrouter_done_for_day', 'balance', 'historicUsage')
+              'anyrouter_done_for_day', 'claim', 'balance', 'historicUsage')
     return {key: record[key] for key in fields if key in record}
 
 
@@ -168,6 +168,9 @@ def browser_checkin(site, secret, history, *, ledger_link=None):
                                reward=DAILY_CREDIT, reward_unit='站内美元额度', **meta)
             if item.get('creditStatus') == 'already_claimed':
                 return _result('already', '原每日账本记录官网已确认该账号今天领过额度。', **meta)
+            if item.get('creditStatus') == 'sign_in_success' and (completed is None or completed.get('claim') != 'accepted'):
+                return _result('unverified', '原每日账本记录官网已接受签到，额度到账待核实。',
+                               claim='accepted', **meta)
             if completed is not None:
                 return _reuse(completed, site['id'])
             return _result('unverified', '原每日账本显示该账号今天已登录，额度到账未核实。', **meta)
@@ -179,7 +182,10 @@ def browser_checkin(site, secret, history, *, ledger_link=None):
     result = _login(username, password)
     status = result.get('status')
     if status == 'manual_required':
-        return _result('manual_required', 'AnyRouter 官网要求人工验证。请打开官网完成验证后重试。', **meta)
+        if result.get('attempted') and result.get('claim') == 'accepted':
+            return _result('unverified', '官网已接受签到，后续余额读取需要人工验证。', claim='accepted',
+                           anyrouter_done_for_day=True, **meta)
+        return _result('manual_required', 'AnyRouter 官网要求人工验证。请打开官网完成验证。', **meta)
     if status == 'error':
         messages = {
             'INVALID_INPUT': '用户名或密码格式无效，请检查该账号的配置。',
@@ -190,10 +196,15 @@ def browser_checkin(site, secret, history, *, ledger_link=None):
             'CHROME_UNAVAILABLE': '无法启动 Chrome，请确认本机已安装 Google Chrome。',
             'UNEXPECTED_ORIGIN': '登录页面离开了 AnyRouter 官网，已停止。',
             'SITE_CONFIGURATION_UNAVAILABLE': '未能读取 AnyRouter 的额度换算单位。',
+            'LOGIN_PAGE_UNAVAILABLE': '无法打开 AnyRouter 登录页，请检查网络后重试。',
+            'LOGIN_FORM_UNAVAILABLE': '未能操作 AnyRouter 官方登录表单，请检查官网页面后重试。',
+            'LOGIN_NOT_SUBMITTED': '官网表单未提交登录请求，请检查账号配置和官网提示。',
         }
         return _result('error', messages.get(result.get('code'), '无法完成 AnyRouter 网页登录。'), **meta)
 
     meta['anyrouter_done_for_day'] = True
+    if result.get('claim') in ('accepted', 'already') and result.get('code') != 'ACCOUNT_IDENTITY_MISMATCH':
+        meta['claim'] = result['claim']
     reading = _snapshot(result)
     if status != 'observed' or reading is None:
         messages = {

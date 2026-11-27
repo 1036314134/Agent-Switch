@@ -148,6 +148,27 @@ class CodexTests(TemporaryStoreCase):
         self.assertEqual(tomllib.loads(self.manager.config.read_text())["model"], "changed elsewhere")
         self.assertEqual(json.loads(self.manager.auth.read_text()), official())
 
+    def test_single_provider_catalog_persists_across_proxy_and_direct_switches_and_backups(self):
+        self.store.update(lambda state: state["providers"][0].update(extra_models=["model-b", "model-c"]))
+        for relay in (False, True):
+            with self.subTest(relay=relay):
+                self.store.update(lambda state: state["settings"].update(codex_proxy_enabled=relay))
+                self.manager.activate(self.manager.plan("provider", "provider1")["plan_id"])
+                config = tomllib.loads(self.manager.config.read_text())
+                catalog_path = Path(config["model_catalog_json"])
+                before = catalog_path.read_bytes()
+                self.assertEqual([m["slug"] for m in json.loads(before)["models"]], ["third-party-model", "model-b", "model-c"])
+                self.assertEqual(config["model"], "third-party-model")
+                self.assertNotIn("model_reasoning_effort", config)
+        self.store.update(lambda state: state["providers"][0].update(model="model-c", extra_models=["third-party-model"]))
+        activation = self.manager.activate(self.manager.plan("provider", "provider1")["plan_id"])
+        config = tomllib.loads(self.manager.config.read_text())
+        self.assertEqual(config["model"], "model-c")
+        self.assertNotEqual(config["model_catalog_json"], str(catalog_path))
+        self.assertEqual(catalog_path.read_bytes(), before)
+        self.manager.restore_backup(self.store.load_backup(activation['backup_id']))
+        self.assertEqual(tomllib.loads(self.manager.config.read_text())["model_catalog_json"], str(catalog_path))
+
     def test_changed_target_invalidates_preview(self):
         preview = self.manager.plan("provider", "provider1")
         self.store.update(lambda state: state["providers"][0].update(model="changed"))
@@ -450,6 +471,16 @@ class CheckinTests(TemporaryStoreCase):
             self.assertEqual(self.manager.run(sites[1]["id"])["results"], [results[1]])
             self.assertEqual(len(self.store.read()["checkins"]), 3)
             self.assertEqual(len(self.calls), 1)
+
+    def test_one_broken_account_vault_does_not_abort_the_batch(self):
+        broken = self.site()
+        working = self.site()
+        self.store._secret_path('site:' + broken['id']).write_bytes(b'broken-fixture')
+        self.route("GET", "/api/user/checkin", {"success": True, "data": {"checked_in_today": True}})
+        results = self.manager.run(all_sites=True)["results"]
+        self.assertEqual([(r["site_id"], r["status"]) for r in results],
+                         [(broken["id"], "error"), (working["id"], "already")])
+        self.assertEqual(len(self.calls), 1)
 
     def test_anyrouter_login_identity_mismatch_stops(self):
         site = self.site(adapter="anyrouter", auth_mode="password", username="alice", password="fixture-password")

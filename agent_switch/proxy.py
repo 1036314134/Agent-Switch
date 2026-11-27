@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import http.client
 import ipaddress
+import itertools
 import json
 import re
 import socket
@@ -14,6 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from .aggregation import MODEL_ID, PREFIX
 from .telemetry import count, utc_now
 
 
@@ -96,6 +98,22 @@ def _dict(value):
     return value if isinstance(value, dict) else {}
 
 
+def gemini_json_events(response):
+    """Adapt a buffered Gemini JSON response to the SSE requested by the desktop client."""
+    raw = response.read(MAX_REQUEST + 1)
+    if len(raw) > MAX_REQUEST:
+        raise ValueError()
+    chunks = json.loads(raw)
+    if not isinstance(chunks, list):
+        chunks = [chunks]
+    if not chunks or not all(isinstance(chunk, dict) and
+                             any(key in chunk for key in ("candidates", "promptFeedback", "usageMetadata", "error"))
+                             for chunk in chunks):
+        raise ValueError()
+    return (b"data: " + json.dumps(chunk, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n\n"
+            for chunk in chunks)
+
+
 def _codex_session_id(headers, body):
     # Record only a UUID, never an arbitrary incoming header or request payload.
     for value in (*[headers.get(k) for k in ("session_id", "x-session-id", "session-id", "thread-id")],
@@ -103,6 +121,22 @@ def _codex_session_id(headers, body):
         if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
             return value.lower()
     return None
+
+
+def gemini_tool_pricing(tools):
+    # Only the native tool names determine this category. Do not store URLs, queries, or schemas.
+    if not isinstance(tools, list) or not tools:
+        return "unknown"
+    kinds = set()
+    for item in tools:
+        if not isinstance(item, dict) or not item:
+            return "unknown"
+        kinds.update(key.replace("_", "").lower() for key in item)
+    if kinds <= {"urlcontext", "filesearch"}:
+        return "retrieval"
+    if kinds <= {"googlesearch", "googlesearchretrieval"}:
+        return "search"
+    return "unknown"
 
 
 class StreamMetadata:
@@ -118,6 +152,9 @@ class StreamMetadata:
         self.terminal = False
         self.failed = False
         self.incomplete = False
+        self.gemini_output = False
+        self.gemini_prompt_tokens = None
+        self.metadata_truncated = False
 
     def _set(self, key, value):
         if value is not None:
@@ -179,11 +216,20 @@ class StreamMetadata:
             self._set("cache_write_tokens", count(usage.get("cache_write_input_tokens", usage.get("cache_write_tokens",
                                                   usage.get("cache_creation_input_tokens", details_in.get("cache_write_tokens"))))))
             self._set("reasoning_tokens", count(details_out.get("reasoning_tokens")))
+            writes = _dict(details_in.get("cache_write_tokens_details"))
+            self._set("cache_write_30m_tokens", count(writes.get("ttl_30m_tokens")))
+            self._set("cache_write_12h_tokens", count(writes.get("ttl_12h_tokens")))
             self.values["usage_source"] = "upstream_usage"
         gemini_usage = _dict(value.get("usageMetadata"))
         if gemini_usage:
-            self._set("input_tokens", count(gemini_usage.get("promptTokenCount")))
-            self._set("cached_input_tokens", count(gemini_usage.get("cachedContentTokenCount", 0)))
+            prompt = count(gemini_usage.get("promptTokenCount"))
+            if prompt is not None:
+                self.gemini_prompt_tokens = prompt
+            self._set("tool_input_tokens", count(gemini_usage.get("toolUsePromptTokenCount")))
+            if self.gemini_prompt_tokens is not None:
+                self.values["input_tokens"] = self.gemini_prompt_tokens + self.values.get("tool_input_tokens", 0)
+            if "cachedContentTokenCount" in gemini_usage or "cached_input_tokens" not in self.values:
+                self._set("cached_input_tokens", count(gemini_usage.get("cachedContentTokenCount", 0)))
             candidates = count(gemini_usage.get("candidatesTokenCount"))
             thoughts = count(gemini_usage.get("thoughtsTokenCount", 0))
             if candidates is not None and thoughts is not None:
@@ -194,6 +240,14 @@ class StreamMetadata:
         if isinstance(choices, list) and any(isinstance(c, dict) and c.get("finish_reason") is not None for c in choices):
             self.terminal = True
         candidates = value.get("candidates")
+        if self.protocol == "gemini" and isinstance(candidates, list):
+            for candidate in candidates:
+                parts = _dict(_dict(candidate).get("content")).get("parts")
+                if isinstance(parts, list) and any(isinstance(part, dict) and not part.get("thought") and
+                    any(part.get(key) for key in ("text", "functionCall", "inlineData", "fileData",
+                                                  "executableCode", "codeExecutionResult")) for part in parts):
+                    self.gemini_output = True
+                    break
         if isinstance(candidates, list) and any(isinstance(c, dict) and c.get("finishReason") for c in candidates):
             self.terminal = True
         if _dict(value.get("promptFeedback")).get("blockReason"):
@@ -232,6 +286,7 @@ class StreamMetadata:
                 if len(self.buffer) > MAX_METADATA:
                     self.buffer.clear()
                     self.dropping = True
+                    self.metadata_truncated = True
                 break
             line = bytes(self.buffer[:index]).rstrip(b"\r")
             del self.buffer[:index + 1]
@@ -243,6 +298,7 @@ class StreamMetadata:
                 if self.event_bytes > MAX_METADATA:
                     self.event_lines.clear()
                     self.dropping = True
+                    self.metadata_truncated = True
                 else:
                     self.event_lines.append(content)
 
@@ -286,7 +342,7 @@ class Proxy:
         handler.wfile.flush()
         handler.close_connection = True
 
-    def handle(self, handler, provider_id, suffix):
+    def handle(self, handler, provider_id, suffix, *, aggregate=False):
         started = time.monotonic()
         try:
             if not ipaddress.ip_address(handler.client_address[0]).is_loopback:
@@ -296,9 +352,20 @@ class Proxy:
             self._error(handler, 403, "连接来源无效。")
             return
         with self.store.lock:
-            provider = next((p for p in self.store.read().get("providers", []) if p.get("id") == provider_id), None)
-            secret = self.store.get_secret("provider:" + provider_id) if provider else None
-        if not provider or not secret or not secret.get("api_key") or not secret.get("proxy_key"):
+            state = self.store.read()
+            group_id = provider_id
+            if aggregate:
+                group = state.get('active', {}).get('codex') or {}
+                if group.get('kind') != 'aggregation' or group.get('id') != group_id:
+                    self._error(handler, 404, "该聚合配置已停用，请重新加载 Codex。")
+                    return
+                secret = self.store.get_secret('aggregate:' + group_id)
+                protocol = "openai"
+            else:
+                provider = next((p for p in state.get("providers", []) if p.get("id") == provider_id), None)
+                secret = self.store.get_secret("provider:" + provider_id) if provider else None
+                protocol = provider.get("protocol", "openai") if provider else None
+        if not secret or not secret.get("proxy_key") or (not aggregate and not secret.get("api_key")):
             self._error(handler, 404, "服务商不存在或尚未设置密钥。")
             return
         parsed_suffix = urllib.parse.urlsplit(suffix)
@@ -312,11 +379,13 @@ class Proxy:
         if parsed_suffix.scheme or parsed_suffix.netloc or parsed_suffix.fragment or any(k not in ("alt", "key") for k in query):
             self._error(handler, 400, "请求路径或参数不受支持。")
             return
-        protocol = provider.get("protocol", "openai")
         path = parsed_suffix.path
         method = handler.command
         model_match = re.fullmatch(r"/(v1beta|v1)/models/([A-Za-z0-9_.-]+):(generateContent|streamGenerateContent|countTokens)", path)
-        if protocol == "openai":
+        if aggregate:
+            allowed = ((method == 'POST' and path in ('/v1/responses', '/v1/responses/compact'))
+                       or (method == 'GET' and path == '/v1/models')) and not query
+        elif protocol == "openai":
             allowed = (method == "POST" and path in ("/v1/responses", "/v1/responses/compact", "/v1/chat/completions")) or (method == "GET" and path == "/v1/models")
         elif protocol == "gemini":
             allowed = (method == "POST" and bool(model_match)) or (method == "GET" and path in ("/v1beta/models", "/v1/models"))
@@ -327,6 +396,11 @@ class Proxy:
             return
         if "alt" in query and query["alt"] != ["sse"]:
             self._error(handler, 400, "只支持 alt=sse。")
+            return
+        if aggregate and method == 'GET':
+            handler.json(200, {'object': 'list', 'data': [
+                {'id': slug, 'object': 'model', 'owned_by': route['name']}
+                for slug, route in group['routes'].items()]})
             return
         body = None
         request_json = {}
@@ -355,9 +429,41 @@ class Proxy:
                 return
         requested_model = request_json.get("model")
         forwarded_model = requested_model
+        if aggregate:
+            if not isinstance(requested_model, str):
+                self._error(handler, 400, "聚合请求必须包含模型 ID。")
+                return
+            route = group['routes'].get(requested_model)
+            if route:
+                provider_id = route['provider_id']
+                forwarded_model = route['model']
+            elif MODEL_ID.fullmatch(requested_model) and not requested_model.startswith(PREFIX):
+                provider_id = group['default_id']
+            else:
+                self._error(handler, 404, "所选聚合模型已移除或无效，请重新加载模型列表。")
+                return
+            with self.store.lock:
+                state = self.store.read()
+                active = state.get('active', {}).get('codex') or {}
+                provider = next((p for p in state['providers'] if p['id'] == provider_id), None)
+                if (active.get('id') != group_id or not provider or provider['protocol'] != 'openai'
+                        or provider['base_url'] != group['endpoints'][provider_id]):
+                    self._error(handler, 409, "服务商地址或聚合配置已改变，请重新启用聚合。")
+                    return
+                secret = self.store.get_secret('provider:' + provider_id) or {}
+            if not secret.get('api_key'):
+                self._error(handler, 404, "此聚合服务商缺少 API 密钥。")
+                return
+            if forwarded_model != requested_model:
+                request_json['model'] = forwarded_model
+                body = json.dumps(request_json, ensure_ascii=False).encode()
         if model_match:
             requested_model = model_match.group(2)
-            forwarded_model = provider.get("model") or requested_model
+            # agy CLI can send its own model alias. Keep declared API model IDs intact.
+            if requested_model not in provider.get("extra_models", []):
+                forwarded_model = provider.get("model") or requested_model
+            else:
+                forwarded_model = requested_model
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", forwarded_model):
                 self._error(handler, 400, "服务商模型 ID 无效。")
                 return
@@ -367,6 +473,10 @@ class Proxy:
                      role="subagent" if handler.headers.get("x-openai-subagent") else "agent",
                      request_model=_safe_string(requested_model), forwarded_model=_safe_string(forwarded_model),
                      configured_model=provider.get("model"), prices=provider.get("prices"), status="incomplete")
+        if urllib.parse.urlsplit(provider["base_url"]).hostname == "anyrouter.top":
+            event["pricing_origin"] = "anyrouter.top"
+        if protocol == "gemini" and request_json.get("tools"):
+            event["tool_pricing"] = gemini_tool_pricing(request_json["tools"])
         thinking = _dict(_dict(request_json.get("generationConfig")).get("thinkingConfig"))
         event["requested_effort"] = _safe_string(_dict(request_json.get("reasoning")).get("effort") or request_json.get("reasoning_effort") or thinking.get("thinkingLevel"))
         event["thinking_budget"] = thinking.get("thinkingBudget")
@@ -416,7 +526,27 @@ class Proxy:
                     event["status"], event["error_code"] = "error", "upstream_encoding_unsupported"
                     self._error(handler, 502, "上游未遵守 identity 编码请求，无法安全透传。")
                     return
-                streaming = "text/event-stream" in content_type.lower()
+                media_type = content_type.partition(";")[0].strip().lower()
+                streaming = media_type == "text/event-stream"
+                gemini_sse = protocol == "gemini" and path.endswith(":streamGenerateContent") and query.get("alt") == ["sse"]
+                chunks = iter(lambda: response.read1(64 * 1024), b"")
+                if 200 <= code < 300 and gemini_sse and not streaming:
+                    try:
+                        if media_type != "application/json" and not media_type.endswith("+json"):
+                            raise ValueError()
+                        chunks = gemini_json_events(response)
+                    except (ValueError, RecursionError):
+                        event.update(status="error", error_code="upstream_non_gemini_response")
+                        self._error(handler, 502, "上游没有返回 Gemini 模型响应。请核对服务商的 API 地址、协议和令牌分组。")
+                        return
+                    streaming, content_type = True, "text/event-stream; charset=utf-8"
+                if gemini_sse and 200 <= code < 300:
+                    first_chunk = next(chunks, b"")
+                    if not first_chunk:
+                        event.update(status="incomplete", error_code="upstream_empty_gemini_output")
+                        self._error(handler, 502, "上游返回了空响应，请核对模型协议与令牌分组。")
+                        return
+                    chunks = itertools.chain((first_chunk,), chunks)
                 observed = StreamMetadata(protocol, streaming)
                 observed.observe_model_header(response.headers)
                 handler.send_response(code)
@@ -431,10 +561,7 @@ class Proxy:
                 handler.end_headers()
                 response_started = True
                 handler.close_connection = True
-                while True:
-                    data = response.read1(64 * 1024)
-                    if not data:
-                        break
+                for data in chunks:
                     observed.feed(data)
                     handler.wfile.write(data)
                     handler.wfile.flush()
@@ -443,6 +570,14 @@ class Proxy:
                 if code >= 400 or observed.failed:
                     event["status"] = "error"
                     event.setdefault("error_code", "upstream_http_error")
+                elif gemini_sse and not observed.gemini_output and not observed.metadata_truncated:
+                    event.update(status="incomplete", error_code="upstream_empty_gemini_output")
+                    if not observed.terminal:
+                        # A stream that closed without a reply or terminal event can still report an error in-band.
+                        failure = {"error": {"code": 502, "status": "UNAVAILABLE",
+                                             "message": "上游未返回可显示的 Gemini 内容或工具调用。请核对模型协议与令牌分组。"}}
+                        handler.wfile.write(b"\n\ndata: " + json.dumps(failure).encode("ascii") + b"\n\n")
+                        handler.wfile.flush()
                 elif observed.incomplete or (inference and not observed.terminal):
                     event["status"] = "incomplete"
                     event["error_code"] = "upstream_incomplete"

@@ -29,7 +29,7 @@ function chromeExecutable() {
   return null;
 }
 
-async function restrictNetwork(context, page, origin, credentials = {}, hasFormValues = () => false) {
+async function restrictNetwork(context, page, origin, credentials = {}, hasFormValues = () => false, onLogin = () => {}) {
   function exposesCredentials(url) {
     if (url.username || url.password) return true;
     for (const part of url.pathname.split('/')) {
@@ -91,6 +91,7 @@ async function restrictNetwork(context, page, origin, credentials = {}, hasFormV
     if (request.method() === 'POST' && ['/api/user/login', '/api/user/sign_in'].includes(url.pathname)) {
       if (submitted.has(url.pathname)) return route.abort();
       submitted.add(url.pathname);
+      if (url.pathname === '/api/user/login') onLogin();
     }
     return route.fallback();
   });
@@ -123,7 +124,12 @@ function claimFromResponse(response) {
 
 async function dismissNotice(page) {
   const close = page.getByRole('button', { name: /^(今日关闭|Hide Today|Close for today)$/i });
-  if (await close.isVisible()) await close.click();
+  if (!await close.isVisible()) return;
+  // The official modal remains visible during its exit animation, then unmounts.
+  // It may also close itself while Playwright is waiting for the button to settle.
+  try { await close.click({ timeout: 3000 }); }
+  catch (error) { if (await close.isVisible()) throw error; }
+  await close.waitFor({ state: 'hidden' });
 }
 
 function observeResponse(page, origin, pathname, method, timeout) {
@@ -139,10 +145,11 @@ async function observeAccount(context, credentials, origin = ORIGIN) {
   let attempted = false;
   let formValuesEntered = false;
   let claim = 'unknown';
+  let failureCode = 'LOGIN_PAGE_UNAVAILABLE';
   try {
-    await restrictNetwork(context, page, origin, credentials, () => formValuesEntered);
-    const statusResponse = observeResponse(page, origin, '/api/status', 'GET', 15000);
-    await page.goto(origin + '/login', { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await restrictNetwork(context, page, origin, credentials, () => formValuesEntered, () => { attempted = true; });
+    const statusResponse = observeResponse(page, origin, '/api/status', 'GET', 45000);
+    await page.goto(origin + '/login', { waitUntil: 'domcontentloaded', timeout: 45000 });
     if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
     if (new URL(page.url()).origin !== origin) return result('error', 'UNEXPECTED_ORIGIN');
     const status = await statusResponse;
@@ -151,10 +158,12 @@ async function observeAccount(context, credentials, origin = ORIGIN) {
     if (status?.success !== true || !Number.isFinite(unit) || unit <= 0) {
       return result('error', 'SITE_CONFIGURATION_UNAVAILABLE');
     }
+    failureCode = 'LOGIN_FORM_UNAVAILABLE';
     await dismissNotice(page);
-    const emailLogin = page.getByRole('button', { name: /使用 邮箱或用户名 登录|Use Email or Username/i });
-    if (await emailLogin.isVisible()) await emailLogin.click();
+    const emailLogin = page.getByRole('button', { name: /使用\s*邮箱或用户名\s*登录|Use Email or Username/i });
     const username = page.locator('#username');
+    await Promise.any([emailLogin, username].map(control => control.waitFor({ state: 'visible' })));
+    if (await emailLogin.isVisible()) await emailLogin.click();
     await username.waitFor({ state: 'visible' });
     if (new URL(page.url()).origin !== origin) return result('error', 'UNEXPECTED_ORIGIN');
     if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
@@ -163,13 +172,13 @@ async function observeAccount(context, credentials, origin = ORIGIN) {
     await page.locator('#password').fill(credentials.password);
     await dismissNotice(page);
     if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
-    const loginResponse = observeResponse(page, origin, '/api/user/login', 'POST', 25000);
-    const signInResponse = observeResponse(page, origin, '/api/user/sign_in', 'POST', 30000);
-    attempted = true;
+    const loginResponse = observeResponse(page, origin, '/api/user/login', 'POST', 30000);
+    const signInResponse = observeResponse(page, origin, '/api/user/sign_in', 'POST', 45000);
     // The official page signs in after login. Observe that request, never send another.
     await page.getByRole('button', { name: /^(继续|Continue)$/i }).click();
     const login = await loginResponse;
-    if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', true);
+    if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
+    if (!attempted) return result('error', 'LOGIN_NOT_SUBMITTED');
     if (login?.success === false) {
       if (HUMAN_TEXT.test(String(login.message || ''))) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', true);
       return result('error', 'LOGIN_FAILED', true);
@@ -203,7 +212,7 @@ async function observeAccount(context, credentials, origin = ORIGIN) {
     return result('observed', 'ACCOUNT_OBSERVED', true, claim, profile.quota / unit, profile.used / unit);
   } catch {
     if (await needsHuman(page).catch(() => false)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
-    return attempted ? result('unverified', 'LOGIN_RESULT_UNKNOWN', true, claim) : result('error', 'SITE_REQUEST_FAILED');
+    return attempted ? result('unverified', 'LOGIN_RESULT_UNKNOWN', true, claim) : result('error', failureCode);
   }
 }
 

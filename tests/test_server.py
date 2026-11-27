@@ -1,11 +1,14 @@
 """Exercise the actual dashboard handler against isolated state and fake clients."""
 import http.client
+from contextlib import contextmanager
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
 import threading
 import time
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -14,6 +17,40 @@ from urllib.parse import urlencode
 from agent_switch.server import Application, make_server
 from agent_switch.browser_session import EXTENSION_ORIGIN
 from agent_switch.storage import Store
+
+
+@contextmanager
+def responses_upstream():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            requests.append((self.path, self.headers['Authorization'], body['model']))
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            self.wfile.write(b'data: {"type":"response.completed"}\n\n')
+
+        def do_GET(self):
+            if self.path != '/v1/models' or self.headers.get('Authorization') != 'Bearer test-key-0':
+                self.send_error(401)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"extra"},{"id":"same-model"},{"id":"extra"},{"id":"bad id"}]}')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}', requests
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class TestCipher:
@@ -61,6 +98,163 @@ class ServerTests(unittest.TestCase):
         client.close()
         return result
 
+    def test_aggregation_model_picker_dispatch_and_restore(self):
+        self.app.codex.proxy_origin = self.app.origin
+        def post(path, data):
+            code, _, body = self.call(path, data)
+            self.assertEqual(code, 200, body)
+            return json.loads(body)
+
+        with responses_upstream() as (first, first_calls), responses_upstream() as (second, second_calls):
+            members = []
+            for index, url in enumerate((first, second)):
+                row = post('/api/providers/save', {'name': f'Upstream {index}', 'model': 'same-model',
+                           'extra_models': ['extra'], 'base_url': url, 'api_key': f'test-key-{index}'})['provider']
+                members.append(row['id'])
+            self.assertEqual(post('/api/providers/models', {'id': members[0]})['models'], ['extra', 'same-model'])
+            self.assertEqual(self.call('/api/providers/models', {'id': members[1]})[0], 400)
+            plan = post('/api/codex/plan', {'kind': 'aggregation', 'selection': {'members': members, 'default_id': members[0]}})
+            self.assertFalse(self.app.codex.config.exists())
+            activation = post('/api/codex/activate', {'plan_id': plan['plan_id']})
+            config = tomllib.loads(self.app.codex.config.read_text())
+            catalog = json.loads(Path(config['model_catalog_json']).read_bytes())['models']
+            route = config['model_providers']['custom']
+            self.assertNotIn('test-key', str(config))
+            self.assertEqual(self.app.codex.status()['connection'], 'aggregation')
+            headers = {'Authorization': 'Bearer ' + route['experimental_bearer_token']}
+            path = route['base_url'].removeprefix(self.app.origin)
+            self.assertEqual(self.call(path + '/models', authorized=False)[0], 401)
+            code, _, body = self.call(path + '/models', headers=headers, authorized=False)
+            self.assertEqual(code, 200)
+            self.assertEqual([m['id'] for m in json.loads(body)['data']], [m['slug'] for m in catalog])
+            self.assertEqual(len(catalog), 4)
+            def infer(model):
+                return self.call(path + '/responses', {'model': model, 'input': 'fixture'}, headers=headers, authorized=False)[0]
+            for model in (catalog[0]['slug'], catalog[2]['slug'], catalog[3]['slug'], 'plain-model'):
+                self.assertEqual(infer(model), 200)
+            self.assertEqual(infer('as-provider-unknown/model'), 404)
+            self.assertEqual(first_calls, [('/v1/responses', 'Bearer test-key-0', m) for m in ('same-model', 'plain-model')])
+            self.assertEqual(second_calls, [('/v1/responses', 'Bearer test-key-1', m) for m in ('same-model', 'extra')])
+            events = self.app.telemetry.list_events(10)
+            self.assertTrue(any(e['provider_id'] == members[1] and e['forwarded_model'] == 'extra'
+                                and e['request_model'] == catalog[3]['slug'] for e in events))
+            single = post('/api/codex/switch', {'kind': 'provider', 'id': members[1]})
+            single_cfg = tomllib.loads(self.app.codex.config.read_text())
+            single_models = json.loads(Path(single_cfg['model_catalog_json']).read_bytes())['models']
+            self.assertEqual([m['slug'] for m in single_models], ['same-model', 'extra'])
+            self.assertEqual(infer(catalog[2]['slug']), 404)
+            self.app.codex.restore_backup(self.store.load_backup(single['backup_id']))
+            self.assertEqual(infer(catalog[2]['slug']), 200)
+            post('/api/providers/save', {'id': members[1], 'name': 'Moved', 'base_url': first, 'api_key': 'new-test-key'})
+            self.assertEqual(infer(catalog[2]['slug']), 409)
+            self.assertEqual(len(first_calls), 2)
+            self.app.codex.restore_backup(self.store.load_backup(activation['backup_id']))
+            self.assertFalse(self.app.codex.config.exists())
+
+    def test_aggregation_rejects_changed_model_list_before_activation(self):
+        provider = self.app.save_provider({'name': 'Test', 'model': 'a', 'api_key': 'test', 'base_url': 'http://127.0.0.1:1313'})['provider']
+        selection = {'members': [provider['id']], 'default_id': provider['id']}
+        plan = self.app.codex.plan('aggregation', None, selection)
+        self.app.save_provider({**provider, 'extra_models': ['b']})
+        with self.assertRaisesRegex(ValueError, '重新预览'):
+            self.app.codex.activate(plan['plan_id'])
+        self.assertFalse(self.app.codex.config.exists())
+
+    def test_gemini_model_discovery_keeps_same_origin_and_deduplicates_pages(self):
+        data = {"name": "Gemini", "protocol": "gemini", "base_url": "http://127.0.0.1:1313",
+                "model": "gemini-a", "extra_models": ["gemini-b"], "api_key": "test-key"}
+        provider = self.app.save_provider(data)['provider']
+        pages = [{"models": [{"name": "models/gemini-a"}], "nextPageToken": "token/+?"},
+                 {"models": [{"name": "models/gemini-a"}, {"name": "models/gemini-b"}, {"name": "bad/path"}]}]
+        with patch("agent_switch.server.json_request", side_effect=pages) as fetch:
+            code, _, raw = self.call('/api/providers/models', {'id': provider['id']})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)['models'], ['gemini-a', 'gemini-b'])
+        endpoint = data['base_url'] + '/v1beta/models'
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [endpoint, endpoint + '?pageToken=token%2F%2B%3F'])
+        self.assertTrue(all(call.kwargs['headers'] == {'x-goog-api-key': 'test-key'} for call in fetch.call_args_list))
+        with self.assertRaisesRegex(ValueError, 'Gemini'):
+            self.app.save_provider({**provider, "extra_models": ["wrong/path"]})
+
+    def test_aggregation_capabilities_are_scoped_to_known_models(self):
+        site = {'name': 'Legacy', 'model': 'base', 'extra_models': ['other'], 'effort': 'low',
+                'api_key': 'test', 'base_url': 'http://127.0.0.1:1313'}
+        first = self.app.save_provider(site)['provider']
+        self.store.update(lambda state: state['providers'][0].pop('aggregation_capabilities'))
+        second = self.app.save_provider({**site, 'name': 'Multimodal', 'effort': 'high',
+            'aggregation_capabilities': {'image_input': True, 'reasoning_levels': ['high', 'medium']}})['provider']
+        with self.assertRaises(ValueError):
+            self.app.save_provider({**second, 'aggregation_capabilities': {'reasoning_levels': ['typo']}})
+        with self.assertRaises(ValueError):
+            self.app.save_provider({**second, 'aggregation_capabilities': {'image_input': 'false'}})
+        selection = {'members': [first['id'], second['id']], 'default_id': first['id']}
+        plan = self.app.codex.plan('aggregation', None, selection)
+        self.app.codex.activate(plan['plan_id'])
+        config = tomllib.loads(self.app.codex.config.read_text(encoding='utf-8'))
+        self.assertNotIn('model_reasoning_effort', config)
+        models = json.loads(Path(config['model_catalog_json']).read_bytes())['models']
+        declared = [(m['input_modalities'], [r['effort'] for r in m['supported_reasoning_levels']],
+                     m.get('default_reasoning_level')) for m in models]
+        self.assertEqual(declared, [(['text'], ['low'], 'low'), (['text'], [], None),
+                                    (['text', 'image'], ['medium', 'high'], 'high'),
+                                    (['text', 'image'], ['medium', 'high'], 'high')])
+        self.assertEqual([m['supports_reasoning_summaries'] for m in models], [True, False, True, True])
+        self.assertTrue(all(m['default_reasoning_summary'] == 'none' for m in models))
+
+    def test_delete_shared_provider_removes_key_and_preserves_usage(self):
+        def create(name):
+            return self.app.save_provider({'name': name, 'base_url': 'http://127.0.0.1:1414',
+                                           'model': 'demo', 'api_key': 'test-' + name})['provider']['id']
+        first, second = create('first'), create('second')
+        self.store.update(lambda s: s['settings'].update(codex_aggregation={'members': [first, second], 'default_id': first}))
+        self.app.telemetry.record({'provider_id': first, 'provider_name': 'first', 'model': 'demo',
+                                   'request_id': 'history-test', 'source': 'proxy', 'status': 'success'})
+        self.assertEqual(self.call('/api/providers/delete', {'id': first}, authorized=False)[0], 401)
+        self.assertEqual(self.call('/api/providers/delete', {'id': first})[0], 200)
+        state = self.store.read()
+        self.assertEqual([p['id'] for p in state['providers']], [second])
+        self.assertEqual(state['settings']['codex_aggregation'], {'members': [second], 'default_id': second})
+        self.assertNotIn('pending_provider_deletions', state)
+        self.assertIsNone(self.store.get_secret('provider:' + first))
+        self.assertTrue(self.store.get_secret('provider:' + second))
+        self.assertEqual(self.app.telemetry.list_events(1)[0]['provider_name'], 'first')
+        self.assertEqual(self.call('/api/providers/save', {'id': first, 'name': 'stale'})[0], 400)
+
+    def test_delete_protects_both_clients_and_active_aggregate(self):
+        pid = self.app.save_provider({'name': 'saved', 'model': 'demo', 'api_key': 'saved-test',
+                                     'base_url': 'http://127.0.0.1:1414'})['provider']['id']
+        with patch.object(self.app.codex, 'status', return_value={'active': {'kind': 'provider', 'id': pid}}):
+            self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 400)
+        with patch.object(self.app.antigravity, 'status', return_value={'desktop': {'gateway': {'mode': 'provider', 'provider_id': pid}}}):
+            self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 400)
+        plan = self.app.codex.plan('aggregation', None, {'members': [pid], 'default_id': pid})
+        self.app.codex.activate(plan['plan_id'])
+        self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 400)
+        self.assertTrue(self.store.get_secret('provider:' + pid))
+        one = self.app.codex.plan('provider', pid)
+        backup = self.app.codex.activate(one['plan_id'])['backup_id']
+        original = self.store.load_backup(backup)
+        with patch.object(self.app.codex, 'status', return_value={'connection': 'official'}):
+            self.app.delete_provider(pid)
+        with self.assertRaisesRegex(ValueError, '已删除'):
+            self.app.codex.restore_backup(original)
+
+    def test_interrupted_key_cleanup_is_retried(self):
+        pid = self.app.save_provider({'name': 'pending', 'model': 'demo', 'api_key': 'delete-me',
+                                     'base_url': 'http://127.0.0.1:1414'})['provider']['id']
+        key = self.store._secret_path('provider:' + pid)
+        unlink = Path.unlink
+        def deny_key(path, *args, **kwargs):
+            if path == key:
+                raise PermissionError()
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', deny_key):
+            self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 200)
+        self.assertEqual(self.store.read()['pending_provider_deletions'], [pid])
+        self.assertFalse(self.store.read()['providers'])
+        self.assertEqual(self.store.finish_provider_deletions(), [])
+        self.assertFalse(key.exists())
+
     def test_management_requires_secret_and_same_host_origin(self):
         self.assertEqual(self.call("/api/state", authorized=False)[0], 401)
         for _ in range(10):
@@ -100,6 +294,22 @@ class ServerTests(unittest.TestCase):
             environment={"PATH": "", "LOCALAPPDATA": str(self.root / "local"), "PROGRAMDATA": str(self.root / "admin")},
             home=self.root, version_reader=lambda _: "2.35.2")
         return self.app.antigravity
+
+    def test_antigravity_diagnosis_reads_only_the_selected_model_and_provider(self):
+        provider = self.app.save_provider({"name": "Fixture", "protocol": "gemini",
+            "base_url": "https://fixture.example", "model": "gemini-4-neon", "api_key": "fixture-key"})["provider"]
+        path = "/api/antigravity/last-request"
+        payload = {"id": provider["id"]}
+        self.assertEqual(self.call(path, payload, authorized=False)[0], 401)
+        self.assertEqual(json.loads(self.call(path, payload)[2]), {"event": None})
+        event = {"source": "proxy", "provider_id": provider["id"], "forwarded_model": provider["model"],
+                 "http_status": 200, "status": "incomplete", "error_code": "upstream_empty_gemini_output"}
+        self.app.telemetry.record(event)
+        self.app.telemetry.record({**event, "forwarded_model": "other", "error_code": "other_model_error"})
+        code, _, raw = self.call(path, payload)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["event"]["error_code"], "upstream_empty_gemini_output")
+        self.assertNotIn(b"fixture-key", raw)
 
     def test_antigravity_desktop_configuration_and_launch_via_dashboard(self):
         manager = self.isolated_antigravity()

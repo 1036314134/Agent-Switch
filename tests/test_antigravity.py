@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent_switch.antigravity import AntigravityManager, CREDENTIAL_TARGET, session_identity
+from agent_switch.storage import Store
 
 
 def credential(email="alice@example.test", token="fixture-token"):
@@ -35,6 +36,8 @@ class FakeCredentials:
 
 
 class FakeStore:
+    check_backup_relay = Store.check_backup_relay
+
     def __init__(self, root):
         self.root = root
         self.lock = threading.RLock()
@@ -203,6 +206,14 @@ class AntigravityTests(unittest.TestCase):
             self.manager.launch("provider", provider_id="../escape", executable=str(self.exe))
         self.assertFalse(self.launches)
 
+    def test_cli_clearing_model_override_removes_old_private_display_name(self):
+        provider = self.add_provider(antigravity_model="Previous CLI model")
+        self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
+        provider["antigravity_model"] = ""
+        self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
+        path = self.store.root / "antigravity/profiles/provider1/antigravity-cli/settings.json"
+        self.assertNotIn("model", json.loads(path.read_bytes()))
+
     def test_provider_rejects_non_gemini_and_invalid_effort(self):
         self.add_provider(protocol="openai")
         with self.assertRaises(ValueError):
@@ -267,6 +278,21 @@ class AntigravityTests(unittest.TestCase):
         self.assertTrue(result["restart_required"])
         self.assertFalse(self.launches)
         self.assertFalse(self.credentials.writes)
+
+    def test_desktop_proxy_and_direct_publish_each_model_and_detect_stale_list(self):
+        provider = self.add_provider(model="gemini-b", extra_models=["gemini-a", "gemini-c"])
+        for protocol in ("gemini", "openai"):
+            provider['protocol'] = protocol
+            for relay in (True, False):
+                self.store.state["settings"] = {"antigravity_proxy_enabled": relay}
+                self.manager.launch("provider", provider_id=provider["id"], surface="desktop", executable=str(self.exe))
+                config = json.loads(self.desktop_path().read_bytes())
+                self.assertEqual(config["models"]["defaultModelId"], "gemini-b")
+                self.assertEqual([r["modelId"] for r in config["models"]["list"]], ["gemini-b", "gemini-a", "gemini-c"])
+                self.assertEqual(self.launches[-1][1]["env"]["AGY_LLM_GATEWAY_MODELS"], "gemini-b,gemini-a,gemini-c")
+                self.assertFalse(self.manager._desktop_details(str(self.exe))["gateway"]["stale"])
+        provider["extra_models"].pop()
+        self.assertTrue(self.manager._desktop_details(str(self.exe))["gateway"]["stale"])
 
     def test_desktop_switch_preserves_google_defaults_and_unrelated_settings(self):
         original = {"theme": "dark", "models": {"defaultModelId": "google-model", "list": [{"modelId": "google-model", "displayName": "Google"}],

@@ -13,14 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .usage_query import query_events, utc_microseconds
+from .pricing import ANYROUTER_DEFAULT, billable_input, observed_model, official_estimate
 
 
 TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "cache_write_tokens")
+TOKEN_DETAILS = ("cache_write_30m_tokens", "cache_write_12h_tokens", "tool_input_tokens")
 TEXT_FIELDS = (
     "timestamp", "source", "provider_id", "provider_name", "protocol", "role", "request_id",
     "response_id", "session_id", "request_model", "forwarded_model", "response_model", "requested_effort",
     "response_effort", "status", "usage_source", "model_source", "effort_source", "error_code",
-    "price_model", "price_source", "input_token_semantics", "timestamp_source",
+    "price_model", "price_source", "input_token_semantics", "timestamp_source", "pricing_origin", "tool_pricing",
 )
 
 
@@ -55,7 +57,7 @@ def _same_codex_response(proxy, session):
 
 
 def _fill_usage_from_session(proxy, session):
-    missing = {k: session[k] for k in TOKEN_FIELDS if proxy.get(k) is None and session.get(k) is not None}
+    missing = {k: session[k] for k in (*TOKEN_FIELDS, *TOKEN_DETAILS) if proxy.get(k) is None and session.get(k) is not None}
     if missing:
         proxy.update(missing)
         proxy["usage_source"] = "proxy_and_codex_session"
@@ -73,6 +75,8 @@ def estimate_cost(event: dict, prices: dict | None) -> float | None:
     if not observed_model or observed_model != model:
         return None
     inp, cached, out = (count(event.get(k)) for k in ("input_tokens", "cached_input_tokens", "output_tokens"))
+    if event.get("tool_input_tokens"):
+        inp = billable_input(event)[0]
     if inp is None or out is None or cached is None or cached > inp or count(event.get("cache_write_tokens")) not in (None, 0):
         return None
     total = 0.0
@@ -84,6 +88,42 @@ def estimate_cost(event: dict, prices: dict | None) -> float | None:
             return None
         total += amount * rate / 1_000_000
     return round(total, 12)
+
+
+def _price_view(db):
+    """Project previously unpriced events without modifying the historical ledger."""
+    custom = {}
+    for provider, payload in db.execute("SELECT provider_id,payload FROM prices"):
+        rate = json.loads(payload)
+        if any(rate.get(key) is not None for key in ("input", "cached_input", "output")):
+            custom[provider] = rate
+
+    def apply(event):
+        if event.get("estimate_usd") is not None:
+            if event.get("tool_input_tokens"):
+                event["price_note"] = "按自定义美元单价估算。" + billable_input(event)[1]
+            return event
+        model = observed_model(event)
+        override = custom.get(event.get("provider_id"))
+        if not override or override.get("model") != model:
+            override = custom.get("model:" + model) if model else None
+        if override:
+            cost = estimate_cost(event, override)
+            basis = "自定义单价或对应 Token 使用量不完整。" if cost is None else "自定义模型或服务商单价"
+            if event.get("tool_input_tokens"):
+                basis += " " + billable_input(event)[1]
+            source = "user_configured_usd_per_million"
+        else:
+            cost, basis = official_estimate(event, model)
+            source = ("anyrouter_default_group_equivalent" if event.get("pricing_origin") == "anyrouter.top"
+                      and model in ANYROUTER_DEFAULT else "official_standard_api")
+        event["estimate_usd"] = cost
+        event["price_note"] = basis
+        if cost is not None:
+            event.update(price_model=model, price_source=source)
+        return event
+
+    return apply
 
 
 class Telemetry:
@@ -163,6 +203,7 @@ class Telemetry:
             if event.get(key):
                 clean[key] = _text(event[key])
         clean.update({key: count(event.get(key)) for key in TOKEN_FIELDS})
+        clean.update({key: count(event[key]) for key in TOKEN_DETAILS if event.get(key) is not None})
         clean["timestamp"] = clean["timestamp"] or utc_now()
         clean["status"] = clean["status"] if clean["status"] in ("success", "error", "incomplete") else "incomplete"
         clean["source"] = clean["source"] or "proxy"
@@ -241,7 +282,7 @@ class Telemetry:
         if prior:
             old = json.loads(prior["payload"])
             if (old.get("estimate_usd") is not None and old.get("price_model") == observed_model
-                    and all(old.get(k) == clean.get(k) for k in TOKEN_FIELDS)):
+                    and all(old.get(k) == clean.get(k) for k in (*TOKEN_FIELDS, *TOKEN_DETAILS, "tool_pricing"))):
                 for key in ("estimate_usd", "price_model", "price_source"):
                     clean[key] = old.get(key)
         encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -260,13 +301,31 @@ class Telemetry:
         with self._connect() as db:
             rows = db.execute("""SELECT id,payload FROM events INDEXED BY events_time
                                  ORDER BY utc_micros(timestamp) DESC,id DESC LIMIT ?""", (limit,)).fetchall()
-            return self._with_proxy_responses(db, [dict(json.loads(row["payload"]), id=row["id"]) for row in rows])
+            apply = _price_view(db)
+            return self._with_proxy_responses(db, [apply(dict(json.loads(row["payload"]), id=row["id"])) for row in rows])
 
     def search_events(self, query_string):
         with self._connect() as db:
-            page = query_events(db, query_string)
+            apply = _price_view(db)
+            page = query_events(db, query_string, apply)
+            for event in page["events"]:
+                apply(event)
             self._with_proxy_responses(db, page["events"])
             return page
+
+    def latest_model_proxy_event(self, provider_id, models):
+        if isinstance(models, str):
+            models = [models]
+        slots = ','.join('?' for _ in models)
+        with self._connect() as db:
+            row = db.execute(f"""SELECT payload FROM events WHERE source='proxy'
+                AND json_extract(payload, '$.provider_id')=?
+                AND json_extract(payload, '$.forwarded_model') IN ({slots})
+                ORDER BY timestamp DESC, id DESC LIMIT 1""", (provider_id, *models)).fetchone()
+        if row is None:
+            return None
+        event = json.loads(row["payload"])
+        return {key: event.get(key) for key in ("timestamp", "status", "http_status", "error_code", "forwarded_model", "response_model")}
 
     @staticmethod
     def _with_proxy_responses(db, events):
@@ -304,13 +363,15 @@ class Telemetry:
                 return self._summary_cache
             result = empty()
             result.update(by_source={}, by_model={}, excluded_records=0)
+            apply = _price_view(db)
             for row in db.execute("SELECT payload FROM events"):
                 item = json.loads(row[0])
                 if item.get("excluded_from_totals"):
                     result["excluded_records"] += 1
                     continue
+                apply(item)
                 source = result["by_source"].setdefault(item["source"], empty())
-                model_name = item.get("response_model") or (item.get("request_model") if item["source"] == "codex_session" else None)
+                model_name = observed_model(item)
                 model = result["by_model"].setdefault(model_name or "unknown", empty())
                 for group in (result, source, model):
                     group["requests"] += 1

@@ -184,6 +184,9 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
     ['first existing session', 'github', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
     ['profile redirect', 'github', 'unverified', 'PROFILE_UNAVAILABLE', undefined],
     ['provider authorization', 'github', 'manual_required', 'PROVIDER_AUTHORIZATION_REQUIRED', undefined],
+    ['linuxdo consent', 'linuxdo', 'manual_required', 'PROVIDER_AUTHORIZATION_REQUIRED', undefined],
+    ['interactive consent', 'linuxdo', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
+    ['unanswered consent', 'linuxdo', 'manual_required', 'PROVIDER_AUTHORIZATION_REQUIRED', undefined],
     ['unknown', 'github', 'observed', 'ACCOUNT_OBSERVED', 'unknown'],
     ['wrong profile', 'github', 'unverified', 'ACCOUNT_IDENTITY_MISMATCH', undefined],
     ['wrong account', 'linuxdo', 'unverified', 'ACCOUNT_IDENTITY_MISMATCH', undefined],
@@ -203,17 +206,27 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
       await context.route(/https:\/\/(github\.com|connect\.linux\.do)\//, route => {
         if (scenario.startsWith('provider initial')) return route.fulfill({ status: Number(scenario.slice(-3)),
           headers: { Location: outside.origin + '/capture?code=synthetic-code' } });
+        if (scenario.endsWith('consent')) return route.fulfill({ contentType: 'text/html; charset=utf-8',
+          body: '<a href="' + site.origin + '/oauth/linuxdo?code=fixture-code&state=fixture-state">允许</a>' });
         return route.fulfill({ contentType: 'text/html', body: scenario === 'provider expired' ? '<input type="password">'
           : scenario === 'provider authorization' ? '<button>Authorize AgentRouter</button>' : `<script>location.href=${JSON.stringify(site.origin + '/oauth/' + provider + '?code=fixture-code&state=fixture-state')};</script>` });
       });
       try {
-        const observed = await observeAccount(context, { mode: name === 'first existing session' ? 'connect' : 'checkin', provider,
+        const mode = name === 'unanswered consent' ? 'interactive_checkin'
+          : ['first existing session', 'interactive consent'].includes(name) ? 'connect' : 'checkin';
+        const observing = observeAccount(context, { mode, provider,
           expected_user_id: name === 'first existing session' ? undefined : name === 'wrong account' ? '9' : '7' }, site.origin, 4000);
+        if (name === 'interactive consent') {
+          const page = context.pages()[0] || await context.waitForEvent('page');
+          await page.getByRole('link', { name: '允许' }).click({ timeout: 4000 });
+        }
+        const observed = await observing;
         assert.equal(observed.status, status, observed.code);
         assert.equal(observed.code, code);
         assert.equal(observed.claim, claim);
         assert.equal(oldSessionOnLogin, false);
-        assert.equal(callbackGets, ['challenge', 'provider expired', 'provider authorization'].includes(name) || name.startsWith('provider initial') ? 0 : 1);
+        assert.equal(callbackGets, ['challenge', 'provider expired', 'provider authorization', 'linuxdo consent', 'unanswered consent'].includes(name) || name.startsWith('provider initial') ? 0 : 1);
+        if (name === 'unanswered consent') assert.equal(observed.attempted, false);
         if (status === 'observed') {
           assert.deepEqual([observed.user_id, observed.balance, observed.historicUsage], ['7', 50, 25]);
           assert.ok(observed.storage_state.cookies.every(item => item.domain === '127.0.0.1'));

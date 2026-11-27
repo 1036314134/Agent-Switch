@@ -44,25 +44,59 @@
           <div class="panel"><div class="panel-heading"><div><h2>最近调用</h2><p>模型与思考强度分别保留请求值和返回值。</p></div><button class="button subtle" data-go="usage">查看全部 <span aria-hidden="true">↗</span></button></div><div id="overview-events"></div></div>
           <div class="two-columns lower-overview"><div class="panel"><div class="panel-heading"><div><h2>最近签到</h2><p>以各站配置的时区判断签到日。</p></div><button class="button subtle" data-go="checkin">管理站点 ↗</button></div><div id="overview-checkins"></div></div><div class="panel info-panel"><span class="info-icon" aria-hidden="true">◎</span><h2>看见调用的依据</h2><p>请求模型来自本地请求，返回模型来自服务端响应。思考强度展示实际请求参数和服务端回传值；缺少证据的字段显示“未知”。</p><p class="muted">返回的模型名称由服务商声明，无法单凭名称独立验证底层模型。Token 与费用也会注明数据来源。</p><button class="button subtle" data-go="usage">查看调用明细 ↗</button></div></div>
         </section>
-        <section id="page-codex" class="page" aria-labelledby="title-codex" hidden>
-          <div class="page-heading"><div><h1 id="title-codex">Codex</h1><p>在官方账号与第三方 Responses API 之间切换。</p></div><div class="heading-actions"><button class="button" id="codex-login-button">登录新账号</button><button class="button primary" id="codex-save-button">保存当前账号</button></div></div>
-          <div id="codex-status"></div><div id="codex-logins"></div>
-          <div class="section-heading"><div><h2>官方账号</h2><p>使用 Codex 自身的登录流程，保存账号后可快速切回。</p></div></div><div class="cards-grid" id="codex-accounts"></div>
-          <div class="section-heading"><div><h2>API 服务商</h2><p>连接方式在启用服务商时生效。本地代理可记录响应模型和用量。</p></div><div class="heading-actions"><label class="field-inline">连接方式 <select id="codex-route"><option value="direct">直连服务商</option><option value="proxy">通过本地代理</option></select></label><button class="button" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></div></div><div class="cards-grid" id="codex-providers"></div>
-          <div class="notice">切换前会自动备份当前配置。切换后请重新启动 Codex，以便客户端重新读取账号。</div>
+        <section id="page-codex" class="page switch-page" aria-labelledby="title-codex" hidden>
+          <header class="switch-heading"><div class="switch-product"><img src="/codex.png" alt=""><h1 id="title-codex">Codex</h1></div><button class="button switch-add" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></header>
+          <div class="switch-bar"><div class="switch-tabs" role="tablist" aria-label="Codex 管理视图">
+            <button role="tab" id="codex-providers-tab" aria-controls="codex-providers-pane" aria-selected="true">服务商</button>
+            <button role="tab" id="codex-accounts-tab" aria-controls="codex-accounts-pane" aria-selected="false" tabindex="-1">官方账号</button>
+            <button role="tab" id="codex-group-tab" aria-controls="codex-group-pane" aria-selected="false" tabindex="-1">模型聚合</button>
+          </div><div class="switch-connection" id="codex-status"></div></div>
+          <div id="codex-warnings"></div><div id="codex-logins"></div>
+          <div role="tabpanel" id="codex-providers-pane" aria-labelledby="codex-providers-tab" tabindex="0">
+            <div class="switch-pane-toolbar"><h2>API 服务商 <span id="codex-providers-count"></span></h2><label class="switch-route">启用方式<select id="codex-route"><option value="direct">直连服务商</option><option value="proxy">通过本地代理</option></select></label></div>
+            <div class="switch-list" id="codex-providers"></div>
+            <p class="switch-hint">启用时会备份当前配置。切换后请重启 Codex。</p>
+          </div>
+          <div role="tabpanel" id="codex-accounts-pane" aria-labelledby="codex-accounts-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar"><h2>官方账号 <span id="codex-accounts-count"></span></h2><div class="switch-actions"><button class="button" id="codex-login-button">登录新账号</button><button class="button" id="codex-save-button">保存当前账号</button></div></div>
+            <div class="switch-list" id="codex-accounts"></div>
+          </div>
+          <div role="tabpanel" id="codex-group-pane" aria-labelledby="codex-group-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar"><h2>模型聚合</h2><button class="button" id="codex-aggregation-config">配置聚合</button></div>
+            <div id="codex-aggregation-status"></div>
+          </div>
         </section>
-        <section id="page-antigravity" class="page" aria-labelledby="title-antigravity" hidden>
-          <div class="page-heading"><div><h1 id="title-antigravity">Antigravity</h1><p>管理桌面应用的 API 连接、模型与官方账号。</p></div><button class="button primary" id="agy-save-button">保存当前账号</button></div>
-          <div id="agy-status"></div>
-          <div class="section-heading"><div><h2>API 服务商</h2><p>桌面应用支持 OpenAI Chat Completions 与 Gemini 原生协议。</p></div><div class="heading-actions"><button class="button" id="agy-restore-button">恢复官方连接</button><button class="button" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></div></div><div class="cards-grid" id="agy-providers"></div>
-          <div class="notice">启用后请重新启动 Antigravity。Agent Switch 内的 API 密钥加密保存；添加或切换配置不会发起模型调用。</div>
-          <div class="section-heading"><div><h2>官方账号</h2><p>保存客户端支持的登录凭据。使用官方账号前，可在上方恢复官方连接。</p></div></div><div class="cards-grid" id="agy-accounts"></div>
-          <div class="panel launch-panel"><div class="panel-heading"><div><h2>启动 Antigravity</h2><p>保存桌面连接并启动；也可在上方仅启用配置。CLI 使用独立的 Gemini 配置。</p></div><span class="tag neutral">桌面 / CLI</span></div><form id="agy-launch-form"><div class="form-grid"><label>客户端<select name="surface"><option value="desktop">桌面应用</option><option value="cli">CLI（agy）</option></select></label><label>运行方式<select name="mode"><option value="official">官方 Google 登录</option><option value="provider">第三方 API</option></select></label><label id="agy-account-field">官方账号<select name="account_id" id="agy-launch-account"><option value="">当前登录账号</option></select></label><label id="agy-provider-field" hidden>API 服务商<select name="provider_id" id="agy-launch-provider"></select></label><label>桌面 API 连接方式<select name="route" id="agy-route"><option value="proxy">本地转发（记录用量）</option><option value="direct">客户端直连</option></select><small id="agy-route-help">本地转发可记录用量；启用后请保持 Agent Switch 运行。</small></label><div class="path-field"><label for="agy-executable">程序路径（可选）</label><div class="path-input-row"><input name="executable" id="agy-executable" placeholder="留空自动检测；或选择客户端 .exe 路径" autocomplete="off"><button type="button" class="button native-control" id="agy-browse-button" hidden>浏览…</button></div></div></div><div class="form-footer"><p class="muted" id="agy-launch-help">首次使用官方账号时，请在 Antigravity 自身完成登录。</p><button class="button primary" type="submit">保存并启动 <span aria-hidden="true">↗</span></button></div></form></div>
+        <section id="page-antigravity" class="page switch-page" aria-labelledby="title-antigravity" hidden>
+          <header class="switch-heading"><div class="switch-product"><img src="/antigravity.svg" alt=""><h1 id="title-antigravity">Antigravity</h1></div><button class="button switch-add" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></header>
+          <div class="switch-bar"><div class="switch-tabs" role="tablist" aria-label="Antigravity 管理视图">
+            <button role="tab" id="agy-providers-tab" aria-controls="agy-providers-pane" aria-selected="true">服务商</button>
+            <button role="tab" id="agy-accounts-tab" aria-controls="agy-accounts-pane" aria-selected="false" tabindex="-1">官方账号</button>
+            <button role="tab" id="agy-launch-tab" aria-controls="agy-launch-pane" aria-selected="false" tabindex="-1">启动设置</button>
+          </div><div class="switch-connection" id="agy-status"></div></div>
+          <div id="agy-warnings"></div>
+          <div role="tabpanel" id="agy-providers-pane" aria-labelledby="agy-providers-tab" tabindex="0">
+            <div class="switch-pane-toolbar"><h2>API 服务商 <span id="agy-providers-count"></span></h2><label class="switch-route">桌面启用方式<select id="agy-route" name="route" form="agy-launch-form"><option value="proxy">本地转发</option><option value="direct">客户端直连</option></select></label></div>
+            <div class="switch-list" id="agy-providers"></div><p class="switch-hint" id="agy-route-help"></p>
+          </div>
+          <div role="tabpanel" id="agy-accounts-pane" aria-labelledby="agy-accounts-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar"><h2>Google 账号 <span id="agy-accounts-count"></span></h2><div class="switch-actions"><button class="button" id="agy-restore-button">恢复官方连接</button><button class="button" id="agy-save-button">保存当前账号</button></div></div>
+            <div class="switch-list" id="agy-accounts"></div><p class="switch-hint">使用 Google 账号前，请恢复官方连接并重启 Antigravity。</p>
+          </div>
+          <div role="tabpanel" id="agy-launch-pane" aria-labelledby="agy-launch-tab" tabindex="0" hidden>
+            <div class="panel launch-panel"><div class="panel-heading"><div><h2>启动 Antigravity</h2><p>保存桌面连接并启动；也可在上方仅启用配置。CLI 使用独立的 Gemini 配置。</p></div><span class="tag neutral">桌面 / CLI</span></div><form id="agy-launch-form"><div class="form-grid"><label>客户端<select name="surface"><option value="desktop">桌面应用</option><option value="cli">CLI（agy）</option></select></label><label>运行方式<select name="mode"><option value="official">官方 Google 登录</option><option value="provider">第三方 API</option></select></label><label id="agy-account-field">官方账号<select name="account_id" id="agy-launch-account"><option value="">当前登录账号</option></select></label><label id="agy-provider-field" hidden>API 服务商<select name="provider_id" id="agy-launch-provider"></select></label><div class="path-field"><label for="agy-executable">程序路径（可选）</label><div class="path-input-row"><input name="executable" id="agy-executable" placeholder="留空自动检测；或选择客户端 .exe 路径" autocomplete="off"><button type="button" class="button native-control" id="agy-browse-button" hidden>浏览…</button></div></div></div><div class="form-footer"><p class="muted" id="agy-launch-help">首次使用官方账号时，请在 Antigravity 自身完成登录。</p><button class="button primary" type="submit">保存并启动 <span aria-hidden="true">↗</span></button></div></form></div>
+          </div>
         </section>
         <section id="page-checkin" class="page" aria-labelledby="title-checkin" hidden>
-          <div class="page-heading"><div><h1 id="title-checkin">站点管理</h1><p>按账号签到，查看各站点的签到记录与到账信息。</p></div><div class="heading-actions"><button class="button" id="site-add-button">＋ 添加站点账号</button><button class="button primary" id="checkin-all-button">✓ 一键签到</button></div></div>
-          <div id="checkin-schedule"></div><div class="cards-grid" id="checkin-sites"></div>
-          <div class="panel"><div class="panel-heading"><div><h2>签到记录</h2><p>登录成功与确认到账分开判断；需要人机验证时转为手动处理。</p></div></div><div id="checkin-history"></div></div>
+          <div class="page-heading"><div><h1 id="title-checkin">站点管理</h1><p>管理签到账号，查看每次签到的结果与奖励。</p></div><div class="heading-actions"><button class="button" id="site-add-button">＋ 添加站点账号</button><button class="button primary" id="checkin-all-button">一键签到</button></div></div>
+          <div class="checkin-toolbar">
+            <div class="checkin-tabs" role="tablist" aria-label="签到视图">
+              <button id="checkin-accounts-tab" role="tab" aria-selected="true" aria-controls="checkin-sites">站点账号 <span id="checkin-account-count"></span></button>
+              <button id="checkin-history-tab" role="tab" aria-selected="false" aria-controls="checkin-history" tabindex="-1">签到记录 <span id="checkin-history-count"></span></button>
+            </div>
+            <button type="button" class="checkin-schedule-link" data-go="checkin-auto" id="checkin-schedule" aria-label="设置自动签到"></button>
+          </div>
+          <div class="checkin-list" id="checkin-sites" role="tabpanel" aria-labelledby="checkin-accounts-tab" tabindex="0"></div>
+          <div class="panel" id="checkin-history" role="tabpanel" aria-labelledby="checkin-history-tab" tabindex="0" hidden></div>
         </section>
         <section id="page-checkin-auto" class="page" aria-labelledby="title-checkin-auto" hidden>
           <div class="page-heading"><div><h1 id="title-checkin-auto">自动签到</h1><p>Agent Switch 运行期间，会按设定时间为当天尚未签到的账号执行签到。</p></div></div>
@@ -78,15 +112,15 @@
             <div class="usage-period-row">
               <label for="usage-period">调用时间范围</label>
               <select id="usage-period">
+                <option value="today" selected>今天</option>
                 <option value="all">全部时间</option>
-                <option value="today">今天</option>
                 <option value="24h">近 24 小时</option>
                 <option value="7d">近 7 天</option>
                 <option value="14d">近 14 天</option>
                 <option value="30d">近 30 天</option>
                 <option value="custom">自定义</option>
               </select>
-              <button type="button" class="button subtle compact" id="usage-clear-period" hidden>清除时间筛选</button>
+              <button type="button" class="button subtle compact" id="usage-clear-period">清除时间筛选</button>
             </div>
             <div class="usage-custom-range" id="usage-custom-range" hidden>
               <div class="usage-date-fields">
@@ -104,14 +138,14 @@
             <div id="usage-trend"></div>
           </section>
           <p class="notice" id="usage-sync-status" role="status">正在读取本机同步状态…</p>
-          <div class="notice subtle-notice"><strong>费用是估算值。</strong> 按服务商填写的美元单价计算，未配置价格或返回模型不匹配时显示“未计价”。官方订阅会话的 Token 不等同于实际账单。</div>
+          <div class="notice subtle-notice"><strong>费用按模型用量估算。</strong> 单价优先使用自定义报价，也可使用公开参考价。查看调用详情可核对计价模型、费率依据及未计价原因。</div>
           <div class="panel"><div class="table-toolbar"><label class="search-field"><span aria-hidden="true">⌕</span><input id="usage-search" type="search" maxlength="200" placeholder="搜索模型、服务商、会话或思考强度" aria-label="搜索调用"></label><div class="filter-group"><select id="usage-source" aria-label="数据来源"><option value="">全部来源</option><option value="proxy">本地转发</option><option value="codex_session">Codex 日志</option><option value="antigravity_session">Antigravity 日志</option></select><select id="usage-status" aria-label="调用状态"><option value="">全部状态</option><option value="success">成功</option><option value="error">失败</option><option value="incomplete">未完成</option></select></div></div><div id="usage-events"></div><div class="table-footer usage-pagination"><span id="usage-count" aria-live="polite"></span><div class="heading-actions" aria-label="调用记录分页"><button class="button subtle" id="usage-prev" disabled>上一页</button><button class="button subtle" id="usage-next" disabled>下一页</button></div></div></div>
           <div class="notice">思考 Token 数量不能反推出 low / high 等强度。服务端未回传强度时，只能确认请求携带的参数。</div>
         </section>
         <section id="page-settings" class="page" aria-labelledby="title-settings" hidden>
           <div class="page-heading"><div><h1 id="title-settings">设置与恢复</h1><p>管理模型价格，查看本地运行信息与配置备份。</p></div></div>
           <div class="panel native-control" id="desktop-panel" hidden><div class="panel-heading"><div><h2>桌面运行</h2><p id="desktop-run-description">关闭窗口后隐藏到系统托盘，代理转发和自动签到继续运行。</p></div><span class="tag purple">桌面应用</span></div><div class="desktop-settings-content"><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">−</span><div><strong>关闭窗口</strong><p id="desktop-close-description">窗口隐藏到托盘，不会停止本地服务。</p></div></div><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">×</span><div><strong>退出程序</strong><p>在系统托盘菜单选择“退出”才会停止代理和自动签到。使用第三方路由的客户端需要先切回其他路由。</p></div></div></div></div>
-          <div class="panel"><div class="panel-heading"><div><h2>模型价目表</h2><p>用于会话日志的 API 等价估价，不代表官方订阅账单。单价单位为美元 / 百万 Token。</p></div><button class="button" id="price-add-button">＋ 添加模型价格</button></div><div id="price-list"></div></div>
+          <div class="panel"><div class="panel-heading"><div><h2>模型价目表</h2><p>美元 / 百万 Token。优先采用自定义报价，其余按官方标准 API 的输入、缓存和输出单价估算。订阅实付、工具费用和服务等级加价另计。</p></div><button class="button" id="price-add-button">＋ 添加模型价格</button></div><div id="price-list"></div></div>
           <div class="panel"><div class="panel-heading"><div><h2>配置备份</h2><p>恢复前也会保存当前配置。请先关闭相关客户端，避免其写回旧状态。</p></div><button class="button" id="backups-refresh-button">刷新备份</button></div><div id="backup-list"></div></div>
           <div class="panel"><div class="panel-heading"><div><h2>本地信息</h2><p>账号凭据、签到信息与调用记录均保存在本机。</p></div><button type="button" class="button native-control" id="open-data-folder-button" hidden>打开数据目录</button></div><div id="local-info"></div></div>
         </section>

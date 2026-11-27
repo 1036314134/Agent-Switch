@@ -7,6 +7,11 @@ const PROVIDERS = new Set(['github', 'linuxdo']);
 const HUMAN_TEXT = /人机验证|安全验证|验证码|验证您是真人|verify (?:that )?you are human|captcha|turnstile/i;
 const MAX_STATE_BYTES = 512 * 1024;
 
+function loginTimeout(mode) {
+  // The parent gives interactive runs 15 minutes, including browser startup and shutdown.
+  return mode === 'checkin' ? 60000 : 840000;
+}
+
 function result(status, code, attempted = false, extra = {}) {
   return { status, code, attempted, ...extra };
 }
@@ -210,11 +215,15 @@ async function providerBlocker(page, origin) {
   try { url = new URL(page.url()); } catch { return false; }
   if (url.origin === origin || url.protocol === 'about:') return false;
   if (await page.locator('input[type="password"]').filter({ visible: true }).count().catch(() => 0)) return 'SESSION_EXPIRED';
-  return await page.getByRole('button', { name: /authorize|授权|允许访问|allow access/i })
+  const consent = { name: /authorize|授权|^允许(?:访问)?$|^同意$|^allow(?: access)?$/i };
+  return await page.getByRole('button', consent).or(page.getByRole('link', consent))
     .filter({ visible: true }).count().catch(() => 0) ? 'PROVIDER_AUTHORIZATION_REQUIRED' : null;
 }
 
-async function observeAccount(context, input, origin = ORIGIN, timeout = input.mode === 'login' ? 840000 : 60000) {
+async function observeAccount(context, input, origin = ORIGIN, timeout = loginTimeout(input.mode)) {
+  const interactive = input.mode !== 'checkin';
+  const deadline = Date.now() + timeout;
+  const remaining = (maximum = timeout) => Math.max(1, Math.min(maximum, deadline - Date.now()));
   let attempted = false;
   let blocked = false;
   let callback;
@@ -245,10 +254,15 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
     await protectPage(page);
     page.setDefaultTimeout(12000);
     failureCode = 'LOGIN_PAGE_UNAVAILABLE';
-    await page.goto(origin + '/login', { waitUntil: 'domcontentloaded', timeout: 25000 });
+    await page.goto(origin + '/login', { waitUntil: 'domcontentloaded', timeout: remaining(25000) });
     if (new URL(page.url()).origin !== origin) return result('error', 'UNEXPECTED_ORIGIN');
-    if (input.mode !== 'login' && await needsHuman(page)) {
-      return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
+    const label = input.provider === 'github' ? /使用\s*GitHub\s*继续|Continue with GitHub/i
+      : /使用\s*Linux\s*DO\s*继续|Continue with Linux\s*DO/i;
+    const button = page.getByRole('button', { name: label });
+    if (await needsHuman(page)) {
+      if (!interactive) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
+      // A visible login window gives the user time to complete the site's check.
+      await button.waitFor({ state: 'visible', timeout: remaining() });
     }
     failureCode = 'SITE_CONFIGURATION_UNAVAILABLE';
     const statusResponse = await siteJson(page, '/api/status', origin);
@@ -258,21 +272,17 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
         || !Number.isFinite(unit) || unit <= 0) return result('error', 'SITE_CONFIGURATION_UNAVAILABLE');
     if (status.data[input.provider + '_oauth'] !== true) return result('error', 'OAUTH_UNAVAILABLE');
 
-    const label = input.provider === 'github' ? /使用\s*GitHub\s*继续|Continue with GitHub/i
-      : /使用\s*Linux\s*DO\s*继续|Continue with Linux\s*DO/i;
-    const button = page.getByRole('button', { name: label });
     failureCode = 'LOGIN_BUTTON_UNAVAILABLE';
-    await button.waitFor({ state: 'visible', timeout: 15000 });
+    await button.waitFor({ state: 'visible', timeout: remaining(15000) });
     failureCode = 'OAUTH_START_FAILED';
-    await button.click();
+    await button.click({ timeout: remaining(12000) });
     failureCode = 'OAUTH_CALLBACK_UNAVAILABLE';
 
-    const deadline = Date.now() + timeout;
     while (callback === undefined && !closed && Date.now() < deadline) {
       if (blocked) return result(attempted ? 'unverified' : 'error', 'UNEXPECTED_ORIGIN', attempted);
       const pages = context.pages().filter(candidate => !candidate.isClosed());
       if (!pages.length) return result(attempted ? 'unverified' : 'error', 'LOGIN_WINDOW_CLOSED', attempted);
-      if (input.mode !== 'login') {
+      if (!interactive) {
         for (const candidate of pages) {
           if (await needsHuman(candidate).catch(() => false)) {
             return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
@@ -283,7 +293,17 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
       }
       await new Promise(resolve => setTimeout(resolve, 250));
     }
-    if (!callback?.value) return result(attempted ? 'unverified' : 'error', 'OAUTH_CALLBACK_UNAVAILABLE', attempted);
+    if (!callback?.value) {
+      if (!attempted) {
+        if (closed || !context.pages().length) return result('error', 'LOGIN_WINDOW_CLOSED');
+        for (const candidate of context.pages()) {
+          const blocker = await providerBlocker(candidate, origin);
+          if (blocker) return result('manual_required', blocker);
+          if (await needsHuman(candidate).catch(() => false)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
+        }
+      }
+      return result(attempted ? 'unverified' : 'error', 'OAUTH_CALLBACK_UNAVAILABLE', attempted);
+    }
     const login = callback.value;
     if (callback.status === 401 || callback.status === 403 || HUMAN_TEXT.test(String(login.message || ''))) {
       return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
@@ -316,7 +336,7 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
       claim: account.checked_in === true || profile.data.checked_in === true ? 'accepted' : 'unknown',
       balance: quota / unit, historicUsage: used / unit, storage_state: state });
   } catch {
-    if (input.mode !== 'login' && !closed) {
+    if (!closed) {
       for (const page of context.pages()) {
         if (await needsHuman(page).catch(() => false)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
       }
@@ -325,7 +345,8 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
   }
 }
 
-async function runLogin(browser, input, original, origin = ORIGIN, timeout) {
+async function runLogin(browser, input, original, origin = ORIGIN, timeout = loginTimeout(input.mode)) {
+  const deadline = Date.now() + timeout;
   let state = original ? sanitizeState(original, input.provider, origin, true) : undefined;
   if (original?.cookies.some(cookie => cookie.name === 'session'
       && cookie.domain.replace(/^\./, '').toLowerCase() === new URL(origin).hostname)) {
@@ -336,7 +357,7 @@ async function runLogin(browser, input, original, origin = ORIGIN, timeout) {
     } finally { await previous.close().catch(() => {}); }
   }
   const context = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block', storageState: state });
-  try { return await observeAccount(context, input, origin, timeout); }
+  try { return await observeAccount(context, input, origin, Math.max(1, deadline - Date.now())); }
   finally { await context.close().catch(() => {}); }
 }
 
@@ -349,11 +370,11 @@ async function main() {
   }
   let input;
   try { input = JSON.parse(text); } catch { return result('error', 'INVALID_INPUT'); }
-  if (!input || !['login', 'checkin', 'connect'].includes(input.mode) || !PROVIDERS.has(input.provider)
+  if (!input || !['login', 'checkin', 'interactive_checkin', 'connect'].includes(input.mode) || !PROVIDERS.has(input.provider)
       || (input.expected_user_id !== undefined && userId(input.expected_user_id) !== input.expected_user_id)) {
     return result('error', 'INVALID_INPUT');
   }
-  if (input.mode === 'checkin' && (!input.expected_user_id || !input.storage_state)) {
+  if (['checkin', 'interactive_checkin'].includes(input.mode) && (!input.expected_user_id || !input.storage_state)) {
     return result('manual_required', 'SESSION_EXPIRED');
   }
   if (input.mode === 'connect' && !input.storage_state) return result('error', 'INVALID_INPUT');
@@ -365,7 +386,7 @@ async function main() {
   if (!chromium) return result('error', 'PLAYWRIGHT_UNAVAILABLE');
   const executablePath = chromeExecutable();
   if (!executablePath) return result('error', 'CHROME_UNAVAILABLE');
-  const browser = await chromium.launch({ executablePath, headless: input.mode !== 'login' }).catch(() => null);
+  const browser = await chromium.launch({ executablePath, headless: input.mode === 'checkin' }).catch(() => null);
   if (!browser) return result('error', 'CHROME_UNAVAILABLE');
   const terminate = () => browser.close().catch(() => {}).finally(() => process.exit(0));
   process.once('SIGTERM', terminate);

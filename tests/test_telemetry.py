@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from agent_switch.telemetry import Telemetry, estimate_cost
+from agent_switch.pricing import official_estimate
 
 
 class TelemetryTests(unittest.TestCase):
@@ -95,6 +96,59 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(self.telemetry.list_events()[0]["estimate_usd"], .0028)
         self.telemetry.set_prices("model:m", {"input": 20, "output": 80})
         self.assertEqual(self.telemetry.list_events()[0]["estimate_usd"], .0028)
+
+    def test_official_tiers_cache_and_catalog_effective_dates(self):
+        e = dict(input_tokens=272000, cached_input_tokens=4000, cache_write_tokens=7000,
+                 cache_write_30m_tokens=3000, cache_write_12h_tokens=4000, output_tokens=25, status="success")
+        self.assertAlmostEqual(official_estimate(e, "gpt-6-astra")[0],
+                               (261000*10 + 4000 + 3000*12.5 + 4000*25 + 25*50)/1e6)
+        self.assertAlmostEqual(official_estimate(dict(e, input_tokens=272001), "gpt-6-astra")[0],
+                               (261001*20 + 4000*2 + 3000*25 + 4000*50 + 25*75)/1e6)
+        self.assertIsNone(official_estimate(dict(e, cache_write_12h_tokens=None), "gpt-6-astra")[0])
+        self.assertIsNone(official_estimate(e, "unlisted/gpt-6-astra")[0])
+        g = dict(input_tokens=1000, output_tokens=100, cached_input_tokens=0, status="success")
+        self.assertEqual(official_estimate(dict(g, timestamp="2026-11-30T12:00:00Z"), "gemini-4-carbon")[0], .003)
+        self.assertEqual(official_estimate(dict(g, timestamp="2026-12-01T00:00:00Z"), "gemini-4-carbon")[0], .006)
+        self.assertEqual(official_estimate(g, "gemini-4-neon")[0], .0045)
+        self.assertEqual(official_estimate(dict(g, pricing_origin="anyrouter.top"), "gemini-4-neon")[0], .003)
+        self.assertIsNone(official_estimate(dict(g, pricing_origin="anyrouter.top", cached_input_tokens=1), "gemini-4-neon")[0])
+        self.telemetry.record(dict(g, pricing_origin="anyrouter.top", response_model="gemini-4-neon"))
+        event = self.telemetry.list_events()[0]
+        self.assertEqual((event["estimate_usd"], event["price_source"]), (.003, "anyrouter_default_group_equivalent"))
+
+    def test_historical_reference_estimate_matches_detail_filter_total_and_preserves_ledger(self):
+        self.telemetry.record(dict(source="codex_session", request_model="gpt-6.2-astra", input_tokens=1000,
+                                   cache_write_tokens=0, cached_input_tokens=200, output_tokens=100, status="success"))
+        with self.telemetry._connect() as db:
+            before = db.execute("SELECT payload FROM events").fetchone()[0]
+        total = (800*8 + 200*.4 + 100*40) / 1e6
+        self.assertEqual(self.telemetry.list_events()[0]["estimate_usd"], total)
+        self.assertAlmostEqual(self.telemetry.summary()["estimated_cost_usd"], total)
+        page = self.telemetry.search_events("status=success")
+        self.assertAlmostEqual(page["summary"]["estimated_cost_usd"], total)
+        self.assertEqual(page["events"][0]["price_source"], "official_standard_api")
+        with self.telemetry._connect() as db:
+            self.assertEqual(db.execute("SELECT payload FROM events").fetchone()[0], before)
+        self.telemetry.set_prices("model:gpt-6.2-astra", {"input": 0, "cached_input": 0, "output": 0})
+        self.assertEqual(self.telemetry.list_events()[0]["estimate_usd"], 0)
+
+    def test_tool_inputs_price_only_identifiable_google_context(self):
+        e = dict(status="success", response_model="gemini-4-neon", input_tokens=10336,
+                 cached_input_tokens=0, tool_input_tokens=10309, output_tokens=76)
+        prices = dict(model="gemini-4-neon", input=3, cached_input=.15, output=15)
+        for rule, billed in (("retrieval", 10336), ("search", 27), ("unknown", None)):
+            with self.subTest(rule=rule):
+                event = dict(e, tool_pricing=rule)
+                amount, note = official_estimate(event, e["response_model"])
+                wanted = round((billed*3 + 76*15)/1e6, 12) if billed is not None else None
+                self.assertEqual(amount, wanted)
+                self.assertEqual(estimate_cost(event, prices), wanted)
+                self.assertTrue(note)
+        self.assertIsNone(official_estimate(dict(e, tool_pricing="retrieval", pricing_origin="anyrouter.top"), "gemini-4-neon")[0])
+        self.telemetry.record(dict(e, tool_pricing="search"))
+        self.assertEqual(self.telemetry.summary()["input_tokens"], 10336)
+        self.assertEqual(self.telemetry.list_events()[0]["tool_input_tokens"], 10309)
+        self.assertIn("Google Search", self.telemetry.list_events()[0]["price_note"])
 
     def write_log(self, rows, filename="session.jsonl", append=False):
         path = self.root / filename

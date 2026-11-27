@@ -7,6 +7,7 @@
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, antigravity: {}, summary: {} };
   const pendingLogins = new Map();
   const pendingSiteLogins = new Map();
+  const expandedProviders = new Set();
   let currentPage = "overview";
   let overviewUsageRequest = 0;
   let refreshing = false;
@@ -295,7 +296,7 @@
     if (status.connection === "official") {
       return status.auth_mode === "official" ? "官方账号" : status.auth_mode === "api" ? "OpenAI API 密钥" : "未配置登录";
     }
-    return ({ direct: "直连服务商", proxy: "本地代理" })[status.connection] ||
+    return ({ direct: "直连服务商", proxy: "本地代理", aggregation: "模型聚合" })[status.connection] ||
       ({ official: "官方账号", api: "API 服务商" })[status.auth_mode] || "未识别";
   }
 
@@ -350,35 +351,111 @@
     }));
     const checkins = state.checkins.slice(0, 4);
     replace("#overview-checkins", checkins.length ? checkins.map((record) => {
-      const status = checkinStatus(record.status);
+      const status = checkinStatus(record);
       return append(el("div", "checkin-row"), el("div", "checkin-avatar", (record.site_name || "S").slice(0, 1).toUpperCase()), append(el("div"), el("h3", "", record.site_name || "站点账号"), el("p", "", `${record.day || date(record.timestamp)} · ${record.message || status[0]}`)), tag(status[0], status[1]));
     }) : empty("尚无签到记录", "添加站点账号后，可以手动签到或启用每日检查。", () => navigate("checkin"), "添加站点"));
   }
 
   function renderCodex() {
     const status = state.codex;
-    const strip = el("div", "status-strip");
-    append(strip, append(el("div"), el("h3", "", "当前本地配置"), el("p", "", status.home || "等待读取 Codex 配置")), append(el("div", "status-details"), ...[["当前模式", codexConnection(status)], ["模型", status.model], ["思考强度（配置）", status.effort]].map(([key, value]) => append(el("div", "detail"), el("small", "", key), el("span", "", display(value))))));
-    const warnings = arr(status.warnings).map((warning) => notice(typeof warning === "string" ? warning : JSON.stringify(warning), "warning"));
-    if (status.error) warnings.unshift(notice(status.error, "danger"));
-    replace("#codex-status", strip, warnings);
-    replace("#codex-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, "codex")) : empty("尚未保存官方账号", "保存当前登录账号，或通过 Codex 官方流程登录新账号。", () => nameDialog("codex-save"), "保存当前账号"));
     const providers = state.providers.filter((provider) => provider.protocol === "openai");
+    const selected = [...providers, ...state.codex_accounts].find((row) => row.id === activeId("codex"));
+    const mode = codexConnection(status);
+    replace("#codex-status", switchConnection(selected ? mode + " · " + selected.name : mode, [
+      ["当前模式", mode], ["模型", status.model], ["思考强度", status.effort], ["配置目录", status.home],
+    ], !!status.active, arr(status.warnings)));
+    replace("#codex-warnings", status.error && notice(status.error, "danger"));
+    $("#codex-accounts-count").textContent = state.codex_accounts.length;
+    $("#codex-providers-count").textContent = providers.length;
+    replace("#codex-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, "codex")) : empty("尚未保存官方账号", "保存当前登录账号，或通过 Codex 官方流程登录新账号。", () => nameDialog("codex-save"), "保存当前账号"));
     const route = $("#codex-route");
     if (!route.disabled) route.value = state.settings.codex_proxy_enabled ? "proxy" : "direct";
     replace("#codex-providers", providers.length ? providers.map((provider) => providerCard(provider, "codex")) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog(null, "openai"), "添加服务商"));
+    const group = status.connection === "aggregation" ? state.active.codex : null;
+    const defaultRoute = group && Object.values(group.routes).find((r) => r.provider_id === group.default_id);
+    if (defaultRoute) {
+      const entries = Object.values(group.routes);
+      const list = el("div", "switch-list");
+      for (const id of group.members) {
+        const routes = entries.filter((entry) => entry.provider_id === id);
+        if (!routes.length) continue;
+        const row = el("div", "switch-row group-member");
+        append(row, switchIdentity(routes[0].name, routes.map((r) => r.model).join("、"), id === group.default_id ? "默认服务商" : "", "openai"),
+          el("span", "switch-secondary", routes.length + " 个模型"));
+        list.append(row);
+      }
+      replace("#codex-aggregation-status", list, el("p", "switch-hint", "重启 Codex 后，可在模型选择器中切换以上模型。"));
+    } else {
+      replace("#codex-aggregation-status", empty("尚未启用聚合", "选择多家 Responses 服务商，将它们的模型加入同一个 Codex 模型选择器。"));
+    }
+    $("#codex-aggregation-config").disabled = !providers.some((provider) => provider.has_key);
     renderLogins();
+  }
+
+  function aggregationDialog() {
+    const providers = state.providers.filter((p) => p.protocol === "openai" && p.has_key);
+    const saved = state.codex.connection === "aggregation" ? state.active.codex : state.settings.codex_aggregation || {};
+    const { form, footer } = modalForm("预览聚合", async () => {
+      const members = choices.filter((x) => x.input.checked).map((x) => x.provider.id);
+      const plan = await api("/api/codex/plan", { kind: "aggregation", selection: { members, default_id: select.value } });
+      const confirm = modalForm("启用聚合", async () => {
+        const result = await api("/api/codex/activate", { plan_id: plan.plan_id });
+        closeModal();
+        toast(result.message);
+        await refresh({ silent: true });
+      });
+      const list = el("ul", "aggregation-preview");
+      plan.models.forEach((m) => list.append(el("li", "", m.model + " · " + m.name)));
+      append(confirm.form, list, ...plan.warnings.map((w) => notice(w)), confirm.footer);
+      openModal("确认启用模型聚合", "下列模型将出现在 Codex 模型选择器中。", confirm.form);
+    });
+    const defaultField = field("默认服务商", "default_id", { options: [], required: true });
+    const select = $("select", defaultField);
+    const choices = providers.map((provider) => {
+      const input = el("input");
+      input.type = "checkbox";
+      input.checked = saved.members ? saved.members.includes(provider.id) : provider.id === providers[0].id;
+      const caption = append(el("span"), el("strong", "", provider.name), el("small", "", [provider.model, ...arr(provider.extra_models)].join("、")));
+      const row = append(el("label", "aggregation-choice"), input, caption);
+      input.addEventListener("change", updateDefault);
+      return { provider, input, row };
+    });
+    function updateDefault() {
+      const selected = select.value || saved.default_id;
+      const members = choices.filter((x) => x.input.checked);
+      select.replaceChildren(...members.map(({ provider }) => new Option(provider.name, provider.id)));
+      if (members.some(({ provider }) => provider.id === selected)) select.value = selected;
+      $("button[type=submit]", footer).disabled = !members.length;
+    }
+    updateDefault();
+    append(form, ...choices.map((x) => x.row), defaultField, notice("未带聚合前缀的请求由默认服务商处理。启用后需保持 Agent Switch 运行。切换到单个服务商或官方账号即可退出聚合。"), footer);
+    openModal("配置模型聚合", "勾选要使用的服务商。各家的额外模型可在服务商编辑页添加。", form);
+  }
+
+  function switchConnection(label, entries, active, notes = []) {
+    const control = button(label, () => openModal("连接详情", "", append(el("div"), kv(entries, "key-values event-detail"), ...notes.map((note) => el("p", "switch-hint", note)))), "switch-status-button");
+    control.classList.toggle("connected", active);
+    control.title = "查看连接详情";
+    control.setAttribute("aria-label", label + "，查看连接详情");
+    return control;
+  }
+
+  function switchIdentity(name, subtitle, badge, kind) {
+    const mark = el("span", "switch-mark " + kind, [...name.trim()][0]?.toUpperCase() || "·");
+    mark.setAttribute("aria-hidden", "true");
+    const title = append(el("div", "switch-row-title"), el("h3", "", name), badge && el("span", "switch-row-badge", badge));
+    return append(el("div", "switch-identity"), mark, append(el("div", "switch-row-copy"), title, el("p", "", subtitle)));
   }
 
   function accountCard(account, client) {
     const active = client === "codex" ? activeId(client) === account.id : state.antigravity.desktop?.gateway?.mode === "official" && !!account.email && account.email === state.antigravity.credential?.email;
-    const card = el("article", "account-card" + (active ? " is-active" : ""));
-    const title = append(el("div", "card-title"), el("h3", "", account.name || "未命名账号"), tag(active ? "当前选择" : "官方账号", active ? "purple" : "neutral"));
-    const sub = el("p", "card-subtitle", account.email || account.account_id || "已保存的本地登录态");
-    const details = append(el("div", "card-details"), detail("保存时间", date(account.saved_at || account.created_at || account.updated_at)), detail("存储", "本机加密"));
-    const actions = el("div", "card-actions");
-    actions.append(button("切换账号", (_, b) => client === "codex" ? busy(b, () => switchCodex("official", account.id), "切换中") : confirmAgySwitch(account), "button"));
-    return append(card, title, sub, details, actions);
+    const card = el("article", "account-card switch-row" + (active ? " is-active" : ""));
+    card.dataset.rowId = account.id;
+    const identity = switchIdentity(account.name || "未命名账号", account.email || account.account_id || "已保存的本地登录态", active ? "使用中" : "", client);
+    const saved = account.saved_at || account.created_at || account.updated_at;
+    const meta = el("span", "switch-secondary", saved ? "保存于 " + date(saved) : "本机加密保存");
+    const activate = button("切换账号", (_, b) => client === "codex" ? busy(b, () => switchCodex("official", account.id), "切换中") : confirmAgySwitch(account), "button switch-enable");
+    return append(card, append(el("div", "switch-row-line"), identity, meta, append(el("div", "card-actions"), activate)));
   }
 
   function agyDesktopConnection(gateway = {}) {
@@ -393,29 +470,77 @@
     const gateway = state.antigravity.desktop?.gateway || {};
     const active = client === "codex" ? activeId(client) === provider.id : gateway.mode === "provider" && gateway.configured && gateway.provider_id === provider.id;
     const protocolLabel = provider.protocol === "gemini" ? "Gemini API" : client === "antigravity" ? "Chat Completions" : "Responses API";
-    const card = el("article", "provider-card" + (active ? " is-active" : ""));
-    const title = append(el("div", "card-title"), el("h3", "", provider.name), tag(active ? client === "antigravity" ? gateway.stale ? "配置待更新" : "桌面已配置" : "当前选择" : protocolLabel, active ? gateway.stale && client === "antigravity" ? "warn" : "purple" : "neutral"));
-    const sub = el("p", "card-subtitle", provider.base_url);
-    const details = append(el("div", "card-details"), detail("请求模型", provider.model), detail("思考强度", provider.effort || "使用客户端参数"), detail("API 密钥", provider.has_key ? "已加密保存" : "未配置"));
-    if (provider.protocol === "gemini" && provider.antigravity_model) details.append(detail("CLI 模型显示名", provider.antigravity_model));
-    const price = provider.prices || {};
-    details.append(el("div", "small-meta", `单价 / 百万 Token：输入 ${money(price.input, "未设置")} · 输出 ${money(price.output, "未设置")}`));
-    const actions = append(el("div", "card-actions"), button("编辑", () => providerDialog(provider, provider.protocol, client), "button subtle"));
-    if (client === "codex") actions.append(button("启用服务商", (_, b) => busy(b, () => switchCodex("provider", provider.id), "切换中"), "button"));
+    const group = client === "codex" && state.codex.connection === "aggregation" ? state.active.codex : null;
+    const member = group?.members?.includes(provider.id);
+    const badge = active ? (client === "antigravity" && gateway.stale ? "配置待更新" : "使用中") : member ? (group.default_id === provider.id ? "聚合默认" : "聚合成员") : "";
+    const card = el("article", "provider-card switch-row" + (active ? " is-active" : ""));
+    card.dataset.rowId = provider.id;
+    const identity = switchIdentity(provider.name, provider.base_url, badge, provider.protocol);
+    const models = [...new Set([provider.model, ...arr(provider.extra_models)].filter(known))];
+    const meta = append(el("div", "switch-row-meta"), el("strong", "", provider.model), el("span", "", protocolLabel + (models.length > 1 ? " · " + models.length + " 个模型" : "")));
+    const facts = [["模型", models.join("、")], ["思考强度", provider.effort || "使用客户端参数"], ["API 密钥", provider.has_key ? "已加密保存" : "未配置"]];
+    if (provider.protocol === "gemini" && provider.antigravity_model) facts.push(["CLI 模型显示名", provider.antigravity_model]);
+    const prices = provider.prices || {};
+    if ([prices.input, prices.cached_input, prices.output].some(known)) facts.push(["单价 / 百万 Token", `输入 ${money(prices.input, "未设置")} · 缓存 ${money(prices.cached_input, "未设置")} · 输出 ${money(prices.output, "未设置")}`]);
+    const key = client + "-" + provider.id;
+    const details = append(el("div", "switch-row-details"), kv(facts, "site-facts"));
+    details.id = "provider-details-" + key;
+    details.hidden = !expandedProviders.has(key);
+    const more = button("更多", () => {
+      details.hidden = !details.hidden;
+      if (details.hidden) expandedProviders.delete(key); else expandedProviders.add(key);
+      more.setAttribute("aria-expanded", String(!details.hidden));
+    }, "button switch-more");
+    more.setAttribute("aria-expanded", String(!details.hidden));
+    more.setAttribute("aria-controls", details.id);
+    more.setAttribute("aria-label", provider.name + " 的更多操作");
+    const actions = el("div", "card-actions");
+    const extra = el("div", "switch-actions");
+    if (client === "codex") actions.append(button(member ? "单独启用" : active ? "重新启用" : "启用", (_, b) => busy(b, () => switchCodex("provider", provider.id), "切换中"), "button switch-enable"));
     else {
-      const configure = button("启用到桌面应用", () => configureAgyDialog(provider), "button primary");
+      const configure = button(active ? "重新启用" : "启用", () => configureAgyDialog(provider), "button switch-enable");
       configure.dataset.agyConfigure = "provider";
-      actions.append(configure, button("选为启动服务商", () => {
+      actions.append(configure);
+      extra.append(button("选为启动服务商", () => {
+        selectContentTab($("#agy-launch-tab"));
         const form = $("#agy-launch-form");
         form.elements.mode.value = "provider";
         if (form.elements.surface.value === "cli" && provider.protocol !== "gemini") form.elements.surface.value = "desktop";
         updateAgyLaunch();
         form.elements.provider_id.value = provider.id;
         updateAgyLaunch();
-        form.scrollIntoView({ behavior: "smooth", block: "center" });
-      }, "button subtle"));
+        form.elements.provider_id.focus();
+      }, "button"), button("最近转发诊断", () => inspectAgyRequest(provider), "button"));
     }
-    return append(card, title, sub, details, actions);
+    append(actions, button("编辑", () => providerDialog(provider, provider.protocol, client), "button switch-edit"), more);
+    extra.append(button("删除服务商", () => deleteProviderDialog(provider), "button danger"));
+    details.append(extra);
+    return append(card, append(el("div", "switch-row-line"), identity, meta, actions), details);
+  }
+
+  async function inspectAgyRequest(provider) {
+    const { event } = await api("/api/antigravity/last-request", { id: provider.id });
+    const content = el("div", "modal-body-text");
+    const protocol = provider.protocol === "gemini" ? "Gemini 原生 API" : "OpenAI Chat Completions";
+    const details = [["服务商", provider.name], ["地址", provider.base_url], ["协议", protocol], ["默认模型", provider.model]];
+    let message = "尚无此服务商已登记模型的本地转发记录。请保持 Agent Switch 运行，从 Antigravity 发送消息后再查看。";
+    if (event) {
+      details.push(["最近请求", date(event.timestamp)], ["转发模型", display(event.forwarded_model)], ["上游 HTTP", display(event.http_status, "未收到响应")],
+        ["返回模型", display(event.response_model, "上游未报告")]);
+      const errors = {
+        upstream_empty_gemini_output: "上游响应中未识别到可显示的 Gemini 内容或工具调用。请核对该模型支持的 API 协议和令牌分组。",
+        upstream_non_gemini_response: "上游返回的内容无法作为 Gemini 模型回复读取。请核对服务商提供的 API 地址与协议。",
+        upstream_incomplete: "上游响应缺少完成标记。请核对该模型支持的流式接口，并检查服务商运行状态。",
+        upstream_connection_failed: "连接上游失败。请检查网络与服务商地址。",
+        transport_interrupted: "响应传输中断。请检查网络与服务商运行状态。"
+      };
+      if ([401, 403].includes(event.http_status)) message = "上游拒绝此请求。请核对 API 密钥、令牌分组及其模型权限。";
+      else if (event.http_status === 404) message = "上游未找到请求接口或模型。请核对 API 地址、协议和精确模型 ID。";
+      else if (event.http_status === 429) message = "上游限制了请求。请检查令牌配额及服务商的频率限制。";
+      else message = errors[event.error_code] || (event.status === "success" ? "代理已收到完整响应。" : "此次请求未成功完成。请在「调用明细」查看错误代码。");
+    }
+    append(content, kv(details, "key-values event-detail"), notice(message, event?.status === "success" ? "success" : "warning"));
+    openModal("最近转发诊断", "读取此服务商和配置模型的本地调用记录。", content);
   }
 
   function renderAgy() {
@@ -429,17 +554,26 @@
       if (gateway.mode === "provider") form.elements.mode.value = "provider";
       agyLaunchInitialized = true;
     }
-    const strip = el("div", "status-strip");
-    append(strip, append(el("div"), el("h3", "", "桌面应用连接"), el("p", "", desktop.config_path || "尚未读取桌面配置路径")), append(el("div", "status-details"), ...[["当前配置", agyDesktopConnection(gateway)], ["API 连接", gateway.mode === "provider" ? gateway.proxy_enabled === false ? "客户端直连" : "本地转发" : "—"], ["桌面版本", desktop.version || (desktop.installed ? "待识别" : "未检测到")]].map(([key, value]) => append(el("div", "detail"), el("small", "", key), el("span", "", display(value))))), append(el("div", "tag-list"), tag(desktop.installed ? "桌面已安装" : "桌面未检测到", desktop.installed ? "good" : "neutral"), tag(status.cli?.installed ? "CLI 已安装" : "CLI 未检测到", "neutral")));
+    const mode = agyDesktopConnection(gateway);
+    const connection = switchConnection(mode, [
+      ["当前配置", mode], ["API 连接", gateway.mode === "provider" ? (gateway.proxy_enabled === false ? "客户端直连" : "本地转发") : "—"],
+      ["桌面版本", desktop.version || (desktop.installed ? "待识别" : "未检测到")], ["CLI", status.cli?.installed ? "已安装" : "未检测到"],
+      ["配置路径", desktop.config_path],
+    ], !!gateway.configured && !gateway.stale);
     const notices = [];
     if (desktop.config_supported === false && desktop.installed) notices.push(notice(desktop.config_reason || desktop.reason || "此桌面版本不支持保存网关配置；可填写其他支持网关的桌面程序路径。", "warning"));
     if (gateway.error) notices.push(notice(gateway.error, "danger"));
-    if (gateway.stale) notices.push(notice("服务商或连接方式已修改，桌面配置需要更新。请重新启用此服务商，或通过下方保存并启动。", "warning"));
+    if (gateway.stale) notices.push(notice("桌面配置需要更新。请重新启用此服务商，或在「启动设置」中保存并启动。", "warning"));
     if (gateway.environment_override) notices.push(notice("检测到外部网关环境设置，可能覆盖桌面配置。请通过 Agent Switch 启动，并检查客户端实际连接。", "warning"));
     if (status.credential?.error) notices.push(notice(status.credential.error, "warning"));
-    replace("#agy-status", strip, notices);
+    const activeProvider = state.providers.find((provider) => provider.id === gateway.provider_id);
+    const diagnostic = activeProvider && gateway.proxy_enabled ? button("最近转发诊断", () => inspectAgyRequest(activeProvider), "button switch-diagnose") : null;
+    replace("#agy-status", connection, diagnostic);
+    replace("#agy-warnings", notices);
     replace("#agy-accounts", state.antigravity_accounts.length ? state.antigravity_accounts.map((account) => accountCard(account, "antigravity")) : empty("尚未保存 Google 账号", "在 Antigravity 中完成官方登录后，保存当前账号。", () => nameDialog("agy-save"), "保存当前账号"));
     const providers = state.providers.filter((provider) => ["openai", "gemini"].includes(provider.protocol));
+    $("#agy-accounts-count").textContent = state.antigravity_accounts.length;
+    $("#agy-providers-count").textContent = providers.length;
     replace("#agy-providers", providers.length ? providers.map((provider) => providerCard(provider, "antigravity")) : empty("尚未添加 API 服务商", "填写服务商的地址、API 密钥和精确模型 ID，再启用到桌面应用。", () => providerDialog(null, "openai", "antigravity"), "添加服务商"));
     const accountSelect = $("#agy-launch-account");
     const accountValue = accountSelect.value;
@@ -486,8 +620,13 @@
     restore.disabled = configureUnsupported || desktop.gateway?.mode === "official" && !desktop.gateway?.environment_override;
   }
 
-  function checkinStatus(status) {
-    return ({ success: ["签到成功", "good"], already: ["当日已签", "good"], manual_required: ["需要手动处理", "warn"], error: ["签到失败", "bad"], unverified: ["到账未确认", "warn"], running: ["进行中", "purple"] })[status] || ["尚未签到", "neutral"];
+  function acceptedUnverified(record) {
+    return record.status === "unverified" && (record.claim === "accepted" || (!record.claim && record.message?.startsWith("官网已接受签到")));
+  }
+
+  function checkinStatus(record) {
+    if (acceptedUnverified(record)) return ["已签到 · 到账待核实", "warn"];
+    return ({ success: ["签到成功", "good"], already: ["当日已签", "good"], manual_required: ["需要手动处理", "warn"], error: ["签到失败", "bad"], unverified: ["到账未确认", "warn"], running: ["进行中", "purple"] })[record.status] || ["尚未签到", "neutral"];
   }
 
   function usesAnyRouterLogin(site) {
@@ -503,7 +642,7 @@
     const login = await api("/api/sites/browser-login", { id: site.id });
     if (login.id) pendingSiteLogins.set(login.id, login);
     renderCheckins();
-    toast(login.message || "正在连接现有 Chrome 登录。接入后会自动保存，供每天后台签到使用。");
+    toast(login.message || "请在 Chrome 中连接账号，并在官网授权窗口完成登录。成功后会自动保存会话。");
     await refresh({ silent: true });
   }
 
@@ -539,8 +678,14 @@
       form.elements.checkin_enabled.checked = !!settings.checkin_enabled;
       form.elements.checkin_time.value = settings.checkin_time || "08:00";
     }
-    const scheduleMessage = settings.checkin_enabled ? `自动签到已启用，每天本机时间 ${settings.checkin_time || "08:00"} 执行。` : "自动签到未启用。";
-    replace("#checkin-schedule", append(notice(scheduleMessage), button("设置自动签到", () => navigate("checkin-auto"), "button subtle compact")));
+    const schedule = $("#checkin-schedule");
+    schedule.textContent = settings.checkin_enabled ? `自动签到 · 每日 ${settings.checkin_time || "08:00"}` : "自动签到 · 未启用";
+    schedule.setAttribute("aria-label", schedule.textContent + "，打开设置");
+    $("#checkin-account-count").textContent = state.sites.length;
+    $("#checkin-history-count").textContent = state.checkins.length;
+    const openCards = new Set($$("#checkin-sites .site-manage[aria-expanded=true]").map((item) => item.closest(".site-card").dataset.siteId));
+    const focused = document.activeElement;
+    const focusedSite = focused?.closest(".site-card")?.dataset.siteId;
     replace("#checkin-sites", state.sites.length ? state.sites.map((site) => {
       const oauth = site.adapter === "agentrouter";
       const loginError = oauth && site.last_login_error;
@@ -548,40 +693,60 @@
       const login = [...pendingSiteLogins.values()].find((item) => item.site_id === site.id);
       const localDay = usesAnyRouterLogin(site) || site.adapter === "anyrouter-script";
       const today = dayInTimezone(localDay ? "local" : site.timezone);
-      const status = login ? [login.source === "chrome" ? "正在连接 Chrome" : login.ready ? "登录处理完成" : "正在完成登录", "purple"] : loginError?.message ? ["登录未完成", "warn"] : oauth && !site.has_credential ? ["待接入会话", "warn"] : record && record.day === today ? checkinStatus(record.status) : ["今日未签到", "neutral"];
+      const status = login ? [login.source === "chrome" ? "正在连接 Chrome" : login.ready ? "登录处理完成" : "正在完成登录", "purple"] : loginError?.message ? ["登录未完成", "warn"] : oauth && !site.has_credential ? ["待接入会话", "warn"] : record && record.day === today ? checkinStatus(record) : ["今日未签到", "neutral"];
       const card = el("article", "site-card");
       card.dataset.siteId = site.id;
-      const title = append(el("div", "card-title"), el("h3", "", site.name), tag(status[0], status[1]));
-      const sub = el("p", "card-subtitle", site.base_url);
+      const title = el("h3", "", site.name);
       const method = usesAnyRouterLogin(site) ? "AnyRouter 官网登录签到" : ({ newapi: "NewAPI 签到接口", anyrouter: "AnyRouter 签到接口", agentrouter: "AgentRouter 官网登录签到", wududu: "wududu 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
       const auth = oauth ? `${siteLoginProvider(site)} 登录` : ({ cookie: "Cookie 会话", bearer: "访问令牌", password: "账号密码", script: "沿用原脚本凭据" })[site.auth_mode] || site.auth_mode;
-      const details = append(el("div", "card-details"), detail("适配方式", method), detail("账号认证", auth), detail("签到日时区", localDay ? "本机时区" : site.timezone || "未设置"));
-      if (oauth && site.user_id) details.append(detail("登录账号", site.login_username || `用户 ${site.user_id}`));
-      if (oauth) details.append(detail("自动登录", site.has_credential ? "每天签到前自动重新登录" : "首次接入后每天自动重新登录"));
-      if (login) details.append(el("p", "small-meta", login.message || "正在接入登录会话，成功后自动保存。"));
-      if (loginError?.message) details.append(el("p", "small-meta site-login-error", "最近登录未完成：" + loginError.message));
-      if (record) {
-        details.append(detail("最近签到", date(record.timestamp)));
-        if (known(record.reward)) details.append(detail("确认奖励", rewardText(record.reward, record.reward_unit)));
-        if (record.message) details.append(el("p", "small-meta", record.message));
-      }
+      const identity = append(el("div", "site-identity"), title, append(el("div", "site-meta"), el("span", "site-url", site.base_url), el("span", "", auth)));
+      const result = append(el("div", "site-result"), tag(status[0], status[1]));
+      if (known(record?.reward)) result.append(el("span", "site-reward", "上次奖励 " + rewardText(record.reward, record.reward_unit)));
+      const info = [["适配方式", method], ["签到日时区", localDay ? "本机时区" : site.timezone || "未设置"]];
+      if (oauth && site.user_id) info.push(["登录账号", site.login_username || `用户 ${site.user_id}`]);
+      if (record) info.push(["最近签到", date(record.timestamp)]);
+      const details = append(el("div", "site-details"), kv(info, "site-facts"));
+      details.id = "site-details-" + site.id;
+      details.hidden = !openCards.has(site.id);
       const run = button("签到", (_, b) => busy(b, () => checkin(site.id), "签到中"), "button site-checkin-button");
       run.disabled = !!state.checkin_running || localCheckinRunning || (oauth && (!site.has_credential || !!login));
-      const edit = button("编辑", () => siteDialog(site), "button subtle");
+      const manage = button("管理", () => {
+        details.hidden = !details.hidden;
+        manage.setAttribute("aria-expanded", String(!details.hidden));
+      }, "button site-manage");
+      manage.setAttribute("aria-label", "管理 " + site.name);
+      manage.setAttribute("aria-controls", details.id);
+      manage.setAttribute("aria-expanded", String(!details.hidden));
+      const quick = el("div", "site-quick-actions");
+      const edit = button("编辑", () => siteDialog(site), "button subtle site-edit");
       edit.disabled = !!login;
-      const actions = append(el("div", "card-actions"), edit, button("打开站点 ↗", () => openSite(site), "button subtle"));
+      const actions = append(el("div", "card-actions"), edit, button("打开站点 ↗", () => openSite(site), "button subtle site-open"));
       if (oauth && login) {
-        actions.append(button(login.source === "chrome" ? "取消连接" : "取消登录", (_, b) => busy(b, () => cancelSiteLogin(login), "取消中"), "button subtle site-login-cancel"));
+        quick.append(button(login.source === "chrome" ? "取消连接" : "取消登录", (_, b) => busy(b, () => cancelSiteLogin(login), "取消中"), "button site-login-cancel"));
       } else if (oauth) {
         const start = button(site.has_credential ? "刷新 Chrome 会话" : "连接已有 Chrome", (_, b) => busy(b, () => startSiteBrowserLogin(site), "连接 Chrome"), "button site-login-button site-browser-login-button");
         const separate = button(site.has_credential ? "单独重新登录" : "单独登录", (_, b) => busy(b, () => startSiteLogin(site), "打开登录"), "button subtle site-independent-login-button");
         start.disabled = separate.disabled = !!state.checkin_running || localCheckinRunning;
-        append(actions, start, separate);
+        (site.has_credential ? actions : quick).append(start);
+        actions.append(separate);
       }
-      actions.append(run);
-      return append(card, title, sub, details, actions);
+      append(quick, run, manage);
+      append(card, append(el("div", "site-summary"), identity, result, quick));
+      const message = login?.message || loginError?.message || record?.message;
+      if (message) {
+        const note = el("p", loginError?.message ? "site-note site-login-error" : "site-note", message);
+        if (login || loginError?.message || (record?.day === today && ["manual_required", "error", "unverified"].includes(record.status))) card.append(note);
+        else details.append(note);
+      }
+      details.append(actions);
+      return append(card, details);
     }) : empty("添加你的公益站账号", "支持 wududu、AnyRouter、AgentRouter 与提供签到接口的 NewAPI 站点。", () => siteDialog(), "添加站点账号"));
-    $("#checkin-all-button").disabled = !state.sites.length || !!state.checkin_running || localCheckinRunning;
+    if (focusedSite) {
+      const card = $("#checkin-sites [data-site-id=" + CSS.escape(focusedSite) + "]");
+      const control = card && $$("button", card).find((item) => item.className === focused.className && !item.disabled && !item.closest("[hidden]"));
+      control?.focus({ preventScroll: true });
+    }
+    $("#checkin-all-button").disabled = !state.sites.some((site) => site.enabled !== false) || !!state.checkin_running || localCheckinRunning;
     replace("#checkin-history", checkinTable(state.checkins));
   }
 
@@ -593,17 +758,25 @@
 
   function checkinTable(records) {
     if (!records.length) return empty("还没有签到记录", "签到结果会显示在这里。未核实的到账不会记为成功奖励。");
-    const table = el("table", "data-table");
+    const table = el("table", "data-table checkin-records");
+    table.setAttribute("aria-label", "签到记录");
     const header = el("tr");
-    ["时间", "站点账号", "签到日", "状态", "奖励 / 说明"].forEach((name) => header.append(el("th", "", name)));
+    const columns = ["时间", "站点账号", "签到日", "状态", "奖励 / 说明"];
+    columns.forEach((name) => {
+      const heading = el("th", "", name);
+      heading.scope = "col";
+      header.append(heading);
+    });
     table.append(append(el("thead"), header));
     const body = el("tbody");
     records.forEach((record) => {
-      const status = checkinStatus(record.status);
+      const status = checkinStatus(record);
       const message = el("td");
       if (known(record.reward)) message.append(el("div", "reward", rewardText(record.reward, record.reward_unit)));
       message.append(el("div", known(record.reward) ? "secondary-text" : "", record.message || "—"));
-      append(body, append(el("tr"), el("td", "", date(record.timestamp)), el("td", "primary-text", record.site_name || record.site_id), el("td", "", record.day || "—"), append(el("td"), tag(status[0], status[1])), message));
+      const row = append(el("tr"), el("td", "", date(record.timestamp)), el("td", "primary-text", record.site_name || record.site_id), el("td", "", record.day || "—"), append(el("td"), tag(status[0], status[1])), message);
+      [...row.cells].forEach((cell, index) => { cell.dataset.label = columns[index]; });
+      body.append(row);
     });
     table.append(body);
     return append(el("div", "table-scroll"), table);
@@ -892,8 +1065,43 @@
   function renderSettings() {
     replace("#local-info", kv([["程序版本", desktopInfo?.version || state.version], ["运行方式", desktopReady ? "独立桌面窗口" : "本地网页界面"], ["本地转发地址", state.proxy_origin], ["数据目录", state.data_dir || state.root], ["Codex 配置目录", state.codex.home], ["凭据存储", state.secret_storage || "Windows DPAPI（当前用户）"], ["元数据采集", "记录模型、强度、Token 和状态，不保存请求与回复正文。"]]));
     const prices = state.settings.model_prices || {};
-    const models = Object.keys(prices);
-    replace("#price-list", models.length ? models.map((model) => append(el("div", "backup-row"), append(el("div"), el("h3", "", model), el("p", "", `输入 ${money(prices[model].input)} · 缓存输入 ${money(prices[model].cached_input)} · 输出 ${money(prices[model].output)}`)), button("编辑", () => priceDialog(model, prices[model]), "button"))) : empty("尚未设置模型价格", "填写当前报价后，可对日志中的会话模型进行 API 等价估价。"));
+    const official = state.official_prices || {};
+    const catalog = official.models || {};
+    const usage = state.summary?.by_model || {};
+    const expanded = new Set($$("#price-list details[open]").map(node => node.dataset.model));
+    const models = [...new Set([...Object.keys(usage), ...Object.keys(prices), ...Object.keys(catalog)])]
+      .filter(id => id !== "unknown").sort((a, b) => (usage[b]?.requests || 0) - (usage[a]?.requests || 0) || a.localeCompare(b));
+    const rateText = rate => `输入 ${money(rate.input, "—")} · 缓存读 ${money(rate.cached_input, "—")} · 输出 ${money(rate.output, "—")}`
+      + (known(rate.write_30m) ? ` · 缓存写入 30 分钟 ${money(rate.write_30m)} / 12 小时 ${money(rate.write_12h)}` : "");
+    const sourceLink = (label, url) => {
+      const link = el("a", "", label);
+      link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
+      return link;
+    };
+    replace("#price-list", models.map(model => {
+      const entry = Object.hasOwn(catalog, model) && catalog[model];
+      const saved = Object.hasOwn(prices, model) && prices[model];
+      const custom = saved && ["input", "cached_input", "output"].some(k => known(saved[k])) ? saved : null;
+      const info = append(el("div"), el("h3", "", model));
+      if (custom) info.append(el("p", "", "自定义报价　" + rateText(custom)));
+      if (entry) {
+        const details = el("details");
+        details.dataset.model = model;
+        details.open = expanded.has(model);
+        details.append(el("summary", "", entry.vendor + " 标准 API　" + rateText(entry.short)));
+        if (entry.threshold) details.append(el("p", "", `输入超过 ${number(entry.threshold)} Token 时，${rateText(entry.long)}`));
+        if (entry.next_rates) details.append(el("p", "", `自 ${entry.effective} 起，${rateText(entry.next_rates)}`));
+        details.append(append(el("p"), sourceLink(entry.vendor + " 官方价目表", entry.source),
+          el("span", "", "　核对日期 " + official.verified)));
+        if (official.anyrouter?.[model]) details.append(append(el("p"), sourceLink("AnyRouter 默认分组", official.anyrouter_source),
+          el("span", "", "　" + rateText(official.anyrouter[model]) + "（缓存单价未公开）")));
+        info.append(details);
+      } else if (!custom) {
+        info.append(el("p", "", "该模型 ID 尚无可核对的公开单价。"));
+      }
+      return append(el("div", "backup-row"), info, button(custom ? "编辑" : "自定义",
+        () => priceDialog(model, custom || {}), "button"));
+    }));
   }
 
   function renderSync() {
@@ -1005,12 +1213,88 @@
 
   function formObject(form) { return Object.fromEntries(new FormData(form).entries()); }
 
+  function providerModelEditor(provider) {
+    const section = el("fieldset", "provider-model-editor full-width");
+    const rows = el("div", "provider-model-rows");
+    const addButton = button("添加模型", () => addRow("").focus(), "button compact");
+    const inputs = () => $$("input[type=text]", rows);
+
+    function updateControls() {
+      const entries = [...rows.children];
+      for (const entry of entries) {
+        $("button", entry).disabled = entries.length === 1;
+        entry.classList.toggle("is-default", $("input[type=radio]", entry).checked);
+      }
+      addButton.disabled = entries.length >= 65;
+    }
+    function addRow(value) {
+      if (rows.children.length >= 65) throw new Error("每家服务商最多可设置 65 个模型。");
+      const entry = el("div", "provider-model-row");
+      const input = el("input");
+      input.type = "text";
+      input.value = value;
+      input.required = true;
+      input.maxLength = 160;
+      input.placeholder = "输入服务商模型 ID";
+      input.setAttribute("aria-label", "模型 ID");
+      const choice = el("input");
+      choice.type = "radio";
+      choice.name = "default_model_row";
+      choice.checked = !rows.children.length;
+      choice.addEventListener("change", updateControls);
+      const remove = button("移除", () => {
+        const wasDefault = choice.checked;
+        entry.remove();
+        if (wasDefault) $("input[type=radio]", rows).checked = true;
+        updateControls();
+      }, "button compact");
+      rows.append(append(entry, input, append(el("label"), choice, document.createTextNode("默认")), remove));
+      updateControls();
+      return input;
+    }
+    const initial = [...new Set([provider.model || "", ...arr(provider.extra_models)])];
+    initial.forEach(addRow);
+    append(section, el("legend", "", "供应商模型"), rows, addButton);
+    return {
+      section,
+      addModels(models) {
+        const existing = new Set(inputs().map((input) => input.value.trim()).filter(Boolean));
+        const added = [...new Set(models)].filter((id) => !existing.has(id));
+        if (added.length + inputs().filter((input) => input.value.trim()).length > 65) {
+          throw new Error("每家服务商最多可设置 65 个模型。");
+        }
+        for (const model of added) {
+          const empty = inputs().find((input) => !input.value.trim());
+          if (empty) empty.value = model; else addRow(model);
+        }
+      },
+      values() {
+        const ids = inputs().map((input) => input.value.trim());
+        if (ids.some((id) => !id)) throw new Error("请填写每行的模型 ID，或移除空白行。");
+        if (new Set(ids).size !== ids.length) throw new Error("模型 ID 重复，请修改或移除重复行。");
+        const model = $("input[type=radio]:checked", rows).closest(".provider-model-row").querySelector("input[type=text]").value.trim();
+        return { model, extra_models: ids.filter((id) => id !== model) };
+      }
+    };
+  }
+
   function providerDialog(provider = null, protocol = "openai", client = currentPage) {
     const data = provider || { protocol, prices: {} };
+    const modelsEditor = providerModelEditor(data);
     const { form, footer } = modalForm("保存服务商", async (formNode) => {
       const values = formObject(formNode);
       const payload = { ...values, prices: { input: values.price_input === "" ? null : Number(values.price_input), cached_input: values.price_cached === "" ? null : Number(values.price_cached), output: values.price_output === "" ? null : Number(values.price_output) } };
       ["price_input", "price_cached", "price_output"].forEach((key) => delete payload[key]);
+      Object.assign(payload, modelsEditor.values());
+      delete payload.default_model_row;
+      if (typeof values.aggregate_levels === "string") {
+        payload.aggregation_capabilities = {
+          image_input: values.aggregate_input === "image",
+          reasoning_levels: values.aggregate_levels.split(/[\s,，、]+/u).filter(Boolean),
+        };
+        delete payload.aggregate_input;
+        delete payload.aggregate_levels;
+      }
       if (provider) payload.id = provider.id;
       if (!payload.api_key) delete payload.api_key;
       await api("/api/providers/save", payload);
@@ -1020,16 +1304,66 @@
       await refresh({ silent: true });
     });
     const agy = client === "antigravity";
-    const grid = append(el("div", "form-grid"), field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }), field("协议", "protocol", { value: data.protocol, options: [["openai", agy ? "OpenAI Chat Completions" : "OpenAI Responses API"], ["gemini", "Gemini 原生 API"]] }), field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "按服务商说明选择协议。OpenAI 可填写 API 根地址或带 /v1 的地址；Gemini 填写 /v1beta 前的根地址。" : "使用 HTTPS。OpenAI 地址包含 /v1；Gemini 地址为 /v1beta 前的根路径。" }), field("模型 ID", "model", { value: data.model, placeholder: agy ? "例如 gemini-4-carbon" : "填写服务商提供的精确模型名", required: true }), field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置", help: "可自由输入；支持的档位取决于模型与客户端。" }), field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存；留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }));
-    const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "填写 agy CLI 模型菜单中的显示名称", full: true, help: "仅供 Gemini 服务商的 agy CLI 启动使用；桌面应用使用上方 API 模型 ID。" });
-    grid.append(agyField);
+    const grid = append(el("div", "form-grid"), field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }), field("协议", "protocol", { value: data.protocol, options: [["openai", agy ? "OpenAI Chat Completions" : "OpenAI Responses API"], ["gemini", "Gemini 原生 API"]] }), field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "按服务商说明选择协议。OpenAI 可填写 API 根地址或带 /v1 的地址；Gemini 填写 /v1beta 前的根地址。" : "使用 HTTPS。OpenAI 地址包含 /v1；Gemini 地址为 /v1beta 前的根路径。" }), field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置", help: "可自由输入；支持的档位取决于模型与客户端。" }), field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存；留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }));
+    const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "填写 agy CLI 模型菜单中的显示名称", full: true, help: "仅用于选择 agy CLI 内置的显示名称。CLI 请求已登记的模型 ID 时使用该模型，其他 CLI 别名映射到默认模型。" });
+    grid.append(modelsEditor.section, agyField);
+    const capabilityFields = [];
+    if (provider?.has_key) {
+        const picker = el("div", "full-width");
+        const fetchButton = button("从已保存的服务商获取模型", (_, trigger) => busy(trigger, async () => {
+          if (form.elements.base_url.value.trim() !== provider.base_url || form.elements.api_key.value || form.elements.protocol.value !== provider.protocol) {
+            throw new Error("请先保存新的连接设置，再获取模型列表。");
+          }
+          const { models } = await api("/api/providers/models", { id: provider.id });
+          if (!models.length) throw new Error("服务商返回了空列表，可手动填写模型 ID。");
+          const select = el("select");
+          select.multiple = true;
+          select.size = Math.min(6, models.length);
+          select.setAttribute("aria-label", "可添加的模型");
+          select.replaceChildren(...models.map((m) => new Option(m, m)));
+          const add = button("添加所选模型", () => {
+            modelsEditor.addModels([...select.selectedOptions].map((option) => option.value));
+          });
+          picker.replaceChildren(select, add);
+        }, "获取中"), "button subtle");
+        picker.append(fetchButton);
+        grid.append(picker);
+    }
+    if (!agy) {
+      const caps = data.aggregation_capabilities || {};
+      capabilityFields.push(
+        field("Codex 输入类型", "aggregate_input", { value: caps.image_input ? "image" : "text", options: [["text", "仅文本"], ["image", "文本和图片"]], help: "适用于此服务商的 Codex 模型。仅在每个模型都支持图片时启用。" }),
+        field("Codex 推理档位", "aggregate_levels", { value: arr(caps.reasoning_levels).join(", "), placeholder: "例如 low, medium, high", help: "填写所有模型共同支持的档位，可选 none、minimal、low、medium、high、xhigh。留空时仅主模型沿用上方兼容的请求思考强度。重新启用服务商或聚合后生效。" }),
+      );
+      append(grid, ...capabilityFields);
+    }
     const protocolInput = $("[name=protocol]", grid);
-    function updateProtocol() { agyField.hidden = protocolInput.value !== "gemini"; }
+    function updateProtocol() {
+      agyField.hidden = protocolInput.value !== "gemini";
+      for (const wrapper of capabilityFields) {
+        wrapper.hidden = protocolInput.value !== "openai";
+        $("input, select", wrapper).disabled = wrapper.hidden;
+      }
+    }
     protocolInput.addEventListener("change", updateProtocol);
     updateProtocol();
     const priceGrid = append(el("div", "prices-grid"), field("输入 / 百万 Token", "price_input", { type: "number", value: data.prices?.input, placeholder: "USD" }), field("缓存输入 / 百万 Token", "price_cached", { type: "number", value: data.prices?.cached_input, placeholder: "USD" }), field("输出 / 百万 Token", "price_output", { type: "number", value: data.prices?.output, placeholder: "USD" }));
-    append(form, grid, el("h3", "", "估算单价（美元，可留空）"), priceGrid, notice("按返回模型匹配价格。缺少价格或模型不匹配时显示“未计价”，不代填为零。"), footer);
+    append(form, grid, el("h3", "", "默认模型自定义单价（美元 / 百万 Token）"), priceGrid, notice("留空可使用公开参考价。其他模型的自定义报价可在「设置与恢复 → 模型价目表」填写。"), footer);
     openModal(provider ? "编辑服务商" : "添加服务商", "密钥只发送到本机服务，不会在列表或日志中回显。", form);
+  }
+
+  function deleteProviderDialog(provider) {
+    const { form, footer } = modalForm("删除服务商", async () => {
+      const result = await api("/api/providers/delete", { id: provider.id });
+      closeModal();
+      toast(result.message);
+      await refresh({ silent: true });
+    });
+    const confirm = $("button[type=submit]", footer);
+    confirm.className = "button delete-confirm";
+    append(form, kv([["服务商", provider.name], ["地址", provider.base_url], ["默认模型", provider.model]]),
+      el("p", "", "这会从 Codex 和 Antigravity 的共享列表移除该服务商及其保存的 API 密钥。历史用量和已有的客户端配置备份会保留。"), footer);
+    openModal("删除服务商", "确认要移除这个服务商吗？", form);
   }
 
   function nameDialog(action) {
@@ -1190,7 +1524,7 @@
       $("input", usernameField).required = !scriptMode && passwordMode && !oauthMode && !site;
       $("input", passwordField).required = !scriptMode && passwordMode && !oauthMode && !site;
       $("input", scriptField).required = scriptMode;
-      accountHelp.textContent = oauthMode ? "连接已有 Chrome 后，会接入所选 GitHub 或 Linux DO 会话并自动保存。首次连接需要本地 Chrome 连接组件。后续签到会先退出 AgentRouter，再自动重新登录并核对额度；官网要求验证或会话失效时需刷新 Chrome 会话。" : "第三方站点可能要求验证码或浏览器登录；遇到此类要求会标记为手动处理。登录成功本身不代表额度已到账。";
+      accountHelp.textContent = oauthMode ? "保存后点击「连接已有 Chrome」，使用本地连接组件接入所选账号。官网要求授权或验证时，请在打开的登录窗口完成操作。会话保存后可用于每日签到。" : "站点要求验证码或浏览器登录时，请按签到记录中的提示处理。奖励以站点返回的数据为准。";
     }
     auth.addEventListener("change", updateAuth);
     $("[name=base_url]", grid).addEventListener("input", updateAuth);
@@ -1222,14 +1556,23 @@
     localCheckinRunning = true;
     renderCheckins();
     try {
-    toast(id ? "正在提交该账号签到，请等待返回结果。" : "正在依次处理站点账号，请等待结果。", "warning");
-    const count = id ? 1 : state.sites.filter(site => site.enabled !== false).length;
-    const result = await api("/api/checkin/run", id ? { id } : { all: true }, Math.max(600000, count * 150000));
-    const records = arr(result.results || result.checkins || (result.status ? [result] : []));
-    const successful = records.filter((r) => r.status === "success" || r.status === "already").length;
-    const attention = records.filter((r) => !["success", "already"].includes(r.status)).length;
-    toast(result.message || (records.length ? `${records.length} 个账号已处理：${successful} 个成功或已签，${attention} 个需要查看结果。` : "签到处理完成，请查看签到记录。"), attention ? "warning" : "");
-    await refresh({ silent: true });
+      const selected = state.sites.filter((site) => id ? site.id === id : site.enabled !== false);
+      const needsWindow = selected.some((site) => site.adapter === "agentrouter" && site.login_provider === "linuxdo" && site.has_credential);
+      toast(needsWindow ? "正在签到。Linux DO 如需授权，请在打开的官网窗口中完成操作。" : id ? "正在提交该账号签到。" : "正在依次处理站点账号。");
+      const timeout = selected.reduce((total, site) => {
+        if (site.adapter === "agentrouter" && site.login_provider === "linuxdo") return total + 900000;
+        return total + (site.adapter === "anyrouter-script" ? 600000 : 180000);
+      }, 30000);
+      const result = await api("/api/checkin/run", id ? { id } : { all: true }, timeout);
+      const records = arr(result.results || result.checkins || (result.status ? [result] : []));
+      const pendingReward = records.filter(acceptedUnverified).length;
+      const signed = pendingReward + records.filter((record) => ["success", "already"].includes(record.status)).length;
+      const attention = records.length - signed;
+      const summary = [`${signed} 个已签到`];
+      if (pendingReward) summary.push(`其中 ${pendingReward} 个到账待核实`);
+      if (attention) summary.push(`${attention} 个请查看签到记录`);
+      toast(result.message || (records.length ? summary.join("，") + "。" : "没有要处理的站点账号。"), attention || pendingReward ? "warning" : "");
+      await refresh({ silent: true });
     } finally { localCheckinRunning = false; renderCheckins(); }
   }
 
@@ -1243,8 +1586,10 @@
       ["请求思考强度", event.requested_effort], ["服务端返回强度", event.response_effort || responseNote(event)],
       ...(event.response_effort ? [["返回强度来源", responseSourceLabel(event.response_effort_source, event)]] : []),
       ["思考预算", known(event.thinking_budget) ? number(event.thinking_budget) : null],
-      ["输入 Token", number(event.input_tokens)], ["缓存输入 Token", number(event.cached_input_tokens)], ["输出 Token", number(event.output_tokens)], ["推理 Token", number(event.reasoning_tokens)], ["用量数据来源", event.usage_source],
-      ["估算费用", money(event.estimate_usd)], ["费用依据", ({ api_equivalent_from_session_model: "会话模型的 API 等价估价，不是订阅账单", api_equivalent_from_returned_model: "按服务端返回模型的 API 等价估价", user_configured_usd_per_million: "按服务商保存的美元单价估算" })[event.price_source] || event.price_source], ["计价模型", event.price_model], ["汇总计入", event.excluded_from_totals ? "未计入（来源去重）" : "已计入 / 无需去重"],
+      ["输入 Token", number(event.input_tokens)], ["缓存输入 Token", number(event.cached_input_tokens)],
+      ...(known(event.tool_input_tokens) ? [["其中工具输入 Token", number(event.tool_input_tokens)]] : []),
+      ["输出 Token", number(event.output_tokens)], ["推理 Token", number(event.reasoning_tokens)], ["用量数据来源", event.usage_source],
+      ["估算费用", money(event.estimate_usd)], ["费用依据", event.price_note || ({ api_equivalent_from_session_model: "会话模型的 API 等价估价", api_equivalent_from_returned_model: "按服务端返回模型的 API 等价估价", user_configured_usd_per_million: "按自定义美元单价估算", official_standard_api: "官方标准 API 等价估价", anyrouter_default_group_equivalent: "AnyRouter 公开默认分组等价估价" })[event.price_source] || event.price_source], ["计价模型", event.price_model], ["汇总计入", event.excluded_from_totals ? "未计入（来源去重）" : "已计入 / 无需去重"],
       ["HTTP 状态", event.http_status], ["耗时", known(event.latency_ms) ? number(event.latency_ms) + " ms" : null], ["错误代码", event.error_code || "无"],
       ["会话 ID", event.session_id], ["请求 ID", event.request_id], ["响应 ID", event.response_id],
     ];
@@ -1293,7 +1638,7 @@
   async function exportCSV() {
     const events = usageResult?.events;
     if (!events?.length) return;
-    const fields = ["timestamp", "source", "provider_name", "role", "request_model", "forwarded_model", "response_model", "response_model_source", "requested_effort", "response_effort", "response_effort_source", "thinking_budget", "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "estimate_usd", "price_source", "price_model", "status", "http_status", "error_code", "usage_source", "model_source", "effort_source", "session_id", "request_id", "response_id", "excluded_from_totals"];
+    const fields = ["timestamp", "source", "provider_name", "role", "request_model", "forwarded_model", "response_model", "response_model_source", "requested_effort", "response_effort", "response_effort_source", "thinking_budget", "input_tokens", "cached_input_tokens", "tool_input_tokens", "tool_pricing", "output_tokens", "reasoning_tokens", "estimate_usd", "price_source", "price_note", "price_model", "status", "http_status", "error_code", "usage_source", "model_source", "effort_source", "session_id", "request_id", "response_id", "excluded_from_totals"];
     const quote = (value) => {
       let text = known(value) ? String(value) : "";
       if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
@@ -1341,9 +1686,30 @@
     if ($("#checkin-submenu").hidden && currentPage !== "checkin-auto") navigate("checkin");
     else expandCheckinMenu($("#checkin-submenu").hidden);
   });
+  function selectContentTab(selected) {
+    for (const tab of $$("[role=tab]", selected.closest("[role=tablist]"))) {
+      const active = tab === selected;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
+    }
+  }
+  $$("[role=tablist] [role=tab]").forEach((tab) => {
+    tab.addEventListener("click", () => selectContentTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const tabs = $$("[role=tab]", tab.closest("[role=tablist]"));
+      const offset = event.key === "ArrowLeft" ? -1 : 1;
+      const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs.at(-1) : tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length];
+      selectContentTab(next);
+      next.focus();
+    });
+  });
   $$("[data-go]").forEach((node) => node.addEventListener("click", () => navigate(node.dataset.go)));
   $(".brand").addEventListener("click", (event) => { event.preventDefault(); navigate("overview"); });
   $$("[data-action=provider-add]").forEach((node) => node.addEventListener("click", () => providerDialog(null, node.dataset.protocol || "openai")));
+  $("#codex-aggregation-config").addEventListener("click", aggregationDialog);
   $("#refresh-button").addEventListener("click", (event) => busy(event.currentTarget, () => refresh(), "刷新中").catch(showError));
   $("#codex-save-button").addEventListener("click", () => nameDialog("codex-save"));
   $("#codex-login-button").addEventListener("click", () => nameDialog("codex-login"));

@@ -43,7 +43,7 @@ class CheckinDialogTest(unittest.TestCase):
                                      "user_id": "123", "storage_state": {"cookies": [], "origins": []}})
             record = {"id": "fixture-result-" + site["id"], "site_id": site["id"], "site_name": site["name"],
                       "day": zoned_now(site["timezone"]).date().isoformat(), "timestamp": now_iso(),
-                      "agentrouter_user_id": "123", "status": "unverified", "reward": None,
+                      "agentrouter_user_id": "123", "claim": "accepted", "status": "unverified", "reward": None,
                       "message": "首次额度基线已保存。"}
 
             def store_login_fixture(state):
@@ -147,7 +147,9 @@ class CheckinDialogTest(unittest.TestCase):
                 self.assertEqual([(s["adapter"], s["auth_mode"]) for s in sites],
                                  [(adapter, auth) for adapter, auth, _ in cases])
 
-                js("document.querySelector('#checkin-sites .site-card .card-actions button').click()")
+                js("document.querySelector('#checkin-sites .site-manage').click()")
+                self.assertTrue(js("document.querySelector('#checkin-sites .site-edit').checkVisibility()"))
+                js("document.querySelector('#checkin-sites .site-edit').click()")
                 self.assertEqual(js("document.querySelector('#modal [name=credential]').value"), "")
                 save({"name": "Edited fixture"})
                 wait_for("document.querySelector('#checkin-sites').textContent.includes('Edited fixture')")
@@ -179,10 +181,12 @@ class CheckinDialogTest(unittest.TestCase):
                 wait_for(f"document.querySelector('{github_card} .site-browser-login-button')?.textContent === '刷新 Chrome 会话'")
                 self.assertEqual(finish_attempts[fixture_login['id']], 1)
                 wait_for(f"document.querySelector('{github_card}').textContent.includes('首次额度基线已保存')")
+                self.assertTrue(js(f"document.querySelector('{github_card} .site-result').textContent.includes('已签到 · 到账待核实')"))
                 self.assertFalse(js(f"document.querySelector('{github_card}').textContent.includes('Old account fixture reward')"))
                 self.assertFalse(js(f"document.querySelector('{github_card} .site-checkin-button').disabled"))
                 saved_secret = backend.store.get_secret("site:" + github["id"])
-                js(f"document.querySelector('{github_card} .card-actions button').click()")
+                js(f"document.querySelector('{github_card} .site-manage').click()")
+                js(f"document.querySelector('{github_card} .site-edit').click()")
                 self.assertEqual(js("document.querySelector('#modal [name=login_provider]').value"), "github")
                 save({"name": "Renamed GitHub fixture"})
                 wait_for(f"document.querySelector('{github_card}').textContent.includes('Renamed GitHub fixture')")
@@ -193,6 +197,7 @@ class CheckinDialogTest(unittest.TestCase):
                 js(f"document.querySelector('{linuxdo_card} .site-login-cancel').click()")
                 wait_for(f"!!document.querySelector('{linuxdo_card} .site-browser-login-button')")
                 self.assertTrue(js(f"document.querySelector('{linuxdo_card}').textContent.includes('待接入会话')"))
+                js(f"document.querySelector('{linuxdo_card} .site-manage').click()")
                 js(f"document.querySelector('{linuxdo_card} .site-independent-login-button').click()")
                 wait_for(f"!!document.querySelector('{linuxdo_card} .site-login-cancel')")
                 failed_login = next(login for login in pending_logins if login['site_id'] == linuxdo['id'])
@@ -222,6 +227,34 @@ class CheckinDialogTest(unittest.TestCase):
                 self.assertNotIn('last_login_error', next(site for site in backend.store.read()['sites'] if site['id'] == linuxdo['id']))
                 self.assertEqual(login_providers, ["github", "linuxdo", "linuxdo", "linuxdo"])
                 self.assertEqual(pending_logins, [])
+                js("document.querySelector('#checkin-history-tab').click()")
+                self.assertFalse(js("document.querySelector('#checkin-history').hidden"))
+                self.assertTrue(js("document.querySelector('#checkin-sites').hidden"))
+                js("document.querySelector('#checkin-history-tab').dispatchEvent(new KeyboardEvent('keydown', {key:'Home'}))")
+                self.assertFalse(js("document.querySelector('#checkin-sites').hidden"))
+
+                # Include the narrow content widths produced by a sidebar and Windows display scaling.
+                for width, desktop in ((280, False), (540, False), (540, True), (720, True), (960, True)):
+                    js(f"""(() => {{
+                        document.querySelector('#page-checkin').style.width = '{width}px';
+                        document.body.classList.toggle('is-desktop', {json.dumps(desktop)});
+                        document.querySelectorAll('.site-manage[aria-expanded=false]').forEach(button => button.click());
+                    }})()""")
+                    bounds = js("""(() => {
+                        const page = document.querySelector('#page-checkin');
+                        const errors = [];
+                        if (page.scrollWidth > page.clientWidth + 1) errors.push('horizontal scroll');
+                        for (const card of page.querySelectorAll('.site-card')) {
+                            const box = card.getBoundingClientRect();
+                            const controls = [...card.querySelectorAll('button')].filter(button => button.checkVisibility()).map(button => button.getBoundingClientRect());
+                            controls.forEach((rect, i) => {
+                                if (rect.left < box.left || rect.right > box.right + 1) errors.push('outside card');
+                                if (controls.slice(i + 1).some(r => r.left < rect.right && r.right > rect.left && r.top < rect.bottom && r.bottom > rect.top)) errors.push('overlap');
+                            });
+                        }
+                        return errors;
+                    })()""")
+                    self.assertEqual(bounds, [], (width, desktop))
                 self.assertEqual(js("window.formErrors"), [])
             except BaseException as exc:
                 errors.append(exc)

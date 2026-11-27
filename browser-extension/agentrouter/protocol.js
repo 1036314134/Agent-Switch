@@ -13,7 +13,7 @@
   const PROVIDER_ROOTS = Object.freeze({ github: 'github.com', linuxdo: 'linux.do' });
   const WAF_COOKIES = new Set(['acw_tc', 'cf_clearance', '__cf_bm']);
   const MESSAGES = Object.freeze({
-    accepted: '浏览器会话已送至本机。Agent Switch 正在完成官网登录，账号结果会在软件中自动更新。',
+    accepted: '浏览器会话已送至本机。请在打开的官网窗口完成授权或验证，成功后账号会自动保存。',
     invalid_link: '连接页面无效或与组件设置不一致。请回 Agent Switch 重新点击「连接已有 Chrome」。',
     repeated: '这个连接页面已经处理过。请回 Agent Switch 查看账号状态，组件不会重复发送会话。',
     unknown: '这次浏览器接入的结果尚未确认。请回 Agent Switch 查看账号状态；请勿刷新或重复提交此链接，组件不会自动重发。',

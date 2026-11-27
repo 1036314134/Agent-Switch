@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .anyrouter import browser_checkin
 from .agentrouter import AgentRouterManager, ORIGIN as AGENTROUTER_ORIGIN, PROVIDERS as AGENTROUTER_PROVIDERS
 from .network import NoRedirect, json_request, validate_url
-from .storage import find_item, local_now, now_iso
+from .storage import SecretError, find_item, local_now, now_iso
 
 
 def zoned_now(name, instant=None):
@@ -244,10 +244,13 @@ class CheckinManager:
             for site in sites:
                 with self.store.lock:
                     # URL and credential must come from the same version of a site.
-                    site = find_item(self.store, 'sites', site['id'])
-                    if all_sites and not site.get('enabled', True):
+                    current = self.store.read()
+                    site = next((s for s in current['sites'] if s['id'] == site['id']), None)
+                    if all_sites and (site is None or not site.get('enabled', True)):
                         continue
-                    history = self.store.read()['checkins']
+                    if site is None:
+                        raise ValueError('所选站点已移除，请刷新后重试。')
+                    history = current['checkins']
                     browser_login = (site['adapter'] == 'anyrouter' and site['auth_mode'] == 'password'
                                      and site['base_url'].rstrip('/') == 'https://anyrouter.top')
                     agentrouter_login = site['adapter'] == 'agentrouter' and site['auth_mode'] == 'oauth'
@@ -259,10 +262,16 @@ class CheckinManager:
                         if recent:
                             results.append({**recent, 'message': '本地记录今日已完成，已跳过。'})
                             continue
-                    secret = self.store.get_secret('site:' + site['id'])
-                if not secret and not agentrouter_login:
+                    try:
+                        secret = self.store.get_secret('site:' + site['id'])
+                    except SecretError:
+                        secret = None
+                        result = self._result('error', '无法读取此账号的本机加密凭据，请在保存凭据的 Windows 账户中重新连接。')
+                    else:
+                        result = None
+                if result is None and not secret and not agentrouter_login:
                     result = self._result('manual_required', '尚未保存站点凭据。')
-                else:
+                if result is None:
                     try:
                         if browser_login:
                             result = browser_checkin(site, secret, history,
@@ -271,7 +280,7 @@ class CheckinManager:
                                 results.append(result)
                                 continue
                         elif agentrouter_login:
-                            result = self.agentrouter.checkin(site, secret, history, day=day)
+                            result = self.agentrouter.checkin(site, secret, history, day=day, interactive=start_if is None)
                             if result.pop('reused_record', False):
                                 results.append(result)
                                 continue

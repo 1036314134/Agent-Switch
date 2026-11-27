@@ -138,7 +138,7 @@ def _reuse(record, site_id):
     if record.get('site_id') == site_id:
         return {**record, 'reused_record': True}
     fields = ('status', 'message', 'reward', 'reward_unit', 'agentrouter_account',
-              'agentrouter_user_id', 'agentrouter_done_for_day', 'balance', 'historicUsage')
+              'agentrouter_user_id', 'agentrouter_done_for_day', 'claim', 'balance', 'historicUsage')
     return {key: record[key] for key in fields if key in record}
 
 
@@ -190,9 +190,9 @@ def _observation(site, user_id, value, history, day):
         status = value.get('status', 'unverified')
         message = messages.get(value.get('code'), '无法核实 AgentRouter 此次官网登录后的签到结果。')
         if status == 'manual_required':
-            message = ('该提供商需要首次确认 AgentRouter 授权，请点击「单独登录」完成一次授权。'
+            message = ('请在「单独登录」打开的官网窗口中同意提供商授权。'
                        if value.get('code') == 'PROVIDER_AUTHORIZATION_REQUIRED' else
-                       '浏览器会话已过期或需要验证，请点击「刷新 Chrome 会话」；需要验证码时请完成该次验证。')
+                       '请点击「单独登录」，在官网窗口中完成登录或验证。')
         if attempted:
             message += ' 今日将跳过重复提交。'
         return _result(status, message, **meta)
@@ -203,6 +203,7 @@ def _observation(site, user_id, value, history, day):
     claim = value.get('claim')
     if claim in ('accepted', 'already'):
         meta['agentrouter_done_for_day'] = True
+        meta['claim'] = claim
     if claim == 'already':
         return _result('already', 'AgentRouter 官网明确确认该账号今日已领取额度。', **meta)
     if claim != 'accepted':
@@ -315,7 +316,7 @@ class AgentRouterManager:
         process, failure = self._launch()
         if failure is not None:
             return failure
-        return self._communicate(process, payload, 180)
+        return self._communicate(process, payload, 900 if payload['mode'] == 'interactive_checkin' else 180)
 
     @staticmethod
     def _pending(login_id, entry):
@@ -526,12 +527,12 @@ class AgentRouterManager:
                     self._record(site, _observation(site, user_id, value, history, _day(site)))
         return {'cancelled': True, 'message': '已取消 AgentRouter 登录。'}
 
-    def checkin(self, site, secret, history, *, day):
+    def checkin(self, site, secret, history, *, day, interactive=False):
         if not _site_valid(site):
             return _result('error', 'AgentRouter OAuth 签到仅支持 https://agentrouter.org。')
         user_id = secret.get('user_id') if isinstance(secret, dict) else None
         if (not _user_id(user_id) or secret.get('provider') != site['login_provider'] or site.get('user_id') != user_id):
-            return _result('manual_required', '请点击「登录账号」，完成此 AgentRouter 账号的官网授权。')
+            return _result('manual_required', '请先点击「连接已有 Chrome」或「单独登录」，完成此账号的官网授权。')
         previous = _completed(site, user_id, history, day)
         if previous is not None:
             return previous
@@ -557,7 +558,8 @@ class AgentRouterManager:
         value = None
         try:
             state = _storage_state(secret.get('storage_state'), site['login_provider'])
-            value = _normalise(self._run_helper({'mode': 'checkin', 'provider': site['login_provider'],
+            mode = 'interactive_checkin' if interactive and site['login_provider'] == 'linuxdo' else 'checkin'
+            value = _normalise(self._run_helper({'mode': mode, 'provider': site['login_provider'],
                                                'storage_state': state, 'expected_user_id': user_id}))
             if value.get('status') == 'observed' and value.get('user_id') != user_id:
                 value = {'status': 'unverified', 'code': 'ACCOUNT_IDENTITY_MISMATCH', 'attempted': value.get('attempted') is True}

@@ -7,11 +7,22 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from agent_switch.proxy import Proxy, StreamMetadata
+from agent_switch.proxy import Proxy, StreamMetadata, gemini_tool_pricing
 from agent_switch.telemetry import Telemetry
 
 
 class ResponseMetadataTests(unittest.TestCase):
+    def test_gemini_tool_input_separate_from_prompt_and_no_private_tool_metadata(self):
+        observer = StreamMetadata("gemini", True)
+        observer.observe({"usageMetadata": {"promptTokenCount": 27, "toolUsePromptTokenCount": 10309}})
+        observer.observe({"usageMetadata": {"promptTokenCount": 27, "candidatesTokenCount": 45, "thoughtsTokenCount": 31}})
+        self.assertEqual(observer.values["input_tokens"] + observer.values["output_tokens"], 10412)
+        self.assertEqual(observer.values["tool_input_tokens"], 10309)
+        self.assertEqual(gemini_tool_pricing([{"urlContext": {}}, {"file_search": {"secret": "fixture"}}]), "retrieval")
+        self.assertEqual(gemini_tool_pricing([{"googleSearch": {}}]), "search")
+        self.assertEqual(gemini_tool_pricing([{"googleSearch": {}}, {"fileSearch": {}}]), "unknown")
+        self.assertEqual(gemini_tool_pricing([{"unknownTool": {}}]), "unknown")
+
     def test_effective_model_from_headers_precedes_body_and_terminal_alias(self):
         observer = StreamMetadata("openai", True)
         observer.observe_model_header({"OpenAI-Model": "http-served", "Authorization": "PRIVATE"})
@@ -31,10 +42,13 @@ class ResponseMetadataTests(unittest.TestCase):
         observer.observe({"data": {"id": "r", "model":"returned", "choices": [],
                          "usage": {"prompt_tokens": 20, "completion_tokens": 10,
                                    "cache_read_input_tokens": 0, "prompt_cache_hit_tokens": 7,
-                                   "prompt_tokens_details":{"cached_tokens":0, "cache_write_tokens":3}}}})
+                                   "prompt_tokens_details":{"cached_tokens":0, "cache_write_tokens":3,
+                                      "cache_write_tokens_details":{"ttl_30m_tokens":1, "ttl_12h_tokens":2}}}}})
         self.assertEqual(observer.values["response_model"], "returned")
         self.assertEqual(observer.values["cached_input_tokens"], 7)
         self.assertEqual(observer.values["cache_write_tokens"], 3)
+        self.assertEqual(observer.values["cache_write_30m_tokens"], 1)
+        self.assertEqual(observer.values["cache_write_12h_tokens"], 2)
         self.assertIsNone(observer.values.get("response_effort"))
 
 
@@ -82,6 +96,24 @@ class ProxyTests(unittest.TestCase):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 owner.seen.append((self.path, dict(self.headers), json.loads(body)))
+                if owner.mode in ("gemini_buffered", "gemini_empty", "empty_body", "upstream_html", "wrong_wire_format"):
+                    replies = {
+                        "gemini_buffered": ("application/json", json.dumps([
+                            {"candidates": [{"content": {"parts": [{"text": "Hello"}]}}]},
+                            {"candidates": [{"content": {"parts": [{"functionCall": {"name": "clock"}}]}, "finishReason": "STOP"}]}
+                        ]).encode()),
+                        "gemini_empty": ("text/event-stream", b": heartbeat\n\n"),
+                        "empty_body": ("text/event-stream", b""),
+                        "upstream_html": ("text/html", b"<html>PRIVATE WEB PAGE</html>"),
+                        "wrong_wire_format": ("application/json", b'{"choices":[{"message":{"content":"private reply"}}]}'),
+                    }
+                    mime, raw = replies[owner.mode]
+                    self.send_response(200)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 if owner.mode == "redirect":
                     self.send_response(302)
                     self.send_header("Location", owner.upstream_url + "/stolen")
@@ -319,6 +351,48 @@ class ProxyTests(unittest.TestCase):
         self.assertIsNone(event["response_effort"])
         self.assertEqual(event["output_tokens"], 30)
         self.assertEqual(event["reasoning_tokens"], 10)
+
+    def test_gemini_selected_extra_model_keeps_its_real_id_and_cli_alias_maps_to_default(self):
+        self.mode = "gemini"
+        self.store.providers[0].update(protocol="gemini", base_url=self.upstream_url, model="gemini-a", extra_models=["gemini-b"])
+        for requested, forwarded in (("gemini-a", "gemini-a"), ("gemini-b", "gemini-b"), ("cli-alias", "gemini-a")):
+            conn, resp = self.request("/v1beta/models/" + requested + ":generateContent", {"contents": []})
+            self.assertEqual(resp.status, 200)
+            self.finish(conn, resp)
+            self.assertEqual(self.seen[-1][0], "/v1beta/models/" + forwarded + ":generateContent")
+
+    def test_desktop_gemini_stream_adapts_json_and_diagnoses_empty_or_invalid_replies(self):
+        model = "gemini-4-neon"
+        self.store.providers[0].update(protocol="gemini", base_url=self.upstream_url, model=model)
+        path = "/v1beta/models/" + model + ":streamGenerateContent?alt=sse"
+        for mode in ("gemini_buffered", "gemini_empty", "empty_body", "upstream_html", "wrong_wire_format"):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                self.recorded.clear()
+                conn, res = self.request(path, {"contents": []})
+                raw = self.finish(conn, res)
+                self.assertTrue(self.recorded.wait(2))
+                event = self.telemetry.latest_model_proxy_event("p", model)
+                if mode == "gemini_buffered":
+                    self.assertEqual(res.status, 200)
+                    self.assertIn("text/event-stream", res.getheader("Content-Type"))
+                    chunks = [json.loads(line.removeprefix(b"data: ")) for line in raw.splitlines() if line]
+                    self.assertEqual(chunks[0]["candidates"][0]["content"]["parts"][0]["text"], "Hello")
+                    self.assertEqual(chunks[1]["candidates"][0]["content"]["parts"][0]["functionCall"], {"name": "clock"})
+                    self.assertEqual(event["status"], "success")
+                elif mode == "gemini_empty":
+                    self.assertEqual(event["error_code"], "upstream_empty_gemini_output")
+                    self.assertEqual(json.loads(raw.splitlines()[-2].removeprefix(b"data: "))["error"]["code"], 502)
+                elif mode == "empty_body":
+                    self.assertEqual(res.status, 502)
+                    self.assertEqual(event["error_code"], "upstream_empty_gemini_output")
+                else:
+                    self.assertEqual(res.status, 502)
+                    self.assertNotIn(b"private", raw.lower())
+                    self.assertEqual(event["http_status"], 200)
+                    self.assertEqual(event["error_code"], "upstream_non_gemini_response")
+        self.assertIsNone(self.telemetry.latest_model_proxy_event("other", model))
+        self.assertIsNone(self.telemetry.latest_model_proxy_event("p", "other"))
 
     def test_gateway_openai_chat_stream_keeps_tool_calls_and_terminal_usage(self):
         self.mode = "chat_stream"

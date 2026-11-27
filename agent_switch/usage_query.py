@@ -112,7 +112,10 @@ def _token_trend(db, where, values, zone, bounds):
     return trend
 
 
-def query_events(db, query_string):
+def query_events(db, query_string, price_view=None):
+    db.create_function("reference_cost", 1,
+                       (lambda payload: price_view(json.loads(payload))["estimate_usd"]) if price_view else (lambda _: None),
+                       deterministic=True)
     pairs = parse_qsl(query_string, keep_blank_values=True, max_num_fields=9)
     params = dict(pairs)
     if len(pairs) != len(params) or params.keys() - {"q", "source", "status", "page", "size", "through", "from", "to", "trend_zone"}:
@@ -184,7 +187,7 @@ def query_events(db, query_string):
                          json_extract(payload, '$.cached_input_tokens') AS cached_input_tokens,
                          json_extract(payload, '$.output_tokens') AS output_tokens,
                          json_extract(payload, '$.reasoning_tokens') AS reasoning_tokens,
-                         json_extract(payload, '$.estimate_usd') AS cost
+                         COALESCE(json_extract(payload, '$.estimate_usd'), reference_cost(payload)) AS cost
                   FROM events""" + where + ")", values).fetchone()
         summary = dict(aggregate)
         total = summary.pop("total")

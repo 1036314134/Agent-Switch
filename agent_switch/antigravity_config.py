@@ -172,7 +172,7 @@ def model_defaults(config):
             if key in (config.get("models") or {})}
 
 
-def provider_config(config, url, key, protocol, model):
+def provider_config(config, url, key, protocol, model, extra_models=()):
     target = copy.deepcopy(config)
     # Old custom headers may contain another provider's authentication.
     target["gateway"] = {"enabled": True, "url": url, "apiKey": key,
@@ -181,7 +181,7 @@ def provider_config(config, url, key, protocol, model):
     target["models"] = models
     models.pop("listSource", None)
     models["defaultModelId"] = model
-    models["list"] = [{"modelId": model}]
+    models["list"] = [{"modelId": mid} for mid in (model, *extra_models)]
     return target
 
 

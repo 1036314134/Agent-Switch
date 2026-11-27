@@ -18,6 +18,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from . import antigravity_config as desktop_config
+from .aggregation import MODEL_ID, model_list
 from .storage import atomic_write, decode_snapshot
 
 
@@ -223,7 +224,7 @@ class AntigravityManager:
                     model = (config.get("models") or {}).get("defaultModelId")
                     candidates = [row for row in rows if isinstance(row.get("base_url"), str)
                                   and re.sub(r"/v1(?:beta)?$", "", row["base_url"].rstrip("/")) == gateway["url"].rstrip("/")]
-                    candidates.sort(key=lambda row: row.get("model") != model)
+                    candidates.sort(key=lambda row: model not in [row.get("model"), *row.get("extra_models", [])])
                     for candidate in candidates:
                         try:
                             saved = self.store.get_secret("provider:" + candidate["id"]) or {}
@@ -237,9 +238,13 @@ class AntigravityManager:
                     try:
                         secret = self.store.get_secret("provider:" + provider_id) or {}
                         expected_url, expected_key, expected_protocol, desired_proxy = self._desktop_route(provider, secret)
+                        native_models = (config.get("models") or {}).get("list") or []
+                        saved_models = model_list(provider["model"], provider.get("extra_models", []))
                         stale = (gateway["url"].rstrip("/") != expected_url or gateway.get("apiKey") != expected_key
                                  or gateway.get("wireProtocol") != expected_protocol or desired_proxy != proxy_enabled
-                                 or (config.get("models") or {}).get("defaultModelId") != provider.get("model"))
+                                 or (config.get("models") or {}).get("defaultModelId") != provider.get("model")
+                                 or not isinstance(native_models, list)
+                                 or [entry.get("modelId") for entry in native_models if isinstance(entry, dict)] != saved_models)
                     except ValueError:
                         stale = True
             except ValueError:
@@ -400,9 +405,10 @@ class AntigravityManager:
         if not provider or provider.get("protocol") not in {"openai", "gemini"}:
             raise ValueError("桌面 Gateway 需要 OpenAI 兼容或 Gemini 原生服务商。")
         model = provider.get("model")
-        if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,160}", model):
+        if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
             raise ValueError("请先为服务商配置合法的 API 模型 ID。")
-        if provider["protocol"] == "gemini" and not re.fullmatch(r"[A-Za-z0-9_.-]+", model):
+        models = model_list(model, provider.get("extra_models", []))
+        if provider["protocol"] == "gemini" and any(not re.fullmatch(r"[A-Za-z0-9_.-]+", mid) for mid in models):
             raise ValueError("Gemini 原生协议的模型 ID 只能包含字母、数字、点、横线或下划线。")
         secret = self.store.get_secret("provider:" + provider_id)
         if not secret or not secret.get("api_key") or not secret.get("proxy_key"):
@@ -479,7 +485,8 @@ class AntigravityManager:
                 if saved_defaults is None or not desktop_config.gateway_enabled(current) or detail["gateway"]["mode"] == "external":
                     baseline = {"models": desktop_config.model_defaults(current)}
                 url, key, _, proxied = self._desktop_route(provider, secret)
-                target = desktop_config.provider_config(current, url, key, provider["protocol"], provider["model"])
+                target = desktop_config.provider_config(current, url, key, provider["protocol"], provider["model"],
+                                                        provider.get("extra_models", []))
                 active = {"mode": mode, "surface": "desktop", "provider_id": provider_id, "account_id": None, "proxy_enabled": proxied}
             else:
                 defaults = (saved_defaults or {}).get("models", {}) if desktop_config.gateway_enabled(current) else desktop_config.model_defaults(current)
@@ -510,10 +517,11 @@ class AntigravityManager:
                 raise ValueError("备份不属于当前用户的 Antigravity 桌面配置。")
             try:
                 target = decode_snapshot(payload["config"])
-                if target is not None:
-                    desktop_config.parse_config(target)
+                config = desktop_config.parse_config(target) if target is not None else {}
             except (ValueError, UnicodeError, TypeError):
                 raise ValueError("Antigravity 桌面备份格式无效；没有覆盖当前配置。") from None
+            if desktop_config.gateway_enabled(config):
+                self.store.check_backup_relay(config["gateway"].get("url"))
             try:
                 previous = path.read_bytes() if path.exists() else None
             except OSError:
@@ -550,7 +558,7 @@ class AntigravityManager:
                 env.update({"AGY_LLM_GATEWAY_URL": url,
                             "AGY_LLM_GATEWAY_API_KEY": key,
                             "AGY_LLM_GATEWAY_WIRE_PROTOCOL": protocol,
-                            "AGY_LLM_GATEWAY_MODELS": provider["model"]})
+                            "AGY_LLM_GATEWAY_MODELS": ",".join(model_list(provider["model"], provider.get("extra_models", [])))})
         elif mode == "provider":
             provider = next((row for row in self.store.read().get("providers", []) if row["id"] == provider_id), None)
             if not provider or provider.get("protocol") != "gemini":
@@ -576,6 +584,8 @@ class AntigravityManager:
             settings["modelProvider"] = "gemini"
             if provider.get("antigravity_model"):
                 settings["model"] = str(provider["antigravity_model"])
+            else:
+                settings.pop("model", None)
             settings_path.parent.mkdir(parents=True, exist_ok=True)
             temp = settings_path.with_suffix(".tmp")
             temp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -613,7 +623,10 @@ class AntigravityManager:
             active["proxy_enabled"] = desktop_result["proxy_enabled"]
         self.store.update(lambda state: state.setdefault("active", {}).update({"antigravity": active}))
         if surface == "desktop":
-            message = "已启动 Antigravity 桌面应用，使用所选 API 服务商；首次请求后可查看调用明细。" if mode == "provider" else "已启动 Antigravity 桌面应用，使用官方 Google 连接。"
+            message = "已启动 Antigravity 桌面应用，使用官方 Google 连接。"
+            if mode == "provider":
+                message = ("已启动 Antigravity 桌面应用，请保持 Agent Switch 运行。发送消息后可查看最近转发诊断。"
+                           if desktop_result["proxy_enabled"] else "已启动 Antigravity 桌面应用，客户端将直连所选 API 服务商。")
         else:
             message = "已启动客户端。第三方 CLI 使用独立设置目录；实际请求通过本机代理记录。" if mode == "provider" else "已启动官方客户端，登录或令牌续期由客户端完成。"
         return {"pid": process.pid, **active, "executable": command, "restart_required": False,

@@ -184,6 +184,7 @@ class AgentRouterTests(unittest.TestCase):
         with patch.object(self.manager, '_run_helper', return_value=observed()) as run:
             first = self.checkins.run(site['id'])['results'][0]
             self.assertEqual(first['status'], 'unverified')
+            self.assertEqual(first['claim'], 'accepted')
             self.assertIsNone(first['reward'])
             self.assertTrue(first['agentrouter_done_for_day'])
             self.assertEqual(self.checkins.run(site['id'])['results'][0]['id'], first['id'])
@@ -223,8 +224,15 @@ class AgentRouterTests(unittest.TestCase):
         self.assertEqual([r['agentrouter_user_id'] for r in results], ['10', '20'])
         self.assertEqual([r['reward'] for r in results], [25, 25])
         self.assertEqual([call.args[0]['provider'] for call in run.call_args_list], ['github', 'linuxdo'])
+        self.assertEqual([call.args[0]['mode'] for call in run.call_args_list], ['checkin', 'interactive_checkin'])
         self.assertEqual([call.args[0]['storage_state']['cookies'][1]['domain'] for call in run.call_args_list],
                          ['github.com', 'connect.linux.do'])
+
+    def test_scheduled_linuxdo_checkin_remains_in_background(self):
+        self.linked('linuxdo', '20')
+        with patch.object(self.manager, '_run_helper', return_value=observed('20', 'linuxdo')) as run:
+            self.checkins.run(all_sites=True, start_if=lambda: True)
+        self.assertEqual(run.call_args.args[0]['mode'], 'checkin')
 
     def test_same_site_account_replacement_does_not_inherit_completion(self):
         site = self.linked()
@@ -761,6 +769,12 @@ class AgentRouterRunnerTests(unittest.TestCase):
                 with patch.object(self.manager, '_launch', return_value=(process, None)):
                     result = self.manager._run_helper({'mode': 'login', 'provider': 'github'})
                 self.assertEqual(result, {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN', 'attempted': True})
+
+    def test_user_initiated_checkin_allows_time_for_consent(self):
+        process = HelperProcess({'status': 'error', 'code': 'LOGIN_WINDOW_CLOSED', 'attempted': False})
+        with patch.object(self.manager, '_launch', return_value=(process, None)):
+            self.manager._run_helper({'mode': 'interactive_checkin', 'provider': 'linuxdo'})
+        self.assertEqual(process.calls[0][1], 900)
 
     def test_timeout_stops_owned_helper_and_returns_unknown_attempt(self):
         process = HelperProcess(b'', waiting=True)

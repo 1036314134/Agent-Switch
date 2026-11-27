@@ -49,10 +49,18 @@ class AnyRouterBrowserTests(unittest.TestCase):
                          ('already', 25, '站内美元额度'))
         self.login.assert_not_called()
 
+    def test_old_ledger_today_preserves_confirmed_signin_without_inventing_credit(self):
+        self.old_record(self.today, verifiedIncrease=0, netCreditChange=0)
+        record = self.run_account()
+        self.assertEqual((record['status'], record['claim'], record['reward']), ('unverified', 'accepted', None))
+        self.assertTrue(record['anyrouter_done_for_day'])
+        self.login.assert_not_called()
+
     def test_first_observation_suppresses_repeat_and_supplies_tomorrow_baseline(self):
         initial = self.run_account()
         self.assertIsNone(initial['reward'])
         self.assertEqual(initial['status'], 'unverified')
+        self.assertEqual(initial['claim'], 'accepted')
         history = [{**initial, 'timestamp': self.today.isoformat(), 'site_id': self.site['id']}]
         repeated = self.run_account(history)
         self.assertTrue(repeated['reused_record'])

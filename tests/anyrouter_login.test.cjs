@@ -58,6 +58,9 @@ test('official form observations and browser redirect protection on local fixtur
         return res.end('<script src="' + outside.origin + '/cdn.js"></script><iframe src="' + outside.origin + '/widget"></iframe>' + form);
       }
       if (scenario === 'hidden widget') return res.end('<iframe hidden src="' + outside.origin + '/widget"></iframe>' + form);
+      if (scenario === 'notice closing') return res.end(form + `<style>
+        @keyframes exit {to {transform: translateX(200px)}} .leaving {animation: exit .45s linear forwards}
+        </style><button id="notice" onclick="this.className='leaving';setTimeout(()=>this.remove(),450)">今日关闭</button>`);
       return res.end(form);
     }
     if (req.url === '/console') {
@@ -90,6 +93,7 @@ test('official form observations and browser redirect protection on local fixtur
     ['challenge', 'manual_required', 'HUMAN_VERIFICATION_REQUIRED', 'unknown'],
     ['external challenge', 'manual_required', 'HUMAN_VERIFICATION_REQUIRED', 'unknown'],
     ['hidden widget', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
+    ['notice closing', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
   ]) {
     await t.test(name, async () => {
       scenario = name; loginPosts = 0; claimPosts = 0; profileOnConsole = false;
