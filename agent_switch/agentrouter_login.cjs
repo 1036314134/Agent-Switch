@@ -64,17 +64,70 @@ async function readJson(response) {
   } catch { return null; }
 }
 
-async function logoutSite(context, origin = ORIGIN, expectedId) {
+async function siteJson(page, pathname, origin = ORIGIN, expectedId) {
   try {
-    const endpoint = origin + '/api/user/logout';
-    const response = await context.request.get(endpoint, { maxRedirects: 0, timeout: 12000,
-      headers: expectedId ? { 'New-API-User': expectedId } : {} });
-    if (response.url() !== endpoint) return false;
-    if (response.status() === 401) return true;
-    if (response.status() !== 200) return false;
-    const value = await readJson(response);
-    return value?.success === true;
+    if (!['/api/status', '/api/user/self', '/api/user/logout'].includes(pathname)
+        || new URL(page.url()).origin !== origin
+        || (expectedId !== undefined && userId(expectedId) !== expectedId)) return null;
+    // Use Chrome's network path, including the user's system proxy and site TLS session.
+    const response = await page.evaluate(async ({ origin, pathname, expectedId }) => {
+      if (location.origin !== origin) return null;
+      const endpoint = origin + pathname;
+      const response = await fetch(endpoint, { method: 'GET', credentials: 'same-origin', redirect: 'error',
+        cache: 'no-store', signal: AbortSignal.timeout(12000),
+        headers: expectedId ? { 'New-API-User': expectedId } : {} });
+      if (response.url !== endpoint || response.redirected) return null;
+      const result = { url: response.url, status: response.status, value: null };
+      const reader = response.body?.getReader();
+      if (!reader) return result;
+      const chunks = [];
+      let size = 0;
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        size += chunk.value.byteLength;
+        if (size > 1024 * 1024) {
+          await reader.cancel().catch(() => {});
+          return result;
+        }
+        chunks.push(chunk.value);
+      }
+      const body = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
+      try {
+        const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+        if (value && typeof value === 'object' && !Array.isArray(value)) result.value = value;
+      } catch {}
+      return result;
+    }, { origin, pathname, expectedId });
+    return response?.url === origin + pathname ? response : null;
+  } catch { return null; }
+}
+
+async function logoutSite(context, origin = ORIGIN, expectedId, provider = 'github') {
+  let page;
+  const navigationGuard = route => {
+    const request = route.request();
+    if (request.isNavigationRequest() && new URL(request.url()).origin !== origin) return route.abort();
+    return route.fallback();
+  };
+  try {
+    if (!PROVIDERS.has(provider)) return false;
+    const protectPage = await restrictOAuthNetwork(context, origin, provider, () => {});
+    await context.route('**/*', navigationGuard);
+    page = await context.newPage();
+    await protectPage(page);
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 25000 });
+    if (new URL(page.url()).origin !== origin || await needsHuman(page)) return false;
+    const response = await siteJson(page, '/api/user/logout', origin, expectedId);
+    if (response?.status === 401) return true;
+    return response?.status === 200 && response.value?.success === true;
   } catch { return false; }
+  finally {
+    if (page) await page.close().catch(() => {});
+    await context.unroute('**/*', navigationGuard).catch(() => {});
+  }
 }
 
 async function restrictOAuthNetwork(context, origin, provider, onCallback, onBlocked = () => {}) {
@@ -166,6 +219,7 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
   let blocked = false;
   let callback;
   let closed = false;
+  let failureCode = 'LOGIN_SETUP_FAILED';
   context.on('close', () => { closed = true; });
   context.on('response', async response => {
     let url;
@@ -190,23 +244,28 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
     const page = await context.newPage();
     await protectPage(page);
     page.setDefaultTimeout(12000);
+    failureCode = 'LOGIN_PAGE_UNAVAILABLE';
     await page.goto(origin + '/login', { waitUntil: 'domcontentloaded', timeout: 25000 });
     if (new URL(page.url()).origin !== origin) return result('error', 'UNEXPECTED_ORIGIN');
     if (input.mode !== 'login' && await needsHuman(page)) {
       return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
     }
-    const statusResponse = await context.request.get(origin + '/api/status', { maxRedirects: 0, timeout: 12000 });
-    const status = await readJson(statusResponse);
+    failureCode = 'SITE_CONFIGURATION_UNAVAILABLE';
+    const statusResponse = await siteJson(page, '/api/status', origin);
+    const status = statusResponse?.value;
     const unit = status?.data?.quota_per_unit;
-    if (!statusResponse.ok() || status?.success !== true || typeof unit !== 'number'
+    if (statusResponse?.status !== 200 || status?.success !== true || typeof unit !== 'number'
         || !Number.isFinite(unit) || unit <= 0) return result('error', 'SITE_CONFIGURATION_UNAVAILABLE');
     if (status.data[input.provider + '_oauth'] !== true) return result('error', 'OAUTH_UNAVAILABLE');
 
     const label = input.provider === 'github' ? /使用\s*GitHub\s*继续|Continue with GitHub/i
       : /使用\s*Linux\s*DO\s*继续|Continue with Linux\s*DO/i;
     const button = page.getByRole('button', { name: label });
+    failureCode = 'LOGIN_BUTTON_UNAVAILABLE';
     await button.waitFor({ state: 'visible', timeout: 15000 });
+    failureCode = 'OAUTH_START_FAILED';
     await button.click();
+    failureCode = 'OAUTH_CALLBACK_UNAVAILABLE';
 
     const deadline = Date.now() + timeout;
     while (callback === undefined && !closed && Date.now() < deadline) {
@@ -224,7 +283,7 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
       }
       await new Promise(resolve => setTimeout(resolve, 250));
     }
-    if (!callback?.value) return result(attempted ? 'unverified' : 'error', 'LOGIN_RESULT_UNKNOWN', attempted);
+    if (!callback?.value) return result(attempted ? 'unverified' : 'error', 'OAUTH_CALLBACK_UNAVAILABLE', attempted);
     const login = callback.value;
     if (callback.status === 401 || callback.status === 403 || HUMAN_TEXT.test(String(login.message || ''))) {
       return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
@@ -235,10 +294,10 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
     if (!id || (input.expected_user_id && id !== input.expected_user_id)) {
       return result('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
     }
-    const profileResponse = await context.request.get(origin + '/api/user/self', { maxRedirects: 0, timeout: 12000,
-      headers: { 'New-API-User': id, 'Cache-Control': 'no-store' } });
-    const profile = await readJson(profileResponse);
-    if (!profileResponse.ok() || profile?.success !== true || !profile.data) {
+    failureCode = 'PROFILE_UNAVAILABLE';
+    const profileResponse = await siteJson(page, '/api/user/self', origin, id);
+    const profile = profileResponse?.value;
+    if (profileResponse?.status !== 200 || profile?.success !== true || !profile.data) {
       return result('unverified', 'PROFILE_UNAVAILABLE', attempted);
     }
     if (userId(profile.data.id) !== id) return result('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
@@ -247,6 +306,7 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
         || !Number.isSafeInteger(used) || used < 0 || typeof username !== 'string' || !username) {
       return result('unverified', 'PROFILE_UNAVAILABLE', attempted);
     }
+    failureCode = 'SESSION_UNAVAILABLE';
     const state = sanitizeState(await context.storageState(), input.provider, origin);
     if (!state?.cookies.some(cookie => cookie.name === 'session'
         && cookie.domain.replace(/^\./, '').toLowerCase() === new URL(origin).hostname)) {
@@ -261,7 +321,7 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = input.m
         if (await needsHuman(page).catch(() => false)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
       }
     }
-    return result(attempted ? 'unverified' : 'error', 'LOGIN_RESULT_UNKNOWN', attempted);
+    return result(attempted ? 'unverified' : 'error', failureCode, attempted);
   }
 }
 
@@ -271,12 +331,13 @@ async function runLogin(browser, input, original, origin = ORIGIN, timeout) {
       && cookie.domain.replace(/^\./, '').toLowerCase() === new URL(origin).hostname)) {
     const previous = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block', storageState: original });
     try {
-      if (!await logoutSite(previous, origin, input.expected_user_id)) return result('error', 'LOGOUT_FAILED');
+      if (!await logoutSite(previous, origin, input.expected_user_id, input.provider)) return result('error', 'LOGOUT_FAILED');
       state = sanitizeState(await previous.storageState(), input.provider, origin, true);
     } finally { await previous.close().catch(() => {}); }
   }
   const context = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block', storageState: state });
-  return await observeAccount(context, input, origin, timeout);
+  try { return await observeAccount(context, input, origin, timeout); }
+  finally { await context.close().catch(() => {}); }
 }
 
 async function main() {
@@ -322,4 +383,4 @@ if (require.main === module) {
   main().catch(() => result('error', 'LOGIN_RESULT_UNKNOWN')).then(value => process.stdout.write(JSON.stringify(value)));
 }
 
-module.exports = { observeAccount, logoutSite, restrictOAuthNetwork, runLogin, sanitizeState, userId };
+module.exports = { observeAccount, logoutSite, restrictOAuthNetwork, runLogin, sanitizeState, siteJson, userId };

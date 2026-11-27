@@ -181,6 +181,11 @@ def _observation(site, user_id, value, history, day):
             'LOGOUT_FAILED': 'AgentRouter 官网退出登录未完成，尚未重新登录，请稍后重试。',
             'LOGIN_WINDOW_CLOSED': 'AgentRouter 登录窗口已关闭，未保存登录会话。',
             'SESSION_UNAVAILABLE': '未能保存 AgentRouter 登录会话，请重新登录。',
+            'LOGIN_SETUP_FAILED': '浏览器登录环境准备失败，请刷新 Chrome 会话后重试。',
+            'LOGIN_PAGE_UNAVAILABLE': 'AgentRouter 登录页面加载失败，请检查网络后重试连接。',
+            'LOGIN_BUTTON_UNAVAILABLE': '未能找到官网所选登录按钮，请确认官网支持此登录方式后重试。',
+            'OAUTH_START_FAILED': '未能发起 AgentRouter 官网授权，请刷新 Chrome 会话后重试。',
+            'OAUTH_CALLBACK_UNAVAILABLE': '未收到官网授权登录结果，请检查提供商会话或官网验证后刷新 Chrome 会话。',
         }
         status = value.get('status', 'unverified')
         message = messages.get(value.get('code'), '无法核实 AgentRouter 此次官网登录后的签到结果。')
@@ -316,12 +321,13 @@ class AgentRouterManager:
     def _pending(login_id, entry):
         ready = entry.get('completed') is True
         saved = entry.get('saved') is True
-        status = ('saved' if saved else 'failed') if ready else 'saving' if entry.get('finishing') else 'running'
+        status = entry['completion']['status'] if ready else 'saving' if entry.get('finishing') else 'running'
         message = entry['completion']['message'] if ready else (
             '正在自动保存官网登录会话。' if status == 'saving' else '正在连接官网登录，成功后会自动保存。')
         return {'id': login_id, 'site_id': entry['site']['id'], 'name': entry['site']['name'],
                 'login_provider': entry['site']['login_provider'], 'ready': ready, 'completed': ready,
-                'saved': saved, 'status': status, 'message': message}
+                'saved': saved, 'status': status, 'message': message,
+                **({'code': entry['completion']['code']} if ready else {})}
 
     def pending_logins(self):
         with self.lock:
@@ -378,7 +384,17 @@ class AgentRouterManager:
             if _binding(current) != _binding(site):
                 raise ValueError('账号配置在登录期间发生变化，未保存此次会话，请重新登录。')
             updated = {**current, 'user_id': user_id, 'has_credential': True, 'login_username': value['username']}
+            updated.pop('last_login_error', None)
             self.store.put_secret('site:' + site['id'], {'provider': site['login_provider'], 'user_id': user_id, 'storage_state': state})
+            self.store.update(lambda s: s.__setitem__('sites', [updated if item['id'] == site['id'] else item for item in s['sites']]))
+            return updated
+
+    def _save_login_error(self, site, code, message, timestamp):
+        with self.store.lock:
+            current = find_item(self.store, 'sites', site['id'])
+            if _binding(current) != _binding(site):
+                return None
+            updated = {**current, 'last_login_error': {'code': code, 'message': message, 'timestamp': timestamp}}
             self.store.update(lambda s: s.__setitem__('sites', [updated if item['id'] == site['id'] else item for item in s['sites']]))
             return updated
 
@@ -399,6 +415,7 @@ class AgentRouterManager:
         value = entry.get('result')
         if value is None:
             return
+        value = _normalise(value)
         entry['finishing'] = True
         site = entry['site']
         expected = site.get('user_id')
@@ -407,11 +424,14 @@ class AgentRouterManager:
             value = {'status': 'unverified', 'code': 'ACCOUNT_IDENTITY_MISMATCH', 'attempted': value.get('attempted') is True}
             user_id = expected
         saved = False
+        code = value['code']
+        configuration_changed = False
         completion = {'message': '未能保存 AgentRouter 登录结果，请重试。'}
         try:
             with self.store.lock:
                 current = find_item(self.store, 'sites', site['id'])
                 if _binding(current) != _binding(site):
+                    configuration_changed = True
                     raise ValueError('账号配置在登录期间发生变化，未保存此次会话，请重新登录。')
                 if not _user_id(user_id):
                     message = _observation(site, '0', value, (), _day(site))['message']
@@ -427,8 +447,10 @@ class AgentRouterManager:
                     record = self._record(updated or current, result, timestamp)
                     message = ('登录已自动保存，后续签到会自动重新登录。 ' if saved else '') + record['message']
                     completion = {'site': updated or current, 'result': record, 'results': [record], 'message': message}
-        except Exception as exc:
-            message = str(exc) if isinstance(exc, ValueError) else '未能保存 AgentRouter 登录结果，请重试。'
+        except Exception:
+            code = 'ACCOUNT_CONFIGURATION_CHANGED' if configuration_changed else 'LOGIN_SAVE_FAILED'
+            message = ('账号配置在登录期间发生变化，未保存此次会话，请重新登录。' if configuration_changed
+                       else '未能保存 AgentRouter 登录结果，请重试。')
             completion = {'message': message}
             if _user_id(user_id) and value.get('attempted') is True:
                 # The callback may already have claimed credit even if its new session cannot be saved.
@@ -441,9 +463,17 @@ class AgentRouterManager:
                     completion['message'] = message
             entry['error'] = message
         finally:
+            failed = not saved or bool(entry.get('error'))
+            if failed:
+                try:
+                    updated = self._save_login_error(site, code, completion['message'], entry.get('timestamp') or now_iso())
+                    if updated is not None:
+                        completion['site'] = updated
+                except Exception:
+                    pass  # The safe completion remains available if metadata cannot be saved.
             entry.update(completed=True, saved=saved, finishing=False, result=None,
-                         completion={'completed': True, 'saved': saved,
-                                     'status': 'saved' if saved else 'failed', **completion})
+                         completion={'completed': True, 'saved': saved, 'code': code,
+                                     'status': 'failed' if failed else 'saved', **completion})
 
     def _remember_login(self, login_id, entry):
         stamp = time.monotonic()

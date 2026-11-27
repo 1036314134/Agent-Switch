@@ -175,7 +175,8 @@ class BridgeManager:
                 del self.pairs[pair_id]
                 self.starting.add(site['id'])
         try:
-            pending = self.agentrouter.start_login(site['id'], storage_state=state, background=True)
+            pending = self.agentrouter.start_login(site['id'], storage_state=state,
+                                                   background=bool(current.get('has_credential')))
             login_id = pending.get('id') if isinstance(pending, dict) else None
             if not _pair_id(login_id):
                 raise ValueError('自动登录启动结果无法确认。')

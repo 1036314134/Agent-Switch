@@ -89,6 +89,7 @@ class AgentRouterTests(unittest.TestCase):
         self.instant = datetime(2026, 11, 26, 4, tzinfo=timezone.utc)
         self.enterContext(patch('agent_switch.checkin.zoned_now', side_effect=lambda name, instant=None:
                                 zoned_now(name, instant or self.instant)))
+        self.enterContext(patch('agent_switch.checkin.now_iso', side_effect=lambda: self.instant.isoformat()))
         self.enterContext(patch.object(agentrouter, 'now_iso', side_effect=lambda: self.instant.isoformat()))
 
     def site(self, provider='github', **extra):
@@ -160,6 +161,8 @@ class AgentRouterTests(unittest.TestCase):
 
     def test_verified_credit_includes_consumption_and_refreshes_encrypted_session(self):
         site = self.linked()
+        self.store.update(lambda s: s['sites'][0].update(last_login_error={
+            'code': 'SESSION_EXPIRED', 'message': 'fixture old failure', 'timestamp': self.instant.isoformat()}))
         self.baseline(site)
         response = observed(storage_state=state(session='refreshed-fixture'))
         with patch.object(self.manager, '_run_helper', return_value=response) as run:
@@ -170,6 +173,7 @@ class AgentRouterTests(unittest.TestCase):
         self.assertEqual(result['agentrouter_user_id'], '10')
         self.assertEqual(result['id'], repeated['id'])
         run.assert_called_once()
+        self.assertNotIn('last_login_error', self.store.read()['sites'][0])
         self.assertEqual(self.store.get_secret('site:' + site['id'])['storage_state']['cookies'][0]['value'],
                          'refreshed-fixture')
         self.assertNotIn('refreshed-fixture', json.dumps(self.store.read()))
@@ -390,7 +394,89 @@ class AgentRouterTests(unittest.TestCase):
         self.assertEqual(self.store.read()['checkins'], [])
         result = self.manager.finish_login(login['id'])
         self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['code'], 'SESSION_EXPIRED')
+        self.assertEqual(pending['code'], result['code'])
         self.assertEqual(self.manager.finish_login(login['id']), result)
+        persisted = self.store.read()['sites'][0]['last_login_error']
+        self.assertEqual(persisted, {'code': 'SESSION_EXPIRED', 'message': result['message'],
+                                     'timestamp': self.instant.isoformat()})
+        self.assertEqual(result['site']['last_login_error'], persisted)
+        self.assertEqual(self.manager.pending_logins(), [])
+
+    def test_initial_failure_discards_raw_message_and_invalid_code(self):
+        site = self.site()
+        self.helper({'status': 'error', 'code': 'private_fixture_token=value',
+                     'message': 'private_fixture_cookie=value', 'attempted': False})
+        login = self.manager.start_login(site['id'], storage_state=state(), background=True)
+        result = self.finish_ready(login['id'])
+        self.assertEqual(result['code'], 'LOGIN_RESULT_UNKNOWN')
+        self.assertEqual(result['site']['last_login_error']['code'], 'LOGIN_RESULT_UNKNOWN')
+        public = json.dumps({'completion': result, 'metadata': self.store.read()})
+        self.assertNotIn('private_fixture', public)
+        self.assertIsNone(self.store.get_secret('site:' + site['id']))
+
+    def test_initial_failure_preserves_safe_stage_code_and_guidance(self):
+        cases = {'LOGIN_SETUP_FAILED': '登录环境准备失败',
+                 'LOGIN_PAGE_UNAVAILABLE': '登录页面加载失败',
+                 'LOGIN_BUTTON_UNAVAILABLE': '未能找到官网所选登录按钮',
+                 'OAUTH_START_FAILED': '未能发起 AgentRouter 官网授权',
+                 'OAUTH_CALLBACK_UNAVAILABLE': '未收到官网授权登录结果'}
+        for code, message in cases.items():
+            with self.subTest(code=code):
+                site = self.site()
+                self.helper({'status': 'error', 'code': code, 'attempted': False})
+                login = self.manager.start_login(site['id'], storage_state=state(), background=True)
+                result = self.finish_ready(login['id'])
+                self.assertEqual(result['code'], code)
+                self.assertIn(message, result['message'])
+                self.assertEqual(result['site']['last_login_error']['message'], result['message'])
+
+    def test_successful_retry_clears_persisted_login_failure(self):
+        site = self.site()
+        self.helper({'status': 'manual_required', 'code': 'SESSION_EXPIRED', 'attempted': False})
+        failed = self.manager.start_login(site['id'], storage_state=state(), background=True)
+        self.finish_ready(failed['id'])
+        self.assertIn('last_login_error', self.store.read()['sites'][0])
+        self.helper(observed())
+        retried = self.manager.start_login(site['id'], storage_state=state(), background=True)
+        result = self.finish_ready(retried['id'])
+        self.assertTrue(result['saved'])
+        self.assertEqual(result['code'], 'ACCOUNT_OBSERVED')
+        self.assertNotIn('last_login_error', result['site'])
+        self.assertNotIn('last_login_error', self.store.read()['sites'][0])
+        self.assertTrue(self.store.read()['sites'][0]['has_credential'])
+
+    def test_failure_after_provider_change_does_not_mark_new_account(self):
+        site = self.site()
+        process = self.helper({'status': 'manual_required', 'code': 'SESSION_EXPIRED',
+                               'attempted': False}, waiting=True)
+        login = self.manager.start_login(site['id'], storage_state=state(), background=True)
+        self.checkins.save_site({**site, 'login_provider': 'linuxdo'})
+        process.release.set()
+        self.manager.logins[login['id']]['worker'].join(2)
+        pending = self.manager.pending_logins()[0]
+        self.assertEqual(pending['code'], 'ACCOUNT_CONFIGURATION_CHANGED')
+        with self.assertRaises(ValueError):
+            self.manager.finish_login(login['id'])
+        current = self.store.read()['sites'][0]
+        self.assertEqual(current['login_provider'], 'linuxdo')
+        self.assertNotIn('last_login_error', current)
+        self.assertFalse(current['has_credential'])
+
+    def test_login_save_failure_does_not_expose_exception_details(self):
+        site = self.site()
+        self.helper(observed())
+        with patch.object(self.manager, '_refresh', side_effect=ValueError('private_fixture_cookie=value')):
+            login = self.manager.start_login(site['id'])
+            self.manager.logins[login['id']]['worker'].join(2)
+        pending = self.manager.pending_logins()[0]
+        self.assertEqual(pending['code'], 'LOGIN_SAVE_FAILED')
+        self.assertNotIn('private_fixture', json.dumps(pending))
+        with self.assertRaisesRegex(ValueError, '未能保存 AgentRouter 登录结果'):
+            self.manager.finish_login(login['id'])
+        persisted = self.store.read()['sites'][0]['last_login_error']
+        self.assertEqual(persisted['code'], 'LOGIN_SAVE_FAILED')
+        self.assertNotIn('private_fixture', json.dumps(self.store.read()))
 
     def test_unacknowledged_completion_does_not_block_daily_or_next_login(self):
         site = self.site()

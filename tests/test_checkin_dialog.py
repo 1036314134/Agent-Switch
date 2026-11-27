@@ -38,6 +38,7 @@ class CheckinDialogTest(unittest.TestCase):
         def complete_fixture_login(login):
             site = next(site for site in backend.store.read()["sites"] if site["id"] == login["site_id"])
             site = {**site, "has_credential": True, "user_id": "123", "login_username": "fixture-user"}
+            site.pop("last_login_error", None)
             backend.store.put_secret("site:" + site["id"], {"provider": site["login_provider"],
                                      "user_id": "123", "storage_state": {"cookies": [], "origins": []}})
             record = {"id": "fixture-result-" + site["id"], "site_id": site["id"], "site_name": site["name"],
@@ -196,14 +197,30 @@ class CheckinDialogTest(unittest.TestCase):
                 wait_for(f"!!document.querySelector('{linuxdo_card} .site-login-cancel')")
                 failed_login = next(login for login in pending_logins if login['site_id'] == linuxdo['id'])
                 completion_errors[failed_login['id']] = "Linux DO 会话需要重新连接。"
-                failed_login.update(ready=True, completed=True, saved=False, status="failed")
+                failure = {"message": completion_errors[failed_login['id']], "code": "SESSION_EXPIRED", "timestamp": now_iso()}
+                backend.store.update(lambda state: next(site for site in state['sites'] if site['id'] == linuxdo['id']).update(last_login_error=failure))
+                failed_login.update(ready=True, completed=True, saved=False, status="failed", code=failure['code'])
                 js("setTimeout(() => document.querySelector('#refresh-button').click(), 100)")
                 wait_for(f"!!document.querySelector('{linuxdo_card} .site-browser-login-button')")
                 self.assertEqual(finish_attempts[failed_login['id']], 1)
                 self.assertEqual(js("document.querySelector('#connection span').textContent"), "本地已连接")
                 self.assertTrue(js("document.querySelector('#connection-error').hidden"))
                 self.assertTrue(js("document.querySelector('#toast-region').textContent.includes('Linux DO 会话需要重新连接')"))
-                self.assertEqual(login_providers, ["github", "linuxdo", "linuxdo"])
+                self.assertTrue(js(f"document.querySelector('{linuxdo_card}').textContent.includes('登录未完成')"))
+                self.assertTrue(js(f"document.querySelector('{linuxdo_card} .site-login-error').textContent.includes('Linux DO 会话需要重新连接')"))
+                js("document.querySelector('#toast-region').replaceChildren()")
+                js("setTimeout(() => document.querySelector('#refresh-button').click(), 100)")
+                wait_for(f"document.querySelector('{linuxdo_card} .site-login-error')?.textContent.includes('Linux DO 会话需要重新连接')")
+                js(f"document.querySelector('{linuxdo_card} .site-browser-login-button').click()")
+                wait_for(f"!!document.querySelector('{linuxdo_card} .site-login-cancel')")
+                retried_login = next(login for login in pending_logins if login['site_id'] == linuxdo['id'])
+                completion_errors.pop(retried_login['id'])
+                complete_fixture_login(retried_login)
+                js("setTimeout(() => document.querySelector('#refresh-button').click(), 100)")
+                wait_for(f"document.querySelector('{linuxdo_card} .site-browser-login-button')?.textContent === '刷新 Chrome 会话'")
+                self.assertFalse(js(f"!!document.querySelector('{linuxdo_card} .site-login-error')"))
+                self.assertNotIn('last_login_error', next(site for site in backend.store.read()['sites'] if site['id'] == linuxdo['id']))
+                self.assertEqual(login_providers, ["github", "linuxdo", "linuxdo", "linuxdo"])
                 self.assertEqual(pending_logins, [])
                 self.assertEqual(js("window.formErrors"), [])
             except BaseException as exc:

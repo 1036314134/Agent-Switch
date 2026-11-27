@@ -543,11 +543,12 @@
     replace("#checkin-schedule", append(notice(scheduleMessage), button("设置自动签到", () => navigate("checkin-auto"), "button subtle compact")));
     replace("#checkin-sites", state.sites.length ? state.sites.map((site) => {
       const oauth = site.adapter === "agentrouter";
+      const loginError = oauth && site.last_login_error;
       const record = state.checkins.find((item) => item.site_id === site.id && (!oauth || (site.user_id && item.agentrouter_user_id === site.user_id)));
       const login = [...pendingSiteLogins.values()].find((item) => item.site_id === site.id);
       const localDay = usesAnyRouterLogin(site) || site.adapter === "anyrouter-script";
       const today = dayInTimezone(localDay ? "local" : site.timezone);
-      const status = login ? [login.source === "chrome" ? "正在连接 Chrome" : login.ready ? "登录处理完成" : "正在完成登录", "purple"] : oauth && !site.has_credential ? ["待接入会话", "warn"] : record && record.day === today ? checkinStatus(record.status) : ["今日未签到", "neutral"];
+      const status = login ? [login.source === "chrome" ? "正在连接 Chrome" : login.ready ? "登录处理完成" : "正在完成登录", "purple"] : loginError?.message ? ["登录未完成", "warn"] : oauth && !site.has_credential ? ["待接入会话", "warn"] : record && record.day === today ? checkinStatus(record.status) : ["今日未签到", "neutral"];
       const card = el("article", "site-card");
       card.dataset.siteId = site.id;
       const title = append(el("div", "card-title"), el("h3", "", site.name), tag(status[0], status[1]));
@@ -558,6 +559,7 @@
       if (oauth && site.user_id) details.append(detail("登录账号", site.login_username || `用户 ${site.user_id}`));
       if (oauth) details.append(detail("自动登录", site.has_credential ? "每天签到前自动重新登录" : "首次接入后每天自动重新登录"));
       if (login) details.append(el("p", "small-meta", login.message || "正在接入登录会话，成功后自动保存。"));
+      if (loginError?.message) details.append(el("p", "small-meta site-login-error", "最近登录未完成：" + loginError.message));
       if (record) {
         details.append(detail("最近签到", date(record.timestamp)));
         if (known(record.reward)) details.append(detail("确认奖励", rewardText(record.reward, record.reward_unit)));

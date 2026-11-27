@@ -12,7 +12,8 @@ from agent_switch import agentrouter, browser_session
 class MemoryStore:
     def __init__(self, sites):
         self.lock = threading.RLock()
-        self.state = {'sites': copy.deepcopy(sites)}
+        self.state = {'sites': copy.deepcopy(sites), 'checkins': []}
+        self.secrets = {}
         self.writes = 0
 
     def read(self):
@@ -24,6 +25,15 @@ class MemoryStore:
             mutator(self.state)
             self.writes += 1
             return copy.deepcopy(self.state)
+
+
+    def get_secret(self, key):
+        with self.lock:
+            return copy.deepcopy(self.secrets.get(key))
+
+    def put_secret(self, key, value):
+        with self.lock:
+            self.secrets[key] = copy.deepcopy(value)
 
 
 class OAuthManager:
@@ -45,7 +55,7 @@ class BrowserSessionTests(unittest.TestCase):
     def setUp(self):
         self.github = {'id': '1' * 32, 'name': 'GitHub fixture', 'adapter': 'agentrouter',
                        'base_url': agentrouter.ORIGIN, 'auth_mode': 'oauth', 'login_provider': 'github',
-                       'user_id': '10'}
+                       'user_id': '10', 'has_credential': False}
         self.linuxdo = {**self.github, 'id': '2' * 32, 'name': 'Linux DO fixture',
                         'login_provider': 'linuxdo', 'user_id': '20'}
         self.store = MemoryStore([self.github, self.linuxdo])
@@ -151,7 +161,7 @@ class BrowserSessionTests(unittest.TestCase):
                     self.oauth.start_login.assert_called_once()
                     self.assertEqual(self.bridge.pending_logins(), [])
 
-    def test_valid_provider_cookies_and_site_clearance_start_background_oauth_once(self):
+    def test_valid_provider_cookies_and_site_clearance_start_visible_initial_oauth_once(self):
         for provider in ('github', 'linuxdo'):
             with self.subTest(provider=provider):
                 pair = self.pair(provider)
@@ -167,7 +177,7 @@ class BrowserSessionTests(unittest.TestCase):
                 self.assertEqual(response['success'], True)
                 self.assertEqual(response['login_id'], 'f' * 32)
                 self.oauth.start_login.assert_called_with(pair['site_id'],
-                    storage_state={'cookies': [selected, waf], 'origins': []}, background=True)
+                    storage_state={'cookies': [selected, waf], 'origins': []}, background=False)
                 self.assertEqual(payload, original)
                 for secret in ('virtual-provider-session', 'virtual-clearance', 'virtual-site-auth',
                                payload['token'], 'storage_state'):
@@ -177,6 +187,66 @@ class BrowserSessionTests(unittest.TestCase):
                 self.oauth.start_login.reset_mock()
         self.assertEqual(self.bridge.pending_logins(), [])
         self.assertEqual(self.store.writes, 0)
+
+    def test_import_uses_current_credential_state_for_initial_login_or_refresh(self):
+        for provider in ('github', 'linuxdo'):
+            for saved in (False, True):
+                with self.subTest(provider=provider, saved=saved):
+                    site_id = self.github['id'] if provider == 'github' else self.linuxdo['id']
+                    self.change_site(site_id, has_credential=not saved)
+                    pair = self.pair(provider)
+                    self.change_site(site_id, has_credential=saved)
+                    payload = self.payload(pair)
+                    receipt = self.bridge.accept(payload)
+                    self.assertTrue(receipt['success'])
+                    self.oauth.start_login.assert_called_once_with(site_id,
+                        storage_state=payload['storage_state'], background=saved)
+                    self.oauth.start_login.reset_mock()
+                    self.assertEqual(self.bridge.pending_logins(), [])
+
+    def test_initial_import_automatically_saves_success_without_ui_acknowledgement(self):
+        for provider in ('github', 'linuxdo'):
+            with self.subTest(provider=provider):
+                site_id = self.github['id'] if provider == 'github' else self.linuxdo['id']
+                user_id = '10' if provider == 'github' else '20'
+                self.change_site(site_id, user_id='', has_credential=False)
+                manager = agentrouter.AgentRouterManager(self.store)
+                bridge = browser_session.BridgeManager(self.store, manager, self.bridge.origin)
+                self.addCleanup(manager.close)
+                self.addCleanup(bridge.close)
+                pair = bridge.start(site_id)
+                payload = self.payload(pair)
+                saved_state = {'cookies': [cookie('agentrouter.org', 'session', value='virtual-site-auth'),
+                                          *payload['storage_state']['cookies']], 'origins': []}
+                observed = {'status': 'observed', 'code': 'ACCOUNT_OBSERVED', 'attempted': True,
+                            'claim': 'accepted', 'user_id': user_id, 'username': 'fixture-' + user_id,
+                            'balance': 37, 'historicUsage': 8, 'storage_state': saved_state}
+                process = Mock(returncode=0)
+                process.communicate.return_value = (json.dumps(observed).encode(), None)
+                with patch.object(manager, '_launch', return_value=(process, None)):
+                    receipt = bridge.accept(payload)
+                    worker = manager.logins[receipt['login_id']]['worker']
+                    worker.join(2)
+                self.assertFalse(worker.is_alive())
+                helper_input = json.loads(process.communicate.call_args.kwargs['input'])
+                self.assertEqual(helper_input['mode'], 'login')
+                self.assertEqual(helper_input['provider'], provider)
+                self.assertEqual(helper_input['storage_state'], payload['storage_state'])
+                self.assertNotIn('expected_user_id', helper_input)
+                pending = manager.pending_logins()[0]
+                self.assertEqual((pending['ready'], pending['saved'], pending['status']), (True, True, 'saved'))
+                updated = next(site for site in self.store.read()['sites'] if site['id'] == site_id)
+                self.assertTrue(updated['has_credential'])
+                self.assertEqual(updated['user_id'], user_id)
+                saved = self.store.get_secret('site:' + site_id)
+                self.assertEqual(saved['provider'], provider)
+                self.assertEqual(saved['user_id'], user_id)
+                self.assertEqual(saved['storage_state'], saved_state)
+                self.assertEqual(sum(record['site_id'] == site_id for record in self.store.read()['checkins']), 1)
+                self.assertEqual(bridge.pending_logins(), [])
+                for secret in ('virtual-provider-session', 'virtual-site-auth', 'storage_state', payload['token']):
+                    self.assertNotIn(secret, json.dumps(receipt))
+                    self.assertNotIn(secret, json.dumps(pending))
 
     def test_unrelated_or_other_provider_domains_are_rejected_without_leaking_values(self):
         pair = self.pair()

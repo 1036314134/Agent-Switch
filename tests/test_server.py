@@ -227,7 +227,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(json.loads(body)['login_id'], 'f' * 32)
         self.assertNotIn(b'synthetic-only', body)
         self.assertNotIn(payload['token'].encode(), body)
-        login.assert_called_once_with(site['id'], storage_state=payload['storage_state'], background=True)
+        login.assert_called_once_with(site['id'], storage_state=payload['storage_state'], background=False)
         self.assertEqual(self.call('/api/sites/browser-import', payload,
                                    headers={'Origin': EXTENSION_ORIGIN}, authorized=False)[0], 400)
         self.assertEqual(self.call('/api/state', headers={'Origin': EXTENSION_ORIGIN}, authorized=False)[0], 403)

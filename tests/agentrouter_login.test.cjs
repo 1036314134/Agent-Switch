@@ -5,7 +5,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { observeAccount, logoutSite, restrictOAuthNetwork, runLogin, sanitizeState, userId } = require('../agent_switch/agentrouter_login.cjs');
+const { observeAccount, logoutSite, restrictOAuthNetwork, runLogin, sanitizeState, siteJson, userId } = require('../agent_switch/agentrouter_login.cjs');
 
 function listen(handler) {
   const server = http.createServer(handler);
@@ -47,15 +47,34 @@ test('explicitly expired cookies are removed without discarding valid provider s
     ['valid-provider', 'browser-session', 'unspecified-expiry', 'acw_tc']);
 });
 
-test('logout stops on request errors and responses from another endpoint', async () => {
-  for (const responseUrl of ['https://unrelated.invalid/api/user/logout', 'https://agentrouter.org/login']) {
-    const context = { request: { get: async (_url, options) => {
-      assert.equal(options.maxRedirects, 0);
-      return { url: () => responseUrl, status: () => 401 };
-    } } };
+test('browser API reads reject offsite pages, unrelated endpoints, and request failures', async () => {
+  let calls = 0;
+  const page = { url: () => 'https://unrelated.invalid/', evaluate: async () => { calls++; } };
+  assert.equal(await siteJson(page, '/api/status'), null);
+  page.url = () => 'https://agentrouter.org/';
+  assert.equal(await siteJson(page, '/api/unrelated'), null);
+  assert.equal(await siteJson(page, '/api/user/self', undefined, 'invalid-user'), null);
+  assert.equal(calls, 0);
+  page.evaluate = async () => { throw new Error('virtual timeout'); };
+  assert.equal(await siteJson(page, '/api/status'), null);
+  page.evaluate = async () => ({ url: 'https://unrelated.invalid/api/status', status: 200, value: { success: true } });
+  assert.equal(await siteJson(page, '/api/status'), null);
+});
+
+test('logout stops on request errors and responses from another endpoint and closes its page', async () => {
+  for (const response of [null, { url: 'https://unrelated.invalid/api/user/logout', status: 401 },
+    { url: 'https://agentrouter.org/login', status: 401 }]) {
+    let closed = false;
+    const page = { url: () => 'https://agentrouter.org/', goto: async () => {},
+      frames: () => [], locator: () => ({ filter: () => ({ count: async () => 0 }) }),
+      evaluate: async () => { if (response === null) throw new Error('virtual timeout'); return response; },
+      close: async () => { closed = true; } };
+    const context = { on: () => {}, route: async () => {}, unroute: async () => {}, pages: () => [],
+      newPage: async () => page, newCDPSession: async () => ({ on: () => {}, send: async () => {} }),
+      request: { get: async () => { throw new Error('direct API request must not run'); } } };
     assert.equal(await logoutSite(context, undefined, '7'), false);
+    assert.equal(closed, true);
   }
-  assert.equal(await logoutSite({ request: { get: async () => { throw new Error('virtual timeout'); } } }), false);
 });
 
 test('official OAuth window.open flow on local fixtures never contacts real providers', async t => {
@@ -67,12 +86,22 @@ test('official OAuth window.open flow on local fixtures never contacts real prov
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   t.after(() => browser.close());
   let scenario, callbackGets = 0, outsideHits = 0;
-  let oldSessionOnLogin = false, loginGets = 0, logoutGets = 0;
+  let oldSessionOnLogin = false, loginGets = 0, logoutGets = 0, directApiGets = 0, sameSiteRedirectHits = 0;
+  const forbidDirectApi = context => {
+    context.request.get = async () => { directApiGets++; throw new Error('direct API request must not run'); };
+    return context;
+  };
   const outsideCookies = [];
   const outside = await listen((req, res) => { outsideHits++; outsideCookies.push(req.headers.cookie); res.end('outside'); });
   t.after(outside.close);
   const site = await listen((req, res) => {
     res.setHeader('Content-Type', 'application/json');
+    assert.ok(!(req.headers.cookie || '').includes('virtual-provider-session'));
+    if (req.url === '/') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.end('<!doctype html><title>Fixture home</title>');
+    }
+    if (req.url === '/capture') { sameSiteRedirectHits++; return res.end('{}'); }
     if (req.url === '/login') {
       loginGets++;
       assert.ok(!(req.headers.cookie || '').includes('virtual-provider-session'));
@@ -106,8 +135,14 @@ for (const provider of ['github','linuxdo']) document.getElementById(provider).o
       res.setHeader('Set-Cookie', 'session=; Max-Age=0; Path=/');
       return res.end(JSON.stringify({ success: true }));
     }
-    if (req.url === '/api/status') return res.end(JSON.stringify({ success: true,
-      data: { quota_per_unit: 100, github_oauth: true, linuxdo_oauth: true } }));
+    if (req.url === '/api/status') {
+      if (scenario === 'status oversized') return res.end(JSON.stringify({ success: true, padding: 'x'.repeat(1024 * 1024),
+        data: { quota_per_unit: 100, github_oauth: true, linuxdo_oauth: true } }));
+      if (scenario === 'status invalid JSON') return res.end('{invalid-json');
+      if (scenario === 'status redirect') { res.writeHead(302, { Location: '/capture' }); return res.end(); }
+      return res.end(JSON.stringify({ success: true,
+        data: { quota_per_unit: 100, github_oauth: true, linuxdo_oauth: true } }));
+    }
     if (req.url.startsWith('/api/oauth/state')) {
       res.setHeader('Set-Cookie', 'session=virtual-state-session; Path=/; HttpOnly; SameSite=Strict');
       return res.end(JSON.stringify({ success: true, data: 'fixture-state' }));
@@ -134,6 +169,7 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
     if (req.url === '/api/user/self') {
       assert.equal(req.headers['new-api-user'], '7');
       assert.ok((req.headers.cookie || '').includes('virtual-account-session'));
+      if (scenario === 'profile redirect') { res.writeHead(302, { Location: '/capture' }); return res.end(); }
       return res.end(JSON.stringify({ success: true, data: {
         id: scenario === 'wrong profile' ? 8 : 7, username: 'virtual-user', quota: 5000, used_quota: 2500,
       } }));
@@ -146,6 +182,7 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
     ['github popup', 'github', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
     ['linuxdo popup', 'linuxdo', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
     ['first existing session', 'github', 'observed', 'ACCOUNT_OBSERVED', 'accepted'],
+    ['profile redirect', 'github', 'unverified', 'PROFILE_UNAVAILABLE', undefined],
     ['provider authorization', 'github', 'manual_required', 'PROVIDER_AUTHORIZATION_REQUIRED', undefined],
     ['unknown', 'github', 'observed', 'ACCOUNT_OBSERVED', 'unknown'],
     ['wrong profile', 'github', 'unverified', 'ACCOUNT_IDENTITY_MISMATCH', undefined],
@@ -162,7 +199,7 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
         path: '/', expires: -1, httpOnly: true, secure: false, sameSite: 'Strict' }],
         origins: [{ origin: site.origin, localStorage: [{ name: 'user', value: '{"id":7}' }] }] };
       const fresh = sanitizeState(oldState, provider, site.origin, true);
-      const context = await browser.newContext({ storageState: fresh, serviceWorkers: 'block' });
+      const context = forbidDirectApi(await browser.newContext({ storageState: fresh, serviceWorkers: 'block' }));
       await context.route(/https:\/\/(github\.com|connect\.linux\.do)\//, route => {
         if (scenario.startsWith('provider initial')) return route.fulfill({ status: Number(scenario.slice(-3)),
           headers: { Location: outside.origin + '/capture?code=synthetic-code' } });
@@ -186,12 +223,27 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
     });
   }
 
+  for (const outcome of ['status oversized', 'status invalid JSON', 'status redirect']) {
+    await t.test('browser status read rejects ' + outcome, async () => {
+      scenario = outcome;
+      const context = forbidDirectApi(await browser.newContext({ serviceWorkers: 'block' }));
+      try {
+        const observed = await observeAccount(context, { mode: 'connect', provider: 'github' }, site.origin, 4000);
+        assert.equal(observed.status, 'error');
+        assert.equal(observed.code, 'SITE_CONFIGURATION_UNAVAILABLE');
+        assert.equal(observed.attempted, false);
+        assert.equal(directApiGets, 0);
+        assert.equal(sameSiteRedirectHits, 0);
+      } finally { await context.close(); }
+    });
+  }
+
   await t.test('daily logout invalidates the site session and does not follow a redirect', async () => {
     for (const outcome of ['logout successful', 'logout redirect']) {
       scenario = outcome;
-      const context = await browser.newContext({ storageState: { cookies: [{ name: 'session',
+      const context = forbidDirectApi(await browser.newContext({ storageState: { cookies: [{ name: 'session',
         value: 'old-site-session', domain: '127.0.0.1', path: '/', expires: -1, httpOnly: true,
-        secure: false, sameSite: 'Lax' }], origins: [] }, serviceWorkers: 'block' });
+        secure: false, sameSite: 'Lax' }], origins: [] }, serviceWorkers: 'block' }));
       try {
         assert.equal(await logoutSite(context, site.origin, '7'), outcome === 'logout successful');
         if (outcome === 'logout successful') assert.equal((await context.cookies()).length, 0);
@@ -217,7 +269,7 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
         const contexts = [];
         let providerGets = 0;
         const fixtureBrowser = { newContext: async options => {
-          const context = await browser.newContext(options);
+          const context = forbidDirectApi(await browser.newContext(options));
           contexts.push(context);
           await context.route(/https:\/\/(github\.com|connect\.linux\.do)\//, async route => {
             providerGets++;
@@ -252,6 +304,9 @@ fetch(endpoint).then(r=>r.json()).then(r=>{localStorage.setItem('user',JSON.stri
       });
     }
   }
+
+  assert.equal(directApiGets, 0, 'status, profile, and logout all use browser requests');
+  assert.equal(sameSiteRedirectHits, 0, 'browser API requests reject even same-site redirects');
 
   await t.test('account headers and offsite form submissions are blocked', async () => {
     scenario = 'github popup';
