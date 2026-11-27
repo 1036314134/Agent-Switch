@@ -104,6 +104,94 @@ class BrowserSessionTests(unittest.TestCase):
         self.bridge.origin = 'http://127.0.0.1:31415/'
         self.assertTrue(self.pair()['url'].startswith('http://127.0.0.1:31415/browser-connect?'))
 
+    def test_profile_pair_rejects_mixed_protocols_and_only_saves_matching_identity(self):
+        with self.assertRaises(ValueError):
+            self.bridge.start(self.github['id'], profile=True)
+        self.change_site(self.linuxdo['id'], has_credential=True, last_login_error={'code': 'OLD'})
+        self.store.secrets['site:' + self.linuxdo['id']] = {'provider': 'linuxdo', 'user_id': '20'}
+        original_secrets = copy.deepcopy(self.store.secrets)
+        pair = self.bridge.start(self.linuxdo['id'], profile=True)
+        def identity(pair):
+            return {'id': pair['id'], 'token': urlsplit(pair['url']).fragment,
+                    'browser_identity': {'user_id': '20', 'username': 'fixture'}}
+        valid = identity(pair)
+        for invalid in (self.payload(pair), {**valid, 'storage_state': {}},
+                        {**valid, 'browser_identity': {**valid['browser_identity'], 'extra': 'fixture'}},
+                        {**valid, 'browser_identity': {'user_id': '0', 'username': 'fixture'}},
+                        {**valid, 'browser_identity': {'user_id': '20', 'username': 'line\nbreak'}}):
+            with self.assertRaises(ValueError):
+                self.bridge.accept(invalid)
+        with self.assertRaisesRegex(ValueError, '不一致'):
+            self.bridge.accept({**valid, 'browser_identity': {'user_id': '99', 'username': 'other'}})
+        self.assertEqual(self.bridge.pending_logins(), [])
+        legacy = self.pair('linuxdo')
+        with self.assertRaises(ValueError):
+            self.bridge.accept(identity(legacy))
+        pair = self.bridge.start(self.linuxdo['id'], profile=True)
+        self.clock += browser_session.PAIR_LIFETIME + 1
+        self.assertEqual(self.bridge.accept(identity(pair)), {'success': True})
+        with self.assertRaises(ValueError):
+            self.bridge.accept(identity(pair))
+        current = self.store.read()['sites'][1]
+        self.assertTrue(current['has_credential'])
+        self.assertEqual(current['user_id'], '20')
+        self.assertEqual(current['login_username'], 'fixture')
+        self.assertNotIn('last_login_error', current)
+        self.assertTrue(current['chrome_profile_verified_at'])
+        self.assertEqual(self.store.secrets, original_secrets)
+        self.assertEqual(self.store.read()['checkins'], [])
+        self.oauth.start_login.assert_not_called()
+
+    def test_profile_binding_checks_observed_account_and_card_concurrency(self):
+        self.change_site(self.linuxdo['id'], user_id='')
+        pair = self.bridge.start(self.linuxdo['id'], profile=True)
+        data = {'id': pair['id'], 'token': urlsplit(pair['url']).fragment,
+                'browser_identity': {'user_id': '10', 'username': 'fixture'}}
+        self.oauth.running_accounts.add('10')
+        with self.assertRaisesRegex(ValueError, '正在运行'):
+            self.bridge.accept(data)
+        self.oauth.running_accounts.clear()
+        self.change_site(self.linuxdo['id'], login_provider='github')
+        with self.assertRaisesRegex(ValueError, '配置已经变化'):
+            self.bridge.accept(data)
+        self.assertEqual(self.bridge.pending_logins(), [])
+        self.assertEqual(self.store.secrets, {})
+        self.assertNotIn('chrome_profile_verified_at', self.store.read()['sites'][1])
+
+    def test_profile_browser_errors_only_record_fixed_messages_and_never_replace_newer_login(self):
+        manager = agentrouter.AgentRouterManager(self.store)
+        bridge = browser_session.BridgeManager(self.store, manager, self.bridge.origin)
+        self.addCleanup(manager.close)
+        self.addCleanup(bridge.close)
+        sid = self.linuxdo['id']
+        def payload(error, *, profile=True):
+            pair = bridge.start(sid, profile=profile)
+            return {'id': pair['id'], 'token': urlsplit(pair['url']).fragment, 'browser_error': error}
+        for error, message in browser_session.PROFILE_ERRORS.items():
+            report = payload(error)
+            self.assertEqual(bridge.accept(report), {'success': True})
+            current = self.store.read()['sites'][1]
+            self.assertEqual(current['last_login_error']['code'], 'CHROME_' + error.upper())
+            self.assertEqual(current['last_login_error']['message'], message)
+            self.assertTrue(current['last_login_error']['timestamp'])
+            self.assertEqual({k: v for k, v in current.items() if k != 'last_login_error'}, self.linuxdo)
+            with self.assertRaises(ValueError):
+                bridge.accept(report)
+        for reason, profile, extras in (('untrusted remote text', True, {}), ('login_failed', False, {}),
+                                       ('login_failed', True, {'storage_state': {}}),
+                                       ('window_closed', True, {'browser_identity': {}})):
+            invalid = {**payload(reason, profile=profile), **extras}
+            with self.assertRaises(ValueError):
+                bridge.accept(invalid)
+        for field in ('chrome_profile_verified_at', 'oauth_session_verified_at'):
+            report = payload('window_closed')
+            self.store.update(lambda s: s['sites'][1].pop('last_login_error', None))
+            self.change_site(sid, **{field: 'newer confirmation'})
+            self.assertEqual(bridge.accept(report), {'success': True})
+            self.assertNotIn('last_login_error', self.store.read()['sites'][1])
+        self.assertEqual(self.store.secrets, {})
+        self.assertEqual(self.store.read()['checkins'], [])
+
     def test_only_official_agentrouter_oauth_cards_can_pair(self):
         for change in ({'base_url': 'https://agentrouter.org.invalid'}, {'adapter': 'newapi'},
                        {'auth_mode': 'cookie'}, {'login_provider': 'other'}):

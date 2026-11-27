@@ -301,9 +301,9 @@ class Application:
             return self.antigravity.launch(**{k: data[k] for k in ('mode', 'account_id', 'provider_id', 'executable', 'surface') if k in data})
         if path == '/api/sites/save':
             return self.checkin.save_site(data)
-        if path == '/api/sites/browser-login':
+        if path in ('/api/sites/browser-login', '/api/sites/chrome-login'):
             self.browser_sessions.origin = self.origin
-            pending = self.browser_sessions.start(data.get('id'))
+            pending = self.browser_sessions.start(data.get('id'), profile=path == '/api/sites/chrome-login')
             try:
                 self._open_browser_connect(pending['url'])
             except (OSError, ValueError):

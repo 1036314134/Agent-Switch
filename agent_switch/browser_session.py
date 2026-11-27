@@ -11,11 +11,18 @@ import time
 import uuid
 
 from . import agentrouter
-from .storage import find_item
+from .storage import find_item, now_iso
 
 
 EXTENSION_ORIGIN = 'chrome-extension://baldkahbppbjlhekglgnmcnlnffigalh'
 PAIR_LIFETIME = 5 * 60
+PROFILE_PAIR_LIFETIME = 15 * 60
+PROFILE_ERRORS = {
+    'window_closed': '已关闭 Chrome 登录标签页，未完成此次账号核对。请从卡片重新打开官网登录。',
+    'login_failed': '官网未完成此次 Linux DO 登录，请检查官网提示后重新连接。',
+    'already_signed_in': '当前 Chrome 已有 AgentRouter 登录，未核对到该账号的 Linux DO 身份。请确认官网账号后重新连接。',
+    'identity_unavailable': '未能核对官网返回的账号身份，请确认已完成 Linux DO 授权后重新连接。',
+}
 MAX_PAYLOAD_BYTES = 512 * 1024
 WAF_COOKIES = frozenset(('acw_tc', 'cf_clearance', '__cf_bm'))
 _ID = re.compile(r'[a-f0-9]{32}')
@@ -73,6 +80,17 @@ def _session(value, provider):
     return {'cookies': cookies, 'origins': []}
 
 
+def _browser_identity(data):
+    identity = data.get('browser_identity')
+    if (set(data) != {'id', 'token', 'browser_identity'} or not isinstance(identity, dict)
+            or set(identity) != {'user_id', 'username'} or not agentrouter._user_id(identity['user_id'])):
+        raise ValueError('浏览器返回的官网账号信息无效，请重新连接。')
+    name = identity['username']
+    if not isinstance(name, str) or not name.strip() or len(name) > 160 or re.search(r'[\x00-\x1f\x7f]', name):
+        raise ValueError('浏览器返回的官网账号名称无效，请重新连接。')
+    return identity
+
+
 class BridgeManager:
     def __init__(self, store, manager, origin):
         self.store = store
@@ -87,10 +105,13 @@ class BridgeManager:
     def _pending(pair_id, entry):
         site = entry['site']
         provider = 'GitHub' if site['login_provider'] == 'github' else 'Linux DO'
+        profile = entry['mode'] == 'profile'
         return {'id': pair_id, 'site_id': site['id'], 'name': site['name'],
                 'login_provider': site['login_provider'], 'source': 'chrome',
+                **({'mode': 'profile'} if profile else {}),
                 'status': 'waiting_for_browser', 'ready': False,
-                'message': '请在 Chrome 中打开连接页，软件将自动使用已登录的 ' + provider + ' 账号。'}
+                'message': ('请在当前 Chrome 中通过 Linux DO 登录 AgentRouter，完成后将自动核对官网账号。'
+                            if profile else '请在 Chrome 中打开连接页，软件将自动使用已登录的 ' + provider + ' 账号。')}
 
     def _expire_locked(self):
         now = time.monotonic()
@@ -106,11 +127,13 @@ class BridgeManager:
                        or (bool(account) and item['site'].get('user_id') == account)
                        for item in self.agentrouter.logins.values() if not item.get('completed')))
 
-    def start(self, site_id):
+    def start(self, site_id, *, profile=False):
         with self.store.lock:
             site = dict(find_item(self.store, 'sites', site_id))
         if not agentrouter._site_valid(site):
             raise ValueError('浏览器连接仅支持 AgentRouter 官网的 GitHub 或 Linux DO 账号。')
+        if profile and site['login_provider'] != 'linuxdo':
+            raise ValueError('当前 Chrome 内的官网登录仅支持 Linux DO 账号。')
         # Follow the OAuth manager's lock order without calling it under these locks.
         with self.agentrouter.lock:
             if self.agentrouter.closed:
@@ -129,11 +152,12 @@ class BridgeManager:
                         del self.pairs[old_id]
                 pair_id, token = uuid.uuid4().hex, secrets.token_urlsafe(32)
                 entry = {'site': site, 'binding': agentrouter._binding(site), 'token': token,
-                         'expires': time.monotonic() + PAIR_LIFETIME}
+                         'mode': 'profile' if profile else 'session',
+                         'expires': time.monotonic() + (PROFILE_PAIR_LIFETIME if profile else PAIR_LIFETIME)}
                 self.pairs[pair_id] = entry
                 pending = self._pending(pair_id, entry)
                 pending['url'] = (self.origin.rstrip('/') + '/browser-connect?id=' + pair_id
-                                  + '&provider=' + site['login_provider'] + '#' + token)
+                                  + '&provider=' + site['login_provider'] + ('&mode=profile' if profile else '') + '#' + token)
                 return pending
 
     def pending_logins(self):
@@ -154,26 +178,52 @@ class BridgeManager:
                 del self.pairs[pair_id]
                 raise ValueError('浏览器配对已过期，请重新连接。')
             site = dict(entry['site'])
-        state = _session(data.get('storage_state'), site['login_provider'])
-        with self.store.lock:
-            current = dict(find_item(self.store, 'sites', site['id']))
-        if agentrouter._binding(current) != entry['binding']:
-            with self.lock:
-                if self.pairs.get(pair_id) is entry:
-                    del self.pairs[pair_id]
-            raise ValueError('账号配置已经变化，请重新连接浏览器。')
-        with self.agentrouter.lock:
-            if self.agentrouter.closed or self._busy_locked(current):
-                raise ValueError('此账号已有登录或签到正在运行，请先完成或取消。')
-            with self.lock:
-                if self.closed or self.pairs.get(pair_id) is not entry:
-                    raise ValueError('浏览器配对无效或已结束，请重新连接。')
-                if time.monotonic() >= entry['expires']:
-                    del self.pairs[pair_id]
-                    raise ValueError('浏览器配对已过期，请重新连接。')
-                # Consume before the helper call, including an unknown launch outcome.
+        identity = None
+        error = None
+        if entry['mode'] == 'profile':
+            if 'browser_error' in data:
+                error = data['browser_error']
+                if set(data) != {'id', 'token', 'browser_error'} or not isinstance(error, str) or error not in PROFILE_ERRORS:
+                    raise ValueError('浏览器返回的登录状态无效，请重新连接。')
+            else:
+                identity = _browser_identity(data)
+        else:
+            if 'browser_identity' in data or 'browser_error' in data:
+                raise ValueError('此连接仅接受原先选择的浏览器接入方式。')
+            state = _session(data.get('storage_state'), site['login_provider'])
+        with self.agentrouter.lock, self.lock, self.store.lock:
+            if self.closed or self.pairs.get(pair_id) is not entry:
+                raise ValueError('浏览器配对无效或已结束，请重新连接。')
+            if time.monotonic() >= entry['expires']:
                 del self.pairs[pair_id]
-                self.starting.add(site['id'])
+                raise ValueError('浏览器配对已过期，请重新连接。')
+            current = dict(find_item(self.store, 'sites', site['id']))
+            if agentrouter._binding(current) != entry['binding']:
+                del self.pairs[pair_id]
+                raise ValueError('账号配置已经变化，请重新连接浏览器。')
+            if error:
+                del self.pairs[pair_id]
+                # A delayed browser failure must not replace a more recent login outcome.
+                observed_fields = ('chrome_profile_verified_at', 'oauth_session_verified_at', 'has_credential', 'last_login_error')
+                if not self.agentrouter.closed and all(current.get(key) == site.get(key) for key in observed_fields):
+                    self.agentrouter._save_login_error(current, 'CHROME_' + error.upper(), PROFILE_ERRORS[error], now_iso())
+                return {'success': True}
+            target = {**current, 'user_id': identity['user_id']} if identity else current
+            if self.agentrouter.closed or self._busy_locked(target):
+                raise ValueError('此账号已有登录或签到正在运行，请先完成或取消。')
+            del self.pairs[pair_id]
+            if identity:
+                if (current.get('user_id') or current.get('has_credential')) and current.get('user_id') != identity['user_id']:
+                    raise ValueError('Chrome 中登录的官网账号与此卡片不一致，请检查账号后重新连接。')
+                updated = {**current, 'user_id': identity['user_id'], 'login_username': identity['username'],
+                           'chrome_profile_verified_at': now_iso(),
+                           'has_credential': current.get('has_credential') is True}
+                updated.pop('last_login_error', None)
+                self.store.update(lambda s: s.__setitem__('sites', [updated if item['id'] == site['id']
+                                                                    else item for item in s['sites']]))
+                return {'success': True}
+            # Consume before the helper call, including an unknown launch outcome.
+            self.starting.add(site['id'])
         try:
             pending = self.agentrouter.start_login(site['id'], storage_state=state,
                                                    background=bool(current.get('has_credential')))

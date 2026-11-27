@@ -459,6 +459,41 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(self.app.browser_sessions.pending_logins(), [])
 
+    def test_chrome_profile_login_binds_without_creating_a_session_or_checkin(self):
+        site = self.app.checkin.save_site({'name': 'Browser fixture', 'adapter': 'agentrouter',
+                                          'auth_mode': 'oauth', 'login_provider': 'linuxdo'})['site']
+        manager = self.app.checkin.agentrouter
+        with patch.object(self.app, '_open_browser_connect') as opened, patch.object(manager, '_launch') as launch:
+            self.assertEqual(self.call('/api/sites/chrome-login', {'id': site['id']}, authorized=False)[0], 401)
+            opened.assert_not_called()
+            status, _, body = self.call('/api/sites/chrome-login', {'id': site['id']})
+            self.assertEqual(status, 200, body)
+            pending = json.loads(body)
+            url, token = opened.call_args.args[0].split('#')
+            self.assertIn('&mode=profile', url)
+            self.assertEqual(pending['mode'], 'profile')
+            self.assertNotIn(token, str(pending))
+            data = {'id': pending['id'], 'token': token, 'browser_identity': {'user_id': '19', 'username': 'fixture'}}
+            for origin in (self.app.origin, 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'):
+                self.assertEqual(self.call('/api/sites/browser-import', data, headers={'Origin': origin}, authorized=False)[0], 403)
+            code, _, body = self.call('/api/sites/browser-import', data, headers={'Origin': EXTENSION_ORIGIN}, authorized=False)
+            self.assertEqual((code, json.loads(body)), (200, {'success': True}))
+            self.assertEqual(self.store.read()['checkins'], [])
+            self.assertIsNone(self.store.get_secret('site:' + site['id']))
+            updated = self.app.checkin.save_site({'id': site['id'], 'name': 'Renamed'})['site']
+            self.assertEqual((updated['user_id'], updated['login_username']), ('19', 'fixture'))
+            self.assertTrue(updated['chrome_profile_verified_at'])
+            self.assertFalse(updated['has_credential'])
+            manual = manager.checkin(updated, None, [], day='fixture', interactive=False)
+            self.assertEqual(manual['status'], 'manual_required')
+            self.assertEqual(manual['agentrouter_user_id'], updated['user_id'])
+            self.assertIn('Chrome', manual['message'])
+            changed = self.app.checkin.save_site({'id': site['id'], 'name': 'GitHub fixture',
+                                                  'login_provider': 'github'})['site']
+            self.assertNotIn('chrome_profile_verified_at', changed)
+            self.assertEqual(changed['user_id'], '')
+            launch.assert_not_called()
+
     def test_browser_import_uses_only_the_extension_and_one_time_pair(self):
         site = self.app.checkin.save_site({'name': 'Browser fixture', 'adapter': 'agentrouter',
                                           'auth_mode': 'oauth', 'login_provider': 'linuxdo',

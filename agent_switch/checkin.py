@@ -117,8 +117,14 @@ class CheckinManager:
         if adapter == 'agentrouter':
             item['login_provider'] = provider
             item['user_id'] = secret['user_id'] if has_credential else ''
-            if has_credential and old.get('login_username'):
+            if (not sensitive_change and provider == 'linuxdo' and old.get('chrome_profile_verified_at')
+                    and old.get('user_id') and (not has_credential or old['user_id'] == item['user_id'])):
+                item['user_id'] = old['user_id']
+                item['chrome_profile_verified_at'] = old['chrome_profile_verified_at']
+            if item['user_id'] and old.get('login_username'):
                 item['login_username'] = old['login_username']
+            if has_credential and not sensitive_change and old.get('oauth_session_verified_at'):
+                item['oauth_session_verified_at'] = old['oauth_session_verified_at']
         if item['user_id'] and not item['user_id'].isdigit():
             raise ValueError('用户 ID 必须是数字。')
         if adapter == 'anyrouter-script':

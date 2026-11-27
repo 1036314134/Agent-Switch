@@ -356,3 +356,239 @@ test('classic MV3 service worker imports the shared protocol and responds throug
   assert.equal(state.requests.length, 1);
   assertSafe(result);
 });
+
+function profileFixture() {
+  const state = fixture({ provider: 'linuxdo' });
+  const entries = new Map(), moves = [], notifications = [], events = {};
+  let now = NOW;
+  const session = {
+    get: async key => ({ [key]: structuredClone(entries.get(key)) }),
+    set: async value => Object.entries(value).forEach(([key, item]) => entries.set(key, structuredClone(item))),
+    remove: async key => entries.delete(key),
+  };
+  state.browser.storage.session = session;
+  state.browser.tabs = {
+    create: async options => { moves.push(options); return { id: 55, windowId: 7 }; },
+    update: async (id, options) => { moves.push({ id, ...options }); },
+    get: async id => ({ id, url: 'https://agentrouter.org/console/token' }),
+    sendMessage: async (...args) => { notifications.push(args); },
+    ...Object.fromEntries(['onRemoved', 'onCreated', 'onUpdated'].map(name =>
+      [name, { addListener(listener) { events[name] = listener; } }])),
+  };
+  const from = sender('linuxdo');
+  from.documentId = 'pair-document';
+  from.url = from.tab.url = from.url.replace('#', '&mode=profile#');
+  from.tab.windowId = 7;
+  const handle = createMessageHandler(state.browser, async (destination, options) => {
+    state.requests.push({ destination, options }); return response();
+  }, { now: () => now });
+  const start = () => handle({ ...message('linuxdo'), mode: 'profile' }, from);
+  const send = (step, route, fields = {}, meta = {}) => handle({ type: protocol.PROFILE_TYPE, step, ...fields }, {
+    id: protocol.EXTENSION_ID, frameId: 0, origin: 'https://agentrouter.org', documentId: 'official-document',
+    url: 'https://agentrouter.org' + route, tab: { id: 55, windowId: 7 }, ...meta,
+  });
+  return { ...state, handle, start, send, from, moves, entries, notifications, events, advance: () => { now += 901; } };
+}
+
+test('profile pairing explicitly selects the existing Chrome, without falling through to a cookie import', async () => {
+  const state = profileFixture();
+  assert.equal(protocol.parseConnectUrl(state.from.url).mode, 'profile');
+  for (const href of [url().replace('#', '&mode=profile#'), state.from.url.replace('mode=profile', 'mode=other'),
+    state.from.url.replace('mode=profile', 'mode=profile&mode=profile')]) assert.equal(protocol.parseConnectUrl(href), null);
+  assert.deepEqual(await state.handle(message('linuxdo'), state.from), protocol.safeResponse('invalid_link'));
+  assert.deepEqual(await state.start(), protocol.safeResponse('profile_opened'));
+  assert.deepEqual(state.moves, [{ windowId: 7, openerTabId: 42, active: true, url: 'about:blank' },
+    { id: 55, url: 'https://agentrouter.org/login' }]);
+  const identity = { user_id: '67', username: 'fixture' };
+  const popup = { tab: { id: 78, windowId: 8, openerTabId: 55 }, documentId: 'official-callback' };
+  assert.equal((await state.send('callback', '/oauth/linuxdo', {}, popup)).ok, false);
+  assert.equal((await state.send('chosen', '/login')).ok, true);
+  assert.equal((await state.send('callback', '/oauth/linuxdo', {}, { tab: { id: 99, windowId: 7 } })).ok, false);
+  assert.equal((await state.send('callback', '/oauth/linuxdo', {}, { ...popup, frameId: 1 })).ok, false);
+  assert.equal((await state.send('callback', '/oauth/linuxdo', {}, popup)).ok, true);
+  assert.equal((await state.send('identity', '/console/personal', { identity }, popup)).ok, false);
+  assert.equal((await state.send('identity', '/console/token', { identity }, { ...popup, documentId: 'new-page' })).ok, false);
+  assert.equal((await state.send('identity', '/console/token', { identity: { ...identity, user_id: '0' } }, popup)).ok, false);
+  const get = state.browser.tabs.get;
+  state.browser.tabs.get = async id => ({ id, url: 'https://agentrouter.org/console/personal' });
+  assert.equal((await state.send('identity', '/oauth/linuxdo', { identity }, popup)).ok, false);
+  state.browser.tabs.get = get;
+  assert.equal((await state.send('identity', '/oauth/linuxdo', { identity: { ...identity, ignored: 'discard' } }, popup)).ok, true);
+  assert.equal((await state.send('identity', '/console/token', { identity }, popup)).ok, false);
+  assert.equal(state.reads.length, 0);
+  assert.equal(state.entries.size, 0);
+  assert.equal(state.requests.length, 1);
+  const { destination, options } = state.requests[0];
+  assert.equal(destination, 'http://127.0.0.1:19876/api/sites/browser-import');
+  assert.equal(options.redirect, 'error');
+  assert.equal(options.credentials, 'omit');
+  assert.deepEqual(JSON.parse(options.body), { id: ID, token: TOKEN, browser_identity: identity });
+  assert.deepEqual(state.notifications, [[42, { type: protocol.PROFILE_STATUS, id: ID, outcome: 'saved' },
+    { documentId: 'pair-document' }]]);
+});
+
+test('expired profile pairs and official failed callbacks cannot submit an identity', async () => {
+  for (const expired of [true, false]) {
+    const state = profileFixture();
+    await state.start();
+    await state.send('chosen', '/login');
+    await state.send('callback', '/oauth/linuxdo');
+    if (expired) state.advance();
+    else await state.send('failed', '/console/personal', { reason: 'login_failed' });
+    assert.equal((await state.send('identity', '/console/token', { identity: { user_id: '1', username: 'x' } })).ok, false);
+    assert.equal(state.entries.size, 0);
+    assert.equal(state.requests.length, expired ? 0 : 1);
+    if (!expired) assert.deepEqual(JSON.parse(state.requests[0].options.body),
+      { id: ID, token: TOKEN, browser_error: 'login_failed' });
+    assert.equal(state.reads.length, 0);
+  }
+});
+
+test('a fresh local link supersedes its predecessor, and authenticated redirects or closed tabs finish safely', async () => {
+  for (const outcome of ['already_signed_in', 'window_closed']) {
+    const state = profileFixture();
+    await state.start();
+    const id = 'e'.repeat(32), token = 'Z'.repeat(43);
+    const newer = { ...state.from, tab: { ...state.from.tab }, documentId: 'new-local' };
+    newer.url = newer.tab.url = newer.url.replace(ID, id).replace(TOKEN, token);
+    await state.handle({ type: protocol.MESSAGE_TYPE, provider: 'linuxdo', mode: 'profile', id, token }, newer);
+    assert.equal(state.notifications[0][1].outcome, 'superseded');
+    if (outcome === 'window_closed') state.events.onRemoved(55);
+    else state.events.onUpdated(55, { url: 'https://agentrouter.org/console/personal' }, { id: 55, windowId: 7 });
+    await state.send('watch', '/login'); // waits for queued tab events
+    assert.deepEqual(JSON.parse(state.requests[0].options.body), { id, token, browser_error: outcome });
+    assert.equal(state.notifications[1][1].outcome, outcome);
+    assert.equal(state.entries.size, 0);
+    assert.equal(state.reads.length, 0);
+  }
+});
+
+test('local pairing tab shows only trusted terminal feedback for the matching profile request', async () => {
+  const state = contentFixture({ href: url('linuxdo').replace('#', '&mode=profile#'),
+    reply: protocol.safeResponse('profile_opened') });
+  let listener;
+  state.browser.runtime.onMessage = { addListener(fn) { listener = fn; }, removeListener() {} };
+  state.window.setTimeout = () => {};
+  await state.run();
+  assert.equal(state.element.textContent, protocol.MESSAGES.profile_opened);
+  const notice = { type: protocol.PROFILE_STATUS, id: ID, outcome: 'saved' };
+  listener(notice, { id: protocol.EXTENSION_ID, tab: { id: 3 } });
+  listener({ ...notice, id: 'different' }, { id: protocol.EXTENSION_ID });
+  listener({ ...notice, outcome: 'unexpected' }, { id: protocol.EXTENSION_ID });
+  assert.equal(state.element.textContent, protocol.MESSAGES.profile_opened);
+  listener(notice, { id: protocol.EXTENSION_ID });
+  assert.equal(state.element.textContent, protocol.PROFILE_MESSAGES.saved);
+  assert.equal(state.element.attrs['data-state'], 'success');
+  listener({ ...notice, outcome: 'unknown' }, { id: protocol.EXTENSION_ID });
+  assert.equal(state.element.textContent, protocol.PROFILE_MESSAGES.saved);
+});
+
+test('successful callback verifies the official profile and sends only the two display fields', async () => {
+  const { observe, readIdentity } = require('../browser-extension/agentrouter/profile-page.js');
+  const endpoint = 'https://agentrouter.org/api/user/self';
+  let id = 7, linked = '45', redirects = false;
+  const location = { origin: 'https://agentrouter.org', pathname: '/oauth/linuxdo' };
+  Object.defineProperties(location, { href: { get() { assert.fail('full OAuth URL read'); } },
+    search: { get() { assert.fail('OAuth query read'); } } });
+  const window = { location, localStorage: { getItem(key) { assert.equal(key, 'user'); return '{"id":7}'; } },
+    fetch: async (url, options) => {
+      assert.equal(url, endpoint); assert.equal(options.credentials, 'same-origin');
+      assert.equal(options.redirect, 'error'); assert.deepEqual(options.headers, { 'New-API-User': '7' });
+      return { status: 200, redirected: redirects, url: endpoint, json: async () => ({ success: true,
+        data: { id, username: 'fixture', linux_do_id: linked, unrelated: 'unexported' } }) };
+    },
+    setTimeout(fn) { location.pathname = '/console/token'; fn(); } };
+  const sent = [];
+  await observe(window, { sendMessage: async data => { sent.push(data); return { ok: true, seconds: 30 }; } });
+  assert.deepEqual(sent.map(item => item.step), ['callback', 'identity']);
+  assert.deepEqual(sent[1].identity, { user_id: '7', username: 'fixture' });
+  id = 8; assert.equal(await readIdentity(window), null);
+  id = 7; linked = ''; assert.equal(await readIdentity(window), null);
+  linked = '45'; redirects = true; assert.equal(await readIdentity(window), null);
+  location.pathname = '/console/personal'; assert.equal(await readIdentity(window), null);
+});
+
+test('existing console sessions require an authoritative positive Linux DO link and matching account ID', async () => {
+  const { readIdentity } = require('../browser-extension/agentrouter/profile-page.js');
+  const endpoint = 'https://agentrouter.org/api/user/self';
+  const location = { origin: 'https://agentrouter.org', pathname: '/console' };
+  let fields = { id: 9, username: 'fixture', linux_do_id: '88' };
+  const window = { location, localStorage: { getItem: () => '{"id":9}' },
+    fetch: async (url, options) => {
+      assert.equal(url, endpoint); assert.equal(options.credentials, 'same-origin');
+      assert.deepEqual(options.headers, { 'New-API-User': '9' });
+      return { url, status: 200, redirected: false, json: async () => ({ success: true, data: fields }) };
+    } };
+  assert.deepEqual(await readIdentity(window, true), { user_id: '9', username: 'fixture' });
+  fields = { id: 9, username: 'fixture', github_id: '7' };
+  assert.equal(await readIdentity(window, true), null, 'missing Linux DO field');
+  for (const link of [0, '0', '', null, false]) {
+    fields.linux_do_id = link;
+    assert.equal(await readIdentity(window, true), null, 'unlinked Linux DO');
+  }
+  fields.linux_do_id = '88'; fields.id = 10;
+  assert.equal(await readIdentity(window, true), null, 'different identity returned by the official API');
+  fields.id = 9; location.pathname = '/console/token';
+  assert.equal(await readIdentity(window, true), null, 'existing-account policy uses only the root console');
+  delete fields.linux_do_id;
+  assert.deepEqual(await readIdentity(window, false), { user_id: '9', username: 'fixture' }, 'fresh callback policy retained');
+});
+
+test('existing identity stays pending until the originating local document confirms and the account is reverified', async () => {
+  const identity = { user_id: '7', username: 'linked-account' };
+  for (const variant of ['match', 'switched', 'unlinked', 'left-console', 'expired']) {
+    const state = profileFixture();
+    const notifications = [], reads = [];
+    let live = identity, current = 'https://agentrouter.org/console';
+    state.browser.tabs.get = async id => ({ id, url: current });
+    state.browser.tabs.sendMessage = async (id, message, target) => {
+      if (id === 55) {
+        assert.deepEqual(message, { type: 'agentrouter-read-existing-profile' });
+        assert.deepEqual(target, { frameId: 0 }); reads.push(id);
+        return { ready: true, identity: live };
+      }
+      notifications.push(message); assert.equal(id, 42); assert.deepEqual(target, { documentId: 'pair-document' });
+    };
+    await state.start();
+    await state.send('console_ready', '/console');
+    assert.deepEqual(notifications[0], { type: protocol.PROFILE_STATUS, id: ID,
+      outcome: 'confirm_existing', username: identity.username });
+    assert.equal(state.requests.length, 0); assert.deepEqual(reads, [55]);
+    assert.deepEqual(state.moves.at(-1), { id: 42, active: true });
+    const confirm = { type: protocol.PROFILE_TYPE, step: 'confirm_existing', id: ID, token: TOKEN };
+    assert.equal((await state.handle(confirm, { ...state.from, documentId: 'replacement' })).ok, false);
+    assert.equal((await state.handle({ ...confirm, token: 'different' }, state.from)).ok, false);
+    assert.equal((await state.handle({ ...confirm, identity }, state.from)).ok, false);
+    assert.deepEqual(reads, [55]); assert.equal(state.requests.length, 0);
+    if (variant === 'switched') live = { user_id: '8', username: 'other' };
+    if (variant === 'unlinked') live = null;
+    if (variant === 'left-console') current = 'https://agentrouter.org/console/personal';
+    if (variant === 'expired') state.advance();
+    assert.equal((await state.handle(confirm, state.from)).ok, variant === 'match');
+    const rows = state.requests.map(row => JSON.parse(row.options.body));
+    if (variant === 'match') {
+      assert.deepEqual(rows, [{ id: ID, token: TOKEN, browser_identity: identity }]); assert.deepEqual(reads, [55, 55]);
+    } else assert.ok(rows.every(row => !Object.hasOwn(row, 'browser_identity')));
+    assert.equal((await state.handle(confirm, state.from)).ok, false);
+    assert.equal(state.entries.size, 0); assert.equal(state.reads.length, 0);
+  }
+});
+
+test('the local user confirms the displayed username with a trusted click without specifying any account fields', async () => {
+  const state = contentFixture({ href: url('linuxdo').replace('#', '&mode=profile#'), reply: protocol.safeResponse('profile_opened') });
+  let listener, click;
+  const button = { addEventListener(name, handler) { assert.equal(name, 'click'); click = handler; }, remove() {} };
+  state.document.createElement = tag => { assert.equal(tag, 'button'); return button; };
+  state.element.after = node => { assert.equal(node, button); };
+  state.browser.runtime.onMessage = { addListener(fn) { listener = fn; }, removeListener() {} };
+  state.window.setTimeout = () => {};
+  await state.run();
+  const msg = { type: protocol.PROFILE_STATUS, id: ID, outcome: 'confirm_existing', username: 'user<literal>' };
+  listener(msg, { id: protocol.EXTENSION_ID });
+  assert.match(state.element.textContent, /user<literal>/); assert.equal(state.messages.length, 1);
+  assert.equal(button.textContent, '确认连接此账号');
+  await click({ isTrusted: false }); assert.equal(state.messages.length, 1);
+  await click({ isTrusted: true });
+  assert.deepEqual(state.messages[1], { type: protocol.PROFILE_TYPE, step: 'confirm_existing', id: ID, token: TOKEN });
+  await click({ isTrusted: true }); assert.equal(state.messages.length, 2);
+});

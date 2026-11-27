@@ -1,6 +1,6 @@
 [project]
 name = "agent-switch"
-version = "0.8.1"
+version = "0.8.2"
 description = "Local account switching, check-in, and agent usage observability"
 requires-python = ">=3.11"
 dependencies = ["zstandard==0.25.0", "tomlkit==0.13.3"]

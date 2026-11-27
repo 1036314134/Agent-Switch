@@ -24,6 +24,24 @@ PROVIDERS = ('github', 'linuxdo')
 HELPER = Path(__file__).with_name('agentrouter_login.cjs')
 DAILY_CREDIT = 25
 MAX_STATE_BYTES = 512 * 1024
+BLOCK_REASONS = {
+    'account_headers': '携带账号请求头的跨站请求',
+    'account_redirect': '账号接口的跨站重定向',
+    'method_redirect': '表单或写入请求的跨站重定向',
+    'external_redirect': '通往其他站点的重定向',
+    'invalid_redirect': '无法识别目标的重定向',
+    'external_navigation': '通往其他站点的页面跳转',
+    'external_request': '发往其他站点的请求',
+}
+DIAGNOSTIC_FIELDS = {
+    'category': tuple(BLOCK_REASONS),
+    'host': ('agentrouter.org', 'github.com', 'linux.do', 'connect.linux.do', 'challenges.cloudflare.com', 'other'),
+    'path': ('/login', '/api/status', '/api/oauth/state', '/api/oauth/github', '/api/oauth/linuxdo',
+             '/oauth/github', '/oauth/linuxdo', '/api/user/self', '/api/user/logout', '/login/oauth/authorize',
+             '/oauth2/authorize', '/discourse/sso_callback', '/session/sso_provider', 'other'),
+    'method': ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'other'),
+    'resource': ('document', 'xhr', 'fetch', 'ping', 'beacon', 'preflight', 'script', 'image', 'stylesheet', 'other'),
+}
 
 
 def _result(status, message, **extra):
@@ -123,6 +141,11 @@ def _normalise(value):
         code = 'LOGIN_RESULT_UNKNOWN'
     result = {'status': status, 'code': code,
               'attempted': value.get('attempted') is True or (status == 'unverified' and value.get('attempted') is not False)}
+    detail = value.get('diagnostic')
+    if (code == 'UNEXPECTED_ORIGIN' and status in ('error', 'unverified') and isinstance(detail, dict)
+            and isinstance(detail.get('navigation'), bool)
+            and all(detail.get(key) in allowed for key, allowed in DIAGNOSTIC_FIELDS.items())):
+        result['diagnostic'] = {key: detail[key] for key in (*DIAGNOSTIC_FIELDS, 'navigation')}
     if status == 'observed':
         username = value.get('username')
         if (not _user_id(value.get('user_id')) or not isinstance(username, str) or not username
@@ -172,7 +195,7 @@ def _observation(site, user_id, value, history, day):
             'PLAYWRIGHT_UNAVAILABLE': '找不到 Playwright，请检查本机浏览器运行环境。',
             'CHROME_UNAVAILABLE': '无法启动 Chrome，请确认本机已安装 Google Chrome。',
             'ACCOUNT_IDENTITY_MISMATCH': '官网返回的账号身份与此卡片不同，未保存新会话。',
-            'UNEXPECTED_ORIGIN': '登录页面离开了受支持的官网，已停止。',
+            'UNEXPECTED_ORIGIN': '浏览器拦截了登录过程中的跨站请求，登录已停止。',
             'PROFILE_UNAVAILABLE': '未能读取该账号的余额和累计用量，本次到账未核实。',
             'SITE_CONFIGURATION_UNAVAILABLE': '未能读取 AgentRouter 的额度换算单位。',
             'LOGIN_CANCELLED': 'AgentRouter 登录已取消，本次签到结果未核实。',
@@ -189,6 +212,13 @@ def _observation(site, user_id, value, history, day):
         }
         status = value.get('status', 'unverified')
         message = messages.get(value.get('code'), '无法核实 AgentRouter 此次官网登录后的签到结果。')
+        if value.get('code') == 'UNEXPECTED_ORIGIN' and 'diagnostic' in value:
+            detail = value['diagnostic']
+            meta['diagnostic'] = detail
+            host = '其他站点' if detail['host'] == 'other' else detail['host']
+            path = '' if detail['path'] == 'other' else detail['path']
+            message = (f"浏览器拦截了{BLOCK_REASONS[detail['category']]}（{detail['method']}，"
+                       f"{host}{path}，{detail['resource']}），登录已停止。")
         if status == 'manual_required':
             message = ('请在「单独登录」打开的官网窗口中同意提供商授权。'
                        if value.get('code') == 'PROVIDER_AUTHORIZATION_REQUIRED' else
@@ -384,18 +414,22 @@ class AgentRouterManager:
             current = find_item(self.store, 'sites', site['id'])
             if _binding(current) != _binding(site):
                 raise ValueError('账号配置在登录期间发生变化，未保存此次会话，请重新登录。')
-            updated = {**current, 'user_id': user_id, 'has_credential': True, 'login_username': value['username']}
+            updated = {**current, 'user_id': user_id, 'has_credential': True, 'login_username': value['username'],
+                       'oauth_session_verified_at': now_iso()}
             updated.pop('last_login_error', None)
             self.store.put_secret('site:' + site['id'], {'provider': site['login_provider'], 'user_id': user_id, 'storage_state': state})
             self.store.update(lambda s: s.__setitem__('sites', [updated if item['id'] == site['id'] else item for item in s['sites']]))
             return updated
 
-    def _save_login_error(self, site, code, message, timestamp):
+    def _save_login_error(self, site, code, message, timestamp, diagnostic=None):
         with self.store.lock:
             current = find_item(self.store, 'sites', site['id'])
             if _binding(current) != _binding(site):
                 return None
-            updated = {**current, 'last_login_error': {'code': code, 'message': message, 'timestamp': timestamp}}
+            error = {'code': code, 'message': message, 'timestamp': timestamp}
+            if diagnostic:
+                error['diagnostic'] = diagnostic
+            updated = {**current, 'last_login_error': error}
             self.store.update(lambda s: s.__setitem__('sites', [updated if item['id'] == site['id'] else item for item in s['sites']]))
             return updated
 
@@ -467,7 +501,8 @@ class AgentRouterManager:
             failed = not saved or bool(entry.get('error'))
             if failed:
                 try:
-                    updated = self._save_login_error(site, code, completion['message'], entry.get('timestamp') or now_iso())
+                    diagnostic = value.get('diagnostic') if code == 'UNEXPECTED_ORIGIN' else None
+                    updated = self._save_login_error(site, code, completion['message'], entry.get('timestamp') or now_iso(), diagnostic)
                     if updated is not None:
                         completion['site'] = updated
                 except Exception:
@@ -532,6 +567,9 @@ class AgentRouterManager:
             return _result('error', 'AgentRouter OAuth 签到仅支持 https://agentrouter.org。')
         user_id = secret.get('user_id') if isinstance(secret, dict) else None
         if (not _user_id(user_id) or secret.get('provider') != site['login_provider'] or site.get('user_id') != user_id):
+            if site.get('chrome_profile_verified_at') and not site.get('has_credential'):
+                return _result('manual_required', '已在 Chrome 核对官网账号，登录会话保存在浏览器中。请在该 Chrome 中完成官网登录签到。',
+                               agentrouter_user_id=site['user_id'])
             return _result('manual_required', '请先点击「连接已有 Chrome」或「单独登录」，完成此账号的官网授权。')
         previous = _completed(site, user_id, history, day)
         if previous is not None:

@@ -57,12 +57,14 @@ class CheckinDialogTest(unittest.TestCase):
             completion_receipts[login["id"]] = {"site": site, "result": record, "saved": True}
 
         def post_with_login_fixtures(path, data):
-            if path in ("/api/sites/login", "/api/sites/browser-login"):
+            if path in ("/api/sites/login", "/api/sites/browser-login", "/api/sites/chrome-login"):
                 site = next(site for site in backend.store.read()["sites"] if site["id"] == data["id"])
                 login = {"id": "fixture-" + site["id"], "site_id": site["id"], "name": site["name"],
                          "login_provider": site["login_provider"], "message": "正在接入登录会话。", "ready": False}
-                if path == "/api/sites/browser-login":
+                if path in ("/api/sites/browser-login", "/api/sites/chrome-login"):
                     login["source"] = "chrome"
+                if path == "/api/sites/chrome-login":
+                    login["mode"] = "profile"
                 pending_logins.append(login)
                 login_providers.append(site["login_provider"])
                 return login
@@ -227,6 +229,13 @@ class CheckinDialogTest(unittest.TestCase):
                 self.assertNotIn('last_login_error', next(site for site in backend.store.read()['sites'] if site['id'] == linuxdo['id']))
                 self.assertEqual(login_providers, ["github", "linuxdo", "linuxdo", "linuxdo"])
                 self.assertEqual(pending_logins, [])
+                self.assertFalse(js(f"!!document.querySelector('{github_card} .site-profile-login-button')"))
+                js(f"document.querySelector('{linuxdo_card} .site-profile-login-button').click()")
+                wait_for(f"!!document.querySelector('{linuxdo_card} .site-login-cancel')")
+                self.assertEqual(pending_logins[0]["mode"], "profile")
+                self.assertEqual(pending_logins[0]["site_id"], linuxdo["id"])
+                js(f"document.querySelector('{linuxdo_card} .site-login-cancel').click()")
+                wait_for(f"!!document.querySelector('{linuxdo_card} .site-profile-login-button')")
                 js("document.querySelector('#checkin-history-tab').click()")
                 self.assertFalse(js("document.querySelector('#checkin-history').hidden"))
                 self.assertTrue(js("document.querySelector('#checkin-sites').hidden"))

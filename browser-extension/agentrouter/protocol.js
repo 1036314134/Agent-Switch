@@ -8,12 +8,26 @@
   const DEFAULT_PORT = 19876;
   const EXTENSION_ID = 'baldkahbppbjlhekglgnmcnlnffigalh';
   const MESSAGE_TYPE = 'agentrouter-browser-import';
+  const PROFILE_TYPE = 'agentrouter-profile-login';
+  const PROFILE_STATUS = 'agentrouter-profile-result';
+  const PROFILE_MESSAGES = Object.freeze({
+    saved: 'Linux DO 登录已核验，Agent Switch 已保存账号。登录会话保存在当前 Chrome 中。',
+    already_signed_in: '官网直接打开了已有账号的控制台。请核对当前账号；如需重新选择 Linux DO，可在官网手动退出后回 Agent Switch 重新连接。',
+    window_closed: '登录标签页已关闭，此次连接已结束。',
+    login_failed: '官网未完成此次 Linux DO 授权。请查看官网提示。',
+    identity_unavailable: '官网授权已返回，但未能核实登录账号。请回 Agent Switch 查看状态。',
+    unknown: '本机保存结果尚未确认，请回 Agent Switch 查看账号状态。',
+    superseded: '此连接已由新的登录请求替代，请使用最近打开的官网标签页。',
+    expired: '此连接已过期。请回 Agent Switch 重新发起登录。',
+  });
   const MAX_COOKIES = 1024;
   const MAX_BYTES = 512 * 1024;
   const PROVIDER_ROOTS = Object.freeze({ github: 'github.com', linuxdo: 'linux.do' });
   const WAF_COOKIES = new Set(['acw_tc', 'cf_clearance', '__cf_bm']);
   const MESSAGES = Object.freeze({
     accepted: '浏览器会话已送至本机。请在打开的官网窗口完成授权或验证，成功后账号会自动保存。',
+    profile_opened: '已在当前 Chrome 中打开 AgentRouter。已有会话会在此显示绑定账号供你确认；需要登录时，请在官网选择 Linux DO 完成授权。',
+    profile_unsupported: '此登录方式需要 Chrome 106 或更高版本。',
     invalid_link: '连接页面无效或与组件设置不一致。请回 Agent Switch 重新点击「连接已有 Chrome」。',
     repeated: '这个连接页面已经处理过。请回 Agent Switch 查看账号状态，组件不会重复发送会话。',
     unknown: '这次浏览器接入的结果尚未确认。请回 Agent Switch 查看账号状态；请勿刷新或重复提交此链接，组件不会自动重发。',
@@ -55,14 +69,16 @@
     const port = servicePort(configuredPort);
     if (port === null || Number(url.port) !== port) return null;
     const keys = [...url.searchParams.keys()];
-    if (keys.length !== 2 || url.searchParams.getAll('id').length !== 1
+    const profile = keys.length === 3 && url.searchParams.getAll('mode').length === 1
+      && url.searchParams.get('mode') === 'profile' && url.searchParams.get('provider') === 'linuxdo';
+    if ((!profile && keys.length !== 2) || url.searchParams.getAll('id').length !== 1
         || url.searchParams.getAll('provider').length !== 1) return null;
     const id = url.searchParams.get('id');
     const provider = url.searchParams.get('provider');
     const token = url.hash.slice(1);
     if (!/^[a-f0-9]{32}$/.test(id || '') || !Object.hasOwn(PROVIDER_ROOTS, provider)
         || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
-    return { origin: url.origin, id, provider, token };
+    return { origin: url.origin, id, provider, token, ...(profile ? { mode: 'profile' } : {}) };
   }
 
   function providerDomain(domain, provider) {
@@ -134,16 +150,16 @@
   }
 
   function safeResponse(code) {
-    return { success: code === 'accepted', message: MESSAGES[code] || MESSAGES.unknown };
+    return { success: code === 'accepted' || code === 'profile_opened', message: MESSAGES[code] || MESSAGES.unknown };
   }
 
   function safeContentResponse(value) {
     return value && typeof value.success === 'boolean' && Object.values(MESSAGES).includes(value.message)
-      && value.success === (value.message === MESSAGES.accepted)
+      && value.success === [MESSAGES.accepted, MESSAGES.profile_opened].includes(value.message)
       ? { success: value.success, message: value.message } : safeResponse('unknown');
   }
 
-  return Object.freeze({ DEFAULT_PORT, EXTENSION_ID, MESSAGE_TYPE, MAX_COOKIES, MAX_BYTES,
+  return Object.freeze({ DEFAULT_PORT, EXTENSION_ID, MESSAGE_TYPE, PROFILE_TYPE, PROFILE_STATUS, PROFILE_MESSAGES, MAX_COOKIES, MAX_BYTES,
     PROVIDER_ROOTS, MESSAGES, BridgeError, servicePort, isConnectPage, parseConnectUrl,
     providerDomain, playwrightCookie, byteLength, storageState, importBody, safeResponse, safeContentResponse });
 });

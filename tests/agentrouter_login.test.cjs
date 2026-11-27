@@ -77,6 +77,96 @@ test('logout stops on request errors and responses from another endpoint and clo
   }
 });
 
+function guardFixture() {
+  const listeners = {};
+  let intercept, inspectResponse, action;
+  const context = {
+    pages: () => [],
+    on(name, fn) { listeners[name] = fn; },
+    route: async (_, fn) => { intercept = fn; },
+    newCDPSession: async () => ({
+      on(_, fn) { inspectResponse = fn; },
+      async send(name) { action = name; },
+    }),
+  };
+  async function request(url, method, resource, navigation = false, headers = {}) {
+    const req = { url: () => url, method: () => method, resourceType: () => resource,
+      headers: () => headers, isNavigationRequest: () => navigation, frame: () => ({ parentFrame: () => null }) };
+    return intercept({ request: () => req, abort: () => 'aborted', fallback: () => 'allowed' });
+  }
+  async function redirect(url, location, method, resourceType, status) {
+    await inspectResponse({ request: { url, method, headers: {} }, requestId: 'fixture', resourceType,
+      responseStatusCode: status, responseHeaders: [{ name: 'location', value: location }] });
+    return action;
+  }
+  return { context, listeners, request, redirect };
+}
+
+test('OAuth guard aborts incidental pings and reports only actionable blocks using public labels', async () => {
+  const { context, request, redirect } = guardFixture();
+  const details = [];
+  const site = 'https://agentrouter.org';
+  const outside = 'https://fixture-secret.invalid/private-path?private-key=private-value';
+  const protectPage = await restrictOAuthNetwork(context, site, 'linuxdo', () => {}, detail => details.push(detail));
+  await protectPage({});
+  assert.equal(await request(outside, 'POST', 'ping'), 'aborted');
+  assert.equal(await redirect(site + '/collect', outside, 'POST', 'Ping', 303), 'Fetch.failRequest');
+  assert.deepEqual(details, []);
+  assert.equal(await request(outside, 'POST', 'fetch'), 'aborted');
+  assert.deepEqual(details.pop(), { category: 'external_request', host: 'other', path: 'other',
+    method: 'POST', resource: 'fetch', navigation: false });
+  assert.equal(await request('https://connect.linux.do/oauth2/authorize?private-key=private-value',
+    'OPTIONS', 'preflight', false, { 'access-control-request-headers': 'Authorization' }), 'aborted');
+  assert.deepEqual(details.pop(), { category: 'account_headers', host: 'connect.linux.do', path: '/oauth2/authorize',
+    method: 'OPTIONS', resource: 'preflight', navigation: false });
+  assert.equal(await request(outside, 'POST', 'ping', false, { Authorization: 'fixture' }), 'aborted');
+  assert.equal(details.pop().category, 'account_headers');
+  assert.equal(await request(outside, 'GET', 'document', true), 'aborted');
+  assert.equal(details.pop().category, 'external_navigation');
+  assert.equal(await redirect('https://linux.do/authorize', outside, 'GET', 'Document', 302), 'Fetch.failRequest');
+  assert.equal(details.pop().category, 'external_redirect');
+  assert.equal(await redirect(site + '/api/oauth/state', outside, 'POST', 'Ping', 303), 'Fetch.failRequest');
+  assert.equal(details.pop().category, 'account_redirect');
+  assert.equal(await redirect('https://linux.do/authorize', outside, 'POST', 'Ping', 307), 'Fetch.failRequest');
+  assert.equal(details.pop().category, 'method_redirect');
+});
+
+test('OAuth callback cannot mask the first actionable blocked request', async () => {
+  const site = 'https://agentrouter.org';
+  for (const fatal of [true, false]) {
+    const { context, listeners, request } = guardFixture();
+    const callbackUrl = site + '/api/oauth/linuxdo?code=fixture&state=fixture&mode=login';
+    const outside = 'https://other.invalid/private?secret=value';
+    const button = { waitFor: async () => {}, click: async () => {
+      assert.equal(await request(outside, 'POST', 'ping'), 'aborted');
+      assert.equal(await request(callbackUrl, 'GET', 'fetch'), 'allowed');
+      await listeners.response({ url: () => callbackUrl, request: () => ({ method: () => 'GET' }), status: () => 200,
+        body: async () => Buffer.from(JSON.stringify({ success: true, data: { id: 7 } })) });
+      if (fatal) {
+        assert.equal(await request(outside, 'GET', 'document', true), 'aborted');
+        assert.equal(await request(outside, 'POST', 'fetch'), 'aborted');
+      }
+    } };
+    const page = { goto: async () => {}, url: () => site + '/login', setDefaultTimeout() {}, getByRole: () => button,
+      frames: () => [], locator: () => ({ filter: () => ({ count: async () => 0 }) }),
+      evaluate: async (_, { pathname }) => ({ url: site + pathname, status: 200, value: { success: true,
+        data: pathname === '/api/status' ? { quota_per_unit: 100, linuxdo_oauth: true }
+          : { id: 7, username: 'fixture', quota: 0, used_quota: 0 } } }) };
+    context.addInitScript = async () => {};
+    context.newPage = async () => page;
+    context.storageState = async () => ({ cookies: [{ name: 'session', domain: 'agentrouter.org', value: 'fixture' }], origins: [] });
+    const observed = await observeAccount(context, { mode: 'connect', provider: 'linuxdo' }, site, 1000);
+    assert.equal(observed.attempted, true);
+    if (fatal) {
+      assert.equal(observed.code, 'UNEXPECTED_ORIGIN');
+      assert.equal(observed.diagnostic.category, 'external_navigation');
+      assert.equal(observed.storage_state, undefined);
+    } else {
+      assert.equal(observed.code, 'ACCOUNT_OBSERVED');
+    }
+  }
+});
+
 test('official OAuth window.open flow on local fixtures never contacts real providers', async t => {
   let chromium;
   try { ({ chromium } = require('playwright')); } catch {

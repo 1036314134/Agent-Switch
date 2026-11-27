@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.1。
+当前版本：0.8.2。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-下载便携版后解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.1\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+下载便携版后解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.2\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和自动签到继续运行。托盘菜单可重新打开窗口或退出程序；**退出程序会停止代理和自动签到**。如果托盘不可用，窗口关闭会直接退出，避免留下无法重新打开的后台程序。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.1" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.2" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -87,7 +87,8 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 
 1. 在「添加站点账号」选择「AgentRouter」，分别保存 GitHub 和 Linux DO 账号卡片。
 2. 首次连接需在保存提供商登录的 Chrome 中安装程序附带的连接组件：打开扩展程序管理页面，启用「开发者模式」，选择「加载已解压的扩展程序」，再选择程序目录中的 browser-extension\agentrouter 文件夹。
-3. 返回 Agent Switch，分别点击两张卡片的「连接已有 Chrome」。组件将所选提供商的登录会话发送至本机。软件打开独立的官网窗口，授权成功后核对账号身份，加密保存会话并更新卡片。
+3. 要使用当前 Chrome 中的 Linux DO 账号，点击「在当前 Chrome 登录」。官网已有登录且该账号已绑定 Linux DO 时，在本机连接页核对用户名并确认绑定。需要登录时，在官网选择「使用 Linux DO 继续」。卡片显示「Chrome 账号已绑定」后，登录会话保存在当前 Chrome 配置中。
+   如需桌面后台签到，使用卡片的「连接已有 Chrome」（Linux DO 卡片在「管理」中）。此方式将所选提供商的会话交给本机，再打开独立窗口完成授权并加密保存会话。
 4. 使用「签到」、「一键签到」，或在「自动签到」中设置每日时间。软件需要保持运行，可以隐藏到托盘。
 
 签到会先退出已保存的官网会话，再用所选 GitHub 或 Linux DO 账号重新登录。手动点击「签到」或「一键签到」时，已连接的 Linux DO 账号会打开官网窗口，遇到授权页请点击「允许」。定时签到在后台运行，需要本人授权时会在对应账号上提示。默认按 Asia/Shanghai 的日期去重，两个登录方式若关联同一官网账号，当天只执行一次。

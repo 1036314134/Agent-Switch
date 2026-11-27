@@ -647,8 +647,8 @@
     return ({ github: "GitHub", linuxdo: "Linux DO" })[site.login_provider] || "第三方账号";
   }
 
-  async function startSiteBrowserLogin(site) {
-    const login = await api("/api/sites/browser-login", { id: site.id });
+  async function startSiteBrowserLogin(site, profile = false) {
+    const login = await api(profile ? "/api/sites/chrome-login" : "/api/sites/browser-login", { id: site.id });
     if (login.id) pendingSiteLogins.set(login.id, login);
     renderCheckins();
     toast(login.message || "请在 Chrome 中连接账号，并在官网授权窗口完成登录。成功后会自动保存会话。");
@@ -702,7 +702,8 @@
       const login = [...pendingSiteLogins.values()].find((item) => item.site_id === site.id);
       const localDay = usesAnyRouterLogin(site) || site.adapter === "anyrouter-script";
       const today = dayInTimezone(localDay ? "local" : site.timezone);
-      const status = login ? [login.source === "chrome" ? "正在连接 Chrome" : login.ready ? "登录处理完成" : "正在完成登录", "purple"] : loginError?.message ? ["登录未完成", "warn"] : oauth && !site.has_credential ? ["待接入会话", "warn"] : record && record.day === today ? checkinStatus(record) : ["今日未签到", "neutral"];
+      const browserOnly = oauth && site.chrome_profile_verified_at && !site.has_credential;
+      const status = login ? [login.source === "chrome" ? "正在连接 Chrome" : login.ready ? "登录处理完成" : "正在完成登录", "purple"] : loginError?.message ? ["登录未完成", "warn"] : browserOnly ? ["Chrome 账号已绑定", "good"] : oauth && !site.has_credential ? ["待接入会话", "warn"] : record && record.day === today ? checkinStatus(record) : ["今日未签到", "neutral"];
       const card = el("article", "site-card");
       card.dataset.siteId = site.id;
       const title = el("h3", "", site.name);
@@ -713,6 +714,8 @@
       if (known(record?.reward)) result.append(el("span", "site-reward", "上次奖励 " + rewardText(record.reward, record.reward_unit)));
       const info = [["适配方式", method], ["签到日时区", localDay ? "本机时区" : site.timezone || "未设置"]];
       if (oauth && site.user_id) info.push(["登录账号", site.login_username || `用户 ${site.user_id}`]);
+      if (oauth && site.chrome_profile_verified_at) info.push(["Chrome 身份核对", date(site.chrome_profile_verified_at)]);
+      if (browserOnly) info.push(["会话位置", "当前 Chrome；后台签到需另外连接会话"]);
       if (record) info.push(["最近签到", date(record.timestamp)]);
       const details = append(el("div", "site-details"), kv(info, "site-facts"));
       details.id = "site-details-" + site.id;
@@ -736,7 +739,14 @@
         const start = button(site.has_credential ? "刷新 Chrome 会话" : "连接已有 Chrome", (_, b) => busy(b, () => startSiteBrowserLogin(site), "连接 Chrome"), "button site-login-button site-browser-login-button");
         const separate = button(site.has_credential ? "单独重新登录" : "单独登录", (_, b) => busy(b, () => startSiteLogin(site), "打开登录"), "button subtle site-independent-login-button");
         start.disabled = separate.disabled = !!state.checkin_running || localCheckinRunning;
-        (site.has_credential ? actions : quick).append(start);
+        if (site.login_provider === "linuxdo") {
+          const profile = button("在当前 Chrome 登录", (_, b) => busy(b, () => startSiteBrowserLogin(site, true), "打开官网"), "button site-profile-login-button");
+          profile.disabled = start.disabled;
+          quick.append(profile);
+          actions.append(start);
+        } else {
+          (site.has_credential ? actions : quick).append(start);
+        }
         actions.append(separate);
       }
       append(quick, run, manage);
