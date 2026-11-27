@@ -5,6 +5,7 @@ import base64
 import copy
 import csv
 import ctypes
+import hmac
 from ctypes import wintypes
 from datetime import datetime, timezone
 import io
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 
 from . import antigravity_config as desktop_config
 from .aggregation import MODEL_ID, model_list
-from .storage import atomic_write, decode_snapshot
+from .storage import atomic_write, decode_snapshot, find_legacy_antigravity_provider, find_provider
 
 
 CREDENTIAL_TARGET = "gemini:antigravity"
@@ -182,6 +183,39 @@ class AntigravityManager:
             found = shutil.which("Antigravity.exe", path=self.environment.get("PATH", ""))
         return next((str(path) for path in candidates if path.is_file()), found)
 
+    @staticmethod
+    def _local_proxy_id(url):
+        if not isinstance(url, str):
+            return None
+        parsed = urlsplit(url)
+        if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            return None
+        match = re.fullmatch(r"/proxy/([A-Za-z0-9_-]{1,80})/?", parsed.path)
+        return match[1] if match else None
+
+    def _matches_legacy_key(self, provider, actual):
+        saved = self.store.get_secret("provider:" + provider["id"]) or {}
+        expected = saved.get("legacy_proxy_key")
+        return bool(isinstance(expected, str) and expected and isinstance(actual, str)
+                    and hmac.compare_digest(actual.encode(), expected.encode()))
+
+    def _live_legacy_provider(self, state, route_id, key):
+        provider = find_legacy_antigravity_provider(state, route_id)
+        if provider and not provider.get("legacy_proxy_retired") and self._matches_legacy_key(provider, key):
+            return provider
+        return None
+
+    def _restore_active_provider(self, active):
+        if not isinstance(active, dict) or active.get("mode") != "provider":
+            return active
+        state = self.store.read()
+        pid = active.get("provider_id")
+        if any(p.get("client") == "antigravity" and p["id"] == pid for p in state["providers"]):
+            return active
+        clone = find_legacy_antigravity_provider(state, pid)
+        return {**active, "provider_id": clone["id"]} if clone else None
+
     def _desktop_details(self, explicit=None):
         command = self._executable("desktop", explicit)
         version = self.version_reader(command) if command else None
@@ -213,12 +247,16 @@ class AntigravityManager:
         mode = "external" if enabled else "official"
         if enabled and isinstance(gateway.get("url"), str):
             try:
-                parsed = urlsplit(gateway["url"])
-                rows = self.store.read().get("providers", [])
-                match = re.fullmatch(r"/proxy/([A-Za-z0-9_-]{1,80})", parsed.path)
+                state = self.store.read()
+                rows = [p for p in state.get("providers", []) if p.get("client") == "antigravity"]
+                route_id = self._local_proxy_id(gateway["url"])
                 provider = None
-                if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"} and match:
-                    provider = next((row for row in rows if row.get("id") == match.group(1)), None)
+                legacy_route = False
+                if route_id:
+                    provider = next((row for row in rows if row.get("id") == route_id), None)
+                    if not provider:
+                        provider = self._live_legacy_provider(state, route_id, gateway.get("apiKey"))
+                        legacy_route = provider is not None
                     proxy_enabled = True if provider else None
                 else:
                     model = (config.get("models") or {}).get("defaultModelId")
@@ -238,6 +276,8 @@ class AntigravityManager:
                     try:
                         secret = self.store.get_secret("provider:" + provider_id) or {}
                         expected_url, expected_key, expected_protocol, desired_proxy = self._desktop_route(provider, secret)
+                        if legacy_route and desired_proxy:
+                            expected_url, expected_key = self.proxy_origin + "/proxy/" + route_id, secret["legacy_proxy_key"]
                         native_models = (config.get("models") or {}).get("list") or []
                         saved_models = model_list(provider["model"], provider.get("extra_models", []))
                         stale = (gateway["url"].rstrip("/") != expected_url or gateway.get("apiKey") != expected_key
@@ -386,8 +426,9 @@ class AntigravityManager:
             session_identity(previous)
             backup_id = self.store.backup("antigravity-credential", {"target": CREDENTIAL_TARGET,
                                          "credential": previous, "active": self.store.read().get("active", {}).get("antigravity")})
+            restored_active = self._restore_active_provider(payload.get("active"))
             self._verified_write(target, previous)
-            self.store.update(lambda state: state.setdefault("active", {}).update({"antigravity": payload.get("active")}))
+            self.store.update(lambda state: state.setdefault("active", {}).update({"antigravity": restored_active}))
             return {"restored": True, "backup_id": backup_id, "restart_required": True}
 
     def _assert_desktop_stopped(self):
@@ -402,8 +443,8 @@ class AntigravityManager:
         if not isinstance(provider_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", provider_id):
             raise ValueError("供应商标识格式无效。")
         provider = next((row for row in self.store.read().get("providers", []) if row.get("id") == provider_id), None)
-        if not provider or provider.get("protocol") not in {"openai", "gemini"}:
-            raise ValueError("桌面 Gateway 需要 OpenAI 兼容或 Gemini 原生服务商。")
+        if not provider or provider.get("client") != "antigravity" or provider.get("protocol") not in {"openai", "gemini"}:
+            raise ValueError("请选择属于 Antigravity 的 OpenAI Chat Completions 或 Gemini 原生服务商。")
         model = provider.get("model")
         if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
             raise ValueError("请先为服务商配置合法的 API 模型 ID。")
@@ -438,7 +479,15 @@ class AntigravityManager:
         if restored != raw:
             raise OSError("configuration restore verification failed")
 
-    def _commit_desktop(self, path, previous, raw, active, defaults=None, *, restore_defaults=False):
+    def _save_desktop_state(self, active, retire_legacy_ids):
+        def update(state):
+            state.setdefault("active", {})["antigravity"] = active
+            for provider_id in retire_legacy_ids:
+                provider = find_provider(state, provider_id, "antigravity")
+                provider["legacy_proxy_retired"] = True
+        self.store.update(update)
+
+    def _commit_desktop(self, path, previous, raw, active, defaults=None, *, restore_defaults=False, retire_legacy_ids=()):
         defaults_key = self._defaults_key(path)
         old_defaults = self.store.get_secret(defaults_key)
         backup_id = self.store.backup("antigravity-desktop-config", {
@@ -455,7 +504,7 @@ class AntigravityManager:
                     raise OSError("configuration verification failed")
             if defaults is not None or restore_defaults:
                 self.store.put_secret(defaults_key, defaults)
-            self.store.update(lambda state: state.setdefault("active", {}).update({"antigravity": active}))
+            self._save_desktop_state(active, retire_legacy_ids)
         except (OSError, ValueError):
             try:
                 self._restore_config_file(path, previous)
@@ -480,8 +529,17 @@ class AntigravityManager:
             if saved_defaults is not None and (not isinstance(saved_defaults, dict) or not isinstance(saved_defaults.get("models", {}), dict)):
                 raise ValueError("已保存的官方模型设置无法读取；没有修改桌面配置。")
             baseline = None
+            retire_legacy_ids = set()
+            if desktop_config.gateway_enabled(current):
+                gateway = current["gateway"]
+                route_id = self._local_proxy_id(gateway.get("url"))
+                outgoing = self._live_legacy_provider(self.store.read(), route_id, gateway.get("apiKey")) if route_id else None
+                if outgoing:
+                    retire_legacy_ids.add(outgoing["id"])
             if mode == "provider":
                 provider, secret = self._desktop_provider(provider_id)
+                if provider.get("legacy_proxy_id") and not provider.get("legacy_proxy_retired"):
+                    retire_legacy_ids.add(provider["id"])
                 if saved_defaults is None or not desktop_config.gateway_enabled(current) or detail["gateway"]["mode"] == "external":
                     baseline = {"models": desktop_config.model_defaults(current)}
                 url, key, _, proxied = self._desktop_route(provider, secret)
@@ -494,11 +552,12 @@ class AntigravityManager:
                 active = {"mode": mode, "surface": "desktop", "provider_id": None, "account_id": None}
             backup_id = None
             if target != current:
-                backup_id = self._commit_desktop(path, previous, desktop_config.render_config(target, previous), active, baseline)
+                backup_id = self._commit_desktop(path, previous, desktop_config.render_config(target, previous), active,
+                                                 baseline, retire_legacy_ids=retire_legacy_ids)
             else:
                 if baseline is not None:
                     self.store.put_secret(defaults_key, baseline)
-                self.store.update(lambda state: state.setdefault("active", {}).update({"antigravity": active}))
+                self._save_desktop_state(active, retire_legacy_ids)
             message = "已恢复官方 Google 连接；重新启动 Antigravity 后生效。"
             if mode == "provider":
                 message = "桌面 API 服务商已配置；重新启动 Antigravity 后生效。"
@@ -520,15 +579,32 @@ class AntigravityManager:
                 config = desktop_config.parse_config(target) if target is not None else {}
             except (ValueError, UnicodeError, TypeError):
                 raise ValueError("Antigravity 桌面备份格式无效；没有覆盖当前配置。") from None
+            migrated_gateway = False
             if desktop_config.gateway_enabled(config):
-                self.store.check_backup_relay(config["gateway"].get("url"))
+                gateway = config["gateway"]
+                self.store.check_backup_relay(gateway.get("url"), client="antigravity")
+                route_id = self._local_proxy_id(gateway.get("url"))
+                if route_id:
+                    clone = find_legacy_antigravity_provider(self.store.read(), route_id)
+                    if clone and not self._matches_legacy_key(clone, gateway.get("apiKey")):
+                        raise ValueError("备份中的旧 Antigravity 代理密钥已失效，请重新启用该服务商。")
+                    if clone and clone.get("legacy_proxy_retired"):
+                        secret = self.store.get_secret("provider:" + clone["id"]) or {}
+                        if not secret.get("proxy_key"):
+                            raise ValueError("缺少 Antigravity 专属代理密钥，请重新启用该服务商。")
+                        gateway.update(url=self.proxy_origin + "/proxy/" + clone["id"], apiKey=secret["proxy_key"])
+                        target = desktop_config.render_config(config, target)
+                        migrated_gateway = True
             try:
                 previous = path.read_bytes() if path.exists() else None
             except OSError:
                 raise ValueError("当前 Antigravity 桌面配置无法读取；没有覆盖原文件。") from None
-            backup_id = self._commit_desktop(path, previous, target, payload.get("active"), payload.get("defaults"), restore_defaults=True)
+            active = self._restore_active_provider(payload.get("active"))
+            backup_id = self._commit_desktop(path, previous, target, active, payload.get("defaults"), restore_defaults=True)
+            message = ("已恢复桌面配置，旧共享代理已替换为 Antigravity 专属代理。请重新启动客户端。"
+                       if migrated_gateway else "Antigravity 桌面配置备份已恢复；重新启动客户端后生效。")
             return {"restored": True, "backup_id": backup_id, "restart_required": True,
-                    "message": "Antigravity 桌面配置备份已恢复；重新启动客户端后生效。"}
+                    "message": message}
 
     def launch(self, mode, account_id=None, provider_id=None, executable=None, surface="cli"):
         with self.store.lock:
@@ -561,8 +637,8 @@ class AntigravityManager:
                             "AGY_LLM_GATEWAY_MODELS": ",".join(model_list(provider["model"], provider.get("extra_models", [])))})
         elif mode == "provider":
             provider = next((row for row in self.store.read().get("providers", []) if row["id"] == provider_id), None)
-            if not provider or provider.get("protocol") != "gemini":
-                raise ValueError("Antigravity CLI 需要 Gemini 兼容供应商。")
+            if not provider or provider.get("client") != "antigravity" or provider.get("protocol") != "gemini":
+                raise ValueError("Antigravity CLI 需要属于 Antigravity 的 Gemini 服务商。")
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", provider_id or ""):
                 raise ValueError("供应商标识格式无效。")
             secret = self.store.get_secret("provider:" + provider_id)

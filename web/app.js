@@ -300,6 +300,11 @@
       ({ official: "官方账号", api: "API 服务商" })[status.auth_mode] || "未识别";
   }
 
+  function providersFor(client) {
+    return state.providers.filter((provider) => provider.client === client &&
+      (provider.protocol === "openai" || (client === "antigravity" && provider.protocol === "gemini")));
+  }
+
   async function renderOverviewUsage(clear = false) {
     if (currentPage !== "overview") return;
     const request = ++overviewUsageRequest;
@@ -336,17 +341,20 @@
     const codex = state.codex;
     const agy = state.antigravity;
     const gateway = agy.desktop?.gateway || {};
-    const agyProvider = gateway.mode === "provider" ? state.providers.find((provider) => provider.id === gateway.provider_id) : null;
+    const agyProvider = gateway.mode === "provider" ? providersFor("antigravity").find((provider) => provider.id === gateway.provider_id) : null;
     const agyConnection = agyDesktopConnection(gateway);
     const clientCards = [
-      { title: "Codex", subtitle: "OpenAI · 账号与 API", logo: "⌘", className: "", ready: ["official", "api"].includes(codex.auth_mode), status: codex.auth_mode === "official" ? "已识别官方登录" : codex.auth_mode === "api" ? "已检测服务商配置" : "未识别登录方式", left: ["默认模型（配置）", codex.model], right: ["当前模式", codexConnection(codex)], count: `${state.codex_accounts.length} 个账号 · ${state.providers.filter((p) => p.protocol === "openai").length} 个服务商`, page: "codex" },
-      { title: "Antigravity", subtitle: "Google · 账号与 API", logo: "△", className: "agy", ready: gateway.mode === "provider" && gateway.configured || !!agy.credential?.compatible, status: gateway.mode === "provider" && gateway.configured ? "已配置桌面 API" : agy.credential?.compatible ? "已识别官方账号" : agy.cli?.installed || agy.desktop?.installed ? "已检测客户端" : "未检测客户端", left: agyProvider ? ["桌面模型（配置）", agyProvider.model] : ["官方账号", agy.credential?.email || (agy.credential?.available ? "凭据格式待适配" : "未读取")], right: ["桌面连接", agyConnection], count: `${state.antigravity_accounts.length} 个账号 · ${state.providers.filter((p) => ["openai", "gemini"].includes(p.protocol)).length} 个服务商`, page: "antigravity" },
+      { title: "Codex", subtitle: "OpenAI · 账号与 API", logo: "⌘", className: "", ready: ["official", "api"].includes(codex.auth_mode), status: codex.auth_mode === "official" ? "已识别官方登录" : codex.auth_mode === "api" ? "已检测服务商配置" : "未识别登录方式", left: ["默认模型（配置）", codex.model], right: ["当前模式", codexConnection(codex)], count: `${state.codex_accounts.length} 个账号 · ${providersFor("codex").length} 个服务商`, page: "codex" },
+      { title: "Antigravity", subtitle: "Google · 账号与 API", logo: "△", className: "agy", ready: gateway.mode === "provider" && gateway.configured || !!agy.credential?.compatible, status: gateway.mode === "provider" && gateway.configured ? "已配置桌面 API" : agy.credential?.compatible ? "已识别官方账号" : agy.cli?.installed || agy.desktop?.installed ? "已检测客户端" : "未检测客户端", left: agyProvider ? ["桌面模型（配置）", agyProvider.model] : ["官方账号", agy.credential?.email || (agy.credential?.available ? "凭据格式待适配" : "未读取")], right: ["桌面连接", agyConnection], count: `${state.antigravity_accounts.length} 个账号 · ${providersFor("antigravity").length} 个服务商`, page: "antigravity" },
     ];
     replace("#overview-clients", clientCards.map((item) => {
       const card = el("article", "client-card");
       const head = append(el("div", "client-card-head"), el("div", "client-logo " + item.className, item.logo), append(el("div"), el("h2", "", item.title), el("p", "", item.subtitle)), tag(item.status, item.ready ? "good" : "neutral"));
       const info = append(el("div", "client-info"), ...[item.left, item.right].map(([label, value]) => append(el("div"), el("small", "", label), el("strong", "", display(value, "未配置")))));
-      const foot = append(el("div", "client-card-foot"), el("span", "", item.count), button("管理配置 ↗", () => navigate(item.page), "button subtle compact"));
+      const addProvider = button("添加服务商", () => providerDialog(item.page), "button compact");
+      addProvider.setAttribute("aria-label", "添加 " + item.title + " 服务商");
+      const actions = append(el("div", "heading-actions"), addProvider, button("管理配置 ↗", () => navigate(item.page), "button subtle compact"));
+      const foot = append(el("div", "client-card-foot"), el("span", "", item.count), actions);
       return append(card, head, info, foot);
     }));
     const checkins = state.checkins.slice(0, 4);
@@ -358,7 +366,7 @@
 
   function renderCodex() {
     const status = state.codex;
-    const providers = state.providers.filter((provider) => provider.protocol === "openai");
+    const providers = providersFor("codex");
     const selected = [...providers, ...state.codex_accounts].find((row) => row.id === activeId("codex"));
     const mode = codexConnection(status);
     replace("#codex-status", switchConnection(selected ? mode + " · " + selected.name : mode, [
@@ -370,13 +378,13 @@
     replace("#codex-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, "codex")) : empty("尚未保存官方账号", "保存当前登录账号，或通过 Codex 官方流程登录新账号。", () => nameDialog("codex-save"), "保存当前账号"));
     const route = $("#codex-route");
     if (!route.disabled) route.value = state.settings.codex_proxy_enabled ? "proxy" : "direct";
-    replace("#codex-providers", providers.length ? providers.map((provider) => providerCard(provider, "codex")) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog(null, "openai"), "添加服务商"));
+    replace("#codex-providers", providers.length ? providers.map(providerCard) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog("codex"), "添加服务商"));
     const group = status.connection === "aggregation" ? state.active.codex : null;
-    const defaultRoute = group && Object.values(group.routes).find((r) => r.provider_id === group.default_id);
-    if (defaultRoute) {
-      const entries = Object.values(group.routes);
+    if (group) {
       const list = el("div", "switch-list");
-      for (const id of group.members) {
+      const members = new Set(providers.map((provider) => provider.id));
+      const entries = Object.values(group.routes || {});
+      for (const id of (group.members || []).filter((member) => members.has(member))) {
         const routes = entries.filter((entry) => entry.provider_id === id);
         if (!routes.length) continue;
         const row = el("div", "switch-row group-member");
@@ -384,7 +392,7 @@
           el("span", "switch-secondary", routes.length + " 个模型"));
         list.append(row);
       }
-      replace("#codex-aggregation-status", list, el("p", "switch-hint", "重启 Codex 后，可在模型选择器中切换以上模型。"));
+      replace("#codex-aggregation-status", list.childElementCount ? [list, el("p", "switch-hint", "重启 Codex 后，可在模型选择器中切换以上模型。")] : empty("聚合中没有可用的 Codex 服务商", "请重新配置聚合成员。"));
     } else {
       replace("#codex-aggregation-status", empty("尚未启用聚合", "选择多家 Responses 服务商，将它们的模型加入同一个 Codex 模型选择器。"));
     }
@@ -393,7 +401,7 @@
   }
 
   function aggregationDialog() {
-    const providers = state.providers.filter((p) => p.protocol === "openai" && p.has_key);
+    const providers = providersFor("codex").filter((p) => p.has_key);
     const saved = state.codex.connection === "aggregation" ? state.active.codex : state.settings.codex_aggregation || {};
     const { form, footer } = modalForm("预览聚合", async () => {
       const members = choices.filter((x) => x.input.checked).map((x) => x.provider.id);
@@ -460,13 +468,14 @@
 
   function agyDesktopConnection(gateway = {}) {
     if (gateway.mode === "provider") {
-      const provider = state.providers.find((row) => row.id === gateway.provider_id);
+      const provider = providersFor("antigravity").find((row) => row.id === gateway.provider_id);
       return provider ? "API · " + provider.name : "Agent Switch API";
     }
     return ({ official: "官方 Google 登录", external: "外部网关配置", unknown: "配置待检查" })[gateway.mode] || "等待读取";
   }
 
-  function providerCard(provider, client) {
+  function providerCard(provider) {
+    const client = provider.client;
     const gateway = state.antigravity.desktop?.gateway || {};
     const active = client === "codex" ? activeId(client) === provider.id : gateway.mode === "provider" && gateway.configured && gateway.provider_id === provider.id;
     const protocolLabel = provider.protocol === "gemini" ? "Gemini API" : client === "antigravity" ? "Chat Completions" : "Responses API";
@@ -512,7 +521,7 @@
         form.elements.provider_id.focus();
       }, "button"), button("最近转发诊断", () => inspectAgyRequest(provider), "button"));
     }
-    append(actions, button("编辑", () => providerDialog(provider, provider.protocol, client), "button switch-edit"), more);
+    append(actions, button("编辑", () => providerDialog(client, provider), "button switch-edit"), more);
     extra.append(button("删除服务商", () => deleteProviderDialog(provider), "button danger"));
     details.append(extra);
     return append(card, append(el("div", "switch-row-line"), identity, meta, actions), details);
@@ -566,15 +575,15 @@
     if (gateway.stale) notices.push(notice("桌面配置需要更新。请重新启用此服务商，或在「启动设置」中保存并启动。", "warning"));
     if (gateway.environment_override) notices.push(notice("检测到外部网关环境设置，可能覆盖桌面配置。请通过 Agent Switch 启动，并检查客户端实际连接。", "warning"));
     if (status.credential?.error) notices.push(notice(status.credential.error, "warning"));
-    const activeProvider = state.providers.find((provider) => provider.id === gateway.provider_id);
+    const providers = providersFor("antigravity");
+    const activeProvider = gateway.mode === "provider" && providers.find((provider) => provider.id === gateway.provider_id);
     const diagnostic = activeProvider && gateway.proxy_enabled ? button("最近转发诊断", () => inspectAgyRequest(activeProvider), "button switch-diagnose") : null;
     replace("#agy-status", connection, diagnostic);
     replace("#agy-warnings", notices);
     replace("#agy-accounts", state.antigravity_accounts.length ? state.antigravity_accounts.map((account) => accountCard(account, "antigravity")) : empty("尚未保存 Google 账号", "在 Antigravity 中完成官方登录后，保存当前账号。", () => nameDialog("agy-save"), "保存当前账号"));
-    const providers = state.providers.filter((provider) => ["openai", "gemini"].includes(provider.protocol));
     $("#agy-accounts-count").textContent = state.antigravity_accounts.length;
     $("#agy-providers-count").textContent = providers.length;
-    replace("#agy-providers", providers.length ? providers.map((provider) => providerCard(provider, "antigravity")) : empty("尚未添加 API 服务商", "填写服务商的地址、API 密钥和精确模型 ID，再启用到桌面应用。", () => providerDialog(null, "openai", "antigravity"), "添加服务商"));
+    replace("#agy-providers", providers.length ? providers.map(providerCard) : empty("尚未添加 API 服务商", "填写服务商的地址、API 密钥和精确模型 ID，再启用到桌面应用。", () => providerDialog("antigravity"), "添加服务商"));
     const accountSelect = $("#agy-launch-account");
     const accountValue = accountSelect.value;
     accountSelect.replaceChildren(new Option("当前登录账号", ""), ...state.antigravity_accounts.map((account) => new Option(account.name, account.id)));
@@ -588,7 +597,7 @@
     const surface = form.elements.surface.value;
     const support = state.antigravity?.[surface] || {};
     const desktop = state.antigravity.desktop || {};
-    const providers = state.providers.filter((provider) => surface === "cli" ? provider.protocol === "gemini" : ["openai", "gemini"].includes(provider.protocol));
+    const providers = providersFor("antigravity").filter((provider) => surface !== "cli" || provider.protocol === "gemini");
     const providerSelect = form.elements.provider_id;
     const previousProvider = providerSelect.value;
     providerSelect.replaceChildren(...(providers.length ? providers.map((provider) => new Option(provider.name + " · " + provider.model, provider.id)) : [new Option(surface === "cli" ? "请先添加 Gemini 服务商" : "请先添加 API 服务商", "")]));
@@ -1278,12 +1287,14 @@
     };
   }
 
-  function providerDialog(provider = null, protocol = "openai", client = currentPage) {
-    const data = provider || { protocol, prices: {} };
+  function providerDialog(client, provider = null) {
+    const data = provider || { protocol: "openai", prices: {} };
+    const agy = client === "antigravity";
+    const clientName = pageNames[client];
     const modelsEditor = providerModelEditor(data);
     const { form, footer } = modalForm("保存服务商", async (formNode) => {
       const values = formObject(formNode);
-      const payload = { ...values, prices: { input: values.price_input === "" ? null : Number(values.price_input), cached_input: values.price_cached === "" ? null : Number(values.price_cached), output: values.price_output === "" ? null : Number(values.price_output) } };
+      const payload = { ...values, client, prices: { input: values.price_input === "" ? null : Number(values.price_input), cached_input: values.price_cached === "" ? null : Number(values.price_cached), output: values.price_output === "" ? null : Number(values.price_output) } };
       ["price_input", "price_cached", "price_output"].forEach((key) => delete payload[key]);
       Object.assign(payload, modelsEditor.values());
       delete payload.default_model_row;
@@ -1300,21 +1311,35 @@
       await api("/api/providers/save", payload);
       formNode.elements.api_key.value = "";
       closeModal();
-      toast("服务商已保存；配置保存不会发起模型调用。");
+      toast(clientName + " 服务商已保存。");
       await refresh({ silent: true });
     });
-    const agy = client === "antigravity";
-    const grid = append(el("div", "form-grid"), field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }), field("协议", "protocol", { value: data.protocol, options: [["openai", agy ? "OpenAI Chat Completions" : "OpenAI Responses API"], ["gemini", "Gemini 原生 API"]] }), field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "按服务商说明选择协议。OpenAI 可填写 API 根地址或带 /v1 的地址；Gemini 填写 /v1beta 前的根地址。" : "使用 HTTPS。OpenAI 地址包含 /v1；Gemini 地址为 /v1beta 前的根路径。" }), field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置", help: "可自由输入；支持的档位取决于模型与客户端。" }), field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存；留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }));
-    const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "填写 agy CLI 模型菜单中的显示名称", full: true, help: "仅用于选择 agy CLI 内置的显示名称。CLI 请求已登记的模型 ID 时使用该模型，其他 CLI 别名映射到默认模型。" });
-    grid.append(modelsEditor.section, agyField);
-    const capabilityFields = [];
+    const protocols = agy ? [["openai", "OpenAI Chat Completions"], ["gemini", "Gemini 原生 API"]] : [["openai", "OpenAI Responses API"]];
+    const grid = append(el("div", "form-grid"),
+      field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }),
+      field("协议", "protocol", { value: data.protocol, options: protocols }),
+      field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "按服务商说明选择协议。OpenAI 可填写 API 根地址或带 /v1 的地址，Gemini 填写 /v1beta 前的根地址。" : "填写兼容 OpenAI Responses API 的 HTTPS 地址，通常以 /v1 结尾。" }),
+      field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置", help: "支持的档位取决于模型与客户端。" }),
+      field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存，留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }),
+      modelsEditor.section);
+    if (agy) {
+      const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "填写 agy CLI 模型菜单中的显示名称", full: true, help: "CLI 请求已登记的模型 ID 时使用该模型，其他 CLI 别名映射到默认模型。" });
+      const protocolInput = $("[name=protocol]", grid);
+      const updateAgyModelField = () => {
+        agyField.hidden = protocolInput.value !== "gemini";
+        $("input", agyField).disabled = agyField.hidden;
+      };
+      grid.append(agyField);
+      protocolInput.addEventListener("change", updateAgyModelField);
+      updateAgyModelField();
+    }
     if (provider?.has_key) {
         const picker = el("div", "full-width");
         const fetchButton = button("从已保存的服务商获取模型", (_, trigger) => busy(trigger, async () => {
           if (form.elements.base_url.value.trim() !== provider.base_url || form.elements.api_key.value || form.elements.protocol.value !== provider.protocol) {
             throw new Error("请先保存新的连接设置，再获取模型列表。");
           }
-          const { models } = await api("/api/providers/models", { id: provider.id });
+          const { models } = await api("/api/providers/models", { client, id: provider.id });
           if (!models.length) throw new Error("服务商返回了空列表，可手动填写模型 ID。");
           const select = el("select");
           select.multiple = true;
@@ -1331,30 +1356,20 @@
     }
     if (!agy) {
       const caps = data.aggregation_capabilities || {};
-      capabilityFields.push(
+      append(grid,
         field("Codex 输入类型", "aggregate_input", { value: caps.image_input ? "image" : "text", options: [["text", "仅文本"], ["image", "文本和图片"]], help: "适用于此服务商的 Codex 模型。仅在每个模型都支持图片时启用。" }),
         field("Codex 推理档位", "aggregate_levels", { value: arr(caps.reasoning_levels).join(", "), placeholder: "例如 low, medium, high", help: "填写所有模型共同支持的档位，可选 none、minimal、low、medium、high、xhigh。留空时仅主模型沿用上方兼容的请求思考强度。重新启用服务商或聚合后生效。" }),
       );
-      append(grid, ...capabilityFields);
     }
-    const protocolInput = $("[name=protocol]", grid);
-    function updateProtocol() {
-      agyField.hidden = protocolInput.value !== "gemini";
-      for (const wrapper of capabilityFields) {
-        wrapper.hidden = protocolInput.value !== "openai";
-        $("input, select", wrapper).disabled = wrapper.hidden;
-      }
-    }
-    protocolInput.addEventListener("change", updateProtocol);
-    updateProtocol();
     const priceGrid = append(el("div", "prices-grid"), field("输入 / 百万 Token", "price_input", { type: "number", value: data.prices?.input, placeholder: "USD" }), field("缓存输入 / 百万 Token", "price_cached", { type: "number", value: data.prices?.cached_input, placeholder: "USD" }), field("输出 / 百万 Token", "price_output", { type: "number", value: data.prices?.output, placeholder: "USD" }));
     append(form, grid, el("h3", "", "默认模型自定义单价（美元 / 百万 Token）"), priceGrid, notice("留空可使用公开参考价。其他模型的自定义报价可在「设置与恢复 → 模型价目表」填写。"), footer);
-    openModal(provider ? "编辑服务商" : "添加服务商", "密钥只发送到本机服务，不会在列表或日志中回显。", form);
+    openModal((provider ? "编辑 " : "添加 ") + clientName + " 服务商", "密钥只发送到本机服务，不会在列表或日志中回显。", form);
   }
 
   function deleteProviderDialog(provider) {
+    const clientName = pageNames[provider.client];
     const { form, footer } = modalForm("删除服务商", async () => {
-      const result = await api("/api/providers/delete", { id: provider.id });
+      const result = await api("/api/providers/delete", { client: provider.client, id: provider.id });
       closeModal();
       toast(result.message);
       await refresh({ silent: true });
@@ -1362,8 +1377,8 @@
     const confirm = $("button[type=submit]", footer);
     confirm.className = "button delete-confirm";
     append(form, kv([["服务商", provider.name], ["地址", provider.base_url], ["默认模型", provider.model]]),
-      el("p", "", "这会从 Codex 和 Antigravity 的共享列表移除该服务商及其保存的 API 密钥。历史用量和已有的客户端配置备份会保留。"), footer);
-    openModal("删除服务商", "确认要移除这个服务商吗？", form);
+      el("p", "", "将从 " + clientName + " 移除这项配置及其保存的 API 密钥。历史用量和已有的客户端配置备份会保留。"), footer);
+    openModal("删除 " + clientName + " 服务商", "确认要移除这个服务商吗？", form);
   }
 
   function nameDialog(action) {
@@ -1708,7 +1723,7 @@
   });
   $$("[data-go]").forEach((node) => node.addEventListener("click", () => navigate(node.dataset.go)));
   $(".brand").addEventListener("click", (event) => { event.preventDefault(); navigate("overview"); });
-  $$("[data-action=provider-add]").forEach((node) => node.addEventListener("click", () => providerDialog(null, node.dataset.protocol || "openai")));
+  $$("[data-action=provider-add]").forEach((node) => node.addEventListener("click", () => providerDialog(node.dataset.client)));
   $("#codex-aggregation-config").addEventListener("click", aggregationDialog);
   $("#refresh-button").addEventListener("click", (event) => busy(event.currentTarget, () => refresh(), "刷新中").catch(showError));
   $("#codex-save-button").addEventListener("click", () => nameDialog("codex-save"));

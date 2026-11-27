@@ -38,14 +38,14 @@
       <main id="main" tabindex="-1">
         <div id="connection-error" class="notice danger" hidden></div>
         <section id="page-overview" class="page" aria-labelledby="title-overview">
-          <div class="page-heading"><div><h1 id="title-overview">总览</h1><p>账号状态、签到与调用记录。</p></div><button class="button primary" data-action="provider-add"><span aria-hidden="true">＋</span> 添加服务商</button></div>
+          <div class="page-heading"><div><h1 id="title-overview">总览</h1><p>账号状态、签到与调用记录。</p></div></div>
           <div class="stats-grid" id="overview-stats"></div>
           <div class="two-columns client-overview" id="overview-clients"></div>
           <div class="panel"><div class="panel-heading"><div><h2>最近调用</h2><p>模型与思考强度分别保留请求值和返回值。</p></div><button class="button subtle" data-go="usage">查看全部 <span aria-hidden="true">↗</span></button></div><div id="overview-events"></div></div>
           <div class="two-columns lower-overview"><div class="panel"><div class="panel-heading"><div><h2>最近签到</h2><p>以各站配置的时区判断签到日。</p></div><button class="button subtle" data-go="checkin">管理站点 ↗</button></div><div id="overview-checkins"></div></div><div class="panel info-panel"><span class="info-icon" aria-hidden="true">◎</span><h2>看见调用的依据</h2><p>请求模型来自本地请求，返回模型来自服务端响应。思考强度展示实际请求参数和服务端回传值；缺少证据的字段显示“未知”。</p><p class="muted">返回的模型名称由服务商声明，无法单凭名称独立验证底层模型。Token 与费用也会注明数据来源。</p><button class="button subtle" data-go="usage">查看调用明细 ↗</button></div></div>
         </section>
         <section id="page-codex" class="page switch-page" aria-labelledby="title-codex" hidden>
-          <header class="switch-heading"><div class="switch-product"><img src="/codex.png" alt=""><h1 id="title-codex">Codex</h1></div><button class="button switch-add" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></header>
+          <header class="switch-heading"><div class="switch-product"><img src="/codex.png" alt=""><h1 id="title-codex">Codex</h1></div><button class="button switch-add" data-action="provider-add" data-client="codex">＋ 添加服务商</button></header>
           <div class="switch-bar"><div class="switch-tabs" role="tablist" aria-label="Codex 管理视图">
             <button role="tab" id="codex-providers-tab" aria-controls="codex-providers-pane" aria-selected="true">服务商</button>
             <button role="tab" id="codex-accounts-tab" aria-controls="codex-accounts-pane" aria-selected="false" tabindex="-1">官方账号</button>
@@ -67,7 +67,7 @@
           </div>
         </section>
         <section id="page-antigravity" class="page switch-page" aria-labelledby="title-antigravity" hidden>
-          <header class="switch-heading"><div class="switch-product"><img src="/antigravity.svg" alt=""><h1 id="title-antigravity">Antigravity</h1></div><button class="button switch-add" data-action="provider-add" data-protocol="openai">＋ 添加服务商</button></header>
+          <header class="switch-heading"><div class="switch-product"><img src="/antigravity.svg" alt=""><h1 id="title-antigravity">Antigravity</h1></div><button class="button switch-add" data-action="provider-add" data-client="antigravity">＋ 添加服务商</button></header>
           <div class="switch-bar"><div class="switch-tabs" role="tablist" aria-label="Antigravity 管理视图">
             <button role="tab" id="agy-providers-tab" aria-controls="agy-providers-pane" aria-selected="true">服务商</button>
             <button role="tab" id="agy-accounts-tab" aria-controls="agy-accounts-pane" aria-selected="false" tabindex="-1">官方账号</button>

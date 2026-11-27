@@ -96,7 +96,7 @@ class CodexManager:
                 return {'kind': 'aggregation', 'id': active['id']}
         matches = []
         for row in state['providers']:
-            if row.get('protocol') != 'openai':
+            if row.get('client') != 'codex' or row.get('protocol') != 'openai':
                 continue
             proxied = url == self.proxy_origin + '/proxy/' + row['id'] + '/v1'
             if not proxied and url != str(row.get('base_url', '')).rstrip('/'):
@@ -116,7 +116,7 @@ class CodexManager:
         legacy = live.get('OPENAI_API_KEY')
         if legacy and not _official(live):
             for row in state['providers']:
-                if row.get('protocol') == 'openai':
+                if row.get('client') == 'codex' and row.get('protocol') == 'openai':
                     saved = self.store.get_secret('provider:' + row['id']) or {}
                     if legacy in (saved.get('proxy_key'), saved.get('api_key')):
                         return None
@@ -241,8 +241,8 @@ class CodexManager:
                     group = build_group(state, selection, item_id)
                 provider_id = group['default_id'] if group else item_id
                 item = find_item(self.store, 'providers', provider_id)
-                if item['protocol'] != 'openai':
-                    raise ValueError('Codex 需要 OpenAI Responses 兼容服务商。')
+                if item.get('client') != 'codex' or item['protocol'] != 'openai':
+                    raise ValueError('请选择属于 Codex 的 OpenAI Responses 服务商。')
                 secret = self.store.get_secret('provider:' + provider_id) or {}
                 key = secret.get('proxy_key' if proxied else 'api_key')
                 if not key or not secret.get('api_key'):
@@ -388,7 +388,7 @@ class CodexManager:
                 except (ValueError, AttributeError, TypeError):
                     table = {}
                 if isinstance(table, dict):
-                    self.store.check_backup_relay(table.get('base_url'), payload.get('active'))
+                    self.store.check_backup_relay(table.get('base_url'), payload.get('active'), client='codex')
             current = self._snapshot()
             backup = self.store.backup('codex', {'home': str(self.home), **current, 'active': self.store.read()['active'].get('codex')})
             try:

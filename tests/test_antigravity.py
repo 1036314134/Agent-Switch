@@ -87,7 +87,7 @@ class AntigravityTests(unittest.TestCase):
         return SimpleNamespace(pid=1234)
 
     def add_provider(self, **extra):
-        provider = {"id": "provider1", "name": "test", "protocol": "gemini", "model": "gemini-test",
+        provider = {"id": "provider1", "name": "test", "client": "antigravity", "protocol": "gemini", "model": "gemini-test",
                     "effort": "high", "base_url": "https://fixture.example/v1", **extra}
         self.store.state["providers"].append(provider)
         self.store.put_secret("provider:provider1", {"api_key": "upstream-secret", "proxy_key": "local-secret"})
@@ -205,6 +205,88 @@ class AntigravityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.launch("provider", provider_id="../escape", executable=str(self.exe))
         self.assertFalse(self.launches)
+
+    def test_other_client_provider_is_neither_recognized_nor_launched(self):
+        provider = self.add_provider(client="codex", protocol="openai")
+        for surface in ("desktop", "cli"):
+            with self.assertRaises(ValueError):
+                self.manager.launch("provider", provider_id=provider["id"], surface=surface, executable=str(self.exe))
+        self.assertFalse(self.launches)
+        self.assertFalse(self.desktop_path().exists())
+        for url, key in (("http://127.0.0.1:8787/proxy/provider1", "local-secret"),
+                         ("https://fixture.example", "upstream-secret")):
+            self.write_desktop(json.dumps({"gateway": {"enabled": True, "url": url, "apiKey": key,
+                                                       "wireProtocol": "openai"}}))
+            gateway = self.manager._desktop_details(str(self.exe))['gateway']
+            self.assertEqual(gateway['mode'], 'external')
+            self.assertIsNone(gateway['provider_id'])
+
+    def test_legacy_gateway_requires_old_key_and_restores_to_the_antigravity_clone(self):
+        old, clone_id = "a" * 32, "b" * 32
+        self.add_provider(id=clone_id, protocol="openai", legacy_proxy_id=old)
+        self.store.put_secret("provider:" + clone_id, {"api_key": "private", "proxy_key": "new", "legacy_proxy_key": "old"})
+        config = {"gateway": {"enabled": True, "url": self.manager.proxy_origin + "/proxy/" + old,
+                              "apiKey": "old", "wireProtocol": "openai"},
+                  "models": {"defaultModelId": "gemini-test", "list": [{"modelId": "gemini-test"}]}}
+        path = self.write_desktop(json.dumps(config))
+        status = self.manager._desktop_details(str(self.exe))["gateway"]
+        self.assertEqual(status["provider_id"], clone_id)
+        self.assertFalse(status["stale"])
+        with self.assertRaisesRegex(ValueError, "Antigravity"):
+            self.manager.configure_desktop("provider", old, str(self.exe))
+        backup = {"path": str(path), "config": base64.b64encode(path.read_bytes()).decode(),
+                  "active": {"mode": "provider", "provider_id": old, "surface": "desktop", "proxy_enabled": True}}
+        self.manager.restore_desktop_backup(backup)
+        self.assertEqual(self.store.state["active"]["antigravity"]["provider_id"], clone_id)
+        config["gateway"]["apiKey"] = "new"
+        raw = json.dumps(config).encode()
+        with self.assertRaisesRegex(ValueError, "旧 Antigravity 代理密钥"):
+            self.manager.restore_desktop_backup({**backup, "config": base64.b64encode(raw).decode()})
+        self.assertEqual(json.loads(path.read_bytes())["gateway"]["apiKey"], "old")
+        path.write_bytes(raw)
+        self.assertEqual(self.manager._desktop_details(str(self.exe))["gateway"]["mode"], "external")
+
+        self.manager.restore_desktop_backup(backup)
+        with patch.object(self.store, "update", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(ValueError, "原配置已恢复"):
+                self.manager.configure_desktop("provider", clone_id, str(self.exe))
+        self.assertFalse(self.store.state["providers"][0].get("legacy_proxy_retired"))
+        self.assertEqual(json.loads(path.read_bytes())["gateway"]["apiKey"], "old")
+        self.manager.configure_desktop("provider", clone_id, str(self.exe))
+        self.assertTrue(self.store.state["providers"][0]["legacy_proxy_retired"])
+        original_backup = copy.deepcopy(backup)
+        restored = self.manager.restore_desktop_backup(backup)
+        self.assertIn("专属代理", restored["message"])
+        self.assertEqual(backup, original_backup)
+        current = json.loads(path.read_bytes())
+        self.assertEqual(current["gateway"]["url"], self.manager.proxy_origin + "/proxy/" + clone_id)
+        self.assertEqual(current["gateway"]["apiKey"], "new")
+        self.assertTrue(self.store.state["providers"][0]["legacy_proxy_retired"])
+        self.assertEqual(self.store.state["active"]["antigravity"]["provider_id"], clone_id)
+
+    def test_switching_away_retires_verified_legacy_gateway_only_after_success(self):
+        destination = self.add_provider(id="d" * 32, protocol="openai", legacy_proxy_id="e" * 32)
+        self.store.put_secret("provider:" + destination["id"], {"api_key": "other-api", "proxy_key": "other-proxy"})
+        for index, mode in enumerate(("official", "provider"), 1):
+            with self.subTest(mode=mode):
+                old_id, clone_id = f"{index:032x}", f"{index + 4:032x}"
+                clone = self.add_provider(id=clone_id, protocol="openai", legacy_proxy_id=old_id)
+                self.store.put_secret("provider:" + clone_id, {"api_key": "upstream", "proxy_key": "new", "legacy_proxy_key": "old"})
+                gateway = {"enabled": True, "url": self.manager.proxy_origin + "/proxy/" + old_id,
+                           "apiKey": "old", "wireProtocol": "openai"}
+                path = self.write_desktop(json.dumps({"gateway": gateway}))
+                previous = path.read_bytes()
+                selected = destination["id"] if mode == "provider" else None
+                with patch.object(self.store, "update", side_effect=OSError("disk full")):
+                    with self.assertRaisesRegex(ValueError, "原配置已恢复"):
+                        self.manager.configure_desktop(mode, selected, str(self.exe))
+                self.assertEqual(path.read_bytes(), previous)
+                self.assertFalse(clone.get("legacy_proxy_retired"))
+                self.assertFalse(destination.get("legacy_proxy_retired"))
+                self.manager.configure_desktop(mode, selected, str(self.exe))
+                self.assertTrue(clone["legacy_proxy_retired"])
+                self.assertEqual(bool(destination.get("legacy_proxy_retired")), mode == "provider")
+                self.assertEqual(self.store.read()["active"]["antigravity"]["provider_id"], selected)
 
     def test_cli_clearing_model_override_removes_old_private_display_name(self):
         provider = self.add_provider(antigravity_model="Previous CLI model")

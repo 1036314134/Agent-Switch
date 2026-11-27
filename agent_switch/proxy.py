@@ -16,6 +16,7 @@ import urllib.request
 import uuid
 
 from .aggregation import MODEL_ID, PREFIX
+from .storage import find_legacy_antigravity_provider
 from .telemetry import count, utc_now
 
 
@@ -351,6 +352,7 @@ class Proxy:
         except ValueError:
             self._error(handler, 403, "连接来源无效。")
             return
+        proxy_key_field = "proxy_key"
         with self.store.lock:
             state = self.store.read()
             group_id = provider_id
@@ -361,11 +363,20 @@ class Proxy:
                     return
                 secret = self.store.get_secret('aggregate:' + group_id)
                 protocol = "openai"
+                client = "codex"
             else:
                 provider = next((p for p in state.get("providers", []) if p.get("id") == provider_id), None)
+                # Old shared URLs used the original provider ID for both clients. Only the
+                # Antigravity-only chat endpoint accepts the old token of a migrated clone.
+                if handler.command == "POST" and suffix == "/v1/chat/completions" and (not provider or provider.get("client") == "codex"):
+                    legacy = find_legacy_antigravity_provider(state, provider_id)
+                    if legacy and not legacy.get("legacy_proxy_retired") and legacy.get("protocol") == "openai":
+                        provider, provider_id = legacy, legacy["id"]
+                        proxy_key_field = "legacy_proxy_key"
                 secret = self.store.get_secret("provider:" + provider_id) if provider else None
                 protocol = provider.get("protocol", "openai") if provider else None
-        if not secret or not secret.get("proxy_key") or (not aggregate and not secret.get("api_key")):
+                client = provider.get("client") if provider else None
+        if not secret or not secret.get(proxy_key_field) or (not aggregate and not secret.get("api_key")):
             self._error(handler, 404, "服务商不存在或尚未设置密钥。")
             return
         parsed_suffix = urllib.parse.urlsplit(suffix)
@@ -373,7 +384,7 @@ class Proxy:
         auth = handler.headers.get("Authorization", "")
         supplied = auth[7:] if auth.startswith("Bearer ") else handler.headers.get("x-goog-api-key", "")
         supplied = supplied or query.get("key", [""])[0]
-        if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode(), str(secret["proxy_key"]).encode()):
+        if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode(), str(secret[proxy_key_field]).encode()):
             self._error(handler, 401, "本地代理密钥无效。")
             return
         if parsed_suffix.scheme or parsed_suffix.netloc or parsed_suffix.fragment or any(k not in ("alt", "key") for k in query):
@@ -382,12 +393,13 @@ class Proxy:
         path = parsed_suffix.path
         method = handler.command
         model_match = re.fullmatch(r"/(v1beta|v1)/models/([A-Za-z0-9_.-]+):(generateContent|streamGenerateContent|countTokens)", path)
-        if aggregate:
+        if client == "codex" and protocol == "openai":
             allowed = ((method == 'POST' and path in ('/v1/responses', '/v1/responses/compact'))
                        or (method == 'GET' and path == '/v1/models')) and not query
-        elif protocol == "openai":
-            allowed = (method == "POST" and path in ("/v1/responses", "/v1/responses/compact", "/v1/chat/completions")) or (method == "GET" and path == "/v1/models")
-        elif protocol == "gemini":
+        elif client == "antigravity" and protocol == "openai":
+            allowed = ((method == "POST" and path == "/v1/chat/completions")
+                       or (method == "GET" and path == "/v1/models")) and not query
+        elif client == "antigravity" and protocol == "gemini":
             allowed = (method == "POST" and bool(model_match)) or (method == "GET" and path in ("/v1beta/models", "/v1/models"))
         else:
             allowed = False
@@ -398,6 +410,10 @@ class Proxy:
             self._error(handler, 400, "只支持 alt=sse。")
             return
         if aggregate and method == 'GET':
+            members = {p['id'] for p in state['providers'] if p.get('client') == 'codex' and p.get('protocol') == 'openai'}
+            if not set(group['members']).issubset(members):
+                self._error(handler, 409, "聚合成员已改变，请重新启用聚合。")
+                return
             handler.json(200, {'object': 'list', 'data': [
                 {'id': slug, 'object': 'model', 'owned_by': route['name']}
                 for slug, route in group['routes'].items()]})
@@ -446,7 +462,7 @@ class Proxy:
                 state = self.store.read()
                 active = state.get('active', {}).get('codex') or {}
                 provider = next((p for p in state['providers'] if p['id'] == provider_id), None)
-                if (active.get('id') != group_id or not provider or provider['protocol'] != 'openai'
+                if (active.get('id') != group_id or not provider or provider.get('client') != 'codex' or provider['protocol'] != 'openai'
                         or provider['base_url'] != group['endpoints'][provider_id]):
                     self._error(handler, 409, "服务商地址或聚合配置已改变，请重新启用聚合。")
                     return

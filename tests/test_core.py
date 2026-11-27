@@ -125,7 +125,7 @@ class CodexTests(TemporaryStoreCase):
         self.manager.config.write_text('model="official-model"\nmodel_reasoning_effort="high"\n[mcp_servers.keep]\ncommand="original"\n', encoding="utf-8")
         self.write_auth(official())
         self.account = self.manager.save_account("Alice")["account"]
-        self.provider = {"id": "provider1", "name": "Fixture", "protocol": "openai", "model": "third-party-model",
+        self.provider = {"id": "provider1", "name": "Fixture", "client": "codex", "protocol": "openai", "model": "third-party-model",
                          "base_url": "https://provider.test/v1", "effort": "low"}
         self.store.update(lambda state: state["providers"].append(self.provider))
         self.store.put_secret("provider:provider1", {"api_key": "upstream-test-secret", "proxy_key": "local-test-secret"})
@@ -139,6 +139,22 @@ class CodexTests(TemporaryStoreCase):
         self.assertEqual(self.manager.config.read_bytes(), original_config)
         self.assertEqual(self.manager.auth.read_bytes(), original_auth)
         self.assertNotIn("test-secret", json.dumps(preview))
+
+    def test_codex_excludes_antigravity_even_when_url_protocol_and_keys_match(self):
+        foreign = {**self.provider, "id": "other", "client": "antigravity", "has_key": True}
+        self.store.update(lambda s: s['providers'].append(foreign))
+        self.store.put_secret('provider:other', self.store.get_secret('provider:provider1'))
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            self.manager.plan('provider', 'other')
+        with self.assertRaisesRegex(ValueError, 'Codex'):
+            self.manager.plan('aggregation', None, {'members': ['other'], 'default_id': 'other'})
+        self.store.update(lambda s: s['active'].update(codex={'kind': 'provider', 'id': 'other'}))
+        cfg = {'model_provider': 'custom', 'model_providers': {'custom': {
+               'base_url': foreign['base_url'], 'experimental_bearer_token': 'upstream-test-secret'}}}
+        self.assertEqual(self.manager._current(self.store.read(), cfg, {})['id'], 'provider1')
+        cfg['model_providers']['custom'].update(base_url=self.manager.proxy_origin + '/proxy/other/v1',
+                                               experimental_bearer_token='local-test-secret')
+        self.assertIsNone(self.manager._current(self.store.read(), cfg, {}))
 
     def test_changed_file_invalidates_preview(self):
         preview = self.manager.plan("provider", "provider1")
@@ -657,14 +673,14 @@ class DashboardTests(TemporaryStoreCase):
         self.assertNotIn("sensitive-test-text", json.dumps(payload))
 
     def test_provider_edit_origin_requires_new_key(self):
-        saved = self.app.save_provider({"name": "Fixture", "base_url": "https://example.test/v1", "protocol": "openai",
+        saved = self.app.save_provider({"name": "Fixture", "client": "codex", "base_url": "https://example.test/v1", "protocol": "openai",
                                         "model": "test-model", "api_key": "fixture-key"})["provider"]
         with self.assertRaises(ValueError):
             self.app.save_provider({**saved, "base_url": "https://other.test/v1"})
         self.assertEqual(self.store.read()["providers"][0]["base_url"], "https://example.test/v1")
 
     def test_provider_rejects_invalid_prices_and_header_injection(self):
-        data = {"name": "Fixture", "base_url": "https://example.test/v1", "protocol": "openai",
+        data = {"name": "Fixture", "client": "codex", "base_url": "https://example.test/v1", "protocol": "openai",
                 "model": "test-model", "api_key": "fixture-key"}
         with self.assertRaises(ValueError):
             self.app.save_provider({**data, "prices": {"input": float("nan")}})

@@ -60,8 +60,9 @@ def build_group(state, selection, group_id):
     endpoints = {}
     for pid in [default, *(p for p in members if p != default)]:
         provider = providers.get(pid)
-        if not provider or provider['protocol'] != 'openai' or not provider.get('has_key'):
-            raise ValueError('聚合成员必须是已配置密钥的 Responses 服务商。')
+        if (not provider or provider.get('client') != 'codex' or provider['protocol'] != 'openai'
+                or not provider.get('has_key')):
+            raise ValueError('聚合成员必须是已配置密钥的 Codex Responses 服务商。')
         endpoints[pid] = provider['base_url']
         for model, route in provider_routes(provider).items():
             slug = model if pid == default else f'{PREFIX}{pid}/{model}'

@@ -99,7 +99,7 @@ class Store:
 
     @staticmethod
     def defaults():
-        return {'version': 1, 'providers': [], 'codex_accounts': [], 'antigravity_accounts': [],
+        return {'version': 2, 'providers': [], 'codex_accounts': [], 'antigravity_accounts': [],
                 'sites': [], 'active': {}, 'checkins': [], 'backups': [],
                 'settings': {'checkin_enabled': False, 'checkin_time': '08:00'}}
 
@@ -109,7 +109,7 @@ class Store:
                 return self.defaults()
             try:
                 state = json.loads(self.path.read_text(encoding='utf-8'))
-                if (not isinstance(state, dict) or state.get('version') != 1
+                if (not isinstance(state, dict) or type(state.get('version')) is not int or state['version'] not in (1, 2)
                         or not isinstance(state.get('settings', {}), dict)):
                     raise ValueError()
                 result = self.defaults()
@@ -120,6 +120,23 @@ class Store:
                 return result
             except (ValueError, OSError) as exc:
                 raise ValueError('本地状态文件无法读取；已停止写入，请先恢复备份。') from exc
+
+    def migrate_provider_clients(self):
+        """Run once at startup under the application's data-directory instance lock."""
+        from .provider_migration import assign_clients
+        with self.lock:
+            if self.read()['version'] != 1:
+                return
+            original = self.path.read_bytes()
+            state = json.loads(original)
+            backup = self.root / ('state.v1-' + hashlib.sha256(original).hexdigest()[:16] + '.json')
+            if backup.exists():
+                if backup.read_bytes() != original:
+                    raise ValueError('迁移前的状态备份与原文件不符，已停止更新。')
+            else:
+                atomic_write(backup, original)
+            assign_clients(self, state)
+            atomic_write(self.path, json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False).encode())
 
     def update(self, mutator):
         with self.lock:
@@ -186,7 +203,7 @@ class Store:
             raise ValueError('备份不存在。')
         return payload
 
-    def check_backup_relay(self, url, active=None):
+    def check_backup_relay(self, url, active=None, client=None):
         """A restored local endpoint needs the provider(s) referenced by the snapshot."""
         try:
             route = urlsplit(url or '')
@@ -197,13 +214,20 @@ class Store:
         match = re.fullmatch(r'/(proxy|aggregate)/([a-f0-9]{32})(?:/v1)?/?', route.path)
         if not match:
             return
+        if client not in (None, 'codex', 'antigravity'):
+            raise ValueError('请选择 Codex 或 Antigravity 客户端。')
+        if client == 'antigravity' and match[1] == 'aggregate':
+            raise ValueError('该备份引用 Codex 聚合入口。请选择 Antigravity 服务商的备份。')
         if match[1] == 'proxy':
             required = [match[2]]
         elif isinstance(active, dict) and active.get('id') == match[2]:
             required = active.get('members', [])
         else:
             return
-        available = {p['id'] for p in self.read()['providers']}
+        state = self.read()
+        available = {p['id'] for p in state['providers'] if client is None or p.get('client') == client}
+        if client == 'antigravity' and match[1] == 'proxy' and find_legacy_antigravity_provider(state, match[2]):
+            return
         if any(pid not in available for pid in required):
             raise ValueError('该备份的本地代理依赖已删除的服务商。请选择其他备份，或重新配置服务商。')
 
@@ -221,3 +245,19 @@ def find_item(store, collection, item_id):
         if item.get('id') == item_id:
             return item
     raise ValueError('所选项目不存在，请刷新后重试。')
+
+
+def find_provider(state, pid, client):
+    if client not in ('codex', 'antigravity'):
+        raise ValueError('请选择 Codex 或 Antigravity 客户端。')
+    for item in state['providers']:
+        if item['id'] == pid and item.get('client') == client:
+            return item
+    raise ValueError('所选服务商不属于当前客户端或已删除，请刷新后重试。')
+
+
+def find_legacy_antigravity_provider(state, pid):
+    if not pid:
+        return None
+    return next((item for item in state['providers'] if item.get('client') == 'antigravity'
+                 and item.get('legacy_proxy_id') == pid), None)

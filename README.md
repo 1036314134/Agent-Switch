@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.0。
+当前版本：0.8.1。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-下载便携版后解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+下载便携版后解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.1\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和自动签到继续运行。托盘菜单可重新打开窗口或退出程序；**退出程序会停止代理和自动签到**。如果托盘不可用，窗口关闭会直接退出，避免留下无法重新打开的后台程序。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.1" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -61,7 +61,9 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 
 第三方服务商默认直连。直连时，Codex 从本机 `config.toml` 读取服务商密钥。需要采集服务端返回的模型、强度或 HTTP 状态时，在「API 服务商」把连接方式改为「通过本地代理」，再启用目标服务商。代理模式只向 Codex 配置写入本地代理密钥，并要求 Agent Switch 保持运行。两种模式均要求服务商兼容 Responses API。
 
-Codex 与 Antigravity 共用本机服务商列表。两页均可编辑模型、设置默认模型或删除服务商。删除前会显示名称、地址和默认模型供确认。若服务商仍用于某一客户端或正在使用的聚合，请先切换。删除后保留调用历史和已有的客户端配置备份；依赖已删除服务商的本地转发备份需要重新配置。
+Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。若两端使用同一家服务商，请在两个页面分别添加。编辑或删除只影响所在客户端。删除正在使用的服务商前，请先切换连接或调整聚合成员。删除后保留调用历史和已有的客户端配置备份，依赖已删除服务商的转发配置需要重新设置。
+
+首次从 0.8.0 或更早版本升级时，软件会备份旧状态，根据客户端设置和历史备份分配服务商。Gemini 原生服务商归入 Antigravity。旧版没有记录每张卡片的创建页面，因此缺少 Antigravity 使用记录的 OpenAI 兼容服务商会归入 Codex。两端都有配置记录时，各保留一份独立的服务商。若只需其中一份，可以在另一端删除多余的那份。
 
 ### 在 Codex 中聚合多家服务商
 

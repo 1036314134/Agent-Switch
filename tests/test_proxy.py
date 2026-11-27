@@ -55,14 +55,15 @@ class ResponseMetadataTests(unittest.TestCase):
 class FakeStore:
     def __init__(self, upstream):
         self.lock = threading.RLock()
-        self.providers = [dict(id="p", name="fake", protocol="openai", base_url=upstream + "/v1", model="m",
+        self.providers = [dict(id="p", name="fake", client="codex", protocol="openai", base_url=upstream + "/v1", model="m",
                                prices={"input": 2.0, "cached_input": 0.5, "output": 8.0})]
+        self.secrets = {"provider:p": {"api_key": "UPSTREAM-SECRET", "proxy_key": "LOCAL-SECRET"}}
 
     def read(self):
         return {"providers": self.providers}
 
     def get_secret(self, key):
-        return {"api_key": "UPSTREAM-SECRET", "proxy_key": "LOCAL-SECRET"} if key == "provider:p" else None
+        return self.secrets.get(key)
 
 
 class ProxyTests(unittest.TestCase):
@@ -214,6 +215,7 @@ class ProxyTests(unittest.TestCase):
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         self.upstream_url = f"http://127.0.0.1:{self.upstream.server_port}"
         self.store = FakeStore(self.upstream_url)
+        self.route_id = "p"
         self.proxy = Proxy(self.store, self.telemetry, allow_local_upstream=True)
 
         class Handler(BaseHTTPRequestHandler):
@@ -223,7 +225,7 @@ class ProxyTests(unittest.TestCase):
                 pass
 
             def do_POST(self):
-                owner.proxy.handle(self, "p", self.path)
+                owner.proxy.handle(self, owner.route_id, self.path)
 
             do_GET = do_POST
 
@@ -334,7 +336,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_gemini_mapping_and_reasoning_usage(self):
         self.mode = "gemini"
-        self.store.providers[0].update(protocol="gemini", base_url=self.upstream_url, model="gemini-upstream")
+        self.store.providers[0].update(client="antigravity", protocol="gemini", base_url=self.upstream_url, model="gemini-upstream")
         body = {"generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH", "thinkingBudget": 2000}}, "contents": []}
         connection, response = self.request("/v1beta/models/gemini-ui:streamGenerateContent?alt=sse", body)
         self.finish(connection, response)
@@ -354,7 +356,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_gemini_selected_extra_model_keeps_its_real_id_and_cli_alias_maps_to_default(self):
         self.mode = "gemini"
-        self.store.providers[0].update(protocol="gemini", base_url=self.upstream_url, model="gemini-a", extra_models=["gemini-b"])
+        self.store.providers[0].update(client="antigravity", protocol="gemini", base_url=self.upstream_url, model="gemini-a", extra_models=["gemini-b"])
         for requested, forwarded in (("gemini-a", "gemini-a"), ("gemini-b", "gemini-b"), ("cli-alias", "gemini-a")):
             conn, resp = self.request("/v1beta/models/" + requested + ":generateContent", {"contents": []})
             self.assertEqual(resp.status, 200)
@@ -363,7 +365,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_desktop_gemini_stream_adapts_json_and_diagnoses_empty_or_invalid_replies(self):
         model = "gemini-4-neon"
-        self.store.providers[0].update(protocol="gemini", base_url=self.upstream_url, model=model)
+        self.store.providers[0].update(client="antigravity", protocol="gemini", base_url=self.upstream_url, model=model)
         path = "/v1beta/models/" + model + ":streamGenerateContent?alt=sse"
         for mode in ("gemini_buffered", "gemini_empty", "empty_body", "upstream_html", "wrong_wire_format"):
             with self.subTest(mode=mode):
@@ -396,7 +398,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_gateway_openai_chat_stream_keeps_tool_calls_and_terminal_usage(self):
         self.mode = "chat_stream"
-        self.store.providers[0]["model"] = "gemini-4-carbon"
+        self.store.providers[0].update(client="antigravity", model="gemini-4-carbon")
         payload = {"model": "gemini-4-carbon", "stream": True, "stream_options": {"include_usage": True},
                    "messages": [{"role": "user", "content": "DO NOT LOG"}], "reasoning_effort": "high",
                    "tools": [{"type": "function", "function": {"name": "read_file",
@@ -446,7 +448,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_gateway_genai_bearer_stream_preserves_body_and_usage(self):
         self.mode = "gemini_stream"
-        self.store.providers[0].update(protocol="gemini", model="gemini-4-carbon")
+        self.store.providers[0].update(client="antigravity", protocol="gemini", model="gemini-4-carbon")
         payload = {"contents": [{"role": "user", "parts": [{"text": "DO NOT LOG"}]}],
                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH", "thinkingBudget": 2000}},
                    "tools": [{"functionDeclarations": [{"name": "read_file",
@@ -500,7 +502,7 @@ class ProxyTests(unittest.TestCase):
         for protocol, base_suffix, path in routes:
             with self.subTest(protocol=protocol, base_suffix=base_suffix, path=path):
                 self.seen.clear()
-                self.store.providers[0].update(protocol=protocol, base_url=self.upstream_url + base_suffix)
+                self.store.providers[0].update(client="antigravity", protocol=protocol, base_url=self.upstream_url + base_suffix)
                 connection, response = self.request(path, method="GET")
                 self.assertEqual(response.status, 200)
                 catalog = json.loads(self.finish(connection, response))
@@ -531,6 +533,61 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(response.status, 404)
         self.finish(connection, response)
         self.assertFalse(self.seen)
+
+    def test_foreign_client_endpoints_are_rejected_before_forwarding(self):
+        for client, protocol, path, method in (
+                ("codex", "openai", "/v1/chat/completions", "POST"),
+                ("codex", "openai", "/v1beta/models", "GET"),
+                ("codex", "gemini", "/v1beta/models/demo:generateContent", "POST"),
+                ("antigravity", "openai", "/v1/responses", "POST"),
+                ("antigravity", "openai", "/v1/responses/compact", "POST"),
+                ("antigravity", "gemini", "/v1/responses", "POST"),
+                (None, "openai", "/v1/models", "GET")):
+            with self.subTest(client=client, protocol=protocol, path=path):
+                self.store.providers[0].update(client=client, protocol=protocol)
+                conn, res = self.request(path, method=method)
+                self.assertEqual(res.status, 404)
+                self.finish(conn, res)
+        self.assertEqual(self.seen, [])
+
+    def test_old_shared_gateway_uses_only_legacy_key_for_the_chat_endpoint(self):
+        old_id, clone_id = "a" * 32, "b" * 32
+        original = self.store.providers[0]
+        original["id"] = old_id
+        self.store.secrets["provider:" + old_id] = self.store.secrets.pop("provider:p")
+        clone = {**original, "id": clone_id, "client": "antigravity", "legacy_proxy_id": old_id}
+        self.store.providers.append(clone)
+        self.store.secrets["provider:" + clone_id] = {
+            "proxy_key": "NEW-LOCAL", "legacy_proxy_key": "LOCAL-SECRET", "api_key": "CLONE-UPSTREAM"}
+
+        def call(pid, path, key, expected_code, upstream_key=None):
+            self.route_id = pid
+            before = len(self.seen)
+            conn, response = self.request(path, method="GET" if path.endswith("/models") else "POST",
+                                          headers={"Authorization": "Bearer " + key})
+            self.assertEqual(response.status, expected_code)
+            self.finish(conn, response)
+            if upstream_key:
+                self.assertEqual(self.seen[-1][1]["Authorization"], "Bearer " + upstream_key)
+            else:
+                self.assertEqual(len(self.seen), before)
+
+        chat = "/v1/chat/completions"
+        call(old_id, chat, "LOCAL-SECRET", 200, "CLONE-UPSTREAM")
+        call(old_id, "/v1/responses", "LOCAL-SECRET", 200, "UPSTREAM-SECRET")
+        call(old_id, "/v1/models", "LOCAL-SECRET", 200, "UPSTREAM-SECRET")
+        call(old_id, chat, "NEW-LOCAL", 401)
+        call(clone_id, chat, "LOCAL-SECRET", 401)
+        call(clone_id, chat, "NEW-LOCAL", 200, "CLONE-UPSTREAM")
+        call(clone_id, "/v1/responses", "NEW-LOCAL", 404)
+        self.store.providers.remove(original)
+        call(old_id, chat, "LOCAL-SECRET", 200, "CLONE-UPSTREAM")
+        clone["legacy_proxy_retired"] = True
+        call(old_id, chat, "LOCAL-SECRET", 404)
+        call(clone_id, chat, "NEW-LOCAL", 200, "CLONE-UPSTREAM")
+        clone.pop("legacy_proxy_retired")
+        self.store.secrets["provider:" + clone_id].pop("legacy_proxy_key")
+        call(old_id, chat, "LOCAL-SECRET", 404)
 
 
 if __name__ == "__main__":

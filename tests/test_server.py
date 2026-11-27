@@ -108,11 +108,11 @@ class ServerTests(unittest.TestCase):
         with responses_upstream() as (first, first_calls), responses_upstream() as (second, second_calls):
             members = []
             for index, url in enumerate((first, second)):
-                row = post('/api/providers/save', {'name': f'Upstream {index}', 'model': 'same-model',
+                row = post('/api/providers/save', {'client': 'codex', 'name': f'Upstream {index}', 'model': 'same-model',
                            'extra_models': ['extra'], 'base_url': url, 'api_key': f'test-key-{index}'})['provider']
                 members.append(row['id'])
-            self.assertEqual(post('/api/providers/models', {'id': members[0]})['models'], ['extra', 'same-model'])
-            self.assertEqual(self.call('/api/providers/models', {'id': members[1]})[0], 400)
+            self.assertEqual(post('/api/providers/models', {'client': 'codex', 'id': members[0]})['models'], ['extra', 'same-model'])
+            self.assertEqual(self.call('/api/providers/models', {'client': 'codex', 'id': members[1]})[0], 400)
             plan = post('/api/codex/plan', {'kind': 'aggregation', 'selection': {'members': members, 'default_id': members[0]}})
             self.assertFalse(self.app.codex.config.exists())
             activation = post('/api/codex/activate', {'plan_id': plan['plan_id']})
@@ -145,14 +145,14 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(infer(catalog[2]['slug']), 404)
             self.app.codex.restore_backup(self.store.load_backup(single['backup_id']))
             self.assertEqual(infer(catalog[2]['slug']), 200)
-            post('/api/providers/save', {'id': members[1], 'name': 'Moved', 'base_url': first, 'api_key': 'new-test-key'})
+            post('/api/providers/save', {'client': 'codex', 'id': members[1], 'name': 'Moved', 'base_url': first, 'api_key': 'new-test-key'})
             self.assertEqual(infer(catalog[2]['slug']), 409)
             self.assertEqual(len(first_calls), 2)
             self.app.codex.restore_backup(self.store.load_backup(activation['backup_id']))
             self.assertFalse(self.app.codex.config.exists())
 
     def test_aggregation_rejects_changed_model_list_before_activation(self):
-        provider = self.app.save_provider({'name': 'Test', 'model': 'a', 'api_key': 'test', 'base_url': 'http://127.0.0.1:1313'})['provider']
+        provider = self.app.save_provider({'client': 'codex', 'name': 'Test', 'model': 'a', 'api_key': 'test', 'base_url': 'http://127.0.0.1:1313'})['provider']
         selection = {'members': [provider['id']], 'default_id': provider['id']}
         plan = self.app.codex.plan('aggregation', None, selection)
         self.app.save_provider({**provider, 'extra_models': ['b']})
@@ -161,13 +161,13 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(self.app.codex.config.exists())
 
     def test_gemini_model_discovery_keeps_same_origin_and_deduplicates_pages(self):
-        data = {"name": "Gemini", "protocol": "gemini", "base_url": "http://127.0.0.1:1313",
+        data = {"client": "antigravity", "name": "Gemini", "protocol": "gemini", "base_url": "http://127.0.0.1:1313",
                 "model": "gemini-a", "extra_models": ["gemini-b"], "api_key": "test-key"}
         provider = self.app.save_provider(data)['provider']
         pages = [{"models": [{"name": "models/gemini-a"}], "nextPageToken": "token/+?"},
                  {"models": [{"name": "models/gemini-a"}, {"name": "models/gemini-b"}, {"name": "bad/path"}]}]
         with patch("agent_switch.server.json_request", side_effect=pages) as fetch:
-            code, _, raw = self.call('/api/providers/models', {'id': provider['id']})
+            code, _, raw = self.call('/api/providers/models', {'client': 'antigravity', 'id': provider['id']})
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)['models'], ['gemini-a', 'gemini-b'])
         endpoint = data['base_url'] + '/v1beta/models'
@@ -177,7 +177,7 @@ class ServerTests(unittest.TestCase):
             self.app.save_provider({**provider, "extra_models": ["wrong/path"]})
 
     def test_aggregation_capabilities_are_scoped_to_known_models(self):
-        site = {'name': 'Legacy', 'model': 'base', 'extra_models': ['other'], 'effort': 'low',
+        site = {'client': 'codex', 'name': 'Legacy', 'model': 'base', 'extra_models': ['other'], 'effort': 'low',
                 'api_key': 'test', 'base_url': 'http://127.0.0.1:1313'}
         first = self.app.save_provider(site)['provider']
         self.store.update(lambda state: state['providers'][0].pop('aggregation_capabilities'))
@@ -201,16 +201,60 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([m['supports_reasoning_summaries'] for m in models], [True, False, True, True])
         self.assertTrue(all(m['default_reasoning_summary'] == 'none' for m in models))
 
-    def test_delete_shared_provider_removes_key_and_preserves_usage(self):
+    def test_same_endpoint_providers_have_independent_credentials_models_and_lifecycle(self):
+        shared = {'name': 'Same service', 'base_url': 'http://127.0.0.1:1414', 'model': 'same-model'}
+        peers = {}
+        for client in ('codex', 'antigravity'):
+            peers[client] = self.app.save_provider({**shared, 'client': client, 'api_key': 'test-' + client})['provider']
+        codex, ag = peers['codex'], peers['antigravity']
+        self.assertNotEqual(codex['id'], ag['id'])
+        credentials = {client: self.store.get_secret('provider:' + p['id']) for client, p in peers.items()}
+        self.assertNotEqual(credentials['codex']['proxy_key'], credentials['antigravity']['proxy_key'])
+        with patch('agent_switch.server.json_request') as discovery:
+            for client, p in peers.items():
+                wrong = 'antigravity' if client == 'codex' else 'codex'
+                for endpoint in ('save', 'delete', 'models'):
+                    with self.subTest(endpoint=endpoint, client=client):
+                        self.assertEqual(self.call('/api/providers/' + endpoint, {**p, 'client': wrong})[0], 400)
+            discovery.assert_not_called()
+        self.assertEqual(self.call('/api/antigravity/last-request', {'id': codex['id']})[0], 400)
+        self.assertEqual(self.call('/api/codex/plan', {'kind': 'provider', 'id': ag['id']})[0], 400)
+        self.assertEqual(self.call('/api/providers/save', {**shared, 'api_key': 'test'})[0], 400)
+        self.assertEqual(self.call('/api/providers/save', {**codex, 'protocol': 'gemini'})[0], 400)
+        self.app.save_provider({**codex, 'model': 'new-model', 'api_key': 'rotated-test'})
+        self.assertEqual(next(p for p in self.store.read()['providers'] if p['client'] == 'antigravity'), ag)
+        self.assertEqual(self.app.delete_provider(codex['id'], 'codex')['deleted'], True)
+        self.assertIsNone(self.store.get_secret('provider:' + codex['id']))
+        self.assertEqual(self.store.get_secret('provider:' + ag['id']), credentials['antigravity'])
+        self.assertEqual(self.store.read()['providers'], [ag])
+
+    def test_legacy_chat_route_survives_cosmetic_edits_and_expires_on_key_rotation(self):
+        p = self.app.save_provider({'client': 'antigravity', 'name': 'Legacy', 'base_url': 'http://127.0.0.1:1414',
+                                    'model': 'demo', 'api_key': 'old-test'})['provider']
+        self.store.update(lambda s: s['providers'][0].update(legacy_proxy_id='old-route', legacy_proxy_retired=True))
+        sid = 'provider:' + p['id']
+        current = self.store.get_secret(sid)
+        self.store.put_secret(sid, {**current, 'legacy_proxy_key': 'old-proxy-test'})
+        same = self.app.save_provider({**p, 'name': 'Renamed'})['provider']
+        self.assertEqual(same['legacy_proxy_id'], 'old-route')
+        self.assertTrue(same['legacy_proxy_retired'])
+        self.assertEqual(self.store.get_secret(sid)['legacy_proxy_key'], 'old-proxy-test')
+        rotated = self.app.save_provider({**same, 'api_key': 'new-test'})['provider']
+        self.assertNotIn('legacy_proxy_id', rotated)
+        self.assertNotIn('legacy_proxy_retired', rotated)
+        self.assertNotIn('legacy_proxy_key', self.store.get_secret(sid))
+        self.assertEqual(self.store.get_secret(sid)['proxy_key'], current['proxy_key'])
+
+    def test_delete_codex_provider_removes_key_and_preserves_usage(self):
         def create(name):
-            return self.app.save_provider({'name': name, 'base_url': 'http://127.0.0.1:1414',
+            return self.app.save_provider({'client': 'codex', 'name': name, 'base_url': 'http://127.0.0.1:1414',
                                            'model': 'demo', 'api_key': 'test-' + name})['provider']['id']
         first, second = create('first'), create('second')
         self.store.update(lambda s: s['settings'].update(codex_aggregation={'members': [first, second], 'default_id': first}))
         self.app.telemetry.record({'provider_id': first, 'provider_name': 'first', 'model': 'demo',
                                    'request_id': 'history-test', 'source': 'proxy', 'status': 'success'})
-        self.assertEqual(self.call('/api/providers/delete', {'id': first}, authorized=False)[0], 401)
-        self.assertEqual(self.call('/api/providers/delete', {'id': first})[0], 200)
+        self.assertEqual(self.call('/api/providers/delete', {'client': 'codex', 'id': first}, authorized=False)[0], 401)
+        self.assertEqual(self.call('/api/providers/delete', {'client': 'codex', 'id': first})[0], 200)
         state = self.store.read()
         self.assertEqual([p['id'] for p in state['providers']], [second])
         self.assertEqual(state['settings']['codex_aggregation'], {'members': [second], 'default_id': second})
@@ -218,29 +262,31 @@ class ServerTests(unittest.TestCase):
         self.assertIsNone(self.store.get_secret('provider:' + first))
         self.assertTrue(self.store.get_secret('provider:' + second))
         self.assertEqual(self.app.telemetry.list_events(1)[0]['provider_name'], 'first')
-        self.assertEqual(self.call('/api/providers/save', {'id': first, 'name': 'stale'})[0], 400)
+        self.assertEqual(self.call('/api/providers/save', {'client': 'codex', 'id': first, 'name': 'stale'})[0], 400)
 
     def test_delete_protects_both_clients_and_active_aggregate(self):
-        pid = self.app.save_provider({'name': 'saved', 'model': 'demo', 'api_key': 'saved-test',
+        pid = self.app.save_provider({'client': 'codex', 'name': 'saved', 'model': 'demo', 'api_key': 'saved-test',
                                      'base_url': 'http://127.0.0.1:1414'})['provider']['id']
         with patch.object(self.app.codex, 'status', return_value={'active': {'kind': 'provider', 'id': pid}}):
-            self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 400)
-        with patch.object(self.app.antigravity, 'status', return_value={'desktop': {'gateway': {'mode': 'provider', 'provider_id': pid}}}):
-            self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 400)
+            self.assertEqual(self.call('/api/providers/delete', {'client': 'codex', 'id': pid})[0], 400)
+        ag = self.app.save_provider({'client': 'antigravity', 'name': 'saved', 'model': 'demo',
+                                     'api_key': 'saved-test', 'base_url': 'http://127.0.0.1:1414'})['provider']['id']
+        with patch.object(self.app.antigravity, 'status', return_value={'desktop': {'gateway': {'mode': 'provider', 'provider_id': ag}}}):
+            self.assertEqual(self.call('/api/providers/delete', {'client': 'antigravity', 'id': ag})[0], 400)
         plan = self.app.codex.plan('aggregation', None, {'members': [pid], 'default_id': pid})
         self.app.codex.activate(plan['plan_id'])
-        self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 400)
+        self.assertEqual(self.call('/api/providers/delete', {'client': 'codex', 'id': pid})[0], 400)
         self.assertTrue(self.store.get_secret('provider:' + pid))
         one = self.app.codex.plan('provider', pid)
         backup = self.app.codex.activate(one['plan_id'])['backup_id']
         original = self.store.load_backup(backup)
         with patch.object(self.app.codex, 'status', return_value={'connection': 'official'}):
-            self.app.delete_provider(pid)
+            self.app.delete_provider(pid, 'codex')
         with self.assertRaisesRegex(ValueError, '已删除'):
             self.app.codex.restore_backup(original)
 
     def test_interrupted_key_cleanup_is_retried(self):
-        pid = self.app.save_provider({'name': 'pending', 'model': 'demo', 'api_key': 'delete-me',
+        pid = self.app.save_provider({'client': 'codex', 'name': 'pending', 'model': 'demo', 'api_key': 'delete-me',
                                      'base_url': 'http://127.0.0.1:1414'})['provider']['id']
         key = self.store._secret_path('provider:' + pid)
         unlink = Path.unlink
@@ -249,7 +295,7 @@ class ServerTests(unittest.TestCase):
                 raise PermissionError()
             return unlink(path, *args, **kwargs)
         with patch.object(Path, 'unlink', deny_key):
-            self.assertEqual(self.call('/api/providers/delete', {'id': pid})[0], 200)
+            self.assertEqual(self.call('/api/providers/delete', {'client': 'codex', 'id': pid})[0], 200)
         self.assertEqual(self.store.read()['pending_provider_deletions'], [pid])
         self.assertFalse(self.store.read()['providers'])
         self.assertEqual(self.store.finish_provider_deletions(), [])
@@ -266,7 +312,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn("providers", json.loads(body))
 
     def test_codex_connection_choice_and_switch_via_dashboard(self):
-        provider = self.app.save_provider({"name": "Fixture", "protocol": "openai",
+        provider = self.app.save_provider({"client": "codex", "name": "Fixture", "protocol": "openai",
                                            "base_url": "https://fixture.example/v1",
                                            "model": "fixture-model", "api_key": "fixture-key"})["provider"]
         code, _, _ = self.call("/api/settings/save", {"codex_proxy_enabled": "false"})
@@ -296,7 +342,7 @@ class ServerTests(unittest.TestCase):
         return self.app.antigravity
 
     def test_antigravity_diagnosis_reads_only_the_selected_model_and_provider(self):
-        provider = self.app.save_provider({"name": "Fixture", "protocol": "gemini",
+        provider = self.app.save_provider({"client": "antigravity", "name": "Fixture", "protocol": "gemini",
             "base_url": "https://fixture.example", "model": "gemini-4-neon", "api_key": "fixture-key"})["provider"]
         path = "/api/antigravity/last-request"
         payload = {"id": provider["id"]}
@@ -313,7 +359,7 @@ class ServerTests(unittest.TestCase):
 
     def test_antigravity_desktop_configuration_and_launch_via_dashboard(self):
         manager = self.isolated_antigravity()
-        code, _, body = self.call("/api/providers/save", {"name": "AnyRouter fixture", "protocol": "openai",
+        code, _, body = self.call("/api/providers/save", {"client": "antigravity", "name": "AnyRouter fixture", "protocol": "openai",
                               "base_url": "https://anyrouter.top", "model": "gemini-4-carbon", "api_key": "fixture-api-key"})
         self.assertEqual(code, 200, body)
         provider = json.loads(body)["provider"]
@@ -343,7 +389,7 @@ class ServerTests(unittest.TestCase):
 
     def test_antigravity_connection_setting_and_official_restore_via_dashboard(self):
         self.isolated_antigravity()
-        provider = self.app.save_provider({"name": "Fixture", "protocol": "openai", "base_url": "https://fixture.example/v1",
+        provider = self.app.save_provider({"client": "antigravity", "name": "Fixture", "protocol": "openai", "base_url": "https://fixture.example/v1",
                                           "model": "gemini-4-carbon", "api_key": "fixture-api-key"})["provider"]
         code, _, _ = self.call("/api/settings/save", {"antigravity_proxy_enabled": "false"})
         self.assertEqual(code, 400)
@@ -689,7 +735,7 @@ class ServerTests(unittest.TestCase):
 
     def test_provider_save_is_local_and_public_state_hides_keys(self):
         # Port 9 has no fake inference service: creation must never probe it.
-        status, _, body = self.call("/api/providers/save", data={"name": "fixture", "base_url": "http://127.0.0.1:9",
+        status, _, body = self.call("/api/providers/save", data={"client": "codex", "name": "fixture", "base_url": "http://127.0.0.1:9",
                                    "model": "m", "api_key": "UPSTREAM-DO-NOT-ECHO", "protocol": "openai"})
         self.assertEqual(status, 200, body)
         provider = json.loads(body)["provider"]
@@ -704,7 +750,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.store.read()["providers"][0]["base_url"], provider["base_url"])
 
     def test_proxy_requires_its_own_key_even_with_management_token(self):
-        provider = {"name": "fixture", "base_url": "http://127.0.0.1:9", "model": "m", "api_key": "fixture-key", "protocol": "openai"}
+        provider = {"client": "codex", "name": "fixture", "base_url": "http://127.0.0.1:9", "model": "m", "api_key": "fixture-key", "protocol": "openai"}
         saved = json.loads(self.call("/api/providers/save", data=provider)[2])["provider"]
         status, _, body = self.call(f'/proxy/{saved["id"]}/v1/responses', data={"model": "m"})
         self.assertEqual(status, 401)
