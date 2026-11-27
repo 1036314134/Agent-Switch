@@ -6,13 +6,34 @@ from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+MODEL_FIELDS = ("request_model", "forwarded_model", "response_model")
 SEARCH_FIELDS = (
-    "request_model", "forwarded_model", "response_model", "provider_name", "provider_id",
+    *MODEL_FIELDS, "provider_name", "provider_id",
     "requested_effort", "response_effort", "session_id", "role", "request_id", "response_id",
 )
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MICROSECOND = timedelta(microseconds=1)
 HOUR_US = 3_600_000_000
+
+
+def provider_filter_key(provider_id, name):
+    """Keep name-only records distinct from provider IDs, including IDs with reserved prefixes."""
+    if provider_id:
+        return "id:" + provider_id if provider_id.startswith(("id:", "name:")) else provider_id
+    return "name:" + name if name else None
+
+
+def same_codex_response(proxy, session):
+    if proxy.get("source") != "proxy" or session.get("source") != "codex_session":
+        return False
+    if not proxy.get("response_id") or proxy["response_id"] != session.get("response_id"):
+        return False
+    if (proxy.get("session_id") and session.get("session_id")
+            and proxy["session_id"] != session["session_id"]):
+        return False
+    provider = session.get("provider_id")
+    return (proxy.get("protocol") in (None, "openai") and bool(provider)
+            and provider in ("agent_switch", "custom", proxy.get("provider_id")))
 
 
 def utc_microseconds(value, *, require_offset=False):
@@ -116,12 +137,18 @@ def query_events(db, query_string, price_view=None):
     db.create_function("reference_cost", 1,
                        (lambda payload: price_view(json.loads(payload))["estimate_usd"]) if price_view else (lambda _: None),
                        deterministic=True)
-    pairs = parse_qsl(query_string, keep_blank_values=True, max_num_fields=9)
+    allowed = {"q", "source", "status", "model", "provider", "page", "size", "through", "from", "to", "trend_zone"}
+    pairs = parse_qsl(query_string, keep_blank_values=True, max_num_fields=len(allowed))
     params = dict(pairs)
-    if len(pairs) != len(params) or params.keys() - {"q", "source", "status", "page", "size", "through", "from", "to", "trend_zone"}:
+    if len(pairs) != len(params) or params.keys() - allowed:
         raise ValueError("查询参数无效。")
     query = params.get("q", "").strip()
     source, status = params.get("source", ""), params.get("status", "")
+    model, provider = params.get("model", ""), params.get("provider", "")
+    name_only = provider.startswith("name:")
+    provider_value = provider.removeprefix("name:") if name_only else provider.removeprefix("id:")
+    if len(model) > 300 or len(provider_value) > 300 or (provider and not provider_value):
+        raise ValueError("筛选条件无效。")
     if len(query) > 200 or source not in ("", "proxy", "codex_session", "antigravity_session") or status not in ("", "success", "error", "incomplete"):
         raise ValueError("筛选条件无效。")
     page = _integer(params.get("page", "1"), 1, 2**31 - 1)
@@ -161,6 +188,26 @@ def query_events(db, query_string, price_view=None):
     if status:
         conditions.append("json_extract(payload, '$.status') = :status")
         values["status"] = status
+    if provider:
+        if name_only:
+            conditions.append("NULLIF(json_extract(payload, '$.provider_id'), '') IS NULL "
+                              "AND json_extract(payload, '$.provider_name') = :provider")
+        else:
+            conditions.append("json_extract(payload, '$.provider_id') = :provider")
+        values["provider"] = provider_value
+    if model:
+        # A Codex session can display a returned model from a uniquely matched proxy response.
+        db.create_function("same_codex_response", 2, lambda p, s: same_codex_response(json.loads(p), json.loads(s)),
+                           deterministic=True)
+        fields = ", ".join(f"json_extract(payload, '$.{field}')" for field in MODEL_FIELDS)
+        conditions.append(f"""(:model IN ({fields}) OR (
+            source = 'codex_session' AND response_id IS NOT NULL
+            AND NULLIF(json_extract(payload, '$.response_model'), '') IS NULL
+            AND :model = (SELECT MAX(json_extract(proxy.payload, '$.response_model')) FROM events AS proxy
+                          WHERE proxy.response_id = events.response_id AND proxy.source = 'proxy'
+                            AND proxy.id <= :through AND same_codex_response(proxy.payload, events.payload)
+                          HAVING COUNT(*) = 1)))""")
+        values["model"] = model
     if query:
         conditions.append("(" + " OR ".join(
             f"instr(lower(json_extract(payload, '$.{field}')), lower(:term)) > 0"
@@ -169,7 +216,7 @@ def query_events(db, query_string, price_view=None):
         values["term"] = query
     where = " WHERE " + " AND ".join(conditions)
     summary = None
-    if date_filtered or source or status or query or "through" in params:
+    if date_filtered or source or status or model or provider or query or "through" in params:
         # Excluded observations stay searchable and visible, just as in the full ledger.
         aggregate = db.execute("""
             SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE included) AS requests,

@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.3。
+当前版本：0.8.4。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-下载便携版后解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.3\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.4\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和自动签到继续运行。托盘菜单可重新打开窗口或退出程序；**退出程序会停止代理和自动签到**。如果托盘不可用，窗口关闭会直接退出，避免留下无法重新打开的后台程序。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.3" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.4" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -47,7 +47,7 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | Antigravity CLI 第三方 | 使用官方 Gemini API 模式、每服务商独立配置目录、仅子进程环境变量；需要已安装 `agy` CLI |
 | Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
 | 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
-| 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
+| 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、模型、供应商、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
 | 估价 | 内置可溯源的模型参考价，支持自定义报价。按输入、缓存读取、可核对的缓存写入及输出用量计算，调用详情显示估价依据 |
 
 ## Codex
@@ -129,7 +129,7 @@ Antigravity 官方模式的历史用量需要客户端已经导出对应的 `tra
 
 ## 模型、思考强度和计费含义
 
-“总览”和“调用明细”共用调用时间范围。每次启动默认显示本机当天零点以来的统计，可选择全部历史、最近 24 小时、最近 7 / 14 / 30 天，或按本地时间自定义起止日期。“调用明细”的 Token 柱状图分段显示输入和输出，跟随时间、关键词、来源和状态筛选。悬停可查看数值，翻页保留整个筛选范围的统计。
+“总览”和“调用明细”共用调用时间范围。每次启动默认显示本机当天零点以来的统计，可选择全部历史、最近 24 小时、最近 7 / 14 / 30 天，或按本地时间自定义起止日期。“调用明细”支持组合筛选模型、供应商、来源、状态和关键词。模型下拉框匹配请求、转发或返回的完整模型名称，供应商下拉框包含历史记录中出现过的供应商。汇总卡片和 Token 趋势图统计全部匹配记录，翻页后仍可查看整个筛选范围的用量。CSV 导出当前页的明细。
 
 打开“调用明细”即可查看本机已有历史。程序启动后优先读取近期活动会话，随后在后台补齐归档，每轮完成后约 30 秒检查一次新增用量。首次同步较大的历史目录需要一些时间，页面显示已处理的文件数。也可点击“立即同步”，或用“导入其他日志”选择自定义文件或目录。
 

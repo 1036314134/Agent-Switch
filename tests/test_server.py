@@ -716,6 +716,43 @@ class ServerTests(unittest.TestCase):
         for invalid in ("size=201", "page=-1", "q=" + "x" * 201, "status=x", "q=a&q=b"):
             self.assertEqual(self.call(base + "?" + invalid)[0], 400)
 
+    def test_usage_model_and_provider_filters_share_pagination_totals_and_trend(self):
+        base = "/api/usage/events?"
+        def query(**params):
+            status, _, body = self.call(base + urlencode(params))
+            self.assertEqual(status, 200, body)
+            return json.loads(body)
+
+        common = dict(source="proxy", timestamp="2026-01-01T00:00:00Z", status="success", input_tokens=3)
+        model = "m%_+ /测试"
+        legacy = "p"  # A historical name can coincide with another provider's ID.
+        for fields in (dict(provider_id="p", provider_name="Old", request_model=model),
+                       dict(provider_id="p", provider_name="Renamed", forwarded_model=model),
+                       dict(provider_id="p", response_model=model, excluded_from_totals=True),
+                       dict(provider_id="p", request_model=model + "-other"),
+                       dict(provider_id="p2", provider_name="Renamed", response_model=model),
+                       dict(provider_name=legacy, request_model="archived-only", excluded_from_totals=True)):
+            self.app.telemetry.record({**common, **fields})
+        first = query(model=model, provider="p", size=1, trend_zone="UTC")
+        self.assertEqual((first["total"], first["pages"], first["summary"]["requests"]), (3, 3, 2))
+        self.assertEqual(first["summary"]["input_tokens"], 6)
+        self.assertEqual(first["trend"]["buckets"][0]["input_tokens"], 6)
+        options = json.loads(self.call("/api/state")[2])["summary"]["filter_options"]
+        self.assertEqual(set(options["models"]), {model, model + "-other", "archived-only"})
+        self.assertEqual(options["providers"], {"p": "Renamed", "p2": "Renamed", "name:" + legacy: legacy})
+        self.app.telemetry.record(dict(common, provider_id="p", response_model=model))
+        last = query(model=model, provider="p", through=first["through"], page=3, size=1, trend_zone="UTC")
+        self.assertEqual(last["events"][0]["provider_name"], "Old")
+        self.assertEqual(last["trend"], first["trend"])
+        self.assertEqual(query(model=model)["total"], 5)
+        self.assertEqual(query(provider="p2")["total"], 1)
+        self.assertEqual(query(provider="name:" + legacy)["summary"]["requests"], 0)
+        self.assertEqual(query(provider="name:" + legacy, model=model)["total"], 0)
+        self.app.telemetry.record(dict(common, provider_id="name:p", response_model="rare"))
+        self.assertEqual(query(provider="id:name:p")["events"][0]["response_model"], "rare")
+        self.assertEqual(query(provider="name:p")["total"], 1)
+        self.assertEqual(self.call(base + urlencode({"model": "x" * 301}))[0], 400)
+
     def test_usage_date_range_uses_instants_for_rows_order_and_totals(self):
         # One millisecond on the local calendar, including mixed historical encodings.
         start = "2026-11-26T00:00:00.250+08:00"

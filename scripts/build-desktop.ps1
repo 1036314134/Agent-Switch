@@ -59,7 +59,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $projectRoot 'requirements-desktop.txt') -Destination (Join-Path $bundle 'requirements-desktop.txt')
     $bundleDocs = Join-Path $bundle 'docs'
     New-Item -ItemType Directory -Path $bundleDocs -Force | Out-Null
-    foreach ($document in @('desktop.md', 'research.md')) {
+    foreach ($document in @('desktop.md', 'research.md', 'version-control.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot ('docs\' + $document)) -Destination (Join-Path $bundleDocs $document)
     }
     $dist = Join-Path $projectRoot 'dist'

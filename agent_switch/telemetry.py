@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .usage_query import query_events, utc_microseconds
+from .usage_query import MODEL_FIELDS, provider_filter_key, query_events, same_codex_response, utc_microseconds
 from .pricing import ANYROUTER_DEFAULT, billable_input, observed_model, official_estimate
 
 
@@ -41,19 +41,6 @@ def count(value):
 
 def _text(value):
     return value[:300] if isinstance(value, str) else None
-
-
-def _same_codex_response(proxy, session):
-    if proxy.get("source") != "proxy" or session.get("source") != "codex_session":
-        return False
-    if not proxy.get("response_id") or proxy["response_id"] != session.get("response_id"):
-        return False
-    if (proxy.get("session_id") and session.get("session_id")
-            and proxy["session_id"] != session["session_id"]):
-        return False
-    provider = session.get("provider_id")
-    return (proxy.get("protocol") in (None, "openai") and bool(provider)
-            and provider in ("agent_switch", "custom", proxy.get("provider_id")))
 
 
 def _fill_usage_from_session(proxy, session):
@@ -245,13 +232,13 @@ class Telemetry:
             for row in matches:
                 old = json.loads(row["payload"])
                 same_provider = old.get("provider_id") == clean["provider_id"]
-                if _same_codex_response(clean, old):
+                if same_codex_response(clean, old):
                     _fill_usage_from_session(clean, old)
                     if not old.get("excluded_from_totals"):
                         old["excluded_from_totals"] = True
                         db.execute("UPDATE events SET payload=? WHERE id=?", (json.dumps(old), row["id"]))
                         self._summary_cache = None
-                elif _same_codex_response(old, clean) and not old.get("excluded_from_totals"):
+                elif same_codex_response(old, clean) and not old.get("excluded_from_totals"):
                     if _fill_usage_from_session(old, clean):
                         db.execute("UPDATE events SET payload=? WHERE id=?", (json.dumps(old), row["id"]))
                         self._summary_cache = None
@@ -310,7 +297,7 @@ class Telemetry:
             page = query_events(db, query_string, apply)
             for event in page["events"]:
                 apply(event)
-            self._with_proxy_responses(db, page["events"])
+            self._with_proxy_responses(db, page["events"], page["through"])
             return page
 
     def latest_model_proxy_event(self, provider_id, models):
@@ -328,7 +315,7 @@ class Telemetry:
         return {key: event.get(key) for key in ("timestamp", "status", "http_status", "error_code", "forwarded_model", "response_model")}
 
     @staticmethod
-    def _with_proxy_responses(db, events):
+    def _with_proxy_responses(db, events, through=None):
         """Correlate old and new session records without changing source rows or counted usage."""
         sessions = [event for event in events if event.get("source") == "codex_session" and event.get("response_id")]
         ids = {event["response_id"] for event in sessions}
@@ -336,11 +323,15 @@ class Telemetry:
             return events
         matches = {}
         placeholders = ",".join("?" for _ in ids)
-        for row in db.execute(f"SELECT response_id,payload FROM events WHERE response_id IN ({placeholders}) "
-                              "AND source='proxy'", tuple(ids)):
+        sql = f"SELECT response_id,payload FROM events WHERE response_id IN ({placeholders}) AND source='proxy'"
+        params = tuple(ids)
+        if through is not None:
+            sql += " AND id <= ?"
+            params += (through,)
+        for row in db.execute(sql, params):
             matches.setdefault(row["response_id"], []).append(json.loads(row["payload"]))
         for event in sessions:
-            observed = [proxy for proxy in matches.get(event["response_id"], ()) if _same_codex_response(proxy, event)]
+            observed = [proxy for proxy in matches.get(event["response_id"], ()) if same_codex_response(proxy, event)]
             if len(observed) != 1:
                 continue
             proxy = observed[0]
@@ -363,9 +354,14 @@ class Telemetry:
                 return self._summary_cache
             result = empty()
             result.update(by_source={}, by_model={}, excluded_records=0)
+            models, providers = set(), {}
             apply = _price_view(db)
-            for row in db.execute("SELECT payload FROM events"):
+            for row in db.execute("SELECT payload FROM events ORDER BY id"):
                 item = json.loads(row[0])
+                models.update(item[field] for field in MODEL_FIELDS if item.get(field))
+                provider = provider_filter_key(item.get("provider_id"), item.get("provider_name"))
+                if provider:
+                    providers[provider] = item.get("provider_name") or providers.get(provider, item.get("provider_id"))
                 if item.get("excluded_from_totals"):
                     result["excluded_records"] += 1
                     continue
@@ -385,6 +381,7 @@ class Telemetry:
                         group["unpriced_requests"] += 1
                     else:
                         group["estimated_cost_usd"] = round(group["estimated_cost_usd"] + cost, 12)
+            result["filter_options"] = {"models": sorted(models), "providers": providers}
             self._summary_cache = result
             return result
 

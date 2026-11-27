@@ -64,6 +64,12 @@ class TelemetryTests(unittest.TestCase):
                 self.assertTrue(entry["excluded_from_totals"])
         summary = self.telemetry.summary()
         self.assertEqual((summary["requests"], summary["input_tokens"], summary["output_tokens"]), (4, 14, 24))
+        matched = self.telemetry.search_events("model=served&provider=custom")
+        self.assertEqual((matched["total"], matched["summary"]["requests"]), (2, 0))
+        self.telemetry.record(dict(proxy, response_id="r-0", session_id="session", response_model="ambiguous"))
+        self.assertEqual(self.telemetry.search_events("model=served&provider=custom")["total"], 1)
+        pinned = self.telemetry.search_events(f'model=served&provider=custom&through={matched["through"]}')
+        self.assertEqual([row["response_model"] for row in pinned["events"]], ["served", "served"])
 
     def test_saved_rates_and_unknown_timestamp_update(self):
         self.telemetry.set_prices("p", {"model": "m", "input": 1, "cached_input": 0, "output": 2})

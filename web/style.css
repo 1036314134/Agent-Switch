@@ -142,6 +142,7 @@ body.is-desktop{--radius:10px;min-width:900px;overflow:hidden;font-size:13px}
 @media(max-width:1040px){.is-desktop .sidebar{width:170px}.is-desktop .main-shell{margin-left:170px}.is-desktop main{padding:18px}.is-desktop .topbar,.is-desktop .app-footer{padding-left:18px;padding-right:18px}.is-desktop .stats-grid{gap:9px}.is-desktop .stat{padding:14px}.is-desktop .stat-value{font-size:23px}.is-desktop .status-strip .status-details{gap:13px}.is-desktop .desktop-settings-content{gap:17px}.is-desktop .cards-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 .nav-icon.product-icon{width:26px;height:26px;margin:-3px;flex:none;object-fit:contain}
+.nav-icon.menu-icon{display:block;flex:none;height:auto;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 #checkin-menu::after{content:"";width:6px;height:6px;margin-left:auto;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
 #checkin-menu[aria-expanded=true]::after{transform:rotate(45deg)}
 #checkin-menu.in-section{color:white;background:#282a3c}
@@ -155,6 +156,13 @@ body.is-desktop{--radius:10px;min-width:900px;overflow:hidden;font-size:13px}
   .nav-subitem{font-size:10px;padding:7px 0;text-align:center}
 }
 .usage-pagination{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+#page-usage .table-toolbar{flex-wrap:wrap}
+#page-usage .search-field{flex:1 1 220px;min-width:0;max-width:none}
+#page-usage .filter-group{display:grid;flex:2 1 450px;grid-template-columns:minmax(0,1.5fr) minmax(0,1.3fr) repeat(2,minmax(0,1fr))}
+#page-usage .filter-group select{width:100%;min-width:0;text-overflow:ellipsis}
+@media(max-width:600px){
+  #page-usage .filter-group{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 .usage-time-controls{margin:0 0 18px;font-size:12px;color:var(--muted)}
 .usage-period-row,.usage-date-fields{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .usage-period-row>label{font-weight:600;color:var(--ink)}
