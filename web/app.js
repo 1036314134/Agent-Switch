@@ -12,6 +12,8 @@
   let overviewUsageRequest = 0;
   let refreshing = false;
   let scheduleDirty = false;
+  let networkMonitorDirty = false;
+  let networkMonitorRequest = 0;
   let token = "";
   let lastError = "";
   let localCheckinRunning = false;
@@ -43,7 +45,7 @@
       $("#environment-label").textContent = "桌面应用";
       $("#runtime-footer").textContent = info.close_to_tray ? "关闭窗口后保留托盘运行" : "本地桌面服务";
       if (!info.close_to_tray) {
-        $("#desktop-run-description").textContent = "本地代理与自动签到随本程序运行。";
+        $("#desktop-run-description").textContent = "已启用的本地代理、自动签到和宽带重拨随程序运行。";
         $("#desktop-close-description").textContent = "当前运行方式未启用关闭到托盘；关闭窗口会退出程序。";
       }
       renderSettings();
@@ -185,6 +187,7 @@
   async function refresh({ silent = false } = {}) {
     if (refreshing) return;
     refreshing = true;
+    if (currentPage === "settings") loadNetworkMonitor();
     try {
       const data = await api("/api/state", undefined, 20000);
       Object.assign(state, data);
@@ -245,7 +248,10 @@
       $("#" + page + "-stats").before($("#usage-time-controls"));
     }
     if (page === "overview") renderOverviewUsage(true);
-    if (page === "settings") loadBackups().catch(showError);
+    if (page === "settings") {
+      loadBackups().catch(showError);
+      loadNetworkMonitor();
+    }
     if (page === "usage") renderUsage();
     $("#main").scrollTo({ top: 0 });
     window.scrollTo({ top: 0 });
@@ -1103,6 +1109,57 @@
     }
   }
 
+  function renderNetworkMonitor(data) {
+    const states = {
+      disabled: ["已关闭", "neutral"], checking: ["检测中", "purple"], online: ["互联网已连接", "good"],
+      offline: ["互联网未连接", "warn"], portal: ["需要网页认证", "warn"],
+      reconnecting: ["正在重拨", "purple"], unavailable: ["暂时无法重拨", "warn"],
+    };
+    const [label, color] = states[data.state] || ["状态未知", "neutral"];
+    const badge = $("#network-monitor-state");
+    badge.className = "tag " + color;
+    if (badge.textContent !== label) badge.textContent = label;
+    const message = $("#network-monitor-message");
+    if (message.textContent !== data.message) message.textContent = data.message || "";
+    $("#network-monitor-checked").textContent = date(data.last_checked_at);
+    $("#network-monitor-attempt").textContent = date(data.last_attempt_at);
+
+    const form = $("#network-monitor-form");
+    const profiles = data.profiles || [];
+    $("#network-monitor-profile-help").textContent = data.profiles_error || (profiles.length
+      ? "自动选择本次监测中最近使用的宽带连接，或系统中唯一的宽带连接。"
+      : "未找到宽带连接。请先在 Windows 网络设置中创建 PPPoE 宽带连接。");
+    const select = form.elements.profile;
+    const selected = networkMonitorDirty ? select.value : data.profile || "";
+    const choices = [["", "自动选择"], ...profiles.map(name => [name, name])];
+    if (selected && !profiles.includes(selected)) choices.push([selected, selected + "（当前不可用）"]);
+    if (select.options.length !== choices.length || choices.some(([value, text], i) =>
+      select.options[i].value !== value || select.options[i].text !== text)) {
+      select.replaceChildren(...choices.map(([value, text]) => new Option(text, value)));
+    }
+    select.value = selected;
+    if (!networkMonitorDirty) {
+      form.elements.enabled.checked = data.enabled;
+      form.elements.interval_seconds.value = data.interval_seconds;
+    }
+    $("#network-monitor-controls").disabled = false;
+  }
+
+  async function loadNetworkMonitor() {
+    if ($("#network-monitor-form").getAttribute("aria-busy") === "true") return;
+    const request = ++networkMonitorRequest;
+    try {
+      const data = await api("/api/network-monitor", undefined, 15000);
+      if (request === networkMonitorRequest) renderNetworkMonitor(data);
+    } catch (error) {
+      if (request !== networkMonitorRequest) return;
+      const badge = $("#network-monitor-state");
+      badge.className = "tag warn";
+      badge.textContent = "读取失败";
+      $("#network-monitor-message").textContent = error.message;
+    }
+  }
+
   function renderSettings() {
     replace("#local-info", kv([["程序版本", desktopInfo?.version || state.version], ["运行方式", desktopReady ? "独立桌面窗口" : "本地网页界面"], ["本地转发地址", state.proxy_origin], ["数据目录", state.data_dir || state.root], ["Codex 配置目录", state.codex.home], ["凭据存储", state.secret_storage || "Windows DPAPI（当前用户）"], ["元数据采集", "记录模型、强度、Token 和状态，不保存请求与回复正文。"]]));
     const prices = state.settings.model_prices || {};
@@ -1861,6 +1918,30 @@
     }, "正在启动").catch(showError);
   });
   $("#checkin-schedule-form").addEventListener("input", () => { scheduleDirty = true; });
+  $("#network-monitor-form").addEventListener("input", () => { networkMonitorDirty = true; });
+  $("#network-monitor-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const controls = $("#network-monitor-controls");
+    if (controls.disabled) return;
+    busy($("button[type=submit]", form), async () => {
+      ++networkMonitorRequest; // Discard a status read that started before this save.
+      form.setAttribute("aria-busy", "true");
+      controls.disabled = true;
+      try {
+        const fields = form.elements;
+        const data = await api("/api/network-monitor/settings", {
+          enabled: fields.enabled.checked, interval_seconds: fields.interval_seconds.valueAsNumber, profile: fields.profile.value,
+        });
+        networkMonitorDirty = false;
+        renderNetworkMonitor(data);
+        toast("宽带重拨设置已保存。");
+      } finally {
+        controls.disabled = false;
+        form.removeAttribute("aria-busy");
+      }
+    }, "保存中").catch(showError);
+  });
   $("#checkin-schedule-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;

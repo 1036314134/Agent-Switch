@@ -1,14 +1,14 @@
 # Agent Switch
 
-当前版本：0.8.4。
+当前版本：0.8.5。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.4\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.5\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
-点击窗口的关闭按钮会隐藏到系统托盘，代理和自动签到继续运行。托盘菜单可重新打开窗口或退出程序；**退出程序会停止代理和自动签到**。如果托盘不可用，窗口关闭会直接退出，避免留下无法重新打开的后台程序。官方账号登录仍按客户端自身流程打开授权页面。
+点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
 从源码启动，先在本目录准备项目虚拟环境：
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.4" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.5" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -43,12 +43,21 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | 公益站签到 | NewAPI / wududu 支持登录 Cookie 或账户令牌。AnyRouter 支持官网登录；AgentRouter 可接入 Chrome 中已登录的 GitHub / Linux DO 会话，后台退出并重新登录。官网账号核对额度到账，可单独签到或一键签到 |
 | 已有 AnyRouter 五账号 | 接入原 `run.cjs`，复用其 DPAPI 凭据和每日账本，保留到账核验与本机 08:00 限制 |
 | 定时签到 | 在「公益签到 → 自动签到」设置每日时间，跟随 Windows 本机时区。默认关闭，软件运行期间生效 |
+| 校园网断线重拨 | 在「设置与恢复」开启宽带断线重拨，选择 Windows 已保存的 PPPoE 宽带连接和检测间隔。默认关闭，开启后在托盘中也能工作 |
 | Antigravity 官方多账号 | Windows 指定凭据条目快照、切换前备份、回存更新后的凭据、运行中拒绝切换 |
 | Antigravity CLI 第三方 | 使用官方 Gemini API 模式、每服务商独立配置目录、仅子进程环境变量；需要已安装 `agy` CLI |
 | Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
 | 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
 | 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、模型、供应商、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
 | 估价 | 内置可溯源的模型参考价，支持自定义报价。按输入、缓存读取、可核对的缓存写入及输出用量计算，调用详情显示估价依据 |
+
+## 校园网宽带重拨
+
+先在 Windows 的「拨号」设置中确认宽带连接可以使用已保存的账号密码拨通。打开 Agent Switch 的「设置与恢复」，开启宽带断线重拨，选择连接并保存。默认每 60 秒检查一次，可以改为 15 至 3600 秒。电脑保存了多个宽带连接时，建议直接选校园网那一项。
+
+首次检测到断网后，软件会在 10 秒后复查。两次均无法联网时，软件才尝试重拨选定的 PPPoE 连接。拨通后会再次检查外网，持续断网则逐步延长重拨间隔。设置页显示检测结果和最近一次重拨时间。遇到校园网网页认证时，请在浏览器中完成登录。
+
+重拨时由 Windows 使用该连接已保存的密码，无需在 Agent Switch 中填写密码。要求 EAP 认证的宽带连接需在 Windows 中手动拨号。[Windows 拨号凭据说明](https://learn.microsoft.com/en-us/windows/win32/api/ras/nf-ras-rasgetentrydialparamsw)
 
 ## Codex
 

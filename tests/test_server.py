@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 
 from agent_switch.server import Application, make_server
 from agent_switch.browser_session import EXTENSION_ORIGIN
+from agent_switch.network_monitor import NetworkMonitor
 from agent_switch.storage import Store
 
 
@@ -622,6 +623,65 @@ class ServerTests(unittest.TestCase):
                 self.app._run_due_checkins()
                 self.app._run_due_checkins()
                 self.assertEqual(run.call_count, 2)
+
+    def test_broadband_settings_persist_and_reload(self):
+        url = '/api/network-monitor'
+        config = {'enabled': False, 'interval_seconds': 120, 'profile': '校园宽带'}
+        with patch('agent_switch.server.list_broadband_entries', return_value=(['校园宽带'], [])) as entries:
+            self.assertEqual(self.call(url, authorized=False)[0], 401)
+            self.assertEqual(self.call(url + '/settings', config, authorized=False)[0], 401)
+            entries.assert_not_called()
+            status = json.loads(self.call(url)[2])
+            self.assertEqual((status['enabled'], status['interval_seconds'], status['profiles']),
+                             (False, 60, ['校园宽带']))
+            code, _, body = self.call(url + '/settings', config)
+            self.assertEqual(code, 200, body)
+            self.assertEqual({k: json.loads(body)[k] for k in config}, config)
+            self.assertEqual(self.call(url + '/settings', {**config, 'interval_seconds': 0})[0], 400)
+        self.assertEqual(self.store.read()['settings']['network_monitor'], config)
+        with patch.object(self.app.network_monitor, 'configure') as configure:
+            self.app.start_scheduler()
+            configure.assert_called_once_with(**config)
+
+    def test_broadband_settings_remain_available_when_windows_dialup_is_unavailable(self):
+        self.store.update(lambda s: s['settings'].update(network_monitor={'enabled': 'invalid'}))
+        self.app.start_scheduler()
+        with patch('agent_switch.server.list_broadband_entries', side_effect=OSError()):
+            code, _, body = self.call('/api/network-monitor')
+            self.assertEqual(code, 200)
+            status = json.loads(body)
+            self.assertFalse(status['enabled'])
+            self.assertIn('重新', status['message'])
+            self.assertEqual(status['profiles'], [])
+            self.assertTrue(status['profiles_error'])
+
+    def test_broadband_recovers_through_dashboard_and_rechecks_internet(self):
+        target = '测试宽带'
+        calls = []
+        outcomes = iter(('offline', 'offline', 'online'))
+        def reconnect(profile, *, cancel):
+            self.assertFalse(cancel.is_set())
+            calls.append(profile)
+            return True
+        self.app.network_monitor = NetworkMonitor(
+            probe=lambda: next(outcomes), entries=lambda: ([target], []), reconnect=reconnect)
+        config = {'enabled': True, 'interval_seconds': 60, 'profile': target}
+        with patch('agent_switch.server.list_broadband_entries', return_value=([target], [])), \
+                patch('agent_switch.network_monitor._CONFIRM_OFFLINE_SECONDS', .03), \
+                patch('agent_switch.network_monitor._VERIFY_REDIAL_SECONDS', .03):
+            self.assertEqual(self.call('/api/network-monitor/settings', config)[0], 200)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                status = json.loads(self.call('/api/network-monitor')[2])
+                if status['state'] == 'online':
+                    break
+                time.sleep(.02)
+            self.assertEqual(status['state'], 'online')
+            self.assertIsNotNone(status['last_attempt_at'])
+            self.assertEqual(calls, [target])
+            code, _, body = self.call('/api/network-monitor/settings', {**config, 'enabled': False})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)['state'], 'disabled')
 
     def test_manual_run_winning_the_lock_leaves_automatic_attempt_due(self):
         self.app.save_settings({"checkin_enabled": True, "checkin_time": "08:00"})

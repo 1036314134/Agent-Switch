@@ -164,8 +164,22 @@
           <div class="notice">思考 Token 数量不能反推出 low / high 等强度。服务端未回传强度时，只能确认请求携带的参数。</div>
         </section>
         <section id="page-settings" class="page" aria-labelledby="title-settings" hidden>
-          <div class="page-heading"><div><h1 id="title-settings">设置与恢复</h1><p>管理模型价格，查看本地运行信息与配置备份。</p></div></div>
-          <div class="panel native-control" id="desktop-panel" hidden><div class="panel-heading"><div><h2>桌面运行</h2><p id="desktop-run-description">关闭窗口后隐藏到系统托盘，代理转发和自动签到继续运行。</p></div><span class="tag purple">桌面应用</span></div><div class="desktop-settings-content"><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">−</span><div><strong>关闭窗口</strong><p id="desktop-close-description">窗口隐藏到托盘，不会停止本地服务。</p></div></div><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">×</span><div><strong>退出程序</strong><p>在系统托盘菜单选择“退出”才会停止代理和自动签到。使用第三方路由的客户端需要先切回其他路由。</p></div></div></div></div>
+          <div class="page-heading"><div><h1 id="title-settings">设置与恢复</h1><p>管理宽带重拨和模型价格，查看本地运行信息与配置备份。</p></div></div>
+          <div class="panel native-control" id="desktop-panel" hidden><div class="panel-heading"><div><h2>桌面运行</h2><p id="desktop-run-description">关闭窗口后隐藏到系统托盘，已启用的代理转发、自动签到和宽带重拨继续运行。</p></div><span class="tag purple">桌面应用</span></div><div class="desktop-settings-content"><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">−</span><div><strong>关闭窗口</strong><p id="desktop-close-description">窗口隐藏到托盘，不会停止本地服务。</p></div></div><div class="desktop-rule"><span class="desktop-rule-icon" aria-hidden="true">×</span><div><strong>退出程序</strong><p>在系统托盘菜单选择“退出”后，代理、自动签到和宽带重拨都会停止。使用第三方路由的客户端需要先切回其他路由。</p></div></div></div></div>
+          <section class="panel launch-panel" aria-labelledby="network-monitor-title">
+            <div class="panel-heading"><div><h2 id="network-monitor-title">宽带断线重拨</h2><p>Agent Switch 运行期间定时检测互联网连接，确认断网后尝试重新拨号。</p></div><span class="tag neutral" id="network-monitor-state" role="status">正在读取</span></div>
+            <form id="network-monitor-form">
+              <fieldset id="network-monitor-controls" aria-labelledby="network-monitor-title" disabled>
+                <label class="toggle-row"><input type="checkbox" name="enabled"><span><strong>启用自动重拨</strong></span></label>
+                <div class="form-grid">
+                  <label>Windows 宽带连接（PPPoE）<select name="profile"><option value="">自动选择</option></select><small id="network-monitor-profile-help">自动选择最近使用的宽带连接，或系统中唯一的宽带连接。</small></label>
+                  <label>检测间隔（秒）<input type="number" name="interval_seconds" min="15" max="3600" step="1" value="60" required><small>15 至 3600 秒</small></label>
+                </div>
+                <div class="form-footer"><p class="muted">请先在 Windows 中保存宽带账号和密码。若校园网要求网页登录，仍需在浏览器中认证。</p><button class="button primary" type="submit">保存重拨设置</button></div>
+              </fieldset>
+            </form>
+            <div class="network-monitor-status"><p id="network-monitor-message" role="status"></p><dl><div><dt>最近检测</dt><dd id="network-monitor-checked">—</dd></div><div><dt>最近重拨</dt><dd id="network-monitor-attempt">—</dd></div></dl></div>
+          </section>
           <div class="panel"><div class="panel-heading"><div><h2>模型价目表</h2><p>美元 / 百万 Token。优先采用自定义报价，其余按官方标准 API 的输入、缓存和输出单价估算。订阅实付、工具费用和服务等级加价另计。</p></div><button class="button" id="price-add-button">＋ 添加模型价格</button></div><div id="price-list"></div></div>
           <div class="panel"><div class="panel-heading"><div><h2>配置备份</h2><p>恢复前也会保存当前配置。请先关闭相关客户端，避免其写回旧状态。</p></div><button class="button" id="backups-refresh-button">刷新备份</button></div><div id="backup-list"></div></div>
           <div class="panel"><div class="panel-heading"><div><h2>本地信息</h2><p>账号凭据、签到信息与调用记录均保存在本机。</p></div><button type="button" class="button native-control" id="open-data-folder-button" hidden>打开数据目录</button></div><div id="local-info"></div></div>

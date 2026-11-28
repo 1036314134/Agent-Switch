@@ -18,6 +18,16 @@
 .desktop-rule-icon{display:grid;place-items:center;width:28px;height:28px;background:#f2f1fc;border:1px solid #e8e6f7;border-radius:7px;color:#9086bb;font-size:19px;flex-shrink:0}
 .desktop-rule strong{font-size:11px;font-weight:550;color:#626b83}
 .desktop-rule p{margin-top:5px;font-size:11px;color:#9199aa;line-height:1.8}
+#network-monitor-controls{border:0;padding:0;margin:0;min-width:0}
+.network-monitor-status{padding:13px 24px;background:#fbfbfd;border-top:1px solid var(--line);color:#657086;font-size:11px;line-height:1.7;overflow-wrap:anywhere}
+.network-monitor-status p:not(:empty){margin-bottom:5px}
+.network-monitor-status dl,.network-monitor-status dl div{display:flex;align-items:baseline;flex-wrap:wrap}
+.network-monitor-status dl{margin:0;gap:4px 20px;font-size:10px}
+.network-monitor-status dl div{gap:6px}
+.network-monitor-status dt{color:var(--muted)}
+.network-monitor-status dd{margin:0;font-variant-numeric:tabular-nums}
+@media(max-width:620px){.network-monitor-status{padding:12px 17px}#network-monitor-form .form-footer{align-items:flex-start}}
+.is-desktop .network-monitor-status{padding:11px 18px}
 
 /* Keep navigation and status visible while the work area scrolls. */
 body.is-desktop{--radius:10px;min-width:900px;overflow:hidden;font-size:13px}

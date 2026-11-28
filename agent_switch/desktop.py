@@ -222,7 +222,7 @@ class DesktopHost:
             return
         if not force:
             self.show()
-            if not self._on_ui(lambda: self.window.create_confirmation_dialog('退出 Agent Switch', '退出将停止本地 API 代理和自动签到。确定退出吗？')):
+            if not self._on_ui(lambda: self.window.create_confirmation_dialog('退出 Agent Switch', '退出将停止本地 API 代理、自动签到和宽带重拨。确定退出吗？')):
                 return
         self.exiting = True
         self.window.destroy()

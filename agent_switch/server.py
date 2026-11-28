@@ -23,6 +23,8 @@ from .browser_session import BridgeManager, EXTENSION_ORIGIN
 from .codex import CodexManager
 from .history_sync import HistorySync
 from .network import json_request, validate_url
+from .network_monitor import NetworkMonitor, validate_settings as validate_network_settings
+from .network_recovery import list_broadband_entries
 from .proxy import Proxy, drain_rejected_body, validate_upstream
 from .storage import find_item, find_provider, local_now
 from .telemetry import Telemetry
@@ -44,6 +46,8 @@ class Application:
         self.proxy = Proxy(store, self.telemetry, allow_local_upstream)
         self.allow_local = allow_local_upstream
         self.stop = threading.Event()
+        self.network_monitor = NetworkMonitor()
+        self.network_settings_error = None
         self.history = HistorySync(self.telemetry, self.codex.home, gemini_home or Path.home() / '.gemini', self.stop)
         self.scheduler_thread = None
         for provider in store.read()['providers']:
@@ -212,7 +216,34 @@ class Application:
             return {'settings': settings, 'message': '连接方式已保存，下次启用 Codex 服务商时生效。'}
         return {'settings': settings, 'message': '设置已保存。定时签到仅在本软件运行期间执行。'}
 
+    def network_status(self):
+        with self.store.lock:
+            status = self.network_monitor.status()
+            if self.network_settings_error:
+                status['message'] = self.network_settings_error
+        try:
+            saved, _ = list_broadband_entries()
+            status['profiles'] = list(dict.fromkeys(saved))
+        except OSError:
+            status['profiles'] = []
+            status['profiles_error'] = '无法读取 Windows 宽带连接，请检查系统拨号设置。'
+        return status
+
+    def save_network_settings(self, data):
+        settings = {'enabled': data.get('enabled'), 'interval_seconds': data.get('interval_seconds'),
+                    'profile': data.get('profile', '')}
+        validate_network_settings(**settings)
+        with self.store.lock:
+            if self.stop.is_set():
+                raise ValueError('程序正在退出。')
+            self.store.update(lambda s: s['settings'].update(network_monitor=settings))
+            self.network_monitor.configure(**settings)
+            self.network_settings_error = None
+        return self.network_status()
+
     def post(self, path, data):
+        if path == '/api/network-monitor/settings':
+            return self.save_network_settings(data)
         if path == '/api/desktop/show':
             callback = getattr(self, 'desktop_show', None)
             if callback is None:
@@ -381,6 +412,13 @@ class Application:
         self.checkin.run(all_sites=True, start_if=claim)
 
     def start_scheduler(self):
+        with self.store.lock:
+            settings = self.store.read()['settings'].get('network_monitor')
+            if settings is not None:
+                try:
+                    self.network_monitor.configure(**settings)
+                except (TypeError, ValueError):
+                    self.network_settings_error = '已保存的宽带重拨设置无效。请重新选择连接和检测间隔并保存。'
         self.history.start()
         def loop():
             while not self.stop.wait(20):
@@ -406,7 +444,9 @@ class Application:
         raise ValueError('找不到已安装的 Chrome。')
 
     def close(self):
-        self.stop.set()
+        with self.store.lock:
+            self.stop.set()
+        self.network_monitor.close()
         self.browser_sessions.close()
         try:
             self.checkin.close()
@@ -473,6 +513,8 @@ def handler_class(app):
                 if self.command == 'GET':
                     if path == '/api/state':
                         self.json(200, app.state())
+                    elif path == '/api/network-monitor':
+                        self.json(200, app.network_status())
                     elif path == '/api/usage/events':
                         self.json(200, app.telemetry.search_events(urlsplit(self.path).query))
                     elif path == '/api/backups':
