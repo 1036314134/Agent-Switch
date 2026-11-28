@@ -11,7 +11,6 @@
   let currentPage = "overview";
   let overviewUsageRequest = 0;
   let refreshing = false;
-  let connected = false;
   let scheduleDirty = false;
   let token = "";
   let lastError = "";
@@ -181,7 +180,6 @@
     const errorBox = $("#connection-error");
     errorBox.hidden = ok;
     if (!ok) errorBox.textContent = message;
-    connected = ok;
   }
 
   async function refresh({ silent = false } = {}) {
