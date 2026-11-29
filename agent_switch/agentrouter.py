@@ -162,7 +162,10 @@ def _reuse(record, site_id):
         return {**record, 'reused_record': True}
     fields = ('status', 'message', 'reward', 'reward_unit', 'agentrouter_account',
               'agentrouter_user_id', 'agentrouter_done_for_day', 'claim', 'balance', 'historicUsage')
-    return {key: record[key] for key in fields if key in record}
+    copied = {key: record[key] for key in fields if key in record}
+    if 'balance' in copied:
+        copied['balance_checked_at'] = record.get('balance_checked_at') or record.get('timestamp')
+    return copied
 
 
 def _completed(site, user_id, history, day, *, verified_only=False):

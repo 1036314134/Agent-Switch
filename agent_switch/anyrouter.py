@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from .storage import local_now
+from .storage import find_item, local_now, now_iso
 
 
 ORIGIN = 'https://anyrouter.top'
@@ -82,7 +82,7 @@ def _old_records(username, ledger_link):
     return records
 
 
-def _login(username, password):
+def _login(username, password, *, balance_only=False):
     node = shutil.which('node')
     if not node:
         bundled = (Path.home() / '.cache' / 'codex-runtimes' / 'codex-primary-runtime'
@@ -92,16 +92,19 @@ def _login(username, password):
         node = str(bundled)
     if not HELPER.is_file():
         return {'status': 'error', 'code': 'HELPER_UNAVAILABLE'}
+    payload = {'username': username, 'password': password}
+    if balance_only:
+        payload['mode'] = 'balance'
     try:
         response = subprocess.run(
-            [node, str(HELPER)], input=json.dumps({'username': username, 'password': password}).encode(),
+            [node, str(HELPER)], input=json.dumps(payload).encode(),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     except OSError:
         return {'status': 'error', 'code': 'NODE_UNAVAILABLE'}
     except subprocess.TimeoutExpired:
         return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'}
-    if response.returncode == 0 and len(response.stdout) <= 8192:
+    if response.returncode == 0 and len(response.stdout) <= 64 * 1024:
         try:
             result = json.loads(response.stdout)
             if isinstance(result, dict):
@@ -111,16 +114,59 @@ def _login(username, password):
     return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'}
 
 
+def save_balance_session(store, site, secret, session):
+    if (not isinstance(session, dict) or session.get('username') != secret['username']
+            or not isinstance(session.get('user_id'), str) or not session['user_id'].isdigit()
+            or not isinstance(session.get('cookies'), list)):
+        return
+    # In-flight requests must not attach a session to an edited or removed account.
+    try:
+        with store.lock:
+            current = find_item(store, 'sites', site['id'])
+            key = 'site:' + site['id']
+            if (all(current.get(k) == site.get(k) for k in ('adapter', 'base_url', 'auth_mode', 'user_id'))
+                    and store.get_secret(key) == secret):
+                store.put_secret(key, {**secret, 'balance_session': session})
+    except (OSError, ValueError):
+        # Caching is optional; preserve the outcome of the successful query or claim.
+        pass
+
+
+def browser_balance(store, site, secret):
+    username, password = secret.get('username'), secret.get('password')
+    if site.get('base_url') != ORIGIN or site.get('adapter') != 'anyrouter' or site.get('auth_mode') != 'password':
+        return {'status': 'unavailable', 'message': '此账号未配置 AnyRouter 官网登录。'}
+    if not isinstance(username, str) or not username or not isinstance(password, str) or not password:
+        return {'status': 'manual_required', 'message': '请填写此账号的 AnyRouter 用户名和密码。'}
+    result = _login(username, password, balance_only=True)
+    if result.get('status') == 'observed' and _amount(result.get('balance')):
+        if (result.get('username') == username and isinstance(result.get('user_id'), str)
+                and result['user_id'].isdigit() and (not site.get('user_id') or site['user_id'] == result['user_id'])):
+            save_balance_session(store, site, secret, result.get('balance_session'))
+            return {'status': 'ok', 'amount': result['balance'], 'unit': 'USD', 'checked_at': now_iso()}
+        return {'status': 'manual_required', 'message': '官网返回的账号与此卡片不一致，请核对登录信息。'}
+    if result.get('status') == 'manual_required':
+        return {'status': 'manual_required', 'message': 'AnyRouter 官网要求人工验证，请打开站点完成验证。'}
+    if result.get('code') == 'LOGIN_FAILED':
+        return {'status': 'manual_required', 'message': 'AnyRouter 登录失败，请核对此账号的用户名和密码。'}
+    if result.get('code') in ('NODE_UNAVAILABLE', 'PLAYWRIGHT_UNAVAILABLE', 'CHROME_UNAVAILABLE', 'HELPER_UNAVAILABLE'):
+        return {'status': 'unavailable', 'message': '无法启动 AnyRouter 查询组件，请检查本机 Chrome、Node.js 和 Playwright。'}
+    return {'status': 'unavailable', 'message': '未能从 AnyRouter 官网核实当前账号的余额。'}
+
+
 def _reuse(record, site_id):
     if record.get('site_id') == site_id:
         return {**record, 'reused_record': True}
     # Each card keeps its own history even when two cards use the same account.
     fields = ('status', 'message', 'reward', 'reward_unit', 'anyrouter_account',
               'anyrouter_done_for_day', 'claim', 'balance', 'historicUsage')
-    return {key: record[key] for key in fields if key in record}
+    copied = {key: record[key] for key in fields if key in record}
+    if 'balance' in copied:
+        copied['balance_checked_at'] = record.get('balance_checked_at') or record.get('timestamp')
+    return copied
 
 
-def browser_checkin(site, secret, history, *, ledger_link=None):
+def browser_checkin(site, secret, history, *, ledger_link=None, save_session=None):
     if site.get('base_url', '').rstrip('/') != ORIGIN:
         return _result('error', 'AnyRouter 浏览器签到只支持 https://anyrouter.top。')
     username = secret.get('username')
@@ -161,7 +207,7 @@ def browser_checkin(site, secret, history, *, ledger_link=None):
         reading = _snapshot(item)
         if stamp.date() == today:
             if reading:
-                meta.update(balance=reading[0], historicUsage=reading[1])
+                meta.update(balance=reading[0], historicUsage=reading[1], balance_checked_at=stamp.isoformat())
             meta['anyrouter_done_for_day'] = True
             if item.get('verifiedIncrease') == DAILY_CREDIT and item.get('netCreditChange') == DAILY_CREDIT:
                 return _result('already', '原每日账本已核实该账号今天到账 25 美元额度。',
@@ -215,6 +261,8 @@ def browser_checkin(site, secret, history, *, ledger_link=None):
         message = messages.get(result.get('code'), '无法核实此次官网登录后的签到结果。')
         return _result('unverified', message + ' 今天将跳过重复登录。', **meta)
     balance, usage = reading
+    if save_session and result.get('balance_session'):
+        save_session(result['balance_session'])
     meta.update(balance=balance, historicUsage=usage)
     claim = result.get('claim')
     if claim == 'already':

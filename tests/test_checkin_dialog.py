@@ -1,8 +1,10 @@
 """Set AGENT_SWITCH_WEBVIEW_TESTS=1 to run the hidden Windows WebView2 regression."""
 import json
 import os
+import threading
 import time
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 
@@ -28,6 +30,10 @@ class CheckinDialogTest(unittest.TestCase):
         finish_attempts = {}
         completion_receipts = {}
         completion_errors = {}
+        balance_requests = []
+        checkin_requests = []
+        balance_replies = {}
+        balance_ready = threading.Event()
         login_providers = []
         real_post = backend.app.post
         real_state = backend.app.state
@@ -57,6 +63,17 @@ class CheckinDialogTest(unittest.TestCase):
             completion_receipts[login["id"]] = {"site": site, "result": record, "saved": True}
 
         def post_with_login_fixtures(path, data):
+            if path == "/api/checkin/run":
+                checkin_requests.append(data)
+                day = (zoned_now("Asia/Shanghai") - timedelta(hours=12)).date().isoformat()
+                record = {"id": "chatflows-fixture", "site_id": data["id"], "status": "already", "day": day, "timestamp": now_iso()}
+                backend.store.update(lambda state: state["checkins"].append(record))
+                return {"results": [record]}
+            if path == "/api/sites/balance":
+                balance_requests.append(data["id"])
+                if not balance_ready.wait(10):
+                    raise ValueError("余额请求超时")
+                return balance_replies[data["id"]]
             if path in ("/api/sites/login", "/api/sites/browser-login"):
                 site = next(site for site in backend.store.read()["sites"] if site["id"] == data["id"])
                 login = {"id": "fixture-" + site["id"], "site_id": site["id"], "name": site["name"],
@@ -107,21 +124,23 @@ class CheckinDialogTest(unittest.TestCase):
                 self.assertFalse(js("document.querySelector('#page-checkin').textContent.includes('快速添加')"))
                 js("document.querySelector('#checkin-sites .empty button').click()")
                 self.assertTrue(js("document.querySelector('#modal').open"))
+                self.assertFalse(js("!!document.querySelector('#modal option[value=anyrouter-script], #modal [name=script_path]')"))
                 self.assertEqual(js("""(() => {
                     const {adapter, auth_mode} = document.querySelector('#modal form').elements;
-                    return ['anyrouter', 'newapi', 'anyrouter-script', 'agentrouter', 'wududu'].map(value => {
+                    return ['anyrouter', 'newapi', 'chatflows', 'agentrouter', 'wududu'].map(value => {
                         adapter.value = value;
                         adapter.dispatchEvent(new Event('change', {bubbles: true}));
                         return auth_mode.value;
                     });
-                })()"""), ["password", "cookie", "script", "oauth", "cookie"])
+                })()"""), ["password", "cookie", "password", "oauth", "cookie"])
                 js("document.querySelector('#modal-close').click()")
 
                 cases = [
                     ("newapi", "cookie", {"base_url": "https://fixture.invalid", "credential": "test-cookie"}),
                     ("wududu", "cookie", {"base_url": "https://wududu.edu.kg", "credential": "test-cookie"}),
                     ("anyrouter", "password", {"base_url": "https://anyrouter.top", "username": "test-user", "password": "test-password"}),
-                    ("anyrouter-script", "script", {"base_url": "https://anyrouter.top", "script_path": str(script)}),
+                    ("chatflows", "password", {"username": "test@example.invalid", "password": "test-password"}),
+                    ("chatflows", "bearer", {"credential": "fixture-session"}),
                     ("agentrouter", "oauth", {"login_provider": "github"}),
                     ("agentrouter", "oauth", {"login_provider": "linuxdo"}),
                 ]
@@ -133,6 +152,19 @@ class CheckinDialogTest(unittest.TestCase):
                         select.value = {json.dumps(adapter)};
                         select.dispatchEvent(new Event('change', {{bubbles: true}}));
                     }})()""")
+                    if adapter == "chatflows":
+                        self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), "password")
+                        self.assertEqual(js("document.querySelector('#modal [name=base_url]').value"), "https://ai.chatflowsai.com")
+                        self.assertTrue(js("document.querySelector('#modal [name=base_url]').readOnly"))
+                        for field in ("user_id", "checkin_path", "timezone"):
+                            self.assertTrue(js(f"document.querySelector('#modal [name={field}]').disabled"))
+                        if auth == "bearer":
+                            js("""(() => {
+                                const auth = document.querySelector('#modal [name=auth_mode]');
+                                auth.value = 'bearer';
+                                auth.dispatchEvent(new Event('change'));
+                            })()""")
+                            self.assertTrue(js("document.querySelector('#modal .notice').textContent.includes('auth_token')"))
                     self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), auth)
                     if adapter == "agentrouter":
                         self.assertEqual(js("document.querySelector('#modal [name=base_url]').value"), "https://agentrouter.org")
@@ -140,21 +172,74 @@ class CheckinDialogTest(unittest.TestCase):
                         for field in ("credential", "username", "password", "user_id", "checkin_path"):
                             self.assertTrue(js(f"document.querySelector('#modal [name={field}]').closest('label').hidden"))
                             self.assertFalse(js(f"document.querySelector('#modal [name={field}]').required"))
-                    name = adapter + (" " + fields["login_provider"] if adapter == "agentrouter" else "") + " fixture"
+                    name = adapter + " " + fields.get("login_provider", auth) + " fixture"
                     save(dict(fields, name=name))
                     wait_for(f"document.querySelector('#checkin-sites').textContent.includes('{name}')")
                 sites = backend.store.read()["sites"]
                 self.assertEqual([(s["adapter"], s["auth_mode"]) for s in sites],
                                  [(adapter, auth) for adapter, auth, _ in cases])
 
+                # Queries belong to a single account and must survive ordinary dashboard refreshes.
+                self.assertEqual(balance_requests, [])
+                target = sites[0]["id"]
+                other = sites[1]["id"]
+                target_card = f'#checkin-sites [data-site-id="{target}"]'
+                other_card = f'#checkin-sites [data-site-id="{other}"]'
+                balance_replies[target] = {"status": "ok", "amount": 0, "unit": "USD", "checked_at": now_iso()}
+                js(f"document.querySelector('{target_card} .site-balance-button').click()")
+                wait_for(f"document.querySelector('{target_card} .site-balance-button').disabled")
+                js("document.querySelector('#refresh-button').click()")
+                balance_ready.set()
+                wait_for(f"document.querySelector('{target_card} .site-balance strong')?.textContent === '0 USD'")
+                self.assertFalse(js(f"!!document.querySelector('{other_card} .site-balance')"))
+                self.assertEqual(balance_requests, [target])
+                balance_replies[other] = {"status": "manual_required", "message": "请更新会话。"}
+                js(f"document.querySelector('{other_card} .site-balance-button').click()")
+                wait_for(f"document.querySelector('{other_card} .site-balance')?.textContent === '请更新会话。'")
+                balance_replies[other] = {"status": "historical", "message": "本次未取得实时余额。", "accounts": [
+                    {"name": "账号 A", "amount": 12.125, "unit": "USD", "checked_at": "2024-01-02T12:00:00Z"},
+                    {"name": "账号 B", "amount": 0, "unit": "USD", "checked_at": "2025-03-04T10:00:00Z"},
+                ]}
+                js(f"document.querySelector('{other_card} .site-balance-button').click()")
+                wait_for(f"document.querySelector('{other_card} .site-balance')?.textContent.includes('上次记录')")
+                readings = js(f"[...document.querySelectorAll('{other_card} .site-balance-reading')].map(row => row.textContent)")
+                self.assertTrue("账号 A12.125 USD" in readings[0] and "2024" in readings[0])
+                self.assertTrue("账号 B0 USD" in readings[1] and "2025" in readings[1])
+                self.assertEqual(checkin_requests, [])
+                backend.store.update(lambda state: next(site for site in state["sites"] if site["id"] == other).update(updated_at="new-fixture-revision"))
+                js("document.querySelector('#refresh-button').click()")
+                wait_for(f"!document.querySelector('{other_card} .site-balance')")
+
+                chatflows = next(site for site in sites if site["adapter"] == "chatflows")
+                chatflows_card = f'#checkin-sites [data-site-id="{chatflows["id"]}"]'
+                js(f"document.querySelector('{chatflows_card} .site-checkin-button').click()")
+                wait_for("document.querySelector('#toast-region').textContent.includes('1 个已签到')")
+                wait_for(f"document.querySelector('{chatflows_card} .site-result').textContent.includes('本轮已签到')")
+                self.assertEqual(checkin_requests, [{"id": chatflows["id"]}])
+
                 js("document.querySelector('#checkin-sites .site-manage').click()")
                 self.assertTrue(js("document.querySelector('#checkin-sites .site-edit').checkVisibility()"))
                 js("document.querySelector('#checkin-sites .site-edit').click()")
+                self.assertFalse(js("!!document.querySelector('#modal option[value=anyrouter-script]')"))
                 self.assertEqual(js("document.querySelector('#modal [name=credential]').value"), "")
                 save({"name": "Edited fixture"})
                 wait_for("document.querySelector('#checkin-sites').textContent.includes('Edited fixture')")
                 self.assertEqual(len(backend.store.read()["sites"]), len(cases))
                 self.assertEqual(backend.store.get_secret("site:" + sites[0]["id"])["credential"], "test-cookie")
+                self.assertFalse(js(f"!!document.querySelector('{target_card} .site-balance')"))
+
+                legacy = {"id": "legacy", "adapter": "anyrouter-script", "auth_mode": "script", "name": "Legacy script fixture",
+                          "script_path": str(script), "base_url": "https://anyrouter.top", "enabled": True, "has_credential": True}
+                backend.store.update(lambda state: state["sites"].append(legacy))
+                js("document.querySelector('#refresh-button').click()")
+                legacy_card = '#checkin-sites [data-site-id=legacy]'
+                wait_for(f"!!document.querySelector('{legacy_card}')")
+                js(f"document.querySelector('{legacy_card} .site-manage').click()")
+                js(f"document.querySelector('{legacy_card} .site-edit').click()")
+                self.assertEqual(js("document.querySelector('#modal [name=adapter]').value"), "anyrouter-script")
+                self.assertTrue(js("document.querySelector('#modal [name=script_path]').checkVisibility()"))
+                save({"name": "Edited legacy fixture"})
+                wait_for(f"document.querySelector('{legacy_card}').textContent.includes('Edited legacy fixture')")
 
                 oauth_sites = [site for site in sites if site["adapter"] == "agentrouter"]
                 self.assertEqual([site["login_provider"] for site in oauth_sites], ["github", "linuxdo"])

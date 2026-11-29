@@ -1,10 +1,13 @@
 """Bounded HTTPS requests; credentials never follow redirects."""
+import gzip
+import io
 import ipaddress
 import json
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -45,15 +48,25 @@ def json_request(url, method='GET', headers=None, data=None, opener=None, timeou
     request = urllib.request.Request(url, data=body, headers=h, method=method)
     try:
         with op.open(request, timeout=timeout) as response:
-            raw = response.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
+            limit = 1024 * 1024
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
                 return {'_error': 'response_too_large'}
+            if response.headers.get('Content-Encoding', '').strip().lower() == 'gzip':
+                try:
+                    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                        raw = stream.read(limit + 1)
+                except (OSError, EOFError, zlib.error):
+                    return {'_error': 'invalid_response'}
+                if len(raw) > limit:
+                    return {'_error': 'response_too_large'}
             try:
                 value = json.loads(raw)
                 return value if isinstance(value, dict) else {'_error': 'invalid_response'}
             except ValueError:
                 return {'_error': 'human_verification_or_invalid_response'}
     except urllib.error.HTTPError as exc:
-        return {'_error': 'redirect_blocked' if 300 <= exc.code < 400 else 'http_error', '_status': exc.code}
+        with exc:
+            return {'_error': 'redirect_blocked' if 300 <= exc.code < 400 else 'http_error', '_status': exc.code}
     except (OSError, ValueError):
         return {'_error': 'connection_failed'}

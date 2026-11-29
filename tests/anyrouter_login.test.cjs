@@ -58,6 +58,10 @@ test('official form observations and browser redirect protection on local fixtur
         return res.end('<script src="' + outside.origin + '/cdn.js"></script><iframe src="' + outside.origin + '/widget"></iframe>' + form);
       }
       if (scenario === 'hidden widget') return res.end('<iframe hidden src="' + outside.origin + '/widget"></iframe>' + form);
+      if (scenario === 'balance navigation') {
+        return res.end(form.replace("await fetch('/api/user/sign_in', {method:'POST'});",
+          "fetch('/api/user/sign_in', {method:'POST'}).catch(() => {});"));
+      }
       if (scenario === 'notice closing') return res.end(form + `<style>
         @keyframes exit {to {transform: translateX(200px)}} .leaving {animation: exit .45s linear forwards}
         </style><button id="notice" onclick="this.className='leaving';setTimeout(()=>this.remove(),450)">今日关闭</button>`);
@@ -71,8 +75,15 @@ test('official form observations and browser redirect protection on local fixtur
       res.writeHead(Number(req.url.slice(-3)), { Location: outside.origin + '/capture' });
       return res.end();
     }
+    if (req.url === '/balance-redirect') {
+      res.writeHead(307, { Location: '/api/user/sign_in' });
+      return res.end();
+    }
     const data = { id: 7, username: 'fixture', quota: 5000, used_quota: 2500, quota_per_unit: 100 };
-    if (req.url === '/api/user/login') loginPosts++;
+    if (req.url === '/api/user/login') {
+      loginPosts++;
+      res.setHeader('Set-Cookie', ['session=local-fixture; HttpOnly; Path=/', 'unrelated=omit; Path=/']);
+    }
     if (req.url === '/api/user/sign_in') {
       claimPosts++;
       if (scenario === 'already') return res.end(JSON.stringify({ success: false, message: '今日已签到' }));
@@ -80,6 +91,12 @@ test('official form observations and browser redirect protection on local fixtur
     if (req.url === '/api/user/self') {
       profileOnConsole = req.headers.referer === site.origin + '/console';
       if (scenario === 'wrong identity') data.username = 'someone-else';
+      if (scenario === 'balance navigation') {
+        res.setHeader('Content-Type', 'application/json');
+        const authenticated = req.headers['new-api-user'] === '7' && req.headers.cookie?.includes('session=local-fixture');
+        setTimeout(() => res.end(JSON.stringify({ success: authenticated, data })), 300);
+        return;
+      }
     }
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ success: true, data }));
@@ -108,6 +125,8 @@ test('official form observations and browser redirect protection on local fixtur
         assert.equal(claimPosts, loginPosts);
         if (status === 'observed') {
           assert.deepEqual([summary.balance, summary.historicUsage], [50, 25]);
+          assert.equal(summary.balance_session.user_id, '7');
+          assert.deepEqual(summary.balance_session.cookies.map(cookie => cookie.name), ['session']);
           assert.equal(profileOnConsole, true);
         }
         if (name === 'external challenge') {
@@ -152,6 +171,36 @@ test('official form observations and browser redirect protection on local fixtur
       });
       assert.deepEqual(delivered, [true, false]);
       assert.equal(claimPosts, 1);
+    } finally { await context.close(); }
+  });
+  await t.test('balance signs in to the account and reads its profile without posting a claim', async () => {
+    scenario = 'accepted'; loginPosts = 0; claimPosts = 0; profileOnConsole = true;
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    try {
+      const reading = await observeAccount(context, { username: 'fixture', password: 'fixture', mode: 'balance' }, site.origin);
+      assert.equal(reading.status, 'observed');
+      assert.equal(reading.user_id, '7');
+      assert.equal(reading.balance, 50);
+      assert.equal(reading.claim, 'unknown');
+      assert.equal(loginPosts, 1);
+      assert.equal(claimPosts, 0);
+      assert.equal(profileOnConsole, false);
+      const redirected = await context.pages()[0].evaluate(() =>
+        fetch('/balance-redirect').then(() => true, () => false));
+      assert.equal(redirected, false);
+      assert.equal(claimPosts, 0);
+    } finally { await context.close(); }
+  });
+  await t.test('profile read survives the login page navigating during a slow balance response', async () => {
+    scenario = 'balance navigation'; loginPosts = 0; claimPosts = 0;
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    try {
+      const reading = await observeAccount(context, { username: 'fixture', password: 'fixture', mode: 'balance' }, site.origin);
+      assert.equal(reading.status, 'observed');
+      assert.equal(reading.balance, 50);
+      assert.equal(loginPosts, 1);
+      assert.equal(claimPosts, 0);
+      assert.equal(context.pages()[0].url(), site.origin + '/console');
     } finally { await context.close(); }
   });
 });

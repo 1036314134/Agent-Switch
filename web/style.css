@@ -251,6 +251,12 @@ body.is-desktop{--radius:10px;min-width:900px;overflow:hidden;font-size:13px}
 .site-manage::after { transform: rotate(45deg); }
 .site-manage[aria-expanded=true]::after { transform: rotate(225deg); }
 .site-note { margin-top: 9px; color: #666b7d; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.site-balance { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 2px 10px; margin-top: 8px; color: #596175; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.site-balance-reading { grid-column: 2; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.site-balance > small { grid-column: 1 / -1; }
+.site-balance strong { color: var(--ink); font-variant-numeric: tabular-nums; font-weight: 600; }
+.site-balance small { color: #687188; font-size: 11px; }
+.site-balance-warning { color: #955920; }
 .site-login-error { color: #955920; }
 .site-details { margin-top: 12px; padding: 12px 0 0; border-top: 1px solid var(--line); }
 .site-facts { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 4px 16px; margin: 0; font-size: 12px; line-height: 1.6; }

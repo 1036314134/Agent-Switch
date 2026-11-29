@@ -26,6 +26,7 @@ from .network import json_request, validate_url
 from .network_monitor import NetworkMonitor, validate_settings as validate_network_settings
 from .network_recovery import list_broadband_entries
 from .proxy import Proxy, drain_rejected_body, validate_upstream
+from .site_balance import site_balance
 from .storage import find_item, find_provider, local_now
 from .telemetry import Telemetry
 from .pricing import ANYROUTER, ANYROUTER_DEFAULT, CATALOG, VERIFIED
@@ -332,6 +333,8 @@ class Application:
             return self.antigravity.launch(**{k: data[k] for k in ('mode', 'account_id', 'provider_id', 'executable', 'surface') if k in data})
         if path == '/api/sites/save':
             return self.checkin.save_site(data)
+        if path == '/api/sites/balance':
+            return site_balance(self.store, data.get('id'), self.allow_local)
         if path in ('/api/sites/browser-login', '/api/sites/chrome-login'):
             self.browser_sessions.origin = self.origin
             pending = self.browser_sessions.start(data.get('id'), profile=path == '/api/sites/chrome-login')

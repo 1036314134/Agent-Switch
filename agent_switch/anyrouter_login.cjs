@@ -30,6 +30,16 @@ function chromeExecutable() {
 }
 
 async function restrictNetwork(context, page, origin, credentials = {}, hasFormValues = () => false, onLogin = () => {}) {
+  const balanceOnly = credentials.mode === 'balance';
+  function allowedForBalance(url, method) {
+    if (method === 'POST') return url.origin === origin && url.pathname === '/api/user/login';
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) return false;
+    if (url.origin === origin && url.pathname.startsWith('/api/')) {
+      return ['/api/status', '/api/notice', '/api/user/self'].includes(url.pathname);
+    }
+    return true;
+  }
+
   function exposesCredentials(url) {
     if (url.username || url.password) return true;
     for (const part of url.pathname.split('/')) {
@@ -60,6 +70,7 @@ async function restrictNetwork(context, page, origin, credentials = {}, hasFormV
           || !['GET', 'HEAD'].includes(request.method) || url.pathname.startsWith('/api/user/')
           || (event.resourceType === 'Document' && event.frameId === frameTree.frame.id && hasFormValues())
           || Object.keys(request.headers).some(k => /^(?:authorization|new-api-user)$/i.test(k)));
+        if (balanceOnly && (request.method === 'POST' || !allowedForBalance(target, request.method))) blocked = true;
       }
     } catch { blocked = true; }
     const command = blocked ? cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
@@ -67,12 +78,13 @@ async function restrictNetwork(context, page, origin, credentials = {}, hasFormV
     await command.catch(() => {}); // The page may have closed while the response was pending.
   });
   await cdp.send('Fetch.enable', {
-    patterns: [{ urlPattern: origin + '/*', requestStage: 'Response' }],
+    patterns: [{ urlPattern: balanceOnly ? '*' : origin + '/*', requestStage: 'Response' }],
   });
   const submitted = new Set();
   await context.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
+    if (balanceOnly && !allowedForBalance(url, request.method())) return route.abort();
     if (url.origin !== origin) {
       if (exposesCredentials(url) || Object.keys(request.headers()).some(k => /^(?:authorization|new-api-user)$/i.test(k))) {
         return route.abort();
@@ -139,6 +151,20 @@ function observeResponse(page, origin, pathname, method, timeout) {
   }, { timeout }).then(response => response.json()).catch(() => null);
 }
 
+async function readBalanceProfile(context, origin, id) {
+  // The login page can navigate during this GET. Its browser context retains the same session.
+  const endpoint = origin + '/api/user/self';
+  const response = await context.request.get(endpoint, {
+    headers: { 'New-API-User': String(id) }, maxRedirects: 0, timeout: 12000,
+  });
+  try {
+    if (!response.ok() || response.url() !== endpoint) return null;
+    const { success, data } = await response.json();
+    if (success !== true || !data) return null;
+    return { id: data.id, username: data.username, quota: data.quota, used: data.used_quota };
+  } finally { await response.dispose(); }
+}
+
 async function observeAccount(context, credentials, origin = ORIGIN) {
   const page = await context.newPage();
   page.setDefaultTimeout(12000);
@@ -173,7 +199,7 @@ async function observeAccount(context, credentials, origin = ORIGIN) {
     await dismissNotice(page);
     if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
     const loginResponse = observeResponse(page, origin, '/api/user/login', 'POST', 30000);
-    const signInResponse = observeResponse(page, origin, '/api/user/sign_in', 'POST', 45000);
+    const signInResponse = credentials.mode === 'balance' ? null : observeResponse(page, origin, '/api/user/sign_in', 'POST', 45000);
     // The official page signs in after login. Observe that request, never send another.
     await page.getByRole('button', { name: /^(继续|Continue)$/i }).click();
     const login = await loginResponse;
@@ -185,31 +211,47 @@ async function observeAccount(context, credentials, origin = ORIGIN) {
     }
     if (login?.success !== true || !login.data?.id) return result('unverified', 'LOGIN_RESULT_UNKNOWN', true);
     if (login.data.username !== credentials.username) return result('unverified', 'ACCOUNT_IDENTITY_MISMATCH', true);
-    const signIn = await signInResponse;
-    const message = String(signIn?.message || '');
-    if (await needsHuman(page) || HUMAN_TEXT.test(message)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', true);
-    claim = claimFromResponse(signIn);
-    // Login may replace the document just as the sign-in response arrives.
-    await page.waitForURL(url => url.origin === origin && /^\/console(?:\/|$)/.test(url.pathname),
-      { waitUntil: 'domcontentloaded', timeout: 4000 }).catch(() => {});
+    if (signInResponse) {
+      const signIn = await signInResponse;
+      if (HUMAN_TEXT.test(String(signIn?.message || ''))) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', true);
+      claim = claimFromResponse(signIn);
+      // Login may replace the document just as the sign-in response arrives.
+      await page.waitForURL(url => url.origin === origin && /^\/console(?:\/|$)/.test(url.pathname),
+        { waitUntil: 'domcontentloaded', timeout: 4000 }).catch(() => {});
+    }
     if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', true, claim);
     if (new URL(page.url()).origin !== origin) return result('unverified', 'UNEXPECTED_ORIGIN', true, claim);
 
-    const profile = await page.evaluate(async id => {
-      const response = await fetch('/api/user/self', { credentials: 'same-origin', redirect: 'error',
-        cache: 'no-store', signal: AbortSignal.timeout(12000), headers: { 'New-API-User': String(id) } });
-      if (!response.ok) return null;
-      const { success, data } = await response.json();
-      if (success !== true || !data) return null;
-      return { username: data.username, quota: data.quota, used: data.used_quota };
-    }, login.data.id).catch(() => null);
-    if (profile && profile.username !== credentials.username) {
+    const profile = credentials.mode === 'balance'
+      ? await readBalanceProfile(context, origin, login.data.id).catch(() => null)
+      : await page.evaluate(async id => {
+        const response = await fetch('/api/user/self', { credentials: 'same-origin', redirect: 'error',
+          cache: 'no-store', signal: AbortSignal.timeout(12000), headers: { 'New-API-User': String(id) } });
+        if (!response.ok) return null;
+        const { success, data } = await response.json();
+        if (success !== true || !data) return null;
+        return { id: data.id, username: data.username, quota: data.quota, used: data.used_quota };
+      }, login.data.id).catch(() => null);
+    if (profile && (profile.username !== credentials.username
+        || (credentials.mode === 'balance' && String(profile.id) !== String(login.data.id)))) {
       return result('unverified', 'ACCOUNT_IDENTITY_MISMATCH', true, claim);
     }
     if (!profile || !Number.isFinite(profile.quota) || !Number.isFinite(profile.used)) {
       return result('unverified', 'PROFILE_UNAVAILABLE', true, claim);
     }
-    return result('observed', 'ACCOUNT_OBSERVED', true, claim, profile.quota / unit, profile.used / unit);
+    const observed = result('observed', 'ACCOUNT_OBSERVED', true, claim, profile.quota / unit, profile.used / unit);
+    if (credentials.mode === 'balance') {
+      observed.user_id = String(profile.id);
+      observed.username = profile.username;
+    }
+    // Only keep the official site's session and clearance scoped to its profile endpoint.
+    const cookies = (await context.cookies(origin + '/api/user/self').catch(() => [])).filter(cookie =>
+      ['session', 'acw_tc', 'acw_sc__v2', 'cf_clearance', '__cf_bm'].includes(cookie.name)
+      && cookie.domain.replace(/^\./, '') === new URL(origin).hostname);
+    if (String(profile.id) === String(login.data.id) && cookies.some(cookie => cookie.name === 'session')) {
+      observed.balance_session = { user_id: String(login.data.id), username: profile.username, cookies };
+    }
+    return observed;
   } catch {
     if (await needsHuman(page).catch(() => false)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
     return attempted ? result('unverified', 'LOGIN_RESULT_UNKNOWN', true, claim) : result('error', failureCode);

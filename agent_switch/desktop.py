@@ -10,7 +10,7 @@ import threading
 import urllib.request
 from urllib.parse import urlsplit
 
-from . import __version__
+from . import __version__, chatflows
 from .network import NoRedirect, validate_url
 from .storage import atomic_write, find_item
 
@@ -153,6 +153,8 @@ class DesktopBridge:
         url = validate_url(site['base_url'])
         if site['adapter'] == 'wududu':
             url += '/profile'
+        elif site['adapter'] == 'chatflows' and url == chatflows.ORIGIN:
+            url += '/custom/daily-checkin'
         elif url in ('https://anyrouter.top', 'https://agentrouter.org'):
             url += '/login'
         os.startfile(url)

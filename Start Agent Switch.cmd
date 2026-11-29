@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
-if exist "dist\Agent Switch 0.8.7\Agent Switch.exe" (
-    start "" "dist\Agent Switch 0.8.7\Agent Switch.exe"
+if exist "dist\Agent Switch 0.8.8\Agent Switch.exe" (
+    start "" "dist\Agent Switch 0.8.8\Agent Switch.exe"
     exit /b 0
 )
 if exist "dist\Agent Switch\Agent Switch.exe" (

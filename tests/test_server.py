@@ -99,6 +99,21 @@ class ServerTests(unittest.TestCase):
         client.close()
         return result
 
+    def test_site_balance_route_is_authenticated_and_reads_just_the_stored_card(self):
+        code, _, body = self.call('/api/sites/save', {'name': 'Local fixture', 'adapter': 'wududu',
+                                  'base_url': 'https://example.test', 'credential': 'session=fixture'})
+        self.assertEqual(code, 200, body)
+        card_id = json.loads(body)['site']['id']
+        with patch('agent_switch.site_balance.json_request', side_effect=[
+            {'success': True, 'data': {'id': 11, 'quota': 350}},
+            {'success': True, 'data': {'quota_per_unit': 100, 'quota_display_type': 'USD'}}]) as outbound:
+            self.assertNotEqual(self.call('/api/sites/balance', {'id': card_id}, authorized=False)[0], 200)
+            outbound.assert_not_called()
+            code, _, body = self.call('/api/sites/balance', {'id': card_id, 'base_url': 'https://other.invalid'})
+        self.assertEqual(code, 200, body)
+        self.assertEqual((json.loads(body)['status'], json.loads(body)['amount']), ('ok', 3.5))
+        self.assertEqual(outbound.call_args_list[0].args, ('https://example.test/api/user/self',))
+
     def test_aggregation_model_picker_dispatch_and_restore(self):
         self.app.codex.proxy_origin = self.app.origin
         def post(path, data):

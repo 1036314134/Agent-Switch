@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_switch import agentrouter
+from agent_switch.site_balance import site_balance
 from agent_switch.checkin import CheckinManager, zoned_now
 from agent_switch.storage import Store
 
@@ -111,6 +112,31 @@ class AgentRouterTests(unittest.TestCase):
                   'balance': balance, 'historicUsage': usage}
         self.store.update(lambda s: s['checkins'].append(record))
         return record
+
+    def test_balance_only_sends_unexpired_first_party_profile_cookies_and_requires_bound_id(self):
+        site = self.linked("linuxdo")
+        secret = self.store.get_secret("site:" + site["id"])
+        cookie = {"name": "session", "value": "local-site", "domain": "agentrouter.org", "path": "/"}
+        secret["storage_state"]["cookies"] = [
+            cookie, {**cookie, "domain": "linux.do", "value": "third-party"},
+            {**cookie, "path": "/other", "value": "wrong-path"},
+            {**cookie, "value": "injected; separate=1"},
+            {**cookie, "value": "expired", "expires": 1},
+        ]
+        self.store.put_secret("site:" + site["id"], secret)
+        with patch("agent_switch.site_balance.json_request", side_effect=[
+            {"success": True, "data": {"id": "10", "quota": 12500}},
+            {"success": True, "data": {"display_in_currency": True, "quota_per_unit": 100}},
+        ]) as fetch:
+            result = site_balance(self.store, site["id"])
+            self.assertEqual(result["amount"], 125)
+            self.assertEqual(fetch.call_args_list[0].kwargs["headers"], {"Cookie": "session=local-site", "New-API-User": "10"})
+        other = self.linked("github", "20")
+        self.baseline(other, balance=1000)
+        with patch("agent_switch.site_balance.json_request", return_value={"success": True, "data": {"id": 20, "quota": 77}}):
+            result = site_balance(self.store, site["id"])
+        self.assertEqual(result["status"], "manual_required")
+        self.assertNotIn("amount", result)
 
     def helper(self, response, *, waiting=False):
         process = HelperProcess(response, waiting=waiting)

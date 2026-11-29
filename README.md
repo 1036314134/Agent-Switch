@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.7。
+当前版本：0.8.8。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.7\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.8\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.7" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.8" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -40,8 +40,7 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | Codex 官方多账号 | 保存文件登录态；通过官方 CLI 在独立目录登录新账号；加密快照和切换 |
 | Codex 第三方 API | 一键切换 Responses 兼容服务商，支持直连或通过本地代理。写入前加密备份，失败时恢复 |
 | Codex 模型聚合 | 将多家 Responses 服务商加入同一模型选择器。服务商即使使用相同模型 ID，也能分别选择和计量 |
-| 公益站签到 | NewAPI / wududu 支持登录 Cookie 或账户令牌。AnyRouter 支持官网登录；AgentRouter 可接入 Chrome 中已登录的 GitHub / Linux DO 会话，后台退出并重新登录。官网账号核对额度到账，可单独签到或一键签到 |
-| 已有 AnyRouter 五账号 | 接入原 `run.cjs`，复用其 DPAPI 凭据和每日账本，保留到账核验与本机 08:00 限制 |
+| 公益站签到 | 支持 NewAPI、wududu、AnyRouter、AgentRouter 和 ChatFlowsAI。可按账号查看余额、单独签到，或对所有启用的账号一键签到 |
 | 定时签到 | 在「公益签到 → 自动签到」设置每日时间，跟随 Windows 本机时区。默认关闭，软件运行期间生效 |
 | 校园网断线重拨 | 在「设置与恢复」开启宽带断线重拨，选择 Windows 已保存的 PPPoE 宽带连接和检测间隔。默认关闭，开启后在托盘中也能工作 |
 | Antigravity 官方多账号 | Windows 指定凭据条目快照、切换前备份、回存更新后的凭据、运行中拒绝切换 |
@@ -84,11 +83,21 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 
 ## 公益站
 
+在「公益签到 → 站点管理」点击账号卡片上的「查看余额」。余额旁会注明单位和读取时间。AnyRouter 优先复用已保存的官网会话，需要重新登录时会用该账号的凭据读取余额，并阻止官网页面自动提交签到。AgentRouter 使用已授权的站点会话。如果只能取得历史余额，卡片会标明记录时间。
+
 `wududu.edu.kg` 与常见 NewAPI 站点使用站点登录 Cookie 或站点账户 Bearer 凭据，通常还需要用户 ID。**模型推理 API key 与站点账户凭据用途不同**。凭据只在本地软件表单中输入，不要粘贴到聊天或提交到 Git。站点改变认证流程、开启人机验证或凭据过期时显示需人工处理。
 
 已保存的 AnyRouter 官网用户名和密码可直接用于「签到」和「一键签到」。软件在独立的后台 Chrome 会话中逐个登录，由官网自动签到，并核对余额与累计用量。官网确认签到且两者之和比上次增加 25 美元时，记录到账 25 美元。首次没有余额基线时，软件保存本次读数并显示「到账未确认」。官网明确提示已领取时显示「当日已签」。
 
 每个 AnyRouter 官网账号按本机日期去重。已关联旧签到任务的账号也会读取原账本，当天已核实到账就跳过登录。遇到人机验证时，可点账号卡片的「打开站点」在官网处理。使用 Cookie 或 Bearer 凭据的站点仍按其签到接口和站点时区处理。
+
+已关联旧 AnyRouter 脚本的账号可继续在原卡片管理。新增 AnyRouter 账号时，在「站点类型」选择「AnyRouter 登录领额度」，每个账号单独保存。
+
+### ChatFlowsAI
+
+在「添加站点账号」选择「ChatFlowsAI」，填写官网邮箱和密码。使用第三方登录或两步验证的账号，可先登录官网，在浏览器开发者工具的「应用 → 本地存储」中找到官网域名下的 `auth_token`，选择令牌认证并填入本地表单。令牌过期后需更新。[ChatFlowsAI 控制台](https://ai.chatflowsai.com/dashboard)
+
+保存后可使用卡片上的「查看余额」「签到」，也可参与「一键签到」和每日自动签到。官网在北京时间每天 12:00 开启新一轮。软件先查询本轮领取状态，仅在可领取时提交一次；奖励金额以官网本次回执为准。「打开站点」可查看本轮状态和下次重置时间。[ChatFlowsAI 每日签到](https://ai.chatflowsai.com/custom/daily-checkin)
 
 ### AgentRouter
 
@@ -104,8 +113,6 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 **为什么官网已经签到，额度仍待核实？** 首次签到会保存余额和累计用量作为基线。以后官网确认签到，且余额与累计用量之和较此前基线增加 25 美元时，软件才记录到账金额。
 
 **一键签到提示「需授权」怎么办？** 尚未连接的账号可以点击「连接已有 Chrome」或「单独登录」。会话过期、需要再次授权或出现验证码时，请在打开的独立官网窗口内完成当次操作。软件会自动保存更新后的会话。连接组件的安装和端口设置见[组件说明](browser-extension/agentrouter/README.md)。
-
-需要继续按原脚本整组签到时，点击「添加站点账号」，在「站点类型」选择「AnyRouter 现有五账号脚本」。选择原 `run.cjs` 后，软件沿用其凭据、账本和本机 08:00 的运行门槛。请避免同时启用覆盖相同账号的两套任务。
 
 ## Antigravity
 

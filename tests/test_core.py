@@ -2,6 +2,7 @@
 import base64
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
 import http.client
 import json
 import os
@@ -18,7 +19,11 @@ from agent_switch.checkin import CheckinManager, zoned_now
 from agent_switch.codex import CodexManager, patch_config
 from agent_switch.storage import DPAPI, SecretError, Store
 from agent_switch.server import Application, make_server
+from agent_switch.site_balance import site_balance
+from agent_switch.anyrouter import save_balance_session
 from agent_switch.instance import InstanceGuard
+from agent_switch.network import json_request
+from agent_switch.site_balance import site_balance
 
 
 class TestCipher:
@@ -428,6 +433,187 @@ class CheckinTests(TemporaryStoreCase):
         self.assertIn("跳过", second["message"])
         self.assertEqual(len(self.calls), 2)
         self.assertNotIn("session=test-only", json.dumps(self.store.read()))
+
+    def test_balance_queries_only_the_selected_account_and_never_posts(self):
+        self.site(adapter="wududu", credential="session=other")
+        site = self.site(adapter="wududu", auth_mode="bearer", credential="fixture-second", user_id="9", enabled=False)
+        self.route("GET", "/api/user/self", {"success": True, "data": {"id": 9, "quota": 0, "used_quota": 300}})
+        self.route("GET", "/api/status", {"success": True, "data": {"quota_per_unit": 500000, "quota_display_type": "USD"}})
+        result = site_balance(self.store, site["id"], True)
+        self.assertEqual((result["status"], result["amount"], result["unit"]), ("ok", 0, "USD"))
+        self.assertIsNotNone(datetime.fromisoformat(result["checked_at"]).tzinfo)
+        self.assertEqual([(method, path) for method, path, *_ in self.calls],
+                         [("GET", "/api/user/self"), ("GET", "/api/status")])
+        self.assertEqual(self.calls[0][2]["Authorization"], "Bearer fixture-second")
+        self.assertEqual(self.calls[0][2]["New-Api-User"], "9")
+        self.assertNotIn("Authorization", self.calls[1][2])
+        self.assertFalse(self.store.read()["checkins"])
+
+    def test_balance_keeps_raw_units_and_rejects_mismatched_identity_or_malformed_profile(self):
+        site = self.site(user_id="12")
+        def query(profile):
+            self.route("GET", "/api/user/self", {"success": True, "data": profile})
+            return site_balance(self.store, site["id"], True)
+        result = query({"id": "12", "quota": -15})
+        self.assertEqual((result["amount"], result["unit"]), (-15, "站内额度"))
+        self.assertEqual(query({"id": 13, "quota": 90})["status"], "manual_required")
+        for quota in (True, None, "0", float("inf")):
+            self.assertEqual(query({"id": 12, "quota": quota})["status"], "unavailable")
+
+    def test_balance_redirect_does_not_forward_cookie_or_mark_as_signed(self):
+        site = self.site()
+        self.route("GET", "/api/user/self", {}, status=307, headers={"Location": self.base + "/trap"})
+        self.assertEqual(site_balance(self.store, site["id"], True)["status"], "unavailable")
+        self.assertEqual([row[1] for row in self.calls], ["/api/user/self"])
+        self.assertFalse(self.store.read()["checkins"])
+
+    def test_custom_anyrouter_password_balance_authenticates_once_and_only_reads_profile(self):
+        site = self.site(adapter="anyrouter", auth_mode="password", username="alice", password="fixture-pass")
+        login = {"success": True, "data": {"username": "alice", "id": 19}}
+        self.route("POST", "/api/user/login", login, headers={"Set-Cookie": "session=local-fixture; Path=/"})
+        self.route("GET", "/api/user/self", {"success": True, "data": {"id": 19, "username": "alice", "quota": 420}})
+        self.route("GET", "/api/status", {"success": True, "data": {"quota_display_type": "USD", "quota_per_unit": 100}})
+        balance = site_balance(self.store, site["id"], True)
+        self.assertEqual((balance["status"], balance["amount"]), ("ok", 4.2))
+        self.assertEqual([(m, p) for m, p, *_ in self.calls],
+                         [("POST", "/api/user/login"), ("GET", "/api/user/self"), ("GET", "/api/status")])
+        self.assertEqual(self.calls[1][2]["Cookie"], "session=local-fixture")
+        self.assertEqual(self.calls[1][2]["New-Api-User"], "19")
+        self.assertFalse(self.store.read()["checkins"])
+        self.calls.clear()
+        self.route("POST", "/api/user/login", {}, status=307, headers={"Location": self.base + "/trap"})
+        self.assertEqual(site_balance(self.store, site["id"], True)["status"], "manual_required")
+        self.assertEqual([(m, p) for m, p, *_ in self.calls], [("POST", "/api/user/login")])
+
+    def test_anyrouter_balance_reuses_verified_session_and_drops_it_when_account_changes(self):
+        site = self.site(base_url="https://anyrouter.top", adapter="anyrouter", auth_mode="password",
+                         username="alice", password="fixture-pass")
+        cookie = {"name": "session", "value": "local-fixture", "domain": "anyrouter.top", "path": "/"}
+        session = {"user_id": "4", "username": "alice", "cookies": [cookie]}
+        observed = {"status": "observed", "claim": "accepted", "balance": 34, "historicUsage": 2,
+                    "username": "alice", "user_id": "4", "balance_session": session}
+        with patch("agent_switch.anyrouter._login", return_value=observed) as browser:
+            first = site_balance(self.store, site["id"])
+        self.assertEqual((first["status"], first["amount"]), ("ok", 34))
+        browser.assert_called_once_with("alice", "fixture-pass", balance_only=True)
+        self.assertFalse(self.store.read()["checkins"])
+        with patch("agent_switch.anyrouter._login", return_value=observed):
+            record = self.manager.run(site["id"])["results"][0]
+        self.assertNotIn("local-fixture", json.dumps(record) + json.dumps(self.store.read()))
+        secret = self.store.get_secret("site:" + site["id"])
+        self.assertEqual(secret["balance_session"], session)
+        with patch("agent_switch.site_balance.json_request", side_effect=[
+            {"success": True, "data": {"id": 4, "username": "alice", "quota": 78000}},
+            {"success": True, "data": {"quota_per_unit": 100, "display_in_currency": True}},
+        ]) as fetch:
+            result = site_balance(self.store, site["id"])
+        self.assertEqual((result["amount"], result["unit"]), (780, "USD"))
+        self.assertEqual(fetch.call_args_list[0].kwargs["headers"], {"Cookie": "session=local-fixture", "New-API-User": "4"})
+        with patch("agent_switch.site_balance.json_request", return_value={"_status": 403}), \
+                patch("agent_switch.anyrouter._login", return_value={"status": "manual_required"}):
+            historical = site_balance(self.store, site["id"])
+        self.assertEqual((historical["status"], historical["amount"]), ("historical", 34))
+        self.manager.save_site({**site, "username": "bob", "password": "new-fixture"})
+        save_balance_session(self.store, site, secret, session)
+        self.assertNotIn("balance_session", self.store.get_secret("site:" + site["id"]))
+        with patch("agent_switch.anyrouter._login", return_value={"status": "manual_required"}):
+            self.assertEqual(site_balance(self.store, site["id"])["status"], "manual_required")
+
+    def test_external_script_balance_reads_each_accounts_own_latest_observation(self):
+        path = self.root / "run.cjs"
+        path.write_text("// anyrouter.top verifiedCreditCount", encoding="utf-8")
+        old = {"id": "legacy", "name": "Legacy", "adapter": "anyrouter-script", "auth_mode": "script",
+               "base_url": "https://anyrouter.top", "script_path": str(path)}
+        self.store.update(lambda state: state["sites"].append(old))
+        site = self.manager.save_site(old)["site"]
+        self.assertEqual(site_balance(self.store, site["id"], True)["status"], "unavailable")
+        def row(name, date, amount):
+            return {"username": name, "checkedAtUtc": date + "T08:00:00+00:00", "login": "success", "balance": amount}
+        days = {"earlier": {"accounts": {"a": row("a", "2026-10-01", 50), "b": row("b", "2026-10-01", 3)}},
+                "later": {"accounts": {"a": row("a", "2026-10-02", 8), "b": row("wrong", "2026-10-02", 100)}}}
+        path.with_name("anyrouter-local-daily-log.json").write_text(json.dumps(days), encoding="utf-8")
+        result = site_balance(self.store, site["id"], True)
+        self.assertEqual(result["status"], "historical")
+        self.assertEqual([(v["name"], v["amount"]) for v in result["accounts"]], [("a", 8), ("b", 3)])
+        self.assertFalse(self.calls)
+
+    def test_chatflows_uses_official_status_on_both_sides_of_noon_and_in_batch(self):
+        site = self.manager.save_site({"adapter": "chatflows", "auth_mode": "bearer", "name": "ChatFlows",
+                                       "credential": "fixture-session", "timezone": "UTC",
+                                       "checkin_path": "/api/user/checkin"})["site"]
+        self.assertEqual((site["base_url"], site["checkin_path"], site["timezone"]),
+                         ("https://ai.chatflowsai.com", "/api/checkin", "Asia/Shanghai"))
+        before = zoned_now("Asia/Shanghai", datetime(2026, 11, 29, 3, 59, tzinfo=timezone.utc))
+        after = zoned_now("Asia/Shanghai", datetime(2026, 11, 29, 4, 0, tzinfo=timezone.utc))
+        with patch("agent_switch.checkin.zoned_now", side_effect=[before, after, after]), \
+                patch("agent_switch.chatflows.checkin") as check:
+            check.side_effect = [{"status": s, "message": "fixture", "reward": None}
+                                 for s in ("already", "success", "already")]
+            first = self.manager.run(site["id"])["results"][0]
+            second = self.manager.run(all_sites=True)["results"][0]
+            third = self.manager.run(site["id"])["results"][0]
+        self.assertEqual([(r["day"], r["status"]) for r in (first, second, third)],
+                         [("2026-11-28", "already"), ("2026-11-29", "success"), ("2026-11-29", "already")])
+        self.assertEqual(check.call_count, 3)
+        self.assertNotIn("fixture-session", json.dumps(self.store.read()))
+
+    def test_chatflows_credentials_remain_bound_to_login_and_origin(self):
+        fields = {"adapter": "chatflows", "name": "ChatFlows", "username": "alice@example.test",
+                  "password": "fixture-password"}
+        site = self.manager.save_site(fields)["site"]
+        self.assertEqual(site["auth_mode"], "password")
+        secret = self.store.get_secret("site:" + site["id"])
+        self.assertEqual(secret, {"username": fields["username"], "password": fields["password"]})
+        self.assertNotIn(fields["username"], json.dumps(self.store.read()))
+        for edit in ({"base_url": self.base}, {"base_url": "https://ai.chatflowsai.com.example.test"},
+                     {"auth_mode": "cookie"}, {"auth_mode": "bearer"}, {"username": "bob@example.test"}):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                self.manager.save_site({"id": site["id"], "name": "ChatFlows", **edit})
+        self.assertEqual(self.store.get_secret("site:" + site["id"]), secret)
+
+    def test_chatflows_balance_batch_claim_and_repeat_over_http(self):
+        login = "/api/v1/auth/login"
+        status = "/api/checkin/status"
+        claim = "/api/checkin"
+        email = "campus@example.test"
+        self.route("POST", login, {"code": 0, "data": {"access_token": "test-token", "user": {"email": email}}})
+        self.route("GET", status, {"code": 0, "data": {"balance": 2.5, "can_checkin": True}})
+        self.route("POST", claim, {"code": 0, "data": {"amount": 50}})
+        with patch("agent_switch.chatflows.ORIGIN", self.base):
+            site = self.manager.save_site({"adapter": "chatflows", "name": "ChatFlows", "username": email,
+                                           "password": "test-password"})["site"]
+            live = site_balance(self.store, site["id"], allow_local=True)
+            self.assertEqual((live["status"], live["amount"], live["unit"]), ("ok", 2.5, "站内额度"))
+            self.assertFalse(self.store.read()["checkins"])
+            claimed, = self.manager.run(all_sites=True)["results"]
+            self.assertEqual((claimed["status"], claimed["reward"]), ("success", 50))
+            self.route("GET", status, {"code": 0, "data": {"balance": 52.5, "can_checkin": False}})
+            already, = self.manager.run(site["id"])["results"]
+            self.assertEqual(already["status"], "already")
+        self.assertEqual([(method, path) for method, path, _, _ in self.calls], [
+            ("POST", login), ("GET", status), ("POST", login), ("GET", status), ("POST", claim),
+            ("POST", login), ("GET", status)])
+        for _, path, headers, body in self.calls:
+            if path == login:
+                self.assertEqual(json.loads(body), {"email": email, "password": "test-password"})
+            else:
+                self.assertEqual(headers["Authorization"], "Bearer test-token")
+                self.assertEqual(body, b"")
+
+    def test_script_is_not_a_new_site_type(self):
+        with self.assertRaisesRegex(ValueError, "选择 AnyRouter"):
+            self.site(adapter="anyrouter-script", auth_mode="script")
+        existing = self.site()
+        with self.assertRaisesRegex(ValueError, "选择 AnyRouter"):
+            self.manager.save_site({**existing, "adapter": "anyrouter-script", "auth_mode": "script"})
+
+    def test_compressed_account_response_is_bounded_after_decoding(self):
+        for body, expected in ((gzip.compress(b'{"success":true}'), {"success": True}),
+                               (gzip.compress(b'a' * (1024 * 1024 + 1)), {"_error": "response_too_large"}),
+                               (b'truncated', {"_error": "invalid_response"})):
+            with self.subTest(expected=expected):
+                self.route("GET", "/api/status", body, headers={"Content-Encoding": "gzip"})
+                self.assertEqual(json_request(self.base + "/api/status"), expected)
 
     def test_newapi_nested_stats_already_does_not_post(self):
         site = self.site()

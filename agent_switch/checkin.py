@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 import hashlib
-import http.cookiejar
 import json
 import math
 import os
@@ -16,7 +15,8 @@ import urllib.request
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .anyrouter import browser_checkin
+from . import chatflows
+from .anyrouter import browser_checkin, save_balance_session
 from .agentrouter import AgentRouterManager, ORIGIN as AGENTROUTER_ORIGIN, PROVIDERS as AGENTROUTER_PROVIDERS
 from .network import NoRedirect, json_request, validate_url
 from .storage import SecretError, find_item, local_now, now_iso
@@ -40,6 +40,22 @@ def zoned_now(name, instant=None):
         raise ValueError('此时区缺少本机时区数据。可使用 UTC、Asia/Shanghai 或 America/Los_Angeles。') from None
 
 
+def newapi_password_session(base, secret, headers, opener=None):
+    if opener is None:
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor())
+    login = json_request(base + '/api/user/login', 'POST', headers,
+                         {'username': secret['username'], 'password': secret['password']}, opener)
+    if login.get('success') is not True:
+        return opener, login
+    account = login.get('data')
+    if isinstance(account, dict) and account.get('username') == secret['username']:
+        account_id = str(account.get('id'))
+        if re.fullmatch(r'[1-9][0-9]{0,17}', account_id) and headers.get('New-API-User', account_id) == account_id:
+            headers['New-API-User'] = account_id
+            return opener, None
+    return opener, {'_error': 'account_identity_mismatch'}
+
+
 class CheckinManager:
     def __init__(self, store, allow_local=False):
         self.store = store
@@ -57,23 +73,37 @@ class CheckinManager:
     def _save_site(self, data):
         old = find_item(self.store, 'sites', data['id']) if data.get('id') else {}
         adapter = data.get('adapter', old.get('adapter', 'newapi'))
-        mode = data.get('auth_mode', old.get('auth_mode', 'oauth' if adapter == 'agentrouter' else 'cookie'))
-        if adapter not in ('newapi', 'wududu', 'anyrouter', 'anyrouter-script', 'agentrouter') or mode not in ('cookie', 'bearer', 'password', 'script', 'oauth'):
-            raise ValueError('不支持此签到适配器或认证方式。')
+        if adapter not in ('newapi', 'wududu', 'anyrouter', 'anyrouter-script', 'agentrouter', 'chatflows'):
+            raise ValueError('不支持此签到适配器。')
+        default_mode = {'agentrouter': 'oauth', 'chatflows': 'password'}.get(adapter, 'cookie')
+        mode = data.get('auth_mode', old.get('auth_mode', default_mode))
+        if mode not in ('cookie', 'bearer', 'password', 'script', 'oauth'):
+            raise ValueError('不支持此签到认证方式。')
+        if adapter == 'anyrouter-script' and old.get('adapter') != 'anyrouter-script':
+            raise ValueError('添加 AnyRouter 账号时，请选择 AnyRouter 并填写该账号的登录信息。')
+        if mode == 'script' and adapter != 'anyrouter-script':
+            raise ValueError('此站点不支持脚本认证。')
         if (adapter == 'agentrouter') != (mode == 'oauth'):
             raise ValueError('AgentRouter 账号请使用 GitHub 或 Linux DO 官网授权。')
         name = str(data.get('name', '')).strip()
         if not name or len(name) > 80:
             raise ValueError('请输入签到账号名称。')
-        base_url = validate_url(data.get('base_url', old.get('base_url', AGENTROUTER_ORIGIN if adapter == 'agentrouter' else '')), self.allow_local)
+        default_origin = {'agentrouter': AGENTROUTER_ORIGIN, 'chatflows': chatflows.ORIGIN}.get(adapter, '')
+        base_url = validate_url(data.get('base_url', old.get('base_url', default_origin)), self.allow_local)
         provider = data.get('login_provider', old.get('login_provider', 'github')) if adapter == 'agentrouter' else None
         if adapter == 'agentrouter' and (base_url != AGENTROUTER_ORIGIN or provider not in AGENTROUTER_PROVIDERS):
             raise ValueError('AgentRouter 仅支持 https://agentrouter.org 的 GitHub 或 Linux DO 登录。')
-        path = ('/api/oauth/' + provider if adapter == 'agentrouter' else data.get('checkin_path') or
-                ('/api/user/sign_in' if adapter == 'anyrouter' else '/api/user/checkin'))
+        if adapter == 'chatflows' and (base_url != chatflows.ORIGIN or mode not in ('password', 'bearer')):
+            raise ValueError('ChatFlowsAI 仅支持在官网使用邮箱密码或登录令牌。')
+        if adapter == 'chatflows':
+            path = chatflows.CHECKIN_PATH
+        elif adapter == 'agentrouter':
+            path = '/api/oauth/' + provider
+        else:
+            path = data.get('checkin_path') or ('/api/user/sign_in' if adapter == 'anyrouter' else '/api/user/checkin')
         if not re.fullmatch(r'/api/[A-Za-z0-9_/-]+', path) or '..' in path:
             raise ValueError('签到路径必须是站内 /api/ 路径。')
-        tz = str(data.get('timezone') or old.get('timezone') or 'Asia/Shanghai')
+        tz = 'Asia/Shanghai' if adapter == 'chatflows' else str(data.get('timezone') or old.get('timezone') or 'Asia/Shanghai')
         zoned_now(tz)
         sid = old.get('id', uuid.uuid4().hex)
         secret = self.store.get_secret('site:' + sid) or {}
@@ -87,12 +117,23 @@ class CheckinManager:
             raise ValueError('凭据不能包含换行。')
         if sensitive_change:
             secret = {}
-        if credential and adapter != 'agentrouter':
+        if (adapter == 'anyrouter' and mode == 'password'
+                and ((data.get('username') and data['username'] != secret.get('username'))
+                     or (password and password != secret.get('password')))):
+            secret.pop('balance_session', None)
+        if credential and mode in ('cookie', 'bearer'):
             secret['credential'] = credential
-        if password and adapter != 'agentrouter':
+        if password and mode == 'password':
             secret['password'] = password
-        if data.get('username') and adapter != 'agentrouter':
-            secret['username'] = str(data['username'])
+        if data.get('username') and mode == 'password':
+            username = str(data['username'])
+            if adapter == 'chatflows':
+                username = username.strip()
+                if not re.fullmatch(r'[^@\s]+@[^@\s]+', username):
+                    raise ValueError('请输入 ChatFlowsAI 的登录邮箱。')
+                if secret.get('username') != username and not password:
+                    raise ValueError('更换 ChatFlowsAI 登录邮箱时，请重新填写该账号的密码。')
+            secret['username'] = username
         if adapter == 'agentrouter':
             has_credential = (secret.get('provider') == provider and isinstance(secret.get('storage_state'), dict)
                               and isinstance(secret.get('user_id'), str) and secret['user_id'].isdigit())
@@ -106,12 +147,12 @@ class CheckinManager:
                 raise ValueError('文件不是受支持的 AnyRouter 签到脚本。')
             secret = {'script_sha256': hashlib.sha256(source).hexdigest()}
         elif mode == 'password':
-            if adapter != 'anyrouter' or not secret.get('username') or not secret.get('password'):
-                raise ValueError('账号密码模式目前仅支持 AnyRouter，请填写用户名和密码。')
+            if adapter not in ('anyrouter', 'chatflows') or not secret.get('username') or not secret.get('password'):
+                raise ValueError('AnyRouter 和 ChatFlowsAI 的密码登录需要填写账号和密码。')
         elif not secret.get('credential'):
             raise ValueError('请输入站点登录凭据；模型 API key 通常不能用于签到。')
-        item = {'id': sid, 'name': name, 'base_url': base_url, 'adapter': adapter, 'auth_mode': mode,
-                'user_id': str(data.get('user_id', old.get('user_id', ''))).strip(), 'checkin_path': path,
+        item = {'id': sid, 'name': name, 'base_url': base_url, 'adapter': adapter, 'auth_mode': mode, 'updated_at': now_iso(),
+                'user_id': '' if adapter == 'chatflows' else str(data.get('user_id', old.get('user_id', ''))).strip(), 'checkin_path': path,
                 'timezone': tz, 'enabled': data.get('enabled', old.get('enabled', True)) is True,
                 'has_credential': has_credential if adapter == 'agentrouter' else True}
         if adapter == 'agentrouter':
@@ -161,20 +202,16 @@ class CheckinManager:
         headers = {}
         if site.get('user_id'):
             headers['New-API-User'] = site['user_id']
-        jar = http.cookiejar.CookieJar()
-        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor())
         if site['auth_mode'] == 'password':
-            login = json_request(site['base_url'] + '/api/user/login', 'POST', headers,
-                                 {'username': secret['username'], 'password': secret['password']}, opener)
-            if login.get('success') is not True:
+            opener, login = newapi_password_session(site['base_url'], secret, headers, opener)
+            if login is not None:
+                if login.get('_error') == 'account_identity_mismatch':
+                    return self._result('error', '站点返回的账号身份不匹配，已停止。')
                 result = self._request_result(login)
                 if result['status'] == 'success':
                     result = self._result('unverified', '登录结果无法核实。')
                 return result
-            account = login.get('data') or {}
-            if not isinstance(account, dict) or account.get('username') != secret['username'] or not account.get('id'):
-                return self._result('error', '站点返回的账号身份不匹配，已停止。')
-            headers['New-API-User'] = str(account['id'])
         elif site['auth_mode'] == 'cookie':
             headers['Cookie'] = secret['credential']
         else:
@@ -261,8 +298,11 @@ class CheckinManager:
                                      and site['base_url'].rstrip('/') == 'https://anyrouter.top')
                     agentrouter_login = site['adapter'] == 'agentrouter' and site['auth_mode'] == 'oauth'
                     local_day = browser_login or site['adapter'] == 'anyrouter-script'
-                    day = (local_now() if local_day else zoned_now(site['timezone'])).date().isoformat()
-                    if not browser_login and not agentrouter_login:
+                    stamp = local_now() if local_day else zoned_now(site['timezone'])
+                    if site['adapter'] == 'chatflows':
+                        stamp -= timedelta(hours=12)  # ChatFlowsAI opens each new period at noon in Beijing.
+                    day = stamp.date().isoformat()
+                    if not browser_login and not agentrouter_login and site['adapter'] != 'chatflows':
                         recent = next((r for r in reversed(history) if r['site_id'] == site['id']
                                        and r['day'] == day and r['status'] in ('success', 'already')), None)
                         if recent:
@@ -281,7 +321,8 @@ class CheckinManager:
                     try:
                         if browser_login:
                             result = browser_checkin(site, secret, history,
-                                                    ledger_link=self.store.root / 'anyrouter-ledger.json')
+                                                    ledger_link=self.store.root / 'anyrouter-ledger.json',
+                                                    save_session=lambda value: save_balance_session(self.store, site, secret, value))
                             if result.pop('reused_record', False):
                                 results.append(result)
                                 continue
@@ -292,6 +333,8 @@ class CheckinManager:
                                 continue
                         elif site['adapter'] == 'anyrouter-script':
                             result = self._script_checkin(site, secret)
+                        elif site['adapter'] == 'chatflows':
+                            result = chatflows.checkin(site, secret)
                         else:
                             result = self._http_checkin(site, secret)
                     except (OSError, KeyError, ValueError):

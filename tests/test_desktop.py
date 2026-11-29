@@ -168,6 +168,7 @@ class DesktopTests(unittest.TestCase):
     def test_open_checkin_site_uses_only_saved_https_destination(self):
         sites = [{'id': 'account', 'adapter': 'anyrouter', 'base_url': 'https://anyrouter.top'},
                  {'id': 'oauth', 'adapter': 'agentrouter', 'base_url': 'https://agentrouter.org'},
+                 {'id': 'chatflows', 'adapter': 'chatflows', 'base_url': 'https://ai.chatflowsai.com'},
                  {'id': 'invalid', 'adapter': 'newapi', 'base_url': 'file:///tmp/other'}]
         with patch.object(self.store, 'read', return_value={'sites': sites}, create=True), \
                 patch.object(desktop.os, 'startfile', create=True) as open_url:
@@ -175,10 +176,12 @@ class DesktopTests(unittest.TestCase):
             open_url.assert_called_once_with('https://anyrouter.top/login')
             self.assertTrue(self.host.bridge.open_checkin_site('oauth'))
             self.assertEqual(open_url.call_args.args, ('https://agentrouter.org/login',))
+            self.assertTrue(self.host.bridge.open_checkin_site('chatflows'))
+            self.assertEqual(open_url.call_args.args, ('https://ai.chatflowsai.com/custom/daily-checkin',))
             for invalid in ('invalid', 'https://unknown.example/'):
                 with self.assertRaises(ValueError):
                     self.host.bridge.open_checkin_site(invalid)
-            self.assertEqual(open_url.call_count, 2)
+            self.assertEqual(open_url.call_count, 3)
 
     def test_path_dialog_is_bounded_cancellable_and_not_reentrant(self):
         self.assertIsNone(self.host.bridge.choose_path('codex_log'))
