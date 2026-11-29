@@ -23,6 +23,7 @@ TEXT_FIELDS = (
     "response_id", "session_id", "request_model", "forwarded_model", "response_model", "requested_effort",
     "response_effort", "status", "usage_source", "model_source", "effort_source", "error_code",
     "price_model", "price_source", "input_token_semantics", "timestamp_source", "pricing_origin", "tool_pricing",
+    "recovery_reason",
 )
 
 
@@ -312,7 +313,10 @@ class Telemetry:
         if row is None:
             return None
         event = json.loads(row["payload"])
-        return {key: event.get(key) for key in ("timestamp", "status", "http_status", "error_code", "forwarded_model", "response_model")}
+        fields = ("timestamp", "status", "http_status", "error_code", "forwarded_model", "response_model")
+        if event.get("recovery_reason"):
+            fields += ("recovery_reason",)
+        return {key: event.get(key) for key in fields}
 
     @staticmethod
     def _with_proxy_responses(db, events, through=None):

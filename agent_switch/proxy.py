@@ -9,6 +9,7 @@ import itertools
 import json
 import re
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -22,6 +23,59 @@ from .telemetry import count, utc_now
 
 MAX_REQUEST = 32 * 1024 * 1024
 MAX_METADATA = 8 * 1024 * 1024
+GEMINI_HEADER_GRACE = 1.0
+
+
+def _relay_headers(handler, code, content_type, request_id, model=None):
+    handler.send_response(code)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Agent-Switch-Request-Id", request_id)
+    if model and model.isascii() and model.isprintable():
+        handler.send_header("openai-model", model)
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+
+
+class _GeminiHeaderWait:
+    """Keep the desktop's header deadline independent of upstream time to first byte."""
+
+    def __init__(self, handler, request_id):
+        self.handler = handler
+        self.request_id = request_id
+        self.sent = False
+        self.disconnected = False
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._wait, daemon=True)
+        self.thread.start()
+
+    def _wait(self):
+        if self.ready.wait(GEMINI_HEADER_GRACE):
+            return
+        try:
+            _relay_headers(self.handler, 200, "text/event-stream; charset=utf-8", self.request_id)
+            self.sent = True
+            while True:
+                # The Gemini Go client skips empty SSE blocks, but rejects comment text.
+                self.handler.wfile.write(b"\n\n")
+                self.handler.wfile.flush()
+                if self.ready.wait(10):
+                    return
+        except OSError:
+            self.disconnected = True
+
+    def finish(self):
+        # The request thread takes sole ownership of the socket after this join.
+        self.ready.set()
+        self.thread.join()
+
+
+def _gemini_error_body(code, message):
+    status = {400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED",
+              404: "NOT_FOUND", 429: "RESOURCE_EXHAUSTED", 500: "INTERNAL",
+              504: "DEADLINE_EXCEEDED"}.get(code, "UNAVAILABLE")
+    return json.dumps({"error": {"code": code, "status": status, "message": message}}).encode("ascii")
 
 
 def drain_rejected_body(handler, max_bytes=64 * 1024, timeout=0.2):
@@ -197,6 +251,7 @@ class StreamMetadata:
         self.failed = False
         self.incomplete = False
         self.gemini_output = False
+        self.gemini_stream_error = None
         self.gemini_prompt_tokens = None
         self.metadata_truncated = False
 
@@ -288,11 +343,26 @@ class StreamMetadata:
             for candidate in candidates:
                 parts = _dict(_dict(candidate).get("content")).get("parts")
                 if isinstance(parts, list) and any(isinstance(part, dict) and not part.get("thought") and
-                    any(part.get(key) for key in ("text", "functionCall", "inlineData", "fileData",
-                                                  "executableCode", "codeExecutionResult")) for part in parts):
+                    ((isinstance(part.get("text"), str) and part["text"].strip()) or
+                     any(part.get(key) for key in ("functionCall", "inlineData", "fileData",
+                                                   "executableCode", "codeExecutionResult"))) for part in parts):
                     self.gemini_output = True
-                    break
-        if isinstance(candidates, list) and any(isinstance(c, dict) and c.get("finishReason") for c in candidates):
+                reason = _dict(candidate).get("finishReason")
+                if self.streaming and isinstance(reason, str):
+                    if reason in ("MAX_TOKENS", "CONTINUATION"):
+                        self.incomplete = True
+                        self.values["error_code"] = ("upstream_output_limit" if reason == "MAX_TOKENS"
+                                                     else "upstream_continuation")
+                    elif reason not in ("STOP", "FINISH_REASON_UNSPECIFIED", ""):
+                        self.failed = True
+                        self.values["error_code"] = ("upstream_malformed_function_call" if reason == "MALFORMED_FUNCTION_CALL"
+                                                     else "upstream_generation_stopped")
+                ratings = _dict(candidate).get("safetyRatings")
+                if isinstance(ratings, list) and any(_dict(rating).get("blocked") is True for rating in ratings):
+                    self.failed = self.terminal = True
+                    self.values["error_code"] = "upstream_prompt_blocked"
+        if isinstance(candidates, list) and any(isinstance(c, dict) and c.get("finishReason")
+                                                and c["finishReason"] != "FINISH_REASON_UNSPECIFIED" for c in candidates):
             self.terminal = True
         if _dict(value.get("promptFeedback")).get("blockReason"):
             self.failed = self.terminal = True
@@ -363,6 +433,112 @@ class StreamMetadata:
             except (ValueError, UnicodeDecodeError):
                 pass
         self.buffer.clear()
+
+
+_SSE_EVENT_END = re.compile(rb"(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))")
+
+
+def _gemini_sse_frames(chunks):
+    """Yield whole framed events, passing oversized events through in bounded pieces."""
+    pending = bytearray()
+    offset = 0
+    oversized = False
+    for chunk in itertools.chain(chunks, (None,)):
+        if chunk is not None:
+            pending.extend(chunk)
+        start = 0
+        while match := _SSE_EVENT_END.search(pending, offset):
+            end = match.end()
+            if chunk is not None and end == len(pending) and pending[-1] == 13:
+                break  # A split CRLF may still have its final LF in the next read.
+            yield bytes(pending[start:end]), not oversized and end - start <= MAX_METADATA, True
+            start = offset = end
+            oversized = False
+        del pending[:start]
+        # The longest event separator is CRLF CRLF. Keep its possible prefix for the next read.
+        offset = max(0, len(pending) - 3)
+        if len(pending) > MAX_METADATA:
+            yield bytes(pending[:offset]), False, False
+            del pending[:offset]
+            offset = 0
+            oversized = True
+        if chunk is None and pending:
+            yield bytes(pending), not oversized, False
+
+
+def _gemini_stream_failure(observed, code):
+    messages = {
+        "upstream_empty_gemini_output": "上游未返回可显示的 Gemini 内容或工具调用。",
+        "upstream_incomplete": "Gemini 响应在结束标记之前中断，此次回复未完成。",
+        "transport_interrupted": "读取 Gemini 响应时连接中断，此次回复未完成。",
+        "upstream_non_gemini_response": "上游没有返回有效的 Gemini 流式响应。",
+    }
+    observed.gemini_stream_error = messages[code]
+    observed.incomplete = True
+    observed.values["error_code"] = code
+    failure = {"error": {"code": 502, "status": "UNAVAILABLE", "message": messages[code]}}
+    prefix = b"\n\n" if observed.metadata_truncated else b""
+    return prefix + b"data: " + json.dumps(failure).encode("ascii") + b"\n\n"
+
+
+def gemini_stream_chunks(chunks, observed):
+    """Validate each Gemini SSE event before exposing its terminal marker to the desktop."""
+    try:
+        for frame, inspectable, delimited in _gemini_sse_frames(chunks):
+            if not inspectable:
+                observed.metadata_truncated = True
+                yield frame
+                continue
+            fields = [line for line in frame.splitlines() if line]
+            lines = [line[5:].lstrip(b" ") for line in fields if line.startswith(b"data:")]
+            if not delimited and not lines:
+                break
+            if fields and all(line.startswith(b":") for line in fields):
+                # The desktop Gemini SDK can try to decode a standalone SSE comment as JSON.
+                yield b"\n\n"
+                continue
+            if lines:
+                raw = b"\n".join(lines)
+                if raw.strip() == b"[DONE]":
+                    if not observed.terminal and not observed.metadata_truncated:
+                        yield _gemini_stream_failure(observed, "upstream_incomplete")
+                        return
+                    # Some compatible providers append this OpenAI sentinel after Gemini STOP.
+                    # A native Gemini SDK expects a JSON object in every data field.
+                    continue
+                else:
+                    try:
+                        obj = json.loads(raw)
+                    except (ValueError, UnicodeDecodeError, RecursionError):
+                        obj = None
+                    if not isinstance(obj, dict) or not any(key in obj for key in
+                                                            ("candidates", "promptFeedback", "usageMetadata", "error",
+                                                             "modelVersion", "responseId", "createTime", "modelStatus")):
+                        if not observed.terminal:
+                            code = "upstream_non_gemini_response" if delimited else "upstream_incomplete"
+                            yield _gemini_stream_failure(observed, code)
+                        return
+                    observed.observe(obj)
+                    if (observed.terminal and not observed.gemini_output and not observed.failed
+                            and not observed.incomplete and not observed.metadata_truncated):
+                        yield _gemini_stream_failure(observed, "upstream_empty_gemini_output")
+                        return
+                    if not delimited:
+                        # A complete final data line at EOF is accepted by the Gemini client.
+                        frame = frame.rstrip(b"\r\n") + b"\n\n"
+            yield frame
+    except (OSError, http.client.HTTPException, ValueError):
+        if not observed.terminal:
+            yield _gemini_stream_failure(observed, "transport_interrupted")
+        return
+    if not observed.terminal:
+        if observed.metadata_truncated:
+            # The missing marker may have been inside a large inline media event.
+            observed.incomplete = True
+            observed.values["error_code"] = "upstream_completion_unverified"
+        else:
+            code = "upstream_incomplete" if observed.gemini_output else "upstream_empty_gemini_output"
+            yield _gemini_stream_failure(observed, code)
 
 
 class Proxy:
@@ -534,7 +710,8 @@ class Proxy:
                      role="subagent" if handler.headers.get("x-openai-subagent") else "agent",
                      request_model=_safe_string(requested_model), forwarded_model=_safe_string(forwarded_model),
                      configured_model=provider.get("model"), prices=provider.get("prices"), status="incomplete")
-        if urllib.parse.urlsplit(provider["base_url"]).hostname == "anyrouter.top":
+        is_anyrouter = urllib.parse.urlsplit(provider["base_url"]).hostname == "anyrouter.top"
+        if is_anyrouter:
             event["pricing_origin"] = "anyrouter.top"
             if model_match and _normalize_anyrouter_tool_limits(request_json.get("tools")):
                 body = json.dumps(request_json, separators=(",", ":")).encode()
@@ -572,6 +749,24 @@ class Proxy:
         request = urllib.request.Request(target, data=body, headers=headers, method=method)
         response_started = False
         observed = None
+        gemini_sse = protocol == "gemini" and path.endswith(":streamGenerateContent") and query.get("alt") == ["sse"]
+        waiting = _GeminiHeaderWait(handler, event["request_id"]) if gemini_sse else None
+
+        def reject(code, message):
+            if waiting:
+                waiting.finish()
+                if waiting.disconnected:
+                    return
+                data = _gemini_error_body(code, message)
+                if waiting.sent:
+                    data = b"data: " + data + b"\n\n"
+                else:
+                    _relay_headers(handler, code, "application/json; charset=utf-8", event["request_id"])
+                handler.wfile.write(data)
+                handler.wfile.flush()
+                return
+            self._error(handler, code, message)
+
         try:
             try:
                 response = self.opener.open(request, timeout=300)
@@ -582,68 +777,86 @@ class Proxy:
                 event["http_status"] = code
                 if 300 <= code < 400:
                     event["status"], event["error_code"] = "error", "upstream_redirect_blocked"
-                    self._error(handler, 502, "已阻止上游重定向，密钥未转发到其他地址。")
+                    reject(502, "已阻止上游重定向，密钥未转发到其他地址。")
                     return
                 content_type = response.headers.get("Content-Type", "application/json")
                 if response.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
                     event["status"], event["error_code"] = "error", "upstream_encoding_unsupported"
-                    self._error(handler, 502, "上游未遵守 identity 编码请求，无法安全透传。")
+                    reject(502, "上游未遵守 identity 编码请求，无法安全透传。")
                     return
                 media_type = content_type.partition(";")[0].strip().lower()
                 streaming = media_type == "text/event-stream"
-                gemini_sse = protocol == "gemini" and path.endswith(":streamGenerateContent") and query.get("alt") == ["sse"]
+                validated_gemini = gemini_sse and 200 <= code < 300
                 chunks = iter(lambda: response.read1(64 * 1024), b"")
-                if 200 <= code < 300 and gemini_sse and not streaming:
+                if validated_gemini and not streaming:
                     try:
                         if media_type != "application/json" and not media_type.endswith("+json"):
                             raise ValueError()
                         chunks = gemini_json_events(response)
                     except (ValueError, RecursionError):
                         event.update(status="error", error_code="upstream_non_gemini_response")
-                        self._error(handler, 502, "上游没有返回 Gemini 模型响应。请核对服务商的 API 地址、协议和令牌分组。")
+                        reject(502, "上游没有返回 Gemini 模型响应。请核对服务商的 API 地址、协议和令牌分组。")
                         return
                     streaming, content_type = True, "text/event-stream; charset=utf-8"
-                if gemini_sse and 200 <= code < 300:
-                    first_chunk = next(chunks, b"")
-                    if not first_chunk:
-                        event.update(status="incomplete", error_code="upstream_empty_gemini_output")
-                        self._error(handler, 502, "上游返回了空响应，请核对模型协议与令牌分组。")
-                        return
-                    chunks = itertools.chain((first_chunk,), chunks)
                 observed = StreamMetadata(protocol, streaming)
                 observed.observe_model_header(response.headers)
-                handler.send_response(code)
-                handler.send_header("Content-Type", content_type)
-                handler.send_header("Cache-Control", "no-store")
-                handler.send_header("X-Agent-Switch-Request-Id", event["request_id"])
-                if observed.values.get("response_model_source") == "upstream_header":
-                    model_header = observed.values["response_model"]
-                    if model_header.isascii() and model_header.isprintable():
-                        handler.send_header("openai-model", model_header)
-                handler.send_header("Connection", "close")
-                handler.end_headers()
+                if validated_gemini:
+                    tools = request_json.get("tools")
+                    has_functions = isinstance(tools, list) and any(
+                        isinstance(_dict(tool).get("functionDeclarations"), list) and tool["functionDeclarations"]
+                        for tool in tools)
+                    candidates = _dict(request_json.get("generationConfig")).get("candidateCount", 1)
+                    if is_anyrouter and has_functions and candidates == 1:
+                        from .gemini_recovery import recover_gemini_stream
+
+                        def generate():
+                            if waiting.disconnected:
+                                raise ConnectionAbortedError("Desktop disconnected")
+                            url = base + path.removesuffix(":streamGenerateContent") + ":generateContent"
+                            retry = urllib.request.Request(url, data=body, method="POST",
+                                                           headers={**headers, "Accept": "application/json"})
+                            return self.opener.open(retry, timeout=300)
+
+                        chunks = recover_gemini_stream(chunks, observed, generate)
+                    else:
+                        chunks = gemini_stream_chunks(chunks, observed)
+                    first = next(chunks)
+                    if observed.gemini_stream_error:
+                        event.update(observed.values, status="error" if observed.failed else "incomplete")
+                        reject(observed.values.get("http_status", 502), observed.gemini_stream_error)
+                        return
+                    chunks = itertools.chain((first,), chunks)
+                if waiting:
+                    waiting.finish()
+                    if waiting.disconnected:
+                        event.update(status="incomplete", error_code="client_disconnected")
+                        return
+                    if waiting.sent and code >= 400:
+                        event.update(status="error", error_code="upstream_http_error")
+                        reject(code, f"上游服务商返回 HTTP {code}。")
+                        return
+                if not waiting or not waiting.sent:
+                    _relay_headers(handler, code, content_type, event["request_id"], observed.values.get("response_model"))
                 response_started = True
-                handler.close_connection = True
                 for data in chunks:
-                    observed.feed(data)
-                    handler.wfile.write(data)
-                    handler.wfile.flush()
-                observed.finish()
+                    if not validated_gemini:
+                        observed.feed(data)
+                    try:
+                        handler.wfile.write(data)
+                        handler.wfile.flush()
+                    except OSError:
+                        event.update(observed.values)
+                        event.update(status="incomplete", error_code="client_disconnected" if validated_gemini else "transport_interrupted")
+                        return
+                if not validated_gemini:
+                    observed.finish()
                 event.update(observed.values)
                 if code >= 400 or observed.failed:
                     event["status"] = "error"
                     event.setdefault("error_code", "upstream_http_error")
-                elif gemini_sse and not observed.gemini_output and not observed.metadata_truncated:
-                    event.update(status="incomplete", error_code="upstream_empty_gemini_output")
-                    if not observed.terminal:
-                        # A stream that closed without a reply or terminal event can still report an error in-band.
-                        failure = {"error": {"code": 502, "status": "UNAVAILABLE",
-                                             "message": "上游未返回可显示的 Gemini 内容或工具调用。请核对模型协议与令牌分组。"}}
-                        handler.wfile.write(b"\n\ndata: " + json.dumps(failure).encode("ascii") + b"\n\n")
-                        handler.wfile.flush()
                 elif observed.incomplete or (inference and not observed.terminal):
                     event["status"] = "incomplete"
-                    event["error_code"] = "upstream_incomplete"
+                    event.setdefault("error_code", "upstream_incomplete")
                 else:
                     event["status"] = "success"
                 if event.get("response_effort"):
@@ -655,10 +868,12 @@ class Proxy:
             event["error_code"] = "transport_interrupted" if response_started else "upstream_connection_failed"
             if not response_started:
                 try:
-                    self._error(handler, 502, "连接上游失败，请检查服务商和网络设置。")
+                    reject(502, "连接上游失败，请检查服务商和网络设置。")
                 except OSError:
                     pass
         finally:
+            if waiting:
+                waiting.finish()
             event["latency_ms"] = round((time.monotonic() - started) * 1000)
             if inference:
                 self.telemetry.record(event)

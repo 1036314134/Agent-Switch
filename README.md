@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.5。
+当前版本：0.8.7。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.5\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.7\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.5" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.7" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -121,6 +121,8 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 若 OpenAI 兼容服务商要求模型 ID 带完整的强度后缀（例如 `gemini-4-neon-xhigh`），请选择「本地转发」。部分 Antigravity 版本发请求时会省略该后缀，代理会按服务商中登记的模型 ID 补全。可在调用明细中核对客户端请求的模型和实际转发的模型。
 
 通过 AnyRouter 的 Gemini 原生接口使用桌面对话时，也请选择「本地转发」。代理会将桌面工具声明中的长度和数量限制转为 AnyRouter 接受的数值格式，保留工具名称、参数和约束。
+
+带工具的对话有时只收到思考片段就断流。若尚未交付正文或工具调用，代理会向同一账号和模型发起一次普通 Gemini 请求，保留完整上下文，并将结果传回原对话。已经发出的工具调用不会因这项恢复机制而重复执行。中转站可能对两次请求分别计费。
 
 **客户端直连**：Antigravity 自己连接服务商，Agent Switch 无需保持运行。按原生配置要求，上游 API 密钥会写入 Antigravity 的本机 JSON 文件。直连请求不会经过 Agent Switch 的代理，因此代理用量明细不包含这些请求。
 

@@ -534,6 +534,10 @@
     return append(card, append(el("div", "switch-row-line"), identity, meta, actions), details);
   }
 
+  function geminiRecoveryReason(reason) {
+    return ({ upstream_empty_gemini_output: "首轮未返回正文或工具调用", transport_interrupted: "首轮读取上游响应时连接中断" })[reason] || reason;
+  }
+
   async function inspectAgyRequest(provider) {
     const { event } = await api("/api/antigravity/last-request", { id: provider.id });
     const content = el("div", "modal-body-text");
@@ -543,6 +547,7 @@
     if (event) {
       details.push(["最近请求", date(event.timestamp)], ["转发模型", display(event.forwarded_model)], ["上游 HTTP", display(event.http_status, "未收到响应")],
         ["返回模型", display(event.response_model, "上游未报告")]);
+      if (event.recovery_reason) details.push(["已尝试恢复", geminiRecoveryReason(event.recovery_reason)]);
       const errors = {
         upstream_empty_gemini_output: "上游响应中未识别到可显示的 Gemini 内容或工具调用。请核对该模型支持的 API 协议和令牌分组。",
         upstream_non_gemini_response: "上游返回的内容无法作为 Gemini 模型回复读取。请核对服务商提供的 API 地址与协议。",
@@ -1695,6 +1700,7 @@
       ["输出 Token", number(event.output_tokens)], ["推理 Token", number(event.reasoning_tokens)], ["用量数据来源", event.usage_source],
       ["估算费用", money(event.estimate_usd)], ["费用依据", event.price_note || ({ api_equivalent_from_session_model: "会话模型的 API 等价估价", api_equivalent_from_returned_model: "按服务端返回模型的 API 等价估价", user_configured_usd_per_million: "按自定义美元单价估算", official_standard_api: "官方标准 API 等价估价", anyrouter_default_group_equivalent: "AnyRouter 公开默认分组等价估价" })[event.price_source] || event.price_source], ["计价模型", event.price_model], ["汇总计入", event.excluded_from_totals ? "未计入（来源去重）" : "已计入 / 无需去重"],
       ["HTTP 状态", event.http_status], ["耗时", known(event.latency_ms) ? number(event.latency_ms) + " ms" : null], ["错误代码", event.error_code || "无"],
+      ...(event.recovery_reason ? [["已尝试恢复", geminiRecoveryReason(event.recovery_reason)]] : []),
       ["会话 ID", event.session_id], ["请求 ID", event.request_id], ["响应 ID", event.response_id],
     ];
     append(content, kv(facts, "key-values event-detail"), notice("服务商返回的模型名称是其声明，无法据此独立验证底层模型。未知强度不会根据推理 Token 数量推断。"), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
