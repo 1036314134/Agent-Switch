@@ -1,3 +1,4 @@
+from contextlib import closing
 from copy import deepcopy
 import http.client
 import io
@@ -100,6 +101,28 @@ class ProxyTests(unittest.TestCase):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 owner.seen.append((self.path, dict(self.headers), json.loads(body)))
+                if owner.mode in ("delayed_gemini_headers", "delayed_gemini_body", "delayed_429", "fast_429"):
+                    if owner.mode in ("delayed_gemini_headers", "delayed_429"):
+                        owner.stream_first.set()
+                        if not owner.stream_release.wait(8):
+                            return
+                    if owner.mode in ("delayed_429", "fast_429"):
+                        raw = b'{"error":{"code":429,"message":"PRIVATE upstream account detail"}}'
+                        self.send_response(429)
+                        self.send_header("Content-Type", "application/json")
+                    else:
+                        raw = b'data: {"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}\n\n'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    if owner.mode == "delayed_gemini_body":
+                        self.wfile.flush()
+                        owner.stream_first.set()
+                        if not owner.stream_release.wait(8):
+                            return
+                    self.wfile.write(raw)
+                    return
                 if owner.mode in ("gemini_buffered", "gemini_empty", "empty_body", "upstream_html", "wrong_wire_format"):
                     replies = {
                         "gemini_buffered": ("application/json", json.dumps([
@@ -349,7 +372,11 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(lower["x-goog-api-key"], "UPSTREAM-SECRET")
         self.assertNotIn("authorization", lower)
         self.assertEqual(sent, body)
+        # An HTTP error with Content-Length can be read before the handler records it.
+        self.assertEqual(response.status, 502)
+        self.assertTrue(self.recorded.wait(5))
         event = self.telemetry.list_events()[0]
+        self.assertEqual(event["error_code"], "upstream_empty_gemini_output")
         self.assertEqual(event["request_model"], "gemini-ui")
         self.assertEqual(event["forwarded_model"], "gemini-upstream")
         self.assertEqual(event["requested_effort"], "HIGH")
@@ -443,6 +470,54 @@ class ProxyTests(unittest.TestCase):
                         self.assertEqual(json.loads(outgoing.data), expected)
                     else:
                         self.assertEqual(outgoing.data, json.dumps(body).encode())
+
+    @patch("agent_switch.proxy.GEMINI_HEADER_GRACE", 0.05)
+    def test_gemini_sends_keepalive_before_delayed_headers_body_or_error(self):
+        self.store.providers[0].update(client="antigravity", protocol="gemini", base_url=self.upstream_url)
+        path = "/v1beta/models/m:streamGenerateContent?alt=sse"
+        for mode in ("delayed_gemini_headers", "delayed_gemini_body", "delayed_429"):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                self.stream_first.clear()
+                self.stream_release.clear()
+                self.recorded.clear()
+                self.seen.clear()
+                try:
+                    connection, response = self.request(path, {"contents": []})
+                    with closing(connection), response:
+                        self.assertTrue(self.stream_first.wait(2), "upstream did not reach its delay")
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+                        self.assertEqual(response.readline(), b"\n")
+                        self.assertEqual(response.readline(), b"\n")
+                        self.stream_release.set()
+                        body = response.read()
+                finally:
+                    self.stream_release.set()
+                self.assertTrue(self.recorded.wait(2))
+                self.assertEqual(len(self.seen), 1)
+                events = [json.loads(line[5:]) for line in body.splitlines() if line.startswith(b"data:")]
+                self.assertEqual(len(events), 1)
+                if mode == "delayed_429":
+                    self.assertEqual(events[0]["error"]["code"], 429)
+                    self.assertNotIn(b"PRIVATE", body)
+                    request_id = response.getheader("X-Agent-Switch-Request-Id")
+                    event = next(item for item in self.telemetry.list_events() if item["request_id"] == request_id)
+                    self.assertEqual((event["status"], event["http_status"]), ("error", 429))
+                    self.assertNotIn("PRIVATE", json.dumps(event))
+                else:
+                    candidate = events[0]["candidates"][0]
+                    self.assertEqual(candidate["content"]["parts"], [{"text": "hello"}])
+                    self.assertEqual(candidate["finishReason"], "STOP")
+
+    def test_gemini_fast_error_keeps_upstream_http_status(self):
+        self.mode = "fast_429"
+        self.store.providers[0].update(client="antigravity", protocol="gemini", base_url=self.upstream_url)
+        connection, response = self.request("/v1beta/models/m:streamGenerateContent?alt=sse", {"contents": []})
+        self.assertEqual(response.status, 429)
+        self.assertEqual(response.headers.get_content_type(), "application/json")
+        self.finish(connection, response)
+        self.assertEqual(len(self.seen), 1)
 
     def test_desktop_gemini_stream_adapts_json_and_diagnoses_empty_or_invalid_replies(self):
         model = "gemini-4-neon"
