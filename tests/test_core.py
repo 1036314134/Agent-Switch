@@ -3,6 +3,7 @@ import base64
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gzip
+import hashlib
 import http.client
 import json
 import os
@@ -497,8 +498,11 @@ class CheckinTests(TemporaryStoreCase):
         self.assertEqual((first["status"], first["amount"]), ("ok", 34))
         browser.assert_called_once_with("alice", "fixture-pass", balance_only=True)
         self.assertFalse(self.store.read()["checkins"])
-        with patch("agent_switch.anyrouter._login", return_value=observed):
-            record = self.manager.run(site["id"])["results"][0]
+        # The previous release recorded this observation on a password check-in.
+        # The updated official site only accepts a verified token check-in.
+        record = {"anyrouter_account": hashlib.sha256(b"https://anyrouter.top\nalice").hexdigest(),
+                  "timestamp": datetime.now(timezone.utc).isoformat(), "balance": 34}
+        self.store.update(lambda state: state["checkins"].append(record))
         self.assertNotIn("local-fixture", json.dumps(record) + json.dumps(self.store.read()))
         secret = self.store.get_secret("site:" + site["id"])
         self.assertEqual(secret["balance_session"], session)
@@ -655,24 +659,30 @@ class CheckinTests(TemporaryStoreCase):
         self.assertIn("session=logged-in", self.calls[1][2]["Cookie"])
         self.assertEqual(self.calls[1][2]["New-Api-User"], "3")
 
-    def test_official_anyrouter_batch_uses_browser_per_enabled_account(self):
+    def test_official_anyrouter_migrates_and_checks_each_enabled_account_despite_old_history(self):
         sites = [self.site(adapter="anyrouter", base_url="https://anyrouter.top", auth_mode="password",
                            username=name, password="test-only", enabled=name != "disabled")
                  for name in ("alice", "bob", "disabled")]
-        wududu = self.site(adapter="wududu")
-        self.route("GET", "/api/user/checkin", {"success": True, "data": {"checked_in_today": True}})
-        observed = {"status": "unverified", "message": "Test observation", "reward": None}
-        with patch("agent_switch.checkin.browser_checkin", return_value=observed) as browser, \
-                patch("agent_switch.checkin.local_now", return_value=datetime(2026, 11, 26, 8, 20)):
+        self.assertEqual(self.manager.run(sites[0]["id"])["results"][0]["status"], "manual_required")
+        for site in sites:
+            self.manager.save_site({**site, "auth_mode": "bearer", "credential": "fixture-" + site["id"]})
+        old_record = {"site_id": sites[0]["id"], "day": "2026-11-30", "status": "success",
+                      "message": "Legacy login reward"}
+        self.store.update(lambda s: s["checkins"].append(old_record))
+        instant = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+        replies = [{"status": "success", "anyrouter_user_id": str(i), "reward": i,
+                    "message": "Confirmed by test site"} for i in (21, 22)]
+        with patch("agent_switch.anyrouter.token_action", side_effect=replies) as action, \
+                patch("agent_switch.checkin.zoned_now", return_value=instant):
             results = self.manager.run(all_sites=True)["results"]
-            self.assertEqual([c.args[1]["username"] for c in browser.call_args_list], ["alice", "bob"])
-            self.assertEqual([r["day"] for r in results[:2]], ["2026-11-26"] * 2)
-            self.assertEqual([r["site_id"] for r in results], [sites[0]["id"], sites[1]["id"], wududu["id"]])
-            self.assertEqual(results[-1]["status"], "already")
-            browser.return_value = {**results[1], "reused_record": True}
-            self.assertEqual(self.manager.run(sites[1]["id"])["results"], [results[1]])
-            self.assertEqual(len(self.store.read()["checkins"]), 3)
-            self.assertEqual(len(self.calls), 1)
+        self.assertEqual([r["site_id"] for r in results], [s["id"] for s in sites[:2]])
+        self.assertEqual([c.args[1]["username"] for c in action.call_args_list], ["alice", "bob"])
+        self.assertEqual([c.args[1]["password"] for c in action.call_args_list], ["test-only"] * 2)
+        self.assertEqual([c.kwargs["day"] for c in action.call_args_list], ["2026-11-30"] * 2)
+        self.assertEqual([s["user_id"] for s in self.store.read()["sites"]], ["21", "22", ""])
+        self.assertTrue(all(s["checkin_path"] == "/api/user/checkin" for s in self.store.read()["sites"]))
+        self.assertNotIn("test-only", json.dumps(self.store.read()))
+        self.assertFalse(self.calls)
 
     def test_one_broken_account_vault_does_not_abort_the_batch(self):
         broken = self.site()

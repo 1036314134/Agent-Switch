@@ -133,7 +133,7 @@ def _live(site, secret, base):
 def _previous(site, secret, history, ledger):
     if site['adapter'] == 'agentrouter' and agentrouter._site_valid(site) and agentrouter._user_id(site.get('user_id')):
         key, account = 'agentrouter_account', agentrouter._account(site['user_id'])
-    elif (site['adapter'] == 'anyrouter' and site['auth_mode'] == 'password' and site['base_url'] == anyrouter.ORIGIN
+    elif (site['adapter'] == 'anyrouter' and site['auth_mode'] in ('bearer', 'password') and site['base_url'] == anyrouter.ORIGIN
           and isinstance(secret.get('username'), str) and secret['username']):
         key = 'anyrouter_account'
         account = hashlib.sha256((anyrouter.ORIGIN + '\n' + secret['username']).encode()).hexdigest()
@@ -202,7 +202,10 @@ def site_balance(store, site_id, allow_local=False):
             return chatflows.balance(site, secret)
         if site['adapter'] == 'anyrouter-script':
             return _script_balance(site, secret)
-        result = _live(site, secret, base)
+        if site['adapter'] == 'anyrouter' and base == anyrouter.ORIGIN and site['auth_mode'] == 'bearer':
+            result = anyrouter.token_action(site, secret)
+        else:
+            result = _live(site, secret, base)
         if (result['status'] != 'ok' and site['adapter'] == 'anyrouter'
                 and site['auth_mode'] == 'password' and base == anyrouter.ORIGIN):
             result = anyrouter.browser_balance(store, site, secret)

@@ -132,13 +132,13 @@ class CheckinDialogTest(unittest.TestCase):
                         adapter.dispatchEvent(new Event('change', {bubbles: true}));
                         return auth_mode.value;
                     });
-                })()"""), ["password", "cookie", "password", "oauth", "cookie"])
+                })()"""), ["bearer", "cookie", "password", "oauth", "cookie"])
                 js("document.querySelector('#modal-close').click()")
 
                 cases = [
                     ("newapi", "cookie", {"base_url": "https://fixture.invalid", "credential": "test-cookie"}),
                     ("wududu", "cookie", {"base_url": "https://wududu.edu.kg", "credential": "test-cookie"}),
-                    ("anyrouter", "password", {"base_url": "https://anyrouter.top", "username": "test-user", "password": "test-password"}),
+                    ("anyrouter", "bearer", {"user_id": "17", "credential": "fixture-account-access"}),
                     ("chatflows", "password", {"username": "test@example.invalid", "password": "test-password"}),
                     ("chatflows", "bearer", {"credential": "fixture-session"}),
                     ("agentrouter", "oauth", {"login_provider": "github"}),
@@ -166,6 +166,12 @@ class CheckinDialogTest(unittest.TestCase):
                             })()""")
                             self.assertTrue(js("document.querySelector('#modal .notice').textContent.includes('auth_token')"))
                     self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), auth)
+                    if adapter == "anyrouter":
+                        self.assertEqual(js("document.querySelector('#modal [name=base_url]').value"), "https://anyrouter.top")
+                        self.assertTrue(js("document.querySelector('#modal [name=credential]').required"))
+                        self.assertTrue(js("document.querySelector('#modal [name=checkin_path]').disabled"))
+                        self.assertEqual(js("document.querySelector('#modal [name=checkin_path]').value"), "/api/user/checkin")
+                        self.assertTrue(js("document.querySelector('#modal [name=password]').disabled"))
                     if adapter == "agentrouter":
                         self.assertEqual(js("document.querySelector('#modal [name=base_url]').value"), "https://agentrouter.org")
                         self.assertTrue(js("document.querySelector('#modal [name=base_url]').readOnly"))
@@ -178,6 +184,18 @@ class CheckinDialogTest(unittest.TestCase):
                 sites = backend.store.read()["sites"]
                 self.assertEqual([(s["adapter"], s["auth_mode"]) for s in sites],
                                  [(adapter, auth) for adapter, auth, _ in cases])
+                anyrouter = next(s for s in sites if s["adapter"] == "anyrouter")
+                any_card = f'#checkin-sites [data-site-id="{anyrouter["id"]}"]'
+                current_record = {"id": "any-new", "site_id": anyrouter["id"], "status": "already",
+                                  "day": zoned_now(anyrouter["timezone"]).date().isoformat(), "timestamp": now_iso(),
+                                  "anyrouter_user_id": "17"}
+                backend.store.update(lambda state: state["checkins"].extend([
+                    current_record, {**current_record, "id": "any-other", "status": "error", "anyrouter_user_id": "72"},
+                    {**{k: v for k, v in current_record.items() if k != "anyrouter_user_id"},
+                     "id": "any-old", "status": "success", "anyrouter_account": "legacy", "reward": 25}]))
+                js("document.querySelector('#refresh-button').click()")
+                wait_for(f"document.querySelector('{any_card} .site-result').textContent.includes('当日已签')")
+                self.assertFalse(js(f"!!document.querySelector('{any_card} .site-reward')"))
 
                 # Queries belong to a single account and must survive ordinary dashboard refreshes.
                 self.assertEqual(balance_requests, [])
@@ -228,6 +246,21 @@ class CheckinDialogTest(unittest.TestCase):
                 self.assertEqual(backend.store.get_secret("site:" + sites[0]["id"])["credential"], "test-cookie")
                 self.assertFalse(js(f"!!document.querySelector('{target_card} .site-balance')"))
 
+                old_any = {**anyrouter, "id": "old-any", "auth_mode": "password", "name": "Old AnyRouter fixture",
+                           "user_id": "", "checkin_path": "/api/user/sign_in"}
+                backend.store.update(lambda state: state["sites"].append(old_any))
+                js("document.querySelector('#refresh-button').click()")
+                migrate = '#checkin-sites [data-site-id="old-any"] .site-checkin-button'
+                wait_for(f"document.querySelector('{migrate}')?.textContent === '配置访问令牌'")
+                js(f"document.querySelector('{migrate}').click()")
+                self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), "bearer")
+                self.assertTrue(js("document.querySelector('#modal [name=credential]').required"))
+                self.assertFalse(js("document.querySelector('#modal [name=user_id]').required"))
+                save({"credential": "fixture-migrated", "user_id": "23"})
+                wait_for(f"document.querySelector('{migrate}')?.textContent === '签到'")
+                migrated = next(s for s in backend.store.read()["sites"] if s["id"] == old_any["id"])
+                self.assertEqual((migrated["auth_mode"], migrated["user_id"]), ("bearer", "23"))
+
                 legacy = {"id": "legacy", "adapter": "anyrouter-script", "auth_mode": "script", "name": "Legacy script fixture",
                           "script_path": str(script), "base_url": "https://anyrouter.top", "enabled": True, "has_credential": True}
                 backend.store.update(lambda state: state["sites"].append(legacy))
@@ -240,6 +273,10 @@ class CheckinDialogTest(unittest.TestCase):
                 self.assertTrue(js("document.querySelector('#modal [name=script_path]').checkVisibility()"))
                 save({"name": "Edited legacy fixture"})
                 wait_for(f"document.querySelector('{legacy_card}').textContent.includes('Edited legacy fixture')")
+                js("document.querySelector('#site-add-button').click()")
+                self.assertTrue(js("document.querySelector('#modal').open"))
+                self.assertFalse(js("!!document.querySelector('#modal option[value=anyrouter-script], #modal option[value=script], #modal [name=script_path]')"))
+                js("document.querySelector('#modal-close').click()")
 
                 oauth_sites = [site for site in sites if site["adapter"] == "agentrouter"]
                 self.assertEqual([site["login_provider"] for site in oauth_sites], ["github", "linuxdo"])

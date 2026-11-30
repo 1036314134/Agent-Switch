@@ -173,7 +173,7 @@ class DesktopTests(unittest.TestCase):
         with patch.object(self.store, 'read', return_value={'sites': sites}, create=True), \
                 patch.object(desktop.os, 'startfile', create=True) as open_url:
             self.assertTrue(self.host.bridge.open_checkin_site('account'))
-            open_url.assert_called_once_with('https://anyrouter.top/login')
+            open_url.assert_called_once_with('https://anyrouter.top/profile')
             self.assertTrue(self.host.bridge.open_checkin_site('oauth'))
             self.assertEqual(open_url.call_args.args, ('https://agentrouter.org/login',))
             self.assertTrue(self.host.bridge.open_checkin_site('chatflows'))

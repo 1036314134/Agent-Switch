@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.8。
+当前版本：0.8.9。
 
-Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。AnyRouter 与 AgentRouter 官网登录签到另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
+Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.8\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.9\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.8" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.9" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -83,15 +83,15 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 
 ## 公益站
 
-在「公益签到 → 站点管理」点击账号卡片上的「查看余额」。余额旁会注明单位和读取时间。AnyRouter 优先复用已保存的官网会话，需要重新登录时会用该账号的凭据读取余额，并阻止官网页面自动提交签到。AgentRouter 使用已授权的站点会话。如果只能取得历史余额，卡片会标明记录时间。
+在「公益签到 → 站点管理」点击账号卡片上的「查看余额」。余额旁会注明单位和读取时间。AnyRouter 使用该账号保存的凭据读取余额，AgentRouter 使用已授权的站点会话。如果只能取得历史余额，卡片会标明记录时间。
 
 `wududu.edu.kg` 与常见 NewAPI 站点使用站点登录 Cookie 或站点账户 Bearer 凭据，通常还需要用户 ID。**模型推理 API key 与站点账户凭据用途不同**。凭据只在本地软件表单中输入，不要粘贴到聊天或提交到 Git。站点改变认证流程、开启人机验证或凭据过期时显示需人工处理。
 
-已保存的 AnyRouter 官网用户名和密码可直接用于「签到」和「一键签到」。软件在独立的后台 Chrome 会话中逐个登录，由官网自动签到，并核对余额与累计用量。官网确认签到且两者之和比上次增加 25 美元时，记录到账 25 美元。首次没有余额基线时，软件保存本次读数并显示「到账未确认」。官网明确提示已领取时显示「当日已签」。
+### AnyRouter
 
-每个 AnyRouter 官网账号按本机日期去重。已关联旧签到任务的账号也会读取原账本，当天已核实到账就跳过登录。遇到人机验证时，可点账号卡片的「打开站点」在官网处理。使用 Cookie 或 Bearer 凭据的站点仍按其签到接口和站点时区处理。
+在官网「个人设置 → 安全 → 个人访问令牌」创建令牌，选择 `profile:read`、`wallet:read` 和 `wallet:write`，用于核对账号、查询签到记录和领取奖励。在 Agent Switch 的「添加站点账号」选择「AnyRouter 每日签到」，填写账号名称和对应令牌。原先使用用户名、密码的卡片可直接点击「配置访问令牌」。每个账号各自保存一张卡片，用户 ID 可用于核对令牌归属。[AnyRouter 个人设置](https://anyrouter.top/profile)
 
-已关联旧 AnyRouter 脚本的账号可继续在原卡片管理。新增 AnyRouter 账号时，在「站点类型」选择「AnyRouter 登录领额度」，每个账号单独保存。
+使用卡片的「签到」、「一键签到」或每日定时任务，软件会先读取该账号的官网签到状态，已领取时显示「当日已签」。奖励以官网签到记录为准。若站点要求人工验证，点击卡片的「打开站点」前往官网处理。
 
 ### ChatFlowsAI
 

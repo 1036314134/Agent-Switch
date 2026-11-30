@@ -83,6 +83,13 @@ def _old_records(username, ledger_link):
 
 
 def _login(username, password, *, balance_only=False):
+    payload = {'username': username, 'password': password}
+    if balance_only:
+        payload['mode'] = 'balance'
+    return _run_helper(HELPER, payload)
+
+
+def _run_helper(helper, payload, *, timeout=180):
     node = shutil.which('node')
     if not node:
         bundled = (Path.home() / '.cache' / 'codex-runtimes' / 'codex-primary-runtime'
@@ -90,15 +97,12 @@ def _login(username, password, *, balance_only=False):
         if not bundled.is_file():
             return {'status': 'error', 'code': 'NODE_UNAVAILABLE'}
         node = str(bundled)
-    if not HELPER.is_file():
+    if not helper.is_file():
         return {'status': 'error', 'code': 'HELPER_UNAVAILABLE'}
-    payload = {'username': username, 'password': password}
-    if balance_only:
-        payload['mode'] = 'balance'
     try:
         response = subprocess.run(
-            [node, str(HELPER)], input=json.dumps(payload).encode(),
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180,
+            [node, str(helper)], input=json.dumps(payload).encode(),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     except OSError:
         return {'status': 'error', 'code': 'NODE_UNAVAILABLE'}
@@ -112,6 +116,23 @@ def _login(username, password, *, balance_only=False):
         except (ValueError, UnicodeError):
             pass
     return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'}
+
+
+def token_action(site, secret, *, day=None):
+    if site.get('base_url') != ORIGIN or site.get('adapter') != 'anyrouter' or site.get('auth_mode') != 'bearer':
+        return _result('manual_required', '请在站点卡片中设置 AnyRouter 官网个人访问令牌。')
+    result = _run_helper(HELPER.with_name('anyrouter_checkin.cjs'),
+                         {'mode': 'checkin' if day else 'balance', 'day': day,
+                          'token': secret.get('credential'), 'userId': site.get('user_id'),
+                          'username': secret.get('username')}, timeout=360)
+    if not result.get('message') and result.get('status') != 'ok':
+        messages = {'NODE_UNAVAILABLE': '未找到 Node.js，无法启动 AnyRouter 账号查询。',
+                    'HELPER_UNAVAILABLE': '软件包中缺少 AnyRouter 签到组件。'}
+        return _result('unverified' if day else 'unavailable',
+                       messages.get(result.get('code'), '未能核实官网结果，请稍后再查询。'))
+    if result.get('status') == 'ok':
+        result['checked_at'] = now_iso()
+    return result
 
 
 def save_balance_session(store, site, secret, session):

@@ -41,6 +41,7 @@ datas = [
     for name in ('index.html', 'app.js', 'style.css', 'browser-connect.html', 'browser-connect.js', 'codex.png', 'antigravity.svg')
 ]
 datas.append((str(project / 'agent_switch' / 'anyrouter_login.cjs'), 'agent_switch'))
+datas.append((str(project / 'agent_switch' / 'anyrouter_checkin.cjs'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'agentrouter_login.cjs'), 'agent_switch'))
 datas += [
     (str(project / 'assets' / name), 'assets')

@@ -151,11 +151,11 @@ class DesktopBridge:
         self._require_local()
         site = find_item(self._host.app.store, 'sites', site_id)
         url = validate_url(site['base_url'])
-        if site['adapter'] == 'wududu':
+        if site['adapter'] == 'wududu' or (site['adapter'] == 'anyrouter' and url == 'https://anyrouter.top'):
             url += '/profile'
         elif site['adapter'] == 'chatflows' and url == chatflows.ORIGIN:
             url += '/custom/daily-checkin'
-        elif url in ('https://anyrouter.top', 'https://agentrouter.org'):
+        elif url == 'https://agentrouter.org':
             url += '/login'
         os.startfile(url)
         return True
