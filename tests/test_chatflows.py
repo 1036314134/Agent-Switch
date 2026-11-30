@@ -1,3 +1,5 @@
+import json
+import subprocess
 import unittest
 from datetime import datetime
 from unittest.mock import patch
@@ -16,6 +18,56 @@ class ChatFlowsTest(unittest.TestCase):
     def set_password_mode(self):
         self.site['auth_mode'] = 'password'
         self.secret = {'username': 'test@example.invalid', 'password': 'test-only'}
+
+    def test_current_chrome_limits_command_and_keeps_only_confirmed_result(self):
+        site = dict(self.site, adapter='chatflows', auth_mode='chrome')
+        def response(raw):
+            return subprocess.CompletedProcess([], 0, json.dumps(raw, ensure_ascii=False).encode('utf-8-sig'))
+        with patch('agent_switch.chatflows.subprocess.run') as run:
+            run.side_effect = [response({'status': 'success', 'reward': '4.5', 'message': 'private page text'}),
+                               response({'status': 'success'}),
+                               response({'status': 'already', 'code': 'ALREADY'}),
+                               response({'status': 'ok', 'amount': 0, 'unit': 'private account label'})]
+            claimed = chatflows.checkin(site, self.secret)
+            self.assertEqual((claimed['status'], claimed['reward'], claimed['reward_unit']), ('success', 4.5, '站内额度'))
+            self.assertNotIn('private', str(claimed))
+            confirmed = chatflows.checkin(site, None)
+            self.assertEqual(confirmed, {'status': 'success', 'message': 'ChatFlowsAI 官网已确认本轮签到。'})
+            self.assertEqual(chatflows.checkin(site, None)['status'], 'already')
+            reading = chatflows.balance(site, None)
+            self.assertEqual((reading['status'], reading['amount'], reading['unit']), ('ok', 0, '站内额度'))
+            self.assertIsNotNone(datetime.fromisoformat(reading['checked_at']).tzinfo)
+            for call, mode in zip(run.call_args_list, ['checkin', 'checkin', 'checkin', 'balance']):
+                cmd = call.args[0]
+                self.assertTrue(cmd[0].endswith('powershell.exe'))
+                self.assertTrue(cmd[cmd.index('-File')+1].endswith('chatflows_chrome.ps1'))
+                self.assertEqual(cmd[-2:], ['-Mode', mode])
+                self.assertNotIn('example', str(call))
+                self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+                self.assertEqual(call.kwargs['stderr'], subprocess.DEVNULL)
+                self.assertEqual(call.kwargs['timeout'], 100)
+        self.request.assert_not_called()
+
+    def test_chrome_wrong_origin_timeout_and_unexpected_helper_output(self):
+        site = dict(self.site, adapter='chatflows', auth_mode='chrome')
+        with patch('agent_switch.chatflows.subprocess.run') as run:
+            self.assertEqual(chatflows.checkin(dict(site, base_url='https://example.invalid'), None)['status'], 'error')
+            run.assert_not_called()
+            for raw in (b'garbled', b'null', b'{"status":"success","reward":true}', b'x' * 8193,
+                        b'{"status":"ok","amount":3,"message":"private"}'):
+                run.return_value = subprocess.CompletedProcess([], 0, raw)
+                result = chatflows.checkin(site, None)
+                self.assertEqual(result['status'], 'unverified')
+                self.assertNotIn('private', str(result))
+            run.return_value = subprocess.CompletedProcess([], 0,
+                b'{"status":"manual_required","code":"LOGIN_REQUIRED","message":"private account label"}')
+            problem = chatflows.balance(site, None)
+            self.assertEqual(problem['status'], 'manual_required')
+            self.assertNotIn('private', str(problem))
+            run.side_effect = subprocess.TimeoutExpired('fixture', 100)
+            self.assertEqual(chatflows.checkin(site, None)['status'], 'unverified')
+            self.assertEqual(chatflows.balance(site, None)['status'], 'unavailable')
+        self.request.assert_not_called()
 
     def test_balance_uses_only_status_and_keeps_zero(self):
         self.request.return_value = {'code': 0, 'data': {'balance': '0.00', 'can_checkin': True}}

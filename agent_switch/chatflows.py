@@ -1,5 +1,9 @@
-"""ChatFlowsAI's same-origin daily check-in and balance endpoints."""
+"""ChatFlowsAI's website check-in and balance queries."""
+import json
 import math
+import os
+from pathlib import Path
+import subprocess
 
 from .network import json_request
 from .storage import now_iso
@@ -9,6 +13,68 @@ ORIGIN = 'https://ai.chatflowsai.com'
 CHECKIN_PATH = '/api/checkin'
 STATUS_PATH = CHECKIN_PATH + '/status'
 UNIT = '站内额度'
+
+
+def uses_current_chrome(site):
+    return (site.get('adapter') == 'chatflows' and site.get('auth_mode') == 'chrome'
+            and site.get('base_url') == ORIGIN)
+
+
+def _chrome_action(mode):
+    """Run the packaged UI helper without passing credentials or retaining page content."""
+    checkin = mode == 'checkin'
+    failed = 'error' if checkin else 'unavailable'
+    unknown = {'status': 'unverified' if checkin else 'unavailable',
+               'message': '未能从 Chrome 核实 ChatFlowsAI 的结果，请查看官网签到页面。'}
+    powershell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    helper = Path(__file__).with_name('chatflows_chrome.ps1')
+    try:
+        proc = subprocess.run([str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-STA',
+                               '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', str(helper), '-Mode', mode],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=100,
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    except OSError:
+        return {'status': failed, 'message': '无法启动 ChatFlowsAI 签到组件，请检查本机 Windows PowerShell。'}
+    except subprocess.TimeoutExpired:
+        return unknown
+    if proc.returncode or len(proc.stdout) > 8192:
+        return unknown
+    try:
+        result = json.loads(proc.stdout.decode('utf-8-sig'))
+    except (UnicodeError, ValueError, RecursionError):
+        return unknown
+    if not isinstance(result, dict):
+        return unknown
+    status = result.get('status')
+    if checkin and status == 'already':
+        return {'status': 'already', 'message': 'ChatFlowsAI 官网显示本轮已签到。'}
+    if checkin and status == 'success':
+        if 'reward' not in result:
+            return {'status': 'success', 'message': 'ChatFlowsAI 官网已确认本轮签到。'}
+        reward = _number(result.get('reward'))
+        if reward is None or reward < 0:
+            return unknown
+        return {'status': 'success', 'message': 'ChatFlowsAI 官网已确认签到并发放奖励。',
+                'reward': reward, 'reward_unit': UNIT}
+    if not checkin and status == 'ok':
+        amount = _number(result.get('amount'))
+        if amount is None:
+            return unknown
+        return {'status': 'ok', 'amount': amount, 'unit': UNIT, 'checked_at': now_iso()}
+    messages = {'LOGIN_REQUIRED': '请在当前 Chrome 中登录 ChatFlowsAI 并完成官网验证。',
+                'CHROME_MISSING': '未能打开 Chrome，请确认此 Windows 桌面已安装 Chrome。',
+                'BUSY': 'Chrome 正在查询此站点，请稍后再试。',
+                'SESSION_LOCKED': '请解锁 Windows 桌面，再使用当前 Chrome 会话。',
+                'NETWORK_ERROR': 'Chrome 未能加载 ChatFlowsAI，请检查网络或稍后再试。',
+                'PAGE_CHANGED': '未能识别 Chrome 中的 ChatFlowsAI 签到页面，请打开官网核对。'}
+    code = result.get('code')
+    if not isinstance(code, str) or code not in messages:
+        return unknown
+    if status == 'manual_required':
+        failed = 'manual_required'
+    elif checkin and status == 'unverified':
+        failed = 'unverified'
+    return {'status': failed, 'message': messages[code]}
 
 
 def _problem(response, status):
@@ -64,6 +130,8 @@ def _number(value):
 
 
 def balance(site, secret):
+    if uses_current_chrome(site):
+        return _chrome_action('balance')
     headers, problem = _auth_headers(site, secret, 'unavailable')
     if problem:
         return problem
@@ -80,6 +148,8 @@ def balance(site, secret):
 
 def checkin(site, secret):
     # ChatFlowsAI resets at noon in Shanghai. Its status determines the active period.
+    if uses_current_chrome(site):
+        return _chrome_action('checkin')
     headers, problem = _auth_headers(site, secret, 'error')
     if problem:
         return problem

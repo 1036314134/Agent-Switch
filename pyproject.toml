@@ -1,6 +1,6 @@
 [project]
 name = "agent-switch"
-version = "0.8.9"
+version = "0.8.10"
 description = "Local account switching, check-in, and agent usage observability"
 requires-python = ">=3.11"
 dependencies = ["zstandard==0.25.0", "tomlkit==0.13.3"]
@@ -12,4 +12,4 @@ desktop = ["pywebview==6.2.1", "pystray==0.19.5", "pillow==13.0.0"]
 agent-switch = "agent_switch.__main__:main"
 
 [tool.setuptools.package-data]
-agent_switch = ["anyrouter_login.cjs", "anyrouter_checkin.cjs", "agentrouter_login.cjs"]
+agent_switch = ["anyrouter_login.cjs", "anyrouter_checkin.cjs", "agentrouter_login.cjs", "chatflows_chrome.ps1"]

@@ -9,6 +9,7 @@
   const pendingSiteLogins = new Map();
   const siteBalances = new Map();
   const fixedSiteOrigins = { agentrouter: "https://agentrouter.org", chatflows: "https://ai.chatflowsai.com" };
+  const chatflowsChromeLabel = "已登录的 Chrome（Linux DO）";
   const anyRouterOrigin = "https://anyrouter.top";
   const anyRouterRequestTimeout = 375000;
   const expandedProviders = new Set();
@@ -785,7 +786,7 @@
       card.dataset.siteId = site.id;
       const title = el("h3", "", site.name);
       const method = ({ newapi: "NewAPI 签到接口", anyrouter: "AnyRouter 每日签到", agentrouter: "AgentRouter 官网登录签到", chatflows: "ChatFlowsAI 每日签到", wududu: "wududu 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
-      const auth = oauth ? `${siteLoginProvider(site)} 登录` : ({ cookie: "Cookie 会话", bearer: "访问令牌", password: "账号密码", script: "沿用原脚本凭据" })[site.auth_mode] || site.auth_mode;
+      const auth = oauth ? `${siteLoginProvider(site)} 登录` : ({ cookie: "Cookie 会话", bearer: "访问令牌", password: "账号密码", chrome: chatflowsChromeLabel, script: "沿用原脚本凭据" })[site.auth_mode] || site.auth_mode;
       const identity = append(el("div", "site-identity"), title, append(el("div", "site-meta"), el("span", "site-url", site.base_url), el("span", "", auth)));
       const result = append(el("div", "site-result"), tag(status[0], status[1]));
       if (known(record?.reward)) result.append(el("span", "site-reward", "上次奖励 " + rewardText(record.reward, record.reward_unit)));
@@ -1660,11 +1661,11 @@
       const result = await api("/api/sites/save", values);
       if (site) siteBalances.delete(site.id);
       closeModal();
-      toast(values.adapter === "agentrouter" ? result.site?.has_credential ? "站点账号已保存。" : "站点账号已保存。点击「连接已有 Chrome」接入会话，登录成功后会自动保存。" : "站点账号已保存。点击签到后才会提交签到请求。");
+      toast(values.adapter === "agentrouter" && !result.site?.has_credential ? "站点账号已保存。点击「连接已有 Chrome」接入会话，登录成功后会自动保存。" : "站点账号已保存。");
       await refresh({ silent: true });
     });
     const siteTypes = [["newapi", "NewAPI 签到接口"], ["chatflows", "ChatFlowsAI 每日签到"], ["wududu", "wududu"], ["anyrouter", "AnyRouter 每日签到"], ["agentrouter", "AgentRouter（GitHub / Linux DO 登录）"]];
-    const authTypes = [["cookie", "Cookie 会话"], ["bearer", "访问令牌（Bearer）"], ["password", "用户名和密码"], ["oauth", "第三方官网登录"]];
+    const authTypes = [["chrome", chatflowsChromeLabel], ["cookie", "Cookie 会话"], ["bearer", "访问令牌（Bearer）"], ["password", "用户名和密码"], ["oauth", "第三方官网登录"]];
     if (site?.adapter === "anyrouter-script") {
       siteTypes.push(["anyrouter-script", "AnyRouter 已关联的旧脚本"]);
       authTypes.push(["script", "沿用已有脚本凭据"]);
@@ -1693,6 +1694,7 @@
       baseUrl.readOnly = !!fixedSiteOrigins[adapter];
       if (baseUrl.readOnly) baseUrl.value = fixedSiteOrigins[adapter];
       const officialAnyRouter = isOfficialAnyRouter({adapter, base_url: baseUrl.value});
+      auth.querySelector('option[value="chrome"]').disabled = !chatflows;
       auth.querySelector('option[value="cookie"]').disabled = chatflows;
       const scriptOption = auth.querySelector('option[value="script"]');
       if (scriptOption) scriptOption.disabled = !scriptMode;
@@ -1701,11 +1703,11 @@
       for (const option of auth.options) option.hidden = option.disabled;
       if (scriptMode) auth.value = "script";
       else if (oauthMode) auth.value = "oauth";
-      else if (auth.selectedOptions[0]?.disabled) auth.value = officialAnyRouter ? "bearer" : chatflows ? "password" : "cookie";
+      else if (auth.selectedOptions[0]?.disabled) auth.value = officialAnyRouter ? "bearer" : chatflows ? "chrome" : "cookie";
       const passwordMode = auth.value === "password";
       providerField.hidden = !oauthMode;
       $("select", providerField).disabled = !oauthMode;
-      credentialField.hidden = passwordMode || scriptMode || oauthMode;
+      credentialField.hidden = passwordMode || scriptMode || oauthMode || auth.value === "chrome";
       usernameField.hidden = !passwordMode || scriptMode || oauthMode;
       passwordField.hidden = !passwordMode || scriptMode || oauthMode;
       if (scriptField) {
@@ -1736,7 +1738,12 @@
       $("input", credentialField).placeholder = sameAccount ? "留空保留已保存凭据" : "保存在本机加密存储中";
       $("input", passwordField).placeholder = sameAccount ? "留空保留已保存密码" : "站点登录密码";
       if (chatflows) {
-        accountHelp.textContent = passwordMode ? "ChatFlowsAI 每天北京时间 12:00 重置签到。使用官网邮箱和密码登录。使用第三方登录或两步验证的账号，可切换至访问令牌。" : "先在浏览器登录 ChatFlowsAI，再打开开发者工具 → 应用 → 本地存储，在本站域名下复制 auth_token 的值。官网登录令牌过期后请在此更新。";
+        const help = {
+          chrome: "签到和查询余额会在单独的 Chrome 窗口打开官网，沿用当前登录的账号。如果登录已过期，请先在日常使用的 Chrome 中通过 Linux DO 登录 ChatFlowsAI。",
+          password: "请填写 ChatFlowsAI 的注册邮箱和密码。",
+          bearer: "先在浏览器登录 ChatFlowsAI，再打开开发者工具 → 应用 → 本地存储，在本站域名下复制 auth_token 的值。官网登录令牌过期后请在此更新。",
+        };
+        accountHelp.textContent = help[auth.value];
       } else if (officialAnyRouter && auth.value === "bearer") {
         accountHelp.textContent = "在 AnyRouter 官网「个人设置 → 安全 → 个人访问令牌」创建令牌，勾选 profile:read、wallet:read 和 wallet:write。可填写用户 ID 供软件核对身份。";
       } else {
@@ -1756,7 +1763,7 @@
         baseUrl.value = anyRouterOrigin;
         auth.value = "bearer";
       } else if (adapter === "chatflows") {
-        auth.value = "password";
+        auth.value = "chrome";
       } else if (previousAdapter === "anyrouter" && auth.value === "bearer") {
         auth.value = "cookie";
       }

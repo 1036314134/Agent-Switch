@@ -77,8 +77,10 @@ class CheckinManager:
             raise ValueError('不支持此签到适配器。')
         default_mode = {'agentrouter': 'oauth', 'chatflows': 'password', 'anyrouter': 'bearer'}.get(adapter, 'cookie')
         mode = data.get('auth_mode', old.get('auth_mode', default_mode))
-        if mode not in ('cookie', 'bearer', 'password', 'script', 'oauth'):
+        if mode not in ('cookie', 'bearer', 'password', 'script', 'oauth', 'chrome'):
             raise ValueError('不支持此签到认证方式。')
+        if mode == 'chrome' and adapter != 'chatflows':
+            raise ValueError('仅 ChatFlowsAI 支持使用当前 Chrome 会话签到。')
         if adapter == 'anyrouter-script' and old.get('adapter') != 'anyrouter-script':
             raise ValueError('添加 AnyRouter 账号时，请选择 AnyRouter 并填写该账号的登录信息。')
         if mode == 'script' and adapter != 'anyrouter-script':
@@ -93,8 +95,8 @@ class CheckinManager:
         provider = data.get('login_provider', old.get('login_provider', 'github')) if adapter == 'agentrouter' else None
         if adapter == 'agentrouter' and (base_url != AGENTROUTER_ORIGIN or provider not in AGENTROUTER_PROVIDERS):
             raise ValueError('AgentRouter 仅支持 https://agentrouter.org 的 GitHub 或 Linux DO 登录。')
-        if adapter == 'chatflows' and (base_url != chatflows.ORIGIN or mode not in ('password', 'bearer')):
-            raise ValueError('ChatFlowsAI 仅支持在官网使用邮箱密码或登录令牌。')
+        if adapter == 'chatflows' and (base_url != chatflows.ORIGIN or mode not in ('chrome', 'password', 'bearer')):
+            raise ValueError('ChatFlowsAI 仅支持在官网使用当前 Chrome 会话、邮箱密码或登录令牌。')
         if adapter == 'chatflows':
             path = chatflows.CHECKIN_PATH
         elif adapter == 'anyrouter' and base_url == anyrouter.ORIGIN:
@@ -108,7 +110,12 @@ class CheckinManager:
         tz = 'Asia/Shanghai' if adapter == 'chatflows' else str(data.get('timezone') or old.get('timezone') or 'Asia/Shanghai')
         zoned_now(tz)
         sid = old.get('id', uuid.uuid4().hex)
-        secret = self.store.get_secret('site:' + sid) or {}
+        if mode == 'chrome':
+            if any(v['id'] != sid and chatflows.uses_current_chrome(v) for v in self.store.read()['sites']):
+                raise ValueError('当前 Chrome 会话已有一张 ChatFlowsAI 卡片，请编辑已有卡片。')
+            secret = {}
+        else:
+            secret = self.store.get_secret('site:' + sid) or {}
         # Changing a destination must never silently send old credentials to a new host.
         sensitive_change = old and (old.get('base_url') != base_url or old.get('auth_mode') != mode
                                    or old.get('adapter') != adapter
@@ -157,12 +164,12 @@ class CheckinManager:
         elif mode == 'password':
             if adapter not in ('anyrouter', 'chatflows') or not secret.get('username') or not secret.get('password'):
                 raise ValueError('AnyRouter 和 ChatFlowsAI 的密码登录需要填写账号和密码。')
-        elif not secret.get('credential'):
+        elif mode != 'chrome' and not secret.get('credential'):
             raise ValueError('请输入站点登录凭据；模型 API key 通常不能用于签到。')
         item = {'id': sid, 'name': name, 'base_url': base_url, 'adapter': adapter, 'auth_mode': mode, 'updated_at': now_iso(),
                 'user_id': '' if adapter == 'chatflows' else str(data.get('user_id', old.get('user_id', ''))).strip(), 'checkin_path': path,
                 'timezone': tz, 'enabled': data.get('enabled', old.get('enabled', True)) is True,
-                'has_credential': has_credential if adapter == 'agentrouter' else True}
+                'has_credential': has_credential if adapter == 'agentrouter' else mode != 'chrome'}
         if adapter == 'agentrouter':
             item['login_provider'] = provider
             item['user_id'] = secret['user_id'] if has_credential else ''
@@ -316,13 +323,14 @@ class CheckinManager:
                             results.append({**recent, 'message': '本地记录今日已完成，已跳过。'})
                             continue
                     try:
-                        secret = self.store.get_secret('site:' + site['id'])
+                        chrome_session = chatflows.uses_current_chrome(site)
+                        secret = None if chrome_session else self.store.get_secret('site:' + site['id'])
                     except SecretError:
                         secret = None
                         result = self._result('error', '无法读取此账号的本机加密凭据，请在保存凭据的 Windows 账户中重新连接。')
                     else:
                         result = None
-                if result is None and not secret and not agentrouter_login:
+                if result is None and not secret and not (agentrouter_login or chrome_session):
                     result = self._result('manual_required', '尚未保存站点凭据。')
                 if result is None:
                     try:

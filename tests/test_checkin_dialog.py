@@ -63,6 +63,8 @@ class CheckinDialogTest(unittest.TestCase):
             completion_receipts[login["id"]] = {"site": site, "result": record, "saved": True}
 
         def post_with_login_fixtures(path, data):
+            if path == "/api/sites/save" and data.get("auth_mode") == "chrome":
+                self.assertTrue({"credential", "username", "password"}.isdisjoint(data))
             if path == "/api/checkin/run":
                 checkin_requests.append(data)
                 day = (zoned_now("Asia/Shanghai") - timedelta(hours=12)).date().isoformat()
@@ -132,13 +134,14 @@ class CheckinDialogTest(unittest.TestCase):
                         adapter.dispatchEvent(new Event('change', {bubbles: true}));
                         return auth_mode.value;
                     });
-                })()"""), ["bearer", "cookie", "password", "oauth", "cookie"])
+                })()"""), ["bearer", "cookie", "chrome", "oauth", "cookie"])
                 js("document.querySelector('#modal-close').click()")
 
                 cases = [
                     ("newapi", "cookie", {"base_url": "https://fixture.invalid", "credential": "test-cookie"}),
                     ("wududu", "cookie", {"base_url": "https://wududu.edu.kg", "credential": "test-cookie"}),
                     ("anyrouter", "bearer", {"user_id": "17", "credential": "fixture-account-access"}),
+                    ("chatflows", "chrome", {}),
                     ("chatflows", "password", {"username": "test@example.invalid", "password": "test-password"}),
                     ("chatflows", "bearer", {"credential": "fixture-session"}),
                     ("agentrouter", "oauth", {"login_provider": "github"}),
@@ -153,17 +156,29 @@ class CheckinDialogTest(unittest.TestCase):
                         select.dispatchEvent(new Event('change', {{bubbles: true}}));
                     }})()""")
                     if adapter == "chatflows":
-                        self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), "password")
+                        self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), "chrome")
                         self.assertEqual(js("document.querySelector('#modal [name=base_url]').value"), "https://ai.chatflowsai.com")
                         self.assertTrue(js("document.querySelector('#modal [name=base_url]').readOnly"))
-                        for field in ("user_id", "checkin_path", "timezone"):
+                        for field in ("user_id", "checkin_path", "timezone", "username", "password", "credential"):
                             self.assertTrue(js(f"document.querySelector('#modal [name={field}]').disabled"))
-                        if auth == "bearer":
+                        self.assertTrue(js("document.querySelector('#modal .notice').textContent.includes('Linux DO')"))
+                        if auth == "chrome":
                             js("""(() => {
-                                const auth = document.querySelector('#modal [name=auth_mode]');
-                                auth.value = 'bearer';
-                                auth.dispatchEvent(new Event('change'));
+                                const f = document.querySelector('#modal form').elements;
+                                f.auth_mode.value = 'bearer';
+                                f.auth_mode.dispatchEvent(new Event('change'));
+                                f.credential.value = 'fixture-unused-token';
+                                f.auth_mode.value = 'password';
+                                f.auth_mode.dispatchEvent(new Event('change'));
+                                f.username.value = 'fixture@example.invalid';
+                                f.password.value = 'fixture-unused-password';
                             })()""")
+                        js(f"""(() => {{
+                            const select = document.querySelector('#modal [name=auth_mode]');
+                            select.value = {json.dumps(auth)};
+                            select.dispatchEvent(new Event('change'));
+                        }})()""")
+                        if auth == "bearer":
                             self.assertTrue(js("document.querySelector('#modal .notice').textContent.includes('auth_token')"))
                     self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), auth)
                     if adapter == "anyrouter":
@@ -228,8 +243,15 @@ class CheckinDialogTest(unittest.TestCase):
                 js("document.querySelector('#refresh-button').click()")
                 wait_for(f"!document.querySelector('{other_card} .site-balance')")
 
-                chatflows = next(site for site in sites if site["adapter"] == "chatflows")
+                for site in (s for s in sites if s["adapter"] == "chatflows"):
+                    card = f'#checkin-sites [data-site-id="{site["id"]}"]'
+                    js(f"document.querySelector('{card} .site-manage').click()")
+                    js(f"document.querySelector('{card} .site-edit').click()")
+                    self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), site["auth_mode"])
+                    js("document.querySelector('#modal-close').click()")
+                chatflows = next(site for site in sites if site["auth_mode"] == "chrome")
                 chatflows_card = f'#checkin-sites [data-site-id="{chatflows["id"]}"]'
+                self.assertTrue(js(f"document.querySelector('{chatflows_card} .site-meta').textContent.includes('已登录的 Chrome（Linux DO）')"))
                 js(f"document.querySelector('{chatflows_card} .site-checkin-button').click()")
                 wait_for("document.querySelector('#toast-region').textContent.includes('1 个已签到')")
                 wait_for(f"document.querySelector('{chatflows_card} .site-result').textContent.includes('本轮已签到')")

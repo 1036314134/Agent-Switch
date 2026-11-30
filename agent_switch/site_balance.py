@@ -191,7 +191,7 @@ def site_balance(store, site_id, allow_local=False):
         site = find_item(store, 'sites', site_id)
         history = store.read()['checkins']
         try:
-            secret = store.get_secret('site:' + site['id']) or {}
+            secret = {} if chatflows.uses_current_chrome(site) else store.get_secret('site:' + site['id']) or {}
             if not isinstance(secret, dict):
                 raise SecretError()
         except SecretError:

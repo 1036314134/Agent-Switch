@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.9。
+当前版本：0.8.10。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.9\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.10\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.9" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.10" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -95,9 +95,9 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 
 ### ChatFlowsAI
 
-在「添加站点账号」选择「ChatFlowsAI」，填写官网邮箱和密码。使用第三方登录或两步验证的账号，可先登录官网，在浏览器开发者工具的「应用 → 本地存储」中找到官网域名下的 `auth_token`，选择令牌认证并填入本地表单。令牌过期后需更新。[ChatFlowsAI 控制台](https://ai.chatflowsai.com/dashboard)
+先在日常使用的 Chrome 中通过 Linux DO 登录 ChatFlowsAI。在「公益签到 → 添加站点账号」选择「ChatFlowsAI 每日签到」，保留默认的「已登录的 Chrome（Linux DO）」，填写账号名称并保存。这个模式使用当前 Chrome 中的一个账号。如果登录过期，在同一 Chrome 中重新登录官网即可。已有的邮箱密码和官网登录令牌也可继续使用。[ChatFlowsAI 控制台](https://ai.chatflowsai.com/dashboard)
 
-保存后可使用卡片上的「查看余额」「签到」，也可参与「一键签到」和每日自动签到。官网在北京时间每天 12:00 开启新一轮。软件先查询本轮领取状态，仅在可领取时提交一次；奖励金额以官网本次回执为准。「打开站点」可查看本轮状态和下次重置时间。[ChatFlowsAI 每日签到](https://ai.chatflowsai.com/custom/daily-checkin)
+启用的站点卡片会加入现有的每日自动签到计划，也可单独「签到」「查看余额」或参与「一键签到」。Chrome 模式会在单独的窗口打开官网签到页，读取本轮状态，可领取时点击一次签到。官网在北京时间每天 12:00 开启新一轮，例如每天 09:00 自动签到会领取前一天中午开启的那一轮。[ChatFlowsAI 每日签到](https://ai.chatflowsai.com/custom/daily-checkin)
 
 ### AgentRouter
 
