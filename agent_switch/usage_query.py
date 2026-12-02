@@ -2,7 +2,7 @@
 
 import json
 from datetime import date, datetime, timedelta, timezone
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -137,19 +137,23 @@ def query_events(db, query_string, price_view=None):
     db.create_function("reference_cost", 1,
                        (lambda payload: price_view(json.loads(payload))["estimate_usd"]) if price_view else (lambda _: None),
                        deterministic=True)
-    allowed = {"q", "source", "status", "model", "provider", "page", "size", "through", "from", "to", "trend_zone"}
-    pairs = parse_qsl(query_string, keep_blank_values=True, max_num_fields=len(allowed))
-    params = dict(pairs)
-    if len(pairs) != len(params) or params.keys() - allowed:
+    fields = parse_qs(query_string, keep_blank_values=True, max_num_fields=8192)
+    filters = {key: [v for v in fields.pop(key, ()) if v] for key in ("source", "status", "model", "provider")}
+    scalar_fields = {"q", "page", "size", "through", "from", "to", "trend_zone"}
+    if fields.keys() - scalar_fields or any(len(v) != 1 for v in fields.values()):
         raise ValueError("查询参数无效。")
+    params = {key: values[0] for key, values in fields.items()}
     query = params.get("q", "").strip()
-    source, status = params.get("source", ""), params.get("status", "")
-    model, provider = params.get("model", ""), params.get("provider", "")
-    name_only = provider.startswith("name:")
-    provider_value = provider.removeprefix("name:") if name_only else provider.removeprefix("id:")
-    if len(model) > 300 or len(provider_value) > 300 or (provider and not provider_value):
-        raise ValueError("筛选条件无效。")
-    if len(query) > 200 or source not in ("", "proxy", "codex_session", "antigravity_session") or status not in ("", "success", "error", "incomplete"):
+    provider_ids, provider_names = [], []
+    for provider in filters["provider"]:
+        name_only = provider.startswith("name:")
+        value = provider.removeprefix("name:" if name_only else "id:")
+        if not 1 <= len(value) <= 300:
+            raise ValueError("筛选条件无效。")
+        (provider_names if name_only else provider_ids).append(value)
+    if (len(query) > 200 or any(len(v) > 300 for v in filters["model"])
+            or set(filters["source"]) - {"proxy", "codex_session", "antigravity_session"}
+            or set(filters["status"]) - {"success", "error", "incomplete"}):
         raise ValueError("筛选条件无效。")
     page = _integer(params.get("page", "1"), 1, 2**31 - 1)
     size = _integer(params.get("size", "50"), 1, 200)
@@ -182,32 +186,35 @@ def query_events(db, query_string, price_view=None):
         # BETWEEN evaluates the timestamp conversion once. Instants are integral microseconds.
         conditions.append("utc_micros(timestamp) BETWEEN :start AND :last")
         values.update(start=start, last=end - 1)
-    if source:
-        conditions.append("source = :source")
-        values["source"] = source
-    if status:
-        conditions.append("json_extract(payload, '$.status') = :status")
-        values["status"] = status
-    if provider:
-        if name_only:
-            conditions.append("NULLIF(json_extract(payload, '$.provider_id'), '') IS NULL "
-                              "AND json_extract(payload, '$.provider_name') = :provider")
-        else:
-            conditions.append("json_extract(payload, '$.provider_id') = :provider")
-        values["provider"] = provider_value
-    if model:
+    # One bound JSON array per selection keeps the SQL size independent of the number of choices.
+    for key, column in (("source", "source"), ("status", "json_extract(payload, '$.status')")):
+        if filters[key]:
+            conditions.append(f"{column} IN (SELECT value FROM json_each(:{key}))")
+            values[key] = json.dumps(filters[key])
+    provider_conditions = []
+    if provider_ids:
+        provider_conditions.append("json_extract(payload, '$.provider_id') IN (SELECT value FROM json_each(:provider_ids))")
+        values["provider_ids"] = json.dumps(provider_ids)
+    if provider_names:
+        provider_conditions.append("(NULLIF(json_extract(payload, '$.provider_id'), '') IS NULL "
+                                   "AND json_extract(payload, '$.provider_name') IN (SELECT value FROM json_each(:provider_names)))")
+        values["provider_names"] = json.dumps(provider_names)
+    if provider_conditions:
+        conditions.append("(" + " OR ".join(provider_conditions) + ")")
+    if filters["model"]:
         # A Codex session can display a returned model from a uniquely matched proxy response.
         db.create_function("same_codex_response", 2, lambda p, s: same_codex_response(json.loads(p), json.loads(s)),
                            deterministic=True)
-        fields = ", ".join(f"json_extract(payload, '$.{field}')" for field in MODEL_FIELDS)
-        conditions.append(f"""(:model IN ({fields}) OR (
+        selected = "(SELECT value FROM json_each(:models))"
+        direct = " OR ".join(f"json_extract(payload, '$.{field}') IN {selected}" for field in MODEL_FIELDS)
+        conditions.append(f"""({direct} OR (
             source = 'codex_session' AND response_id IS NOT NULL
             AND NULLIF(json_extract(payload, '$.response_model'), '') IS NULL
-            AND :model = (SELECT MAX(json_extract(proxy.payload, '$.response_model')) FROM events AS proxy
-                          WHERE proxy.response_id = events.response_id AND proxy.source = 'proxy'
-                            AND proxy.id <= :through AND same_codex_response(proxy.payload, events.payload)
-                          HAVING COUNT(*) = 1)))""")
-        values["model"] = model
+            AND (SELECT MAX(json_extract(proxy.payload, '$.response_model')) FROM events AS proxy
+                 WHERE proxy.response_id = events.response_id AND proxy.source = 'proxy'
+                   AND proxy.id <= :through AND same_codex_response(proxy.payload, events.payload)
+                 HAVING COUNT(*) = 1) IN {selected}))""")
+        values["models"] = json.dumps(filters["model"])
     if query:
         conditions.append("(" + " OR ".join(
             f"instr(lower(json_extract(payload, '$.{field}')), lower(:term)) > 0"
@@ -216,7 +223,7 @@ def query_events(db, query_string, price_view=None):
         values["term"] = query
     where = " WHERE " + " AND ".join(conditions)
     summary = None
-    if date_filtered or source or status or model or provider or query or "through" in params:
+    if date_filtered or any(filters.values()) or query or "through" in params:
         # Excluded observations stay searchable and visible, just as in the full ledger.
         aggregate = db.execute("""
             SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE included) AS requests,

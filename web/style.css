@@ -170,6 +170,26 @@ body.is-desktop{--radius:10px;min-width:900px;overflow:hidden;font-size:13px}
 .usage-period-row,.usage-date-fields{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .usage-period-row>label{font-weight:600;color:var(--ink)}
 .usage-period-row select{width:auto;min-width:132px;padding:7px 10px}
+.panel.usage-records-panel{overflow:visible}
+.usage-filter{position:relative;min-width:0;color:var(--ink);font-size:12px}
+.usage-period-row .usage-filter{width:144px;max-width:100%}
+.usage-filter summary{position:relative;display:block;list-style:none;background:#fff;border:1px solid #dce0ea;border-radius:8px;padding:8px 28px 8px 10px;line-height:16px;color:#51576d;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.usage-filter summary::-webkit-details-marker{display:none}
+.usage-filter summary::after{content:"";position:absolute;right:11px;top:50%;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-70%) rotate(45deg)}
+.usage-filter[open] summary::after{transform:translateY(-30%) rotate(225deg)}
+.usage-filter summary:focus-visible{outline:3px solid #b9b5f8;outline-offset:2px}
+.usage-filter[open] summary,.usage-filter.has-selection summary{color:var(--purple-hover);border-color:#b9b5f8}
+.usage-filter.has-selection summary{background:#f8f7ff}
+.usage-filter[open]{z-index:5}
+.usage-filter-menu{position:absolute;top:calc(100% + 4px);left:0;display:grid;width:max-content;min-width:min(190px,calc(100vw - 16px));max-width:min(300px,calc(100vw - 16px));padding:5px;border:1px solid #dce0ea;border-radius:9px;background:white;box-shadow:0 7px 24px #24294724}
+.usage-filter-menu.above{top:auto;bottom:calc(100% + 4px)}
+.usage-filter-options{max-height:min(245px,42vh);overflow-y:auto;overscroll-behavior:contain}
+.usage-filter-options label{display:flex;flex-direction:row;align-items:center;gap:8px;padding:7px 8px;line-height:1.4;color:var(--ink);font-size:12px;font-weight:400;overflow-wrap:anywhere;cursor:pointer;border-radius:5px}
+.usage-filter-options label:hover,.usage-filter-options label:focus-within{background:var(--purple-soft)}
+.usage-filter-options input[type=checkbox]{flex:none;width:15px;height:15px;margin:0;accent-color:var(--purple)}
+.usage-filter-empty{padding:9px;color:var(--muted)}
+.usage-filter-reset{margin-top:4px;padding:7px 8px 3px;text-align:left;border:0;border-top:1px solid var(--line);background:transparent;color:var(--purple-hover);font-size:11px}
+.usage-filter-reset:disabled{cursor:default;color:var(--muted)}
 .usage-custom-range{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:white;padding:12px 15px}
 .usage-date-fields{gap:10px 16px}
 .usage-date-fields label{display:flex;align-items:center;gap:8px;max-width:100%}

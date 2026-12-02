@@ -68,6 +68,8 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual((matched["total"], matched["summary"]["requests"]), (2, 0))
         self.telemetry.record(dict(proxy, response_id="r-0", session_id="session", response_model="ambiguous"))
         self.assertEqual(self.telemetry.search_events("model=served&provider=custom")["total"], 1)
+        multiple = self.telemetry.search_events("model=ambiguous&model=served&provider=custom")
+        self.assertEqual([row["response_id"] for row in multiple["events"]], ["r-1"])
         pinned = self.telemetry.search_events(f'model=served&provider=custom&through={matched["through"]}')
         self.assertEqual([row["response_model"] for row in pinned["events"]], ["served", "served"])
 

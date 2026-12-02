@@ -828,6 +828,47 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(query(provider="name:p")["total"], 1)
         self.assertEqual(self.call(base + urlencode({"model": "x" * 301}))[0], 400)
 
+    def test_usage_multiselect_unions_each_filter_and_intersects_dimensions(self):
+        base = "/api/usage/events?"
+        legacy = "old, +/站"
+        common = dict(source="proxy", status="success", request_model="asked", provider_id="p1",
+                      timestamp="2026-01-01T00:00:00Z", input_tokens=5)
+        cases = [
+            ("one", {"response_model": "served"}),
+            ("two", {"source": "codex_session", "status": "error", "provider_id": None, "provider_name": legacy,
+                     "request_model": "other", "forwarded_model": "served"}),
+            ("excluded", {"excluded_from_totals": True}),
+            ("wrong-model", {"request_model": "other"}),
+            ("wrong-provider", {"provider_id": "p2", "provider_name": legacy}),
+            ("wrong-source", {"source": "antigravity_session"}),
+            ("wrong-status", {"status": "incomplete"}),
+        ]
+        for name, fields in cases:
+            self.app.telemetry.record({**common, **fields, "request_id": name})
+
+        filters = dict(model=["asked", "served", "asked"], provider=["p1", "name:" + legacy],
+                       source=["proxy", "codex_session"], status=["success", "error"], trend_zone="UTC", size=2)
+        def query(**params):
+            status, _, body = self.call(base + urlencode(params, doseq=True))
+            self.assertEqual(status, 200, body)
+            return json.loads(body)
+
+        first = query(**filters)
+        self.app.telemetry.record(common)
+        second = query(**filters, through=first["through"], page=2)
+        self.assertEqual({e["request_id"] for e in first["events"] + second["events"]}, {"one", "two", "excluded"})
+        self.assertEqual((first["total"], first["pages"], first["summary"]["requests"]), (3, 2, 2))
+        self.assertEqual(first["summary"]["input_tokens"], 10)
+        self.assertEqual(first["trend"]["buckets"][0]["input_tokens"], 10)
+        self.assertEqual(second["summary"], first["summary"])
+        self.assertEqual(second["trend"], first["trend"])
+        self.assertEqual(query(model=[""] * 2, provider="", status="", source="")["total"], len(cases) + 1)
+        self.assertEqual(query(model=["ignored-" + str(i) for i in range(100)] + ["served"])["total"], 2)
+        for invalid in ("source=proxy&source=invalid", "provider=p1&provider=name:", "status=success&status=invalid",
+                        "model=asked&model=" + "x" * 301, "through=1&through=2", "unknown=1"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.call(base + invalid)[0], 400)
+
     def test_usage_date_range_uses_instants_for_rows_order_and_totals(self):
         # One millisecond on the local calendar, including mixed historical encodings.
         start = "2026-11-26T00:00:00.250+08:00"

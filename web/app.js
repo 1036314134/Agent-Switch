@@ -35,6 +35,9 @@
   let usageResult = null;
   let usageRequest = null;
   let usageDebounce = null;
+  const usageFilterNames = { model: "模型", provider: "供应商", source: "来源", status: "状态" };
+  const usageSelections = { model: new Map(), provider: new Map(), source: new Map(), status: new Map() };
+  const renderedUsageChoices = new WeakMap();
   const nativePathKinds = new Set(["codex_log", "antigravity_log", "anyrouter_script", "antigravity_executable"]);
 
   // The bridge is usable only after the host announces that its API is ready.
@@ -318,26 +321,27 @@
     if (currentPage !== "overview") return;
     const request = ++overviewUsageRequest;
     const bounds = usageTimeBounds();
-    if (!bounds) {
+    if (!bounds && !usageSelections.model.size && !usageSelections.provider.size) {
       renderStats("#overview-stats");
       replace("#overview-events", eventTable(state.events.slice(0, 5), true));
       return;
     }
-    if (bounds.error || !token) {
+    if (bounds?.error || !token) {
       renderStats("#overview-stats", {});
-      replace("#overview-events", notice(bounds.error || "等待连接本地服务。"));
+      replace("#overview-events", notice(bounds?.error || "等待连接本地服务。"));
       return;
     }
     if (clear) {
       renderStats("#overview-stats", {});
-      replace("#overview-events", notice("正在查询该时间范围的调用…"));
+      replace("#overview-events", notice("正在查询调用记录…"));
     }
     try {
       const params = new URLSearchParams({ ...bounds, size: "5" });
+      appendUsageSelections(params, ["model", "provider"]);
       const result = await api("/api/usage/events?" + params, undefined, 20000);
       if (request !== overviewUsageRequest || currentPage !== "overview") return;
       renderStats("#overview-stats", result.summary);
-      replace("#overview-events", result.events.length ? eventTable(result.events, true) : empty("该时间范围没有调用", "可以调整调用时间范围。"));
+      replace("#overview-events", result.events.length ? eventTable(result.events, true) : empty("没有匹配的调用", "请调整时间范围、模型或供应商。"));
     } catch (error) {
       if (request !== overviewUsageRequest || currentPage !== "overview") return;
       renderStats("#overview-stats", {});
@@ -1023,34 +1027,124 @@
   }
 
   function clearUsageFilters() {
-    for (const id of ["usage-search", "usage-model", "usage-provider", "usage-source", "usage-status"]) $("#" + id).value = "";
+    $("#usage-search").value = "";
+    for (const selected of Object.values(usageSelections)) selected.clear();
+    renderUsageFilters();
     $("#usage-period").value = "all";
     notifyUsageRange();
   }
 
-  function updateUsageSelect(select, choices) {
-    const selected = select.selectedOptions[0];
-    if (selected?.value && !choices.some(([value]) => value === selected.value)) {
-      choices.push([selected.value, selected.text]); // Keep a pinned page usable while history syncs.
+  function appendUsageSelections(params, keys) {
+    for (const key of keys) {
+      for (const value of usageSelections[key].keys()) params.append(key, value);
     }
-    const options = select.options;
-    if (options.length === choices.length + 1 && choices.every(([value, label], i) =>
-      options[i + 1].value === value && options[i + 1].text === label)) return;
-    select.replaceChildren(options[0], ...choices.map(([value, label]) => new Option(label, value)));
-    select.value = selected?.value || "";
+  }
+
+  function updateUsageFilter(key, choices) {
+    const name = usageFilterNames[key], selected = usageSelections[key];
+    const options = new Map(choices);
+    // Keep selected values visible even if a refresh removes them from the available history.
+    for (const [value, label] of selected) {
+      if (options.has(value)) selected.set(value, options.get(value));
+      else options.set(value, label);
+    }
+    const signature = JSON.stringify([...options]);
+    for (const filter of $$(`.usage-filter[data-filter="${key}"]`)) {
+      const list = $(".usage-filter-options", filter);
+      if (renderedUsageChoices.get(filter) !== signature) {
+        const focused = list.contains(document.activeElement) ? document.activeElement.value : null;
+        const scroll = list.scrollTop;
+        const rows = Array.from(options, ([value, label]) => {
+          const input = el("input");
+          input.type = "checkbox";
+          input.value = value;
+          return append(el("label"), input, el("span", "", label));
+        });
+        list.replaceChildren(...(rows.length ? rows : [el("p", "usage-filter-empty", "暂无可选" + name)]));
+        renderedUsageChoices.set(filter, signature);
+        if (focused !== null) {
+          const next = $$("input", list).find((input) => input.value === focused);
+          (next || $("summary", filter)).focus({ preventScroll: true });
+        }
+        list.scrollTop = scroll;
+        if (filter.open) positionUsageMenu(filter);
+      }
+      for (const input of $$("input", list)) input.checked = selected.has(input.value);
+      const summary = $("summary", filter);
+      const labels = [...selected.values()];
+      summary.textContent = selected.size > 1 ? `${name} · ${selected.size} 项` : labels[0] || "全部" + name;
+      summary.setAttribute("aria-label", name + "，" + (selected.size === 1 ? labels[0] : summary.textContent));
+      summary.title = labels.length ? labels.join("、") : (key === "model" ? "按请求、转发或返回模型筛选" : "按" + name + "筛选");
+      filter.classList.toggle("has-selection", selected.size > 0);
+      $(".usage-filter-reset", filter).disabled = !selected.size;
+    }
   }
 
   function renderUsageFilters() {
     const filters = state.summary.filter_options;
-    if (!filters) return;
-    updateUsageSelect($("#usage-model"), filters.models.map((model) => [model, model]));
+    updateUsageFilter("model", (filters?.models || []).map((model) => [model, model]));
     const configured = new Map(state.providers.map((p) => [p.id, p.name]));
-    const providers = Object.entries(filters.providers).map(([id, name]) => [id, configured.get(id) || name]);
+    const providers = Object.entries(filters?.providers || {}).map(([id, name]) => [id, configured.get(id) || name]);
     const counts = new Map();
     for (const [, name] of providers) counts.set(name, (counts.get(name) || 0) + 1);
     const choices = providers.map(([id, name]) => [id, counts.get(name) > 1 ? name + " · " + id : name]);
     choices.sort((a, b) => a[1].localeCompare(b[1], "zh-CN"));
-    updateUsageSelect($("#usage-provider"), choices);
+    updateUsageFilter("provider", choices);
+    updateUsageFilter("source", ["proxy", "codex_session", "antigravity_session"].map((s) => [s, sourceName(s)]));
+    updateUsageFilter("status", [["success", "成功"], ["error", "失败"], ["incomplete", "未完成"]]);
+  }
+
+  function positionUsageMenu(filter) {
+    const menu = $(".usage-filter-menu", filter);
+    const rect = filter.getBoundingClientRect();
+    const rightLimit = document.documentElement.clientWidth - 8;
+    menu.style.left = Math.max(8 - rect.left, Math.min(0, rightLimit - rect.left - menu.offsetWidth)) + "px";
+    const below = window.innerHeight - rect.bottom;
+    menu.classList.toggle("above", below < menu.offsetHeight + 8 && rect.top > below);
+  }
+
+  function initUsageFilters() {
+    for (const filter of $$(".usage-filter")) {
+      const key = filter.dataset.filter, name = usageFilterNames[key];
+      function changed() {
+        renderUsageFilters();
+        changeUsagePage(1);
+        if (key === "model" || key === "provider") renderOverviewUsage(true);
+      }
+      const reset = button("清除选择", () => {
+        usageSelections[key].clear();
+        filter.open = false;
+        $("summary", filter).focus();
+        changed();
+      }, "usage-filter-reset");
+      reset.setAttribute("aria-label", "清除" + name + "选择");
+      const list = el("div", "usage-filter-options");
+      list.setAttribute("role", "group");
+      list.setAttribute("aria-label", name + "（可多选）");
+      list.addEventListener("change", ({ target }) => {
+        if (target.checked) usageSelections[key].set(target.value, target.parentElement.textContent);
+        else usageSelections[key].delete(target.value);
+        changed();
+      });
+      filter.append(append(el("div", "usage-filter-menu"), list, reset));
+      filter.addEventListener("toggle", () => { if (filter.open) positionUsageMenu(filter); });
+      filter.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && filter.open) {
+          filter.open = false;
+          $("summary", filter).focus();
+          event.preventDefault();
+        }
+      });
+      filter.addEventListener("focusout", (event) => {
+        if (event.relatedTarget && !filter.contains(event.relatedTarget)) filter.open = false;
+      });
+    }
+    document.addEventListener("click", ({ target }) => {
+      for (const filter of $$(".usage-filter[open]")) {
+        if (!filter.contains(target)) filter.open = false;
+      }
+    });
+    window.addEventListener("resize", () => $$(".usage-filter[open]").forEach(positionUsageMenu));
   }
 
   function renderTokenTrend(trend) {
@@ -1139,14 +1233,12 @@
 
   async function renderUsage(keepSnapshot = false) {
     if (currentPage !== "usage" || !token) return;
-    renderUsageFilters();
     if (usageDebounce !== null || usageRequest) return;
     const params = new URLSearchParams({
-      q: $("#usage-search").value.trim(), source: $("#usage-source").value,
-      model: $("#usage-model").value, provider: $("#usage-provider").value,
-      status: $("#usage-status").value, page: String(usagePage),
+      q: $("#usage-search").value.trim(), page: String(usagePage),
       trend_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     });
+    appendUsageSelections(params, Object.keys(usageSelections));
     const pinned = (keepSnapshot || usagePage > 1) && usageThrough !== null;
     const bounds = pinned ? usageSnapshotBounds : usageTimeBounds();
     if (bounds?.error) {
@@ -1301,6 +1393,7 @@
   }
 
   function render() {
+    renderUsageFilters();
     renderOverview();
     renderCodex();
     renderAgy();
@@ -2003,7 +2096,7 @@
   for (const id of ["usage-from", "usage-to"]) $("#" + id).addEventListener("input", notifyUsageRange);
   document.addEventListener("usage-range-change", () => changeUsagePage(1));
   $("#usage-search").addEventListener("input", () => changeUsagePage(1, 225));
-  for (const selector of ["#usage-model", "#usage-provider", "#usage-source", "#usage-status"]) $(selector).addEventListener("change", () => changeUsagePage(1));
+  initUsageFilters();
   $("#backups-refresh-button").addEventListener("click", (event) => busy(event.currentTarget, loadBackups, "刷新中").catch(showError));
   $("#price-add-button").addEventListener("click", () => priceDialog());
   $("#agy-browse-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {

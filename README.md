@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：0.8.10。
+当前版本：0.8.11。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.10\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 0.8.11\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.10" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 0.8.11" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -147,7 +147,9 @@ Antigravity 官方模式的历史用量需要客户端已经导出对应的 `tra
 
 ## 模型、思考强度和计费含义
 
-“总览”和“调用明细”共用调用时间范围。每次启动默认显示本机当天零点以来的统计，可选择全部历史、最近 24 小时、最近 7 / 14 / 30 天，或按本地时间自定义起止日期。“调用明细”支持组合筛选模型、供应商、来源、状态和关键词。模型下拉框匹配请求、转发或返回的完整模型名称，供应商下拉框包含历史记录中出现过的供应商。汇总卡片和 Token 趋势图统计全部匹配记录，翻页后仍可查看整个筛选范围的用量。CSV 导出当前页的明细。
+“总览”和“调用明细”共用顶部的时间范围、模型和供应商筛选。默认显示本机今天的统计，也可选择最近一段时间、全部历史或自定义起止日期。模型和供应商可分别勾选多项。例如勾选两个模型和一个供应商，会显示该供应商调用这两个模型中任意一个的记录。模型匹配请求、转发或返回的完整名称，供应商选项来自调用历史。
+
+在“调用明细”的表格上方也可以调整同一组模型和供应商，或进一步多选来源、状态，输入关键词搜索。某项留空表示该项不限。汇总卡片和 Token 趋势图统计全部匹配记录，CSV 导出当前页的明细。
 
 打开“调用明细”即可查看本机已有历史。程序启动后优先读取近期活动会话，随后在后台补齐归档，每轮完成后约 30 秒检查一次新增用量。首次同步较大的历史目录需要一些时间，页面显示已处理的文件数。也可点击“立即同步”，或用“导入其他日志”选择自定义文件或目录。
 

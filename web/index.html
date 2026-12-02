@@ -121,7 +121,7 @@
         </section>
         <section id="page-usage" class="page" aria-labelledby="title-usage" hidden>
           <div class="page-heading"><div><h1 id="title-usage">调用明细</h1><p>追踪模型、思考强度、Token 与估算费用。</p></div><div class="heading-actions"><button class="button" id="usage-export-button" disabled>导出本页 CSV</button><button class="button" id="usage-import-button">导入其他日志</button><button class="button primary" id="usage-sync-button">立即同步</button></div></div>
-          <div class="usage-time-controls" id="usage-time-controls" role="group" aria-label="调用时间范围">
+          <div class="usage-time-controls" id="usage-time-controls" role="group" aria-label="调用筛选">
             <div class="usage-period-row">
               <label for="usage-period">调用时间范围</label>
               <select id="usage-period">
@@ -133,6 +133,8 @@
                 <option value="30d">近 30 天</option>
                 <option value="custom">自定义</option>
               </select>
+              <details class="usage-filter" id="usage-top-model" data-filter="model"><summary>全部模型</summary></details>
+              <details class="usage-filter" id="usage-top-provider" data-filter="provider"><summary>全部供应商</summary></details>
               <button type="button" class="button subtle compact" id="usage-clear-period">清除时间筛选</button>
             </div>
             <div class="usage-custom-range" id="usage-custom-range" hidden>
@@ -152,13 +154,13 @@
           </section>
           <p class="notice" id="usage-sync-status" role="status">正在读取本机同步状态…</p>
           <div class="notice subtle-notice"><strong>费用按模型用量估算。</strong> 单价优先使用自定义报价，也可使用公开参考价。查看调用详情可核对计价模型、费率依据及未计价原因。</div>
-          <div class="panel"><div class="table-toolbar">
+          <div class="panel usage-records-panel"><div class="table-toolbar">
             <label class="search-field"><span aria-hidden="true">⌕</span><input id="usage-search" type="search" maxlength="200" placeholder="搜索模型、服务商、会话或思考强度" aria-label="搜索调用"></label>
             <div class="filter-group">
-              <select id="usage-model" aria-label="模型" title="按请求、转发或返回模型筛选"><option value="">全部模型</option></select>
-              <select id="usage-provider" aria-label="供应商"><option value="">全部供应商</option></select>
-              <select id="usage-source" aria-label="数据来源"><option value="">全部来源</option><option value="proxy">本地转发</option><option value="codex_session">Codex 日志</option><option value="antigravity_session">Antigravity 日志</option></select>
-              <select id="usage-status" aria-label="调用状态"><option value="">全部状态</option><option value="success">成功</option><option value="error">失败</option><option value="incomplete">未完成</option></select>
+              <details class="usage-filter" id="usage-model" data-filter="model"><summary>全部模型</summary></details>
+              <details class="usage-filter" id="usage-provider" data-filter="provider"><summary>全部供应商</summary></details>
+              <details class="usage-filter" id="usage-source" data-filter="source"><summary>全部来源</summary></details>
+              <details class="usage-filter" id="usage-status" data-filter="status"><summary>全部状态</summary></details>
             </div>
           </div><div id="usage-events"></div><div class="table-footer usage-pagination"><span id="usage-count" aria-live="polite"></span><div class="heading-actions" aria-label="调用记录分页"><button class="button subtle" id="usage-prev" disabled>上一页</button><button class="button subtle" id="usage-next" disabled>下一页</button></div></div></div>
           <div class="notice">思考 Token 数量不能反推出 low / high 等强度。服务端未回传强度时，只能确认请求携带的参数。</div>
