@@ -3,8 +3,9 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const pageNames = { overview: "总览", codex: "Codex", antigravity: "Antigravity", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
+  const pageNames = { overview: "总览", codex: "Codex", antigravity: "Antigravity", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, antigravity: {}, summary: {} };
+  const subagentsState = { pool: [], runs: [], counts: {}, mcp: null, selectedRunId: "", selectedDetail: null, streamAbort: null, streamConnected: false, reconnectTimer: null, tickerTimer: null };
   const pendingLogins = new Map();
   const pendingSiteLogins = new Map();
   const siteBalances = new Map();
@@ -116,7 +117,7 @@
     } catch (_) { return null; }
   }
   function tag(text, kind = "neutral") { return el("span", "tag " + kind, text); }
-  function sourceName(source) { return ({ proxy: "本地转发", codex_session: "Codex 日志", antigravity_session: "Antigravity 日志" })[source] || display(source); }
+  function sourceName(source) { return ({ proxy: "本地转发", subagent: "Subagent 调度", codex_session: "Codex 日志", antigravity_session: "Antigravity 日志" })[source] || display(source); }
   function button(text, action, className = "button") {
     const b = el("button", className, text);
     b.type = "button";
@@ -261,6 +262,14 @@
       loadNetworkMonitor();
     }
     if (page === "usage") renderUsage();
+    if (page === "subagents") {
+      loadSubagents().catch(showError);
+      connectSubagentStream();
+      startSubagentTicker();
+    } else {
+      disconnectSubagentStream();
+      stopSubagentTicker();
+    }
     $("#main").scrollTo({ top: 0 });
     window.scrollTo({ top: 0 });
     return true;
@@ -1090,7 +1099,7 @@
     const choices = providers.map(([id, name]) => [id, counts.get(name) > 1 ? name + " · " + id : name]);
     choices.sort((a, b) => a[1].localeCompare(b[1], "zh-CN"));
     updateUsageFilter("provider", choices);
-    updateUsageFilter("source", ["proxy", "codex_session", "antigravity_session"].map((s) => [s, sourceName(s)]));
+    updateUsageFilter("source", ["proxy", "subagent", "codex_session", "antigravity_session"].map((s) => [s, sourceName(s)]));
     updateUsageFilter("status", [["success", "成功"], ["error", "失败"], ["incomplete", "未完成"]]);
   }
 
@@ -1401,6 +1410,689 @@
     renderSync();
     renderUsage();
     renderSettings();
+    if (currentPage === "subagents") renderSubagents();
+  }
+
+  /* --- Subagent Hub (Member Monitor, Pool Whitelist, MCP Bridge) --- */
+
+  const saStatusLabels = {
+    running: "正在工作",
+    waiting: "等待子任务",
+    queued: "并发队列",
+    pending: "尚未开始",
+    completed: "工作已完成",
+    failed: "执行失败",
+    cancelled: "已中止",
+  };
+  const saApiModeLabels = { responses: "OpenAI Responses", chat: "OpenAI Chat", gemini: "Gemini 原生" };
+  const saStepLabels = { status: "状态", model_call: "推理", tool_call: "工具", failover: "切换", output: "输出", error: "错误" };
+
+  function saElapsedText(run) {
+    const startRaw = run.started_at || run.created_at;
+    if (!startRaw) return "";
+    const startMs = Date.parse(startRaw);
+    if (!Number.isFinite(startMs)) return "";
+    const active = ["pending", "queued", "running", "waiting"].includes(run.status);
+    const endMs = active ? Date.now() : (Date.parse(run.finished_at || "") || startMs);
+    const diffSec = Math.max(0, Math.floor((active ? endMs - startMs : Date.now() - endMs) / 1000));
+    if (active) {
+      if (diffSec < 5) return "刚刚";
+      if (diffSec < 60) return diffSec + " 秒";
+      if (diffSec < 3600) return Math.floor(diffSec / 60) + " 分钟";
+      return Math.floor(diffSec / 3600) + " 小时";
+    }
+    if (diffSec < 60) return "刚刚";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + " 分钟";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + " 小时";
+    return Math.floor(diffSec / 86400) + " 天";
+  }
+
+  function saRoleClass(role) {
+    const lower = String(role || "").toLowerCase();
+    if (lower.includes("steward") || lower.includes("captain") || lower.includes("plan")) return "role-steward";
+    if (lower.includes("research") || lower.includes("analyst") || lower.includes("explore")) return "role-researcher";
+    if (lower.includes("review") || lower.includes("audit") || lower.includes("check")) return "role-reviewer";
+    return "role-builder";
+  }
+
+  function saVendorMark(protocol) {
+    return protocol === "gemini" ? ["✦", "gemini"] : ["◎", "openai"];
+  }
+
+  function startSubagentTicker() {
+    if (subagentsState.tickerTimer) return;
+    subagentsState.tickerTimer = setInterval(() => {
+      if (currentPage !== "subagents" || document.hidden) return;
+      const hasActive = subagentsState.runs.some((r) => ["pending", "queued", "running", "waiting"].includes(r.status));
+      if (hasActive) renderSubagentRoster();
+    }, 1000);
+  }
+
+  function stopSubagentTicker() {
+    if (subagentsState.tickerTimer) {
+      clearInterval(subagentsState.tickerTimer);
+      subagentsState.tickerTimer = null;
+    }
+  }
+
+  function disconnectSubagentStream() {
+    if (subagentsState.reconnectTimer) {
+      clearTimeout(subagentsState.reconnectTimer);
+      subagentsState.reconnectTimer = null;
+    }
+    if (subagentsState.streamAbort) {
+      subagentsState.streamAbort.abort();
+      subagentsState.streamAbort = null;
+    }
+    subagentsState.streamConnected = false;
+  }
+
+  function updateSubagentStreamPill() {
+    const pill = $("#sa-stream-indicator");
+    if (!pill) return;
+    pill.textContent = subagentsState.streamConnected ? "实时同步" : "重连中";
+    pill.classList.toggle("offline", !subagentsState.streamConnected);
+  }
+
+  async function loadSubagents() {
+    if (!token) return;
+    const data = await api("/api/subagents/state", undefined, 20000);
+    subagentsState.pool = arr(data.pool);
+    subagentsState.runs = arr(data.runs);
+    subagentsState.counts = data.counts || {};
+    subagentsState.mcp = data.mcp || state.subagent_mcp || null;
+    renderSubagents();
+    if (subagentsState.selectedRunId) {
+      const stillExists = subagentsState.runs.some((r) => r.id === subagentsState.selectedRunId);
+      if (stillExists) loadSubagentDetail(subagentsState.selectedRunId, true).catch(() => {});
+      else {
+        subagentsState.selectedRunId = "";
+        subagentsState.selectedDetail = null;
+        renderSubagentInspector();
+      }
+    }
+  }
+
+  async function loadSubagentDetail(runId, silent = false) {
+    if (!runId || !token) return;
+    subagentsState.selectedRunId = runId;
+    renderSubagentRoster();
+    try {
+      const data = await api("/api/subagents/run?id=" + encodeURIComponent(runId), undefined, 15000);
+      if (subagentsState.selectedRunId !== runId) return;
+      subagentsState.selectedDetail = data.run || null;
+      renderSubagentInspector();
+    } catch (error) {
+      if (!silent) showError(error);
+    }
+  }
+
+  function applySubagentEvent(msg) {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "snapshot" && msg.data) {
+      subagentsState.pool = arr(msg.data.pool);
+      subagentsState.runs = arr(msg.data.runs);
+      subagentsState.counts = msg.data.counts || {};
+      subagentsState.mcp = msg.data.mcp || subagentsState.mcp;
+      renderSubagents();
+      return;
+    }
+    if (msg.type === "run_updated" && msg.data?.id) {
+      const incoming = msg.data;
+      const idx = subagentsState.runs.findIndex((r) => r.id === incoming.id);
+      if (idx >= 0) subagentsState.runs[idx] = incoming;
+      else subagentsState.runs.unshift(incoming);
+      if (subagentsState.selectedRunId === incoming.id) {
+        loadSubagentDetail(incoming.id, true).catch(() => {});
+      }
+      renderSubagentRoster();
+      renderSubagentLiveStatus();
+      return;
+    }
+    if (msg.type === "step_added" && msg.data?.run_id && msg.data.run_id === subagentsState.selectedRunId) {
+      loadSubagentDetail(msg.data.run_id, true).catch(() => {});
+      return;
+    }
+    if (msg.type === "pool_updated" || msg.type === "runs_cleared") {
+      loadSubagents().catch(() => {});
+    }
+  }
+
+  async function connectSubagentStream() {
+    if (!token || currentPage !== "subagents" || document.hidden) return;
+    disconnectSubagentStream();
+    const controller = new AbortController();
+    subagentsState.streamAbort = controller;
+    try {
+      const response = await fetch("/api/subagents/stream", {
+        headers: { "X-Agent-Switch-Token": token },
+        signal: controller.signal,
+        credentials: "omit",
+        cache: "no-store",
+      });
+      if (!response.ok || !response.body) throw new Error("SSE stream unavailable");
+      subagentsState.streamConnected = true;
+      updateSubagentStreamPill();
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const dataLines = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart());
+          if (!dataLines.length) continue;
+          try { applySubagentEvent(JSON.parse(dataLines.join("\n"))); } catch (_) {}
+        }
+      }
+    } catch (_) {
+      if (controller.signal.aborted) return;
+    } finally {
+      if (subagentsState.streamAbort === controller) {
+        subagentsState.streamConnected = false;
+        updateSubagentStreamPill();
+        if (currentPage === "subagents" && !document.hidden) {
+          subagentsState.reconnectTimer = setTimeout(() => connectSubagentStream(), 3000);
+        }
+      }
+    }
+  }
+
+  function renderSubagentLiveStatus() {
+    const enabledNodes = subagentsState.pool.filter((n) => n.enabled);
+    const activeRuns = subagentsState.runs.filter((r) => ["pending", "queued", "running", "waiting"].includes(r.status)).length;
+    const badge = $("#sa-pool-enabled-badge");
+    if (badge) badge.textContent = enabledNodes.length ? `(${enabledNodes.length})` : "";
+    const statusText = enabledNodes.length
+      ? `已启用 ${enabledNodes.length} 个公益站 · ${activeRuns} 个运行中`
+      : "尚未勾选可用公益站";
+    replace("#sa-live-status", el("span", "switch-secondary", statusText));
+    const dispatchBtn = $("#sa-dispatch-button");
+    if (dispatchBtn) dispatchBtn.disabled = enabledNodes.length === 0;
+  }
+
+  function buildSubagentTree(runs) {
+    const byId = new Map(runs.map((r) => [r.id, r]));
+    const children = new Map();
+    const roots = [];
+    for (const run of runs) {
+      if (run.parent_id && byId.has(run.parent_id)) {
+        const list = children.get(run.parent_id) || [];
+        list.push(run);
+        children.set(run.parent_id, list);
+      } else {
+        roots.push(run);
+      }
+    }
+    const flattened = [];
+    function walk(node, depth) {
+      flattened.push({ run: node, depth });
+      const kids = (children.get(node.id) || []).slice().sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+      for (const kid of kids) walk(kid, Math.min(depth + 1, 3));
+    }
+    for (const root of roots) walk(root, 0);
+    return flattened;
+  }
+
+  function subagentMemberRow(run, depth) {
+    const [vendorGlyph, vendorCls] = saVendorMark(run.protocol);
+    const avatarWrap = el("div", "sa-avatar-wrap");
+    const avatar = el("div", "sa-avatar " + saRoleClass(run.role), (run.role || "W").slice(0, 1).toUpperCase());
+    const vBadge = el("span", "sa-vendor-badge " + vendorCls, vendorGlyph);
+    const dot = el("span", "sa-status-dot " + (run.status || "pending"));
+    append(avatarWrap, avatar, vBadge, dot);
+
+    const pill = el("span", "sa-model-pill");
+    pill.append(el("span", "sa-pill-main", run.model || run.provider_name || "未指定"));
+    if (run.effort) {
+      pill.append(el("span", "sa-pill-effort" + (run.effort === "high" ? " high" : ""), run.effort));
+    }
+
+    const top = append(
+      el("div", "sa-member-top"),
+      el("span", "sa-member-title", `${run.role || "Worker"} · ${run.title || "未命名任务"}`),
+      pill,
+    );
+    const stateLabel = el("span", "sa-state-label " + (run.status || "pending"), saStatusLabels[run.status] || run.status);
+    const actionText = run.current_action && run.current_action !== saStatusLabels[run.status]
+      ? "· " + run.current_action
+      : (run.provider_name ? "· " + run.provider_name : "");
+    const statusWrap = append(el("span", "sa-member-status-wrap"), stateLabel, actionText ? el("span", "sa-member-action", actionText) : null);
+    const meta = append(el("div", "sa-member-meta"), statusWrap, el("span", "sa-member-time", saElapsedText(run)));
+
+    const row = el("button", "sa-member" + (depth > 0 ? " sa-depth-" + depth : "") + (subagentsState.selectedRunId === run.id ? " selected" : ""));
+    row.type = "button";
+    append(row, avatarWrap, append(el("div", "sa-member-copy"), top, meta));
+    row.addEventListener("click", () => loadSubagentDetail(run.id));
+    return row;
+  }
+
+  function renderSubagentRoster() {
+    const mcp = subagentsState.mcp || state.subagent_mcp || {};
+    const agyCount = subagentsState.runs.filter((r) => r.client_source === "antigravity" && ["pending", "queued", "running", "waiting"].includes(r.status)).length;
+    const codexCount = subagentsState.runs.filter((r) => r.client_source === "codex" && ["pending", "queued", "running", "waiting"].includes(r.status)).length;
+    const orchRows = [
+      { name: "Antigravity", logo: "/antigravity.svg", vendor: "gemini", glyph: "✦", active: agyCount, connected: mcp.antigravity?.state === "connected", sub: agyCount ? `正在调度 ${agyCount} 个子任务` : (mcp.antigravity?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
+      { name: "Codex", logo: "/codex.png", vendor: "openai", glyph: "◎", active: codexCount, connected: mcp.codex?.state === "connected", sub: codexCount ? `正在调度 ${codexCount} 个子任务` : (mcp.codex?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
+    ];
+    replace("#sa-roster-orchestrators", orchRows.map((o) => {
+      const avWrap = el("div", "sa-avatar-wrap");
+      const av = el("div", "sa-avatar");
+      const img = el("img");
+      img.src = o.logo;
+      img.alt = "";
+      av.append(img);
+      append(avWrap, av, el("span", "sa-vendor-badge " + o.vendor, o.glyph), el("span", "sa-status-dot " + (o.active ? "running" : o.connected ? "completed" : "cancelled")));
+      const pill = append(el("span", "sa-model-pill"), el("span", "sa-pill-main", o.connected ? "MCP 已就绪" : "待接入"));
+      const top = append(el("div", "sa-orch-top"), el("span", "sa-orch-name", o.name), pill);
+      return append(el("div", "sa-orch-row"), avWrap, append(el("div", "sa-orch-copy"), top, el("div", "sa-orch-sub", o.sub)));
+    }));
+
+    const runs = subagentsState.runs;
+    const running = runs.filter((r) => r.status === "running").length;
+    const waiting = runs.filter((r) => r.status === "waiting").length;
+    const queued = runs.filter((r) => r.status === "queued").length;
+    const pending = runs.filter((r) => r.status === "pending").length;
+    const idleNodes = subagentsState.pool.filter((n) => n.enabled && n.active_runs === 0 && n.healthy).length;
+    const stripItems = [
+      ["running", `${running} 正在工作`],
+      ["waiting", `${waiting} 等待中`],
+      ["queued", `${queued} 排队中`],
+      ...(pending ? [["pending", `${pending} 尚未开始`]] : []),
+      ["idle", `${idleNodes} 空闲节点`],
+    ];
+    replace("#sa-roster-summary", stripItems.map(([cls, text]) => append(el("span", "sa-stat-chip " + cls), el("i"), document.createTextNode(text))));
+
+    if (!runs.length) {
+      replace("#sa-roster-tree", append(
+        el("div", "sa-roster-empty"),
+        el("strong", "", "当前还没有 Subagent 成员运行"),
+        el("p", "", "先在「公益站链接池」勾选可用站点，再通过 Antigravity / Codex MCP 派单或点击右上角手动派发测试任务。"),
+      ));
+      return;
+    }
+
+    const activeTreeRuns = runs.filter((r) => ["pending", "queued", "running", "waiting"].includes(r.status));
+    const activeRoots = new Set(activeTreeRuns.map((r) => r.root_id));
+    const foreground = runs.filter((r) => activeRoots.has(r.root_id));
+    const finishedOnly = runs.filter((r) => !activeRoots.has(r.root_id));
+    const recentFinished = foreground.length ? [] : finishedOnly.slice(0, 6);
+    const collapsedFinished = foreground.length ? finishedOnly : finishedOnly.slice(6);
+
+    const nodes = [];
+    for (const item of buildSubagentTree(foreground)) nodes.push(subagentMemberRow(item.run, item.depth));
+    for (const item of buildSubagentTree(recentFinished)) nodes.push(subagentMemberRow(item.run, item.depth));
+    if (collapsedFinished.length) {
+      const details = el("details", "sa-collapsed");
+      details.open = !foreground.length && recentFinished.length === 0;
+      details.append(el("summary", "", `已结束的成员 · ${collapsedFinished.length}`));
+      const list = el("div", "sa-collapsed-list");
+      for (const item of buildSubagentTree(collapsedFinished)) list.append(subagentMemberRow(item.run, item.depth));
+      details.append(list);
+      nodes.push(details);
+    }
+    replace("#sa-roster-tree", nodes);
+  }
+
+  function renderSubagentInspector() {
+    const run = subagentsState.selectedDetail || subagentsState.runs.find((r) => r.id === subagentsState.selectedRunId);
+    if (!run) {
+      const enabledCount = subagentsState.pool.filter((n) => n.enabled).length;
+      replace("#sa-detail-content", empty(
+        "选择左侧成员查看运行详情",
+        enabledCount
+          ? `当前已有 ${enabledCount} 个公益站节点就绪。点击任意成员可查看推理步骤、工具读取记录与最终输出，或直接派发新任务。`
+          : "请先切换到「公益站链接池」勾选允许调用的站点（例如 Anyrouter-Huangtianyu），再开始派发任务。",
+        () => enabledCount ? subagentDispatchDialog() : selectContentTab($("#sa-pool-tab")),
+        enabledCount ? "手动派发任务" : "前往公益站链接池",
+      ));
+      return;
+    }
+    const isActive = ["pending", "queued", "running", "waiting"].includes(run.status);
+    const statusKind = run.status === "completed" ? "good" : run.status === "failed" ? "bad" : run.status === "running" ? "purple" : run.status === "waiting" || run.status === "queued" ? "warn" : "neutral";
+    const actions = el("div", "heading-actions");
+    if (isActive) {
+      actions.append(button("中止任务", (_, b) => busy(b, async () => {
+        const res = await api("/api/subagents/cancel", { id: run.id });
+        toast(res.message);
+        await loadSubagentDetail(run.id, true);
+      }, "中止中"), "button danger compact"));
+    } else {
+      actions.append(button("用此配置再跑一次", () => subagentDispatchDialog({
+        title: run.title, prompt: run.prompt, role: run.role, node_id: run.node_id,
+        model: run.model, effort: run.effort, permission_mode: run.permission_mode, workspace_dir: run.workspace_dir,
+      }), "button compact"));
+    }
+    const head = append(
+      el("div", "sa-detail-head"),
+      append(
+        el("div"),
+        el("h3", "", `${run.role || "Worker"} · ${run.title || "未命名任务"}`),
+        append(
+          el("div", "sa-detail-sub"),
+          tag(saStatusLabels[run.status] || run.status, statusKind),
+          el("span", "", `来源：${({ antigravity: "Antigravity MCP", codex: "Codex MCP", ui: "手动派发", mcp: "MCP 客户端" })[run.client_source] || run.client_source}`),
+          el("span", "", `创建于 ${date(run.created_at)}`),
+        ),
+      ),
+      actions,
+    );
+
+    const tokenText = (known(run.input_tokens) || known(run.output_tokens))
+      ? `入 ${number(run.input_tokens)} / 出 ${number(run.output_tokens)}` + (run.reasoning_tokens ? `（推理 ${number(run.reasoning_tokens)}）` : "")
+      : "—";
+    const facts = [
+      ["公益站节点", run.provider_name || run.node_id],
+      ["协议 / 模型", `${saApiModeLabels[run.api_mode] || run.api_mode || run.protocol} · ${run.model || "—"}`],
+      ["权限模式", run.permission_mode === "read_only" ? "只读工作区" : "纯文本推理"],
+      ["耗时 / HTTP", `${known(run.latency_ms) ? number(run.latency_ms) + " ms" : saElapsedText(run)} · HTTP ${display(run.http_status, "—")}`],
+      ["Token 用量", tokenText],
+      ["故障切换", run.failover_from ? `由 ${run.failover_from} 自动切换` : "无"],
+    ];
+    const factsGrid = el("div", "sa-detail-facts");
+    for (const [k, v] of facts) {
+      factsGrid.append(append(el("div"), el("small", "", k), el("strong", "", display(v, "—"))));
+    }
+
+    const parts = [head, factsGrid];
+    if (run.error_message) parts.push(notice(run.error_message, "danger"));
+
+    parts.push(el("h4", "sa-section-title", "执行时间线"));
+    const steps = arr(run.steps);
+    if (steps.length) {
+      const timeline = el("div", "sa-timeline");
+      for (const step of steps) {
+        timeline.append(append(
+          el("div", "sa-step"),
+          el("span", "sa-step-kind " + (step.kind || "status"), saStepLabels[step.kind] || step.kind),
+          el("strong", "", step.title || ""),
+          el("span", "sa-member-time", date(step.created_at, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })),
+          step.detail ? el("div", "sa-step-detail", step.detail) : null,
+        ));
+      }
+      parts.push(timeline);
+    } else {
+      parts.push(el("p", "muted", "等待步骤事件上报…"));
+    }
+
+    if (run.result_text) {
+      parts.push(el("h4", "sa-section-title", "返回结果"));
+      parts.push(el("pre", "code-block", run.result_text));
+    }
+    parts.push(el("h4", "sa-section-title", "任务提示词（Prompt）"));
+    parts.push(el("pre", "code-block", run.prompt || ""));
+    replace("#sa-detail-content", parts);
+  }
+
+  function renderSubagentPool() {
+    const pool = subagentsState.pool;
+    $("#sa-pool-count").textContent = `${pool.filter((n) => n.enabled).length} / ${pool.length} 已启用`;
+    if (!pool.length) {
+      replace("#sa-pool-list", empty("暂无可用的公益站或服务商链接", "你可以先在 Codex / Antigravity 中添加服务商，或直接在此添加独立公益站节点。", () => subagentEndpointDialog(), "添加公益站节点"));
+      return;
+    }
+    replace("#sa-pool-list", pool.map((node) => {
+      const row = el("article", "switch-row" + (node.enabled ? " is-active" : ""));
+      const sourceLabel = node.source_kind === "endpoint" ? "独立公益站" : (node.source_client === "codex" ? "复用 Codex 服务商" : "复用 Antigravity 服务商");
+      const badgeText = node.healthy ? sourceLabel : `冷却中 (${node.cooldown_remaining}s)`;
+      const identity = switchIdentity(node.name, node.base_url, badgeText, node.protocol);
+      const tagsText = node.tags?.length ? " · 标签：" + node.tags.join(", ") : "";
+      const meta = append(
+        el("div", "switch-row-meta"),
+        el("strong", "", `${node.model} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
+        el("span", "", `并发 ${node.active_runs}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority}${tagsText}`),
+      );
+
+      const toggleLabel = el("label", "sa-pool-toggle" + (node.enabled ? " enabled" : ""));
+      const checkbox = el("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = node.enabled;
+      checkbox.setAttribute("aria-label", `允许将 ${node.name} 作为 Subagent 调用`);
+      checkbox.addEventListener("change", async () => {
+        checkbox.disabled = true;
+        try {
+          const res = await api("/api/subagents/pool/update", { node_id: node.node_id, enabled: checkbox.checked });
+          subagentsState.pool = arr(res.pool);
+          renderSubagents();
+          toast(checkbox.checked ? `已启用「${node.name}」加入 Subagent 池。` : `已停用「${node.name}」。`);
+        } catch (error) {
+          checkbox.checked = !checkbox.checked;
+          showError(error);
+        } finally {
+          checkbox.disabled = false;
+        }
+      });
+      toggleLabel.append(checkbox, document.createTextNode(node.enabled ? "已允许调用" : "允许调用"));
+
+      const actions = append(el("div", "card-actions"), toggleLabel, button("策略", () => subagentPolicyDialog(node), "button"));
+      if (!node.healthy) {
+        actions.append(button("解除冷却", (_, b) => busy(b, async () => {
+          const res = await api("/api/subagents/pool/reset-cooldown", { node_id: node.node_id });
+          subagentsState.pool = arr(res.pool);
+          renderSubagents();
+          toast(res.message);
+        }, "重置中"), "button"));
+      }
+      if (node.source_kind === "endpoint") {
+        actions.append(button("编辑", () => subagentEndpointDialog(node), "button"));
+        actions.append(button("删除", () => subagentDeleteEndpointDialog(node), "button danger"));
+      }
+      row.append(append(el("div", "switch-row-line"), identity, meta, actions));
+      return row;
+    }));
+  }
+
+  function renderSubagentMCP() {
+    const mcp = subagentsState.mcp || state.subagent_mcp || {};
+    const clients = [
+      { key: "codex", title: "Codex", subtitle: "写入 ~/.codex/config.toml", logo: "/codex.png", info: mcp.codex || {} },
+      { key: "antigravity", title: "Antigravity", subtitle: "写入 ~/.gemini/config/mcp_config.json", logo: "/antigravity.svg", info: mcp.antigravity || {} },
+    ];
+    replace("#sa-mcp-clients", clients.map((item) => {
+      const stateMap = {
+        connected: ["已接入", "good"],
+        needs_update: ["地址已变更，请更新", "warn"],
+        unreadable: ["配置文件格式异常", "bad"],
+        not_configured: ["未接入", "neutral"],
+      };
+      const [label, kind] = stateMap[item.info.state] || ["未接入", "neutral"];
+      const card = el("article", "client-card");
+      const logo = el("img", "client-logo");
+      logo.src = item.logo;
+      logo.alt = "";
+      const head = append(el("div", "client-card-head"), logo, append(el("div"), el("h2", "", item.title), el("p", "", item.subtitle)), tag(label, kind));
+      const info = append(
+        el("div", "client-info"),
+        append(el("div"), el("small", "", "配置文件路径"), el("strong", "", display(item.info.path, "默认目录"))),
+        append(el("div"), el("small", "", "本地 MCP 地址"), el("strong", "", display(mcp.masked_url, "本地 127.0.0.1"))),
+      );
+      const actions = el("div", "heading-actions");
+      actions.append(button(item.info.state === "connected" ? "重新写入" : "一键接入 " + item.title, (_, b) => busy(b, async () => {
+        const res = await api("/api/subagents/mcp/configure", { client: item.key, enable: true });
+        subagentsState.mcp = res.status;
+        state.subagent_mcp = res.status;
+        renderSubagents();
+        toast(res.message);
+      }, "写入中"), "button primary compact"));
+      if (item.info.configured) {
+        actions.append(button("移除接入", (_, b) => busy(b, async () => {
+          const res = await api("/api/subagents/mcp/configure", { client: item.key, enable: false });
+          subagentsState.mcp = res.status;
+          state.subagent_mcp = res.status;
+          renderSubagents();
+          toast(res.message);
+        }, "移除中"), "button compact"));
+      }
+      const foot = append(el("div", "client-card-foot"), el("span", "", "写入前自动加密备份原配置"), actions);
+      return append(card, head, info, foot);
+    }));
+
+    const guide = $("#sa-mcp-guide");
+    const toolTags = ["subagent_list_pool", "subagent_spawn", "subagent_spawn_batch", "subagent_status", "subagent_wait", "subagent_cancel"];
+    guide.replaceChildren(
+      el("h3", "", "在 Antigravity / Codex 中如何调度公益站"),
+      el("p", "", "接入 MCP 并勾选至少一个公益站后，主 Agent 会自动看到以下工具，可将调研、代码阅读、单测设计、审查或文本总结拆分给公益站并发执行："),
+      append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, "purple"))),
+      el("p", "", "示例指令：「先查看 subagent_list_pool 里启用的公益站节点，把这 3 个模块的代码审查用 subagent_spawn_batch 并行派给公益站（只读模式），汇总问题给我。」"),
+    );
+  }
+
+  function renderSubagents() {
+    renderSubagentLiveStatus();
+    renderSubagentRoster();
+    renderSubagentInspector();
+    renderSubagentPool();
+    renderSubagentMCP();
+    updateSubagentStreamPill();
+  }
+
+  function subagentPolicyDialog(node) {
+    const { form, footer } = modalForm("保存策略", async (formNode) => {
+      const v = formObject(formNode);
+      const res = await api("/api/subagents/pool/update", {
+        node_id: node.node_id,
+        enabled: formNode.elements.enabled.checked,
+        model: v.model.trim(),
+        api_mode: v.api_mode,
+        effort: v.effort.trim(),
+        tags: v.tags,
+        max_concurrency: Number(v.max_concurrency),
+        priority: Number(v.priority),
+        cooldown_seconds: Number(v.cooldown_seconds),
+        allow_tools: formNode.elements.allow_tools.checked,
+      });
+      subagentsState.pool = arr(res.pool);
+      closeModal();
+      renderSubagents();
+      toast(res.message);
+    });
+    const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node.enabled }), el("span", "", "允许将此链接作为 Subagent 调用"));
+    const toolsRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "allow_tools", checked: node.allow_tools }), el("span", "", "允许使用只读工作区工具（列目录、读文件、搜索代码）"));
+    const apiOptions = node.protocol === "gemini" ? [["gemini", "Gemini 原生 API"]] : [["responses", "OpenAI Responses (/v1/responses)"], ["chat", "OpenAI Chat Completions (/v1/chat/completions)"]];
+    const grid = append(
+      el("div", "form-grid"),
+      enabledRow,
+      field("模型 ID", "model", { value: node.model, required: true, help: node.available_models?.length > 1 ? "该站已登记模型：" + node.available_models.join("、") : "填写该站支持的模型 ID。" }),
+      field("接口模式", "api_mode", { value: node.api_mode, options: apiOptions }),
+      field("思考强度（可选）", "effort", { value: node.effort, placeholder: "例如 low / medium / high", help: "留空则不发送推理强度参数。" }),
+      field("用途标签（逗号分隔）", "tags", { value: arr(node.tags).join(", "), placeholder: "例如 coding, review, fast" }),
+      field("单站最大并发", "max_concurrency", { type: "number", value: node.max_concurrency, required: true, help: "超出上限的任务将进入并发队列排队（1-16）。" }),
+      field("路由优先级", "priority", { type: "number", value: node.priority, required: true, help: "数字越小越优先被自动路由选中（1-999）。" }),
+      field("429/5xx 熔断冷却（秒）", "cooldown_seconds", { type: "number", value: node.cooldown_seconds, required: true, help: "遇限流或上游故障时暂停自动分配的时长（5-600）。" }),
+      toolsRow,
+    );
+    append(form, grid, footer);
+    openModal("配置 Subagent 策略 · " + node.name, "只修改本地路由与并发策略，不会发送测试请求。", form);
+  }
+
+  function subagentEndpointDialog(node = null) {
+    const { form, footer } = modalForm(node ? "保存修改" : "添加公益站节点", async (formNode) => {
+      const v = formObject(formNode);
+      const payload = {
+        name: v.name.trim(),
+        protocol: v.protocol,
+        api_mode: v.protocol === "gemini" ? "gemini" : v.api_mode,
+        base_url: v.base_url.trim(),
+        model: v.model.trim(),
+        effort: v.effort.trim(),
+        tags: v.tags,
+        max_concurrency: Number(v.max_concurrency),
+        priority: Number(v.priority),
+        enabled: formNode.elements.enabled.checked,
+      };
+      if (node) payload.id = node.provider_id;
+      if (v.api_key.trim()) payload.api_key = v.api_key.trim();
+      const res = await api("/api/subagents/endpoints/save", payload);
+      subagentsState.pool = arr(res.pool);
+      closeModal();
+      renderSubagents();
+      toast(res.message);
+    });
+    const protoField = field("协议", "protocol", { value: node?.protocol || "openai", options: [["openai", "OpenAI 兼容"], ["gemini", "Gemini 原生"]] });
+    const modeField = field("OpenAI 接口模式", "api_mode", { value: node?.api_mode === "responses" ? "responses" : "chat", options: [["chat", "Chat Completions (/v1/chat/completions)"], ["responses", "Responses API (/v1/responses)"]] });
+    const syncProto = () => { modeField.hidden = $("select", protoField).value === "gemini"; };
+    $("select", protoField).addEventListener("change", syncProto);
+    syncProto();
+    const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node ? node.enabled : true }), el("span", "", "保存后立即允许作为 Subagent 调用"));
+    const grid = append(
+      el("div", "form-grid"),
+      field("节点名称", "name", { value: node?.name || "", placeholder: "例如 NewAPI 公益站 A", required: true }),
+      protoField,
+      modeField,
+      field("API 地址", "base_url", { value: node?.base_url || "", placeholder: "https://example.com/v1", required: true, full: true }),
+      field("API 密钥", "api_key", { type: "password", placeholder: node ? "留空保持已保存密钥不变" : "sk-... 或 AIza...", required: !node, full: true }),
+      field("默认模型 ID", "model", { value: node?.model || "", placeholder: "例如 gpt-4.1-mini / gemini-2.5-pro", required: true }),
+      field("思考强度（可选）", "effort", { value: node?.effort || "", placeholder: "留空默认" }),
+      field("用途标签（可选）", "tags", { value: arr(node?.tags).join(", "), placeholder: "fast, review, research" }),
+      field("并发上限", "max_concurrency", { type: "number", value: node?.max_concurrency || 2, required: true }),
+      field("优先级", "priority", { type: "number", value: node?.priority || 50, required: true }),
+      enabledRow,
+    );
+    append(form, grid, notice("独立节点仅用于 Subagent 池，不会修改 Codex 或 Antigravity 的主力服务商配置。密钥使用 Windows DPAPI 加密保存。"), footer);
+    openModal(node ? "编辑独立公益站节点" : "添加独立公益站节点", "支持 OpenAI Chat/Responses 与 Gemini 原生协议；保存时不发起上游测试。", form);
+  }
+
+  function subagentDeleteEndpointDialog(node) {
+    const { form, footer } = modalForm("确认删除", async () => {
+      const res = await api("/api/subagents/endpoints/delete", { id: node.provider_id });
+      subagentsState.pool = arr(res.pool);
+      closeModal();
+      renderSubagents();
+      toast(res.message);
+    });
+    $("button[type=submit]", footer).className = "button danger";
+    append(form, kv([["节点名称", node.name], ["API 地址", node.base_url], ["默认模型", node.model]]), el("p", "", "将移除该独立节点及其本地加密保存的 API 密钥。"), footer);
+    openModal("删除独立公益站节点", "确认删除该节点？", form);
+  }
+
+  function subagentDispatchDialog(prefill = {}) {
+    const enabled = subagentsState.pool.filter((n) => n.enabled);
+    if (!enabled.length) {
+      toast("请先在「公益站链接池」勾选至少一个允许调用的站点。", "warning");
+      selectContentTab($("#sa-pool-tab"));
+      return;
+    }
+    const { form, footer } = modalForm("立即派发", async (formNode) => {
+      const v = formObject(formNode);
+      const res = await api("/api/subagents/spawn", {
+        title: v.title.trim(),
+        role: v.role.trim() || "Worker",
+        node_id: v.node_id || null,
+        model: v.model.trim() || null,
+        effort: v.effort.trim() || null,
+        permission_mode: v.permission_mode,
+        workspace_dir: v.workspace_dir.trim() || null,
+        prompt: v.prompt,
+      });
+      closeModal();
+      toast(res.message);
+      selectContentTab($("#sa-monitor-tab"));
+      await loadSubagents();
+      if (res.run?.id) await loadSubagentDetail(res.run.id, true);
+    });
+    const nodeOptions = [["", "自动路由（优先空闲且健康节点）"], ...enabled.map((n) => [n.node_id, `${n.name} · ${n.model} (${n.api_mode})`])];
+    const permField = field("工具权限", "permission_mode", { value: prefill.permission_mode || "none", options: [["none", "纯文本推理（不访问本地文件）"], ["read_only", "只读工作区（可读文件、搜索代码）"]] });
+    const wsField = field("工作目录（只读模式必填）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 E:\\ZMY\\Github\\Agent Switch", full: true });
+    const syncPerm = () => { wsField.hidden = $("select", permField).value !== "read_only"; };
+    $("select", permField).addEventListener("change", syncPerm);
+    syncPerm();
+    const grid = append(
+      el("div", "form-grid"),
+      field("任务标题", "title", { value: prefill.title || "", placeholder: "例如 审查 proxy.py 异常处理" }),
+      field("成员角色", "role", { value: prefill.role || "Researcher", placeholder: "Researcher / Reviewer / Analyst" }),
+      field("目标公益站节点", "node_id", { value: prefill.node_id || "", options: nodeOptions, full: true }),
+      field("模型覆盖（可选）", "model", { value: prefill.model || "", placeholder: "留空使用节点默认模型" }),
+      field("思考强度（可选）", "effort", { value: prefill.effort || "", placeholder: "留空使用节点默认" }),
+      permField,
+      wsField,
+      field("任务提示词（Prompt）", "prompt", { type: "textarea", value: prefill.prompt || "", placeholder: "写明需要该 Subagent 完成的具体任务和输出格式…", required: true, full: true }),
+    );
+    append(form, grid, footer);
+    openModal("手动派发 Subagent 任务", "任务将在后台异步运行，并在「成员监控」树中实时更新状态。", form);
   }
 
   function openModal(title, description, content) {
@@ -2098,6 +2790,21 @@
   $("#usage-search").addEventListener("input", () => changeUsagePage(1, 225));
   initUsageFilters();
   $("#backups-refresh-button").addEventListener("click", (event) => busy(event.currentTarget, loadBackups, "刷新中").catch(showError));
+  $("#sa-dispatch-button").addEventListener("click", () => subagentDispatchDialog());
+  $("#sa-endpoint-add-button").addEventListener("click", () => subagentEndpointDialog());
+  $("#sa-pool-add-button").addEventListener("click", () => subagentEndpointDialog());
+  $("#sa-clear-finished-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
+    const res = await api("/api/subagents/clear-finished", {});
+    toast(res.message);
+    await loadSubagents();
+  }, "清理中").catch(showError));
+  $("#sa-mcp-rotate-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
+    const res = await api("/api/subagents/mcp/rotate-key", {});
+    subagentsState.mcp = res.status;
+    state.subagent_mcp = res.status;
+    renderSubagents();
+    toast(res.message, "warning");
+  }, "重置中").catch(showError));
   $("#price-add-button").addEventListener("click", () => priceDialog());
   $("#agy-browse-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
     await chooseNativePath($("#agy-executable"), "antigravity_executable");
@@ -2185,7 +2892,17 @@
 
   // Poll only when the tab is visible. Forms and pending login controls are not reset.
   setInterval(() => { if (!document.hidden) refresh({ silent: true }); }, 15000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh({ silent: true }); });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      refresh({ silent: true });
+      if (currentPage === "subagents") {
+        loadSubagents().catch(() => {});
+        connectSubagentStream();
+      }
+    } else {
+      disconnectSubagentStream();
+    }
+  });
   document.addEventListener("usage-range-change", () => renderOverviewUsage(true));
   $("#overview-stats").before($("#usage-time-controls"));
   render();

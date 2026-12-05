@@ -26,6 +26,12 @@
         <button class="nav-item" data-page="codex" aria-label="Codex" title="Codex"><img class="nav-icon product-icon" src="/codex.png" alt=""><span>Codex</span></button>
         <!-- Antigravity artwork: https://antigravity.google/press (Icon - Full Color). -->
         <button class="nav-item" data-page="antigravity" aria-label="Antigravity" title="Antigravity"><img class="nav-icon product-icon" src="/antigravity.svg" alt=""><span>Antigravity</span></button>
+        <button class="nav-item" data-page="subagents" aria-label="Subagent 调度" title="Subagent 调度">
+          <svg class="nav-icon menu-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/>
+            <path d="M12 7.5v4m0 0-4.5 4.2M12 11.5l4.5 4.2"/>
+          </svg><span>Subagent 调度</span>
+        </button>
         <div class="nav-group">
           <button class="nav-item" id="checkin-menu" aria-label="公益签到" title="公益签到" aria-controls="checkin-submenu" aria-expanded="false">
             <svg class="nav-icon menu-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -97,6 +103,62 @@
           </div>
           <div role="tabpanel" id="agy-launch-pane" aria-labelledby="agy-launch-tab" tabindex="0" hidden>
             <div class="panel launch-panel"><div class="panel-heading"><div><h2>启动 Antigravity</h2><p>保存桌面连接并启动；也可在上方仅启用配置。CLI 使用独立的 Gemini 配置。</p></div><span class="tag neutral">桌面 / CLI</span></div><form id="agy-launch-form"><div class="form-grid"><label>客户端<select name="surface"><option value="desktop">桌面应用</option><option value="cli">CLI（agy）</option></select></label><label>运行方式<select name="mode"><option value="official">官方 Google 登录</option><option value="provider">第三方 API</option></select></label><label id="agy-account-field">官方账号<select name="account_id" id="agy-launch-account"><option value="">当前登录账号</option></select></label><label id="agy-provider-field" hidden>API 服务商<select name="provider_id" id="agy-launch-provider"></select></label><div class="path-field"><label for="agy-executable">程序路径（可选）</label><div class="path-input-row"><input name="executable" id="agy-executable" placeholder="留空自动检测；或选择客户端 .exe 路径" autocomplete="off"><button type="button" class="button native-control" id="agy-browse-button" hidden>浏览…</button></div></div></div><div class="form-footer"><p class="muted" id="agy-launch-help">首次使用官方账号时，请在 Antigravity 自身完成登录。</p><button class="button primary" type="submit">保存并启动 <span aria-hidden="true">↗</span></button></div></form></div>
+          </div>
+        </section>
+        <section id="page-subagents" class="page switch-page" aria-labelledby="title-subagents" hidden>
+          <header class="switch-heading">
+            <div class="switch-product">
+              <span class="sa-page-mark" aria-hidden="true">☍</span>
+              <div><h1 id="title-subagents">Subagent 调度</h1></div>
+            </div>
+            <div class="heading-actions">
+              <button class="button" id="sa-endpoint-add-button">＋ 添加公益站节点</button>
+              <button class="button switch-add" id="sa-dispatch-button">＋ 派发 Subagent 任务</button>
+            </div>
+          </header>
+          <div class="switch-bar">
+            <div class="switch-tabs" role="tablist" aria-label="Subagent 调度视图">
+              <button role="tab" id="sa-monitor-tab" aria-controls="sa-monitor-pane" aria-selected="true">成员监控</button>
+              <button role="tab" id="sa-pool-tab" aria-controls="sa-pool-pane" aria-selected="false" tabindex="-1">公益站链接池 <span id="sa-pool-enabled-badge"></span></button>
+              <button role="tab" id="sa-mcp-tab" aria-controls="sa-mcp-pane" aria-selected="false" tabindex="-1">客户端接入 (MCP)</button>
+            </div>
+            <div class="switch-connection" id="sa-live-status"></div>
+          </div>
+          <div role="tabpanel" id="sa-monitor-pane" aria-labelledby="sa-monitor-tab" tabindex="0">
+            <div class="sa-monitor-grid">
+              <aside class="sa-roster" aria-label="成员实时状态面板">
+                <div class="sa-roster-head">
+                  <h2>成员</h2>
+                  <div class="sa-roster-actions">
+                    <span class="sa-stream-pill" id="sa-stream-indicator">实时同步</span>
+                    <button type="button" class="sa-dark-btn" id="sa-clear-finished-button" title="清理已结束的任务">清理记录</button>
+                  </div>
+                </div>
+                <div class="sa-orchestrators" id="sa-roster-orchestrators"></div>
+                <div class="sa-status-strip" id="sa-roster-summary"></div>
+                <div class="sa-roster-body" id="sa-roster-tree"></div>
+              </aside>
+              <section class="sa-inspector" aria-label="成员任务详情">
+                <div id="sa-detail-content"></div>
+              </section>
+            </div>
+          </div>
+          <div role="tabpanel" id="sa-pool-pane" aria-labelledby="sa-pool-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar">
+              <h2>可选公益站与服务商链接 <span id="sa-pool-count"></span></h2>
+              <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
+            </div>
+            <div class="notice"><strong>严格白名单控制：</strong>已有 Codex / Antigravity 服务商默认<strong>不启用</strong>，保存或勾选时不会发起任何测试请求。仅勾选「允许作为 Subagent 调用」的链接才会被 Antigravity、Codex 或手动派发使用。</div>
+            <div class="switch-list" id="sa-pool-list"></div>
+          </div>
+          <div role="tabpanel" id="sa-mcp-pane" aria-labelledby="sa-mcp-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar">
+              <h2>通过本地 MCP 接入主力 Agent</h2>
+              <button class="button" id="sa-mcp-rotate-button">重置本地 MCP 密钥</button>
+            </div>
+            <div class="notice">Antigravity 和 Codex 均原生支持本地 Streamable HTTP MCP。启用后，你在主力对话中即可让主 Agent 将读代码、调研、审查或文本处理子任务派发给上方勾选的公益站，节省主力额度；运行期间需保持 Agent Switch 运行。</div>
+            <div class="two-columns sa-mcp-grid" id="sa-mcp-clients"></div>
+            <div class="panel sa-mcp-guide" id="sa-mcp-guide"></div>
           </div>
         </section>
         <section id="page-checkin" class="page" aria-labelledby="title-checkin" hidden>

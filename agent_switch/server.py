@@ -22,12 +22,14 @@ from .checkin import CheckinManager
 from .browser_session import BridgeManager, EXTENSION_ORIGIN
 from .codex import CodexManager
 from .history_sync import HistorySync
+from .mcp_server import SubagentMCP
 from .network import json_request, validate_url
 from .network_monitor import NetworkMonitor, validate_settings as validate_network_settings
 from .network_recovery import list_broadband_entries
 from .proxy import Proxy, drain_rejected_body, validate_upstream
 from .site_balance import site_balance
 from .storage import find_item, find_provider, local_now
+from .subagents import SubagentManager
 from .telemetry import Telemetry
 from .pricing import ANYROUTER, ANYROUTER_DEFAULT, CATALOG, VERIFIED
 
@@ -45,6 +47,9 @@ class Application:
         self.checkin = CheckinManager(store, allow_local_upstream)
         self.browser_sessions = BridgeManager(store, self.checkin.agentrouter, origin)
         self.proxy = Proxy(store, self.telemetry, allow_local_upstream)
+        self.subagents = SubagentManager(store, self.telemetry, origin, allow_local_upstream=allow_local_upstream)
+        self.mcp = SubagentMCP(store, self.subagents, origin, codex_home=self.codex.home,
+                               gemini_home=gemini_home or Path.home() / '.gemini')
         self.allow_local = allow_local_upstream
         self.stop = threading.Event()
         self.network_monitor = NetworkMonitor()
@@ -60,6 +65,7 @@ class Application:
         s = self.store.read()
         return {'version': __version__, **{k: s[k] for k in ('providers', 'codex_accounts', 'antigravity_accounts', 'sites', 'active', 'settings')},
                 'codex': self.codex.status(), 'antigravity': self.antigravity.status(),
+                'subagent_mcp': self.mcp.integration_status(),
                 'summary': self.telemetry.summary(), 'events': self.telemetry.list_events(5),
                 'usage_sync': self.history.snapshot(), 'official_prices': {'verified': VERIFIED, 'models': CATALOG,
                     'anyrouter': ANYROUTER_DEFAULT, 'anyrouter_source': ANYROUTER},
@@ -173,6 +179,7 @@ class Application:
             def remove(s):
                 s['providers'] = [p for p in s['providers'] if p['id'] != pid]
                 s.setdefault('pending_provider_deletions', []).append(pid)
+                s['settings'].get('subagent_pool', {}).pop('provider:' + pid, None)
                 if client == 'codex':
                     selection = s['settings'].get('codex_aggregation', {})
                     if pid in selection.get('members', []):
@@ -380,7 +387,49 @@ class Application:
                 return self.antigravity.restore_backup(payload)
             if item['kind'] == 'antigravity-desktop-config':
                 return self.antigravity.restore_desktop_backup(payload)
+            if item['kind'] in ('codex-mcp', 'antigravity-mcp'):
+                return self.mcp.restore_backup(item['kind'], payload)
             raise ValueError('该备份类型暂不支持自动恢复。')
+        if path == '/api/subagents/pool/update':
+            return self.subagents.update_pool_node(data)
+        if path == '/api/subagents/endpoints/save':
+            return self.subagents.save_endpoint(data)
+        if path == '/api/subagents/endpoints/delete':
+            return self.subagents.delete_endpoint(data.get('id'))
+        if path == '/api/subagents/pool/reset-cooldown':
+            return self.subagents.clear_cooldown(str(data.get('node_id') or ''))
+        if path == '/api/subagents/spawn':
+            run = self.subagents.spawn(
+                title=data.get('title', ''),
+                prompt=data.get('prompt', ''),
+                role=data.get('role', 'Worker'),
+                node_id=data.get('node_id') or None,
+                model=data.get('model') or None,
+                effort=data.get('effort'),
+                tags=data.get('tags'),
+                permission_mode=data.get('permission_mode', 'none'),
+                workspace_dir=data.get('workspace_dir') or None,
+                parent_id=data.get('parent_id') or None,
+                client_source='ui',
+                max_turns=data.get('max_turns') or 8,
+                timeout_seconds=data.get('timeout_seconds') or 180,
+                allow_failover=data.get('allow_failover'),
+            )
+            return {'run': run, 'message': f'已派发任务「{run["title"]}」至 {run["provider_name"]}。'}
+        if path == '/api/subagents/cancel':
+            return {'run': self.subagents.cancel(str(data.get('id') or '')), 'message': '已请求中止该 Subagent 任务。'}
+        if path == '/api/subagents/clear-finished':
+            return self.subagents.clear_finished_runs()
+        if path == '/api/subagents/mcp/configure':
+            client = str(data.get('client') or '').strip()
+            enable = bool(data.get('enable', True))
+            if client == 'codex':
+                return self.mcp.configure_codex(enable)
+            if client == 'antigravity':
+                return self.mcp.configure_antigravity(enable)
+            raise ValueError('请选择 Codex 或 Antigravity 客户端。')
+        if path == '/api/subagents/mcp/rotate-key':
+            return self.mcp.rotate_key()
         raise ValueError('未知操作。')
 
     @staticmethod
@@ -451,6 +500,7 @@ class Application:
             self.stop.set()
         self.network_monitor.close()
         self.browser_sessions.close()
+        self.subagents.close()
         try:
             self.checkin.close()
         finally:
@@ -509,6 +559,10 @@ def handler_class(app):
                 suffix = match.group(3) + ('?' + urlsplit(self.path).query if urlsplit(self.path).query else '')
                 app.proxy.handle(self, match.group(2), suffix, aggregate=match.group(1) == 'aggregate')
                 return
+            mcp_match = re.fullmatch(r'/mcp/([A-Za-z0-9_-]{16,128})/?', path)
+            if mcp_match:
+                app.mcp.handle_http(self, mcp_match.group(1))
+                return
             if path.startswith('/api/'):
                 if not self._authorized():
                     self.json(401, {'error': '管理会话已失效，请使用启动时打开的管理页面。'})
@@ -522,6 +576,14 @@ def handler_class(app):
                         self.json(200, app.telemetry.search_events(urlsplit(self.path).query))
                     elif path == '/api/backups':
                         self.json(200, {'backups': list(reversed(app.store.read()['backups']))})
+                    elif path == '/api/subagents/state':
+                        self.json(200, {**app.subagents.snapshot(), 'mcp': app.mcp.integration_status()})
+                    elif path == '/api/subagents/run':
+                        from urllib.parse import parse_qs
+                        rid = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
+                        self.json(200, {'run': app.subagents.get_run(rid, include_steps=True)})
+                    elif path == '/api/subagents/stream':
+                        self._subagent_stream()
                     else:
                         self.json(404, {'error': '接口不存在。'})
                     return
@@ -601,8 +663,41 @@ def handler_class(app):
             except Exception:
                 self.json(500, {'error': '本地操作未完成。请检查配置、文件权限及兼容性；未输出敏感诊断信息。'})
 
+        def _subagent_stream(self):
+            import queue as _queue
+            self.connection.settimeout(None)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.close_connection = True
+            sub_q = app.subagents.subscribe()
+            try:
+                initial = json.dumps({'type': 'snapshot', 'data': {**app.subagents.snapshot(), 'mcp': app.mcp.integration_status()}}, ensure_ascii=False).encode('utf-8')
+                self.wfile.write(b'data: ' + initial + b'\n\n')
+                self.wfile.flush()
+                while not app.stop.is_set():
+                    try:
+                        event = sub_q.get(timeout=15)
+                    except _queue.Empty:
+                        self.wfile.write(b': keepalive\n\n')
+                        self.wfile.flush()
+                        continue
+                    if event is None:
+                        break
+                    payload = json.dumps(event, ensure_ascii=False).encode('utf-8')
+                    self.wfile.write(b'data: ' + payload + b'\n\n')
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                app.subagents.unsubscribe(sub_q)
+
         do_GET = _dispatch
         do_POST = _dispatch
+        do_DELETE = _dispatch
 
         def do_OPTIONS(self):
             headers = {name.strip().lower() for name in self.headers.get('Access-Control-Request-Headers', '').split(',') if name.strip()}

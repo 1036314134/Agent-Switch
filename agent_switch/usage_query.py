@@ -152,7 +152,7 @@ def query_events(db, query_string, price_view=None):
             raise ValueError("筛选条件无效。")
         (provider_names if name_only else provider_ids).append(value)
     if (len(query) > 200 or any(len(v) > 300 for v in filters["model"])
-            or set(filters["source"]) - {"proxy", "codex_session", "antigravity_session"}
+            or set(filters["source"]) - {"proxy", "subagent", "codex_session", "antigravity_session"}
             or set(filters["status"]) - {"success", "error", "incomplete"}):
         raise ValueError("筛选条件无效。")
     page = _integer(params.get("page", "1"), 1, 2**31 - 1)

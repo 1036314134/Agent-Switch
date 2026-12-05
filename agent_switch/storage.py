@@ -100,7 +100,7 @@ class Store:
     @staticmethod
     def defaults():
         return {'version': 2, 'providers': [], 'codex_accounts': [], 'antigravity_accounts': [],
-                'sites': [], 'active': {}, 'checkins': [], 'backups': [],
+                'sites': [], 'subagent_endpoints': [], 'active': {}, 'checkins': [], 'backups': [],
                 'settings': {'checkin_enabled': False, 'checkin_time': '08:00'}}
 
     def read(self):

@@ -1,0 +1,581 @@
+"""Streamable HTTP MCP server for Subagents and one-click Codex / Antigravity registration."""
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+from pathlib import Path
+import secrets
+import tomllib
+import uuid
+
+import tomlkit
+
+from . import __version__
+from .storage import atomic_write, decode_snapshot, file_snapshot
+
+
+CODEX_MCP_KEY = "agent_switch_subagents"
+ANTIGRAVITY_MCP_KEY = "agent-switch-subagents"
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+
+def _mcp_tools() -> list[dict]:
+    return [
+        {
+            "name": "subagent_list_pool",
+            "description": (
+                "List enabled community/third-party LLM nodes configured in Agent Switch for Subagent delegation. "
+                "Call this first to see available node_id values, models, tags, and live concurrency load."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+        {
+            "name": "subagent_spawn",
+            "description": (
+                "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
+                "Supports pure text tasks (permission_mode='none') or read-only workspace inspection "
+                "(permission_mode='read_only' with workspace_dir). Set wait=true to block until done and return the result."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short task title shown in the Agent Switch monitor tree."},
+                    "prompt": {"type": "string", "description": "Complete self-contained task instruction for the subagent."},
+                    "role": {"type": "string", "description": "Short role label such as Researcher, Reviewer, Analyst, Builder (default Worker)."},
+                    "node_id": {"type": "string", "description": "Optional specific node_id or node name from subagent_list_pool. Omit for auto-routing."},
+                    "model": {"type": "string", "description": "Optional model ID override supported by the chosen node."},
+                    "effort": {"type": "string", "description": "Optional reasoning/thinking effort (e.g. low, medium, high)."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional routing tags when node_id is omitted."},
+                    "permission_mode": {"type": "string", "enum": ["none", "read_only"], "description": "Use 'none' for pure reasoning/text tasks, 'read_only' to allow reading/searching files in workspace_dir."},
+                    "workspace_dir": {"type": "string", "description": "Absolute path to workspace directory when permission_mode='read_only'."},
+                    "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
+                    "wait": {"type": "boolean", "description": "If true, wait for completion and return the final output (default true)."},
+                    "max_turns": {"type": "integer", "description": "Maximum LLM/tool turns (1-20, default 8)."},
+                    "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (15-600, default 180)."},
+                },
+                "required": ["prompt"],
+            },
+        },
+        {
+            "name": "subagent_spawn_batch",
+            "description": (
+                "Launch multiple independent Subagent tasks in parallel across the enabled pool and optionally wait for all results."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "List of task objects (same fields as subagent_spawn: title, prompt, role, node_id, model, tags, permission_mode, workspace_dir).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "prompt": {"type": "string"},
+                                "role": {"type": "string"},
+                                "node_id": {"type": "string"},
+                                "model": {"type": "string"},
+                                "effort": {"type": "string"},
+                                "tags": {"type": "array", "items": {"type": "string"}},
+                                "permission_mode": {"type": "string", "enum": ["none", "read_only"]},
+                                "workspace_dir": {"type": "string"},
+                            },
+                            "required": ["prompt"],
+                        },
+                    },
+                    "parent_run_id": {"type": "string", "description": "Optional shared parent run_id."},
+                    "wait": {"type": "boolean", "description": "Wait for all tasks in the batch to finish (default true)."},
+                    "timeout_seconds": {"type": "integer", "description": "Wait timeout in seconds (default 300)."},
+                },
+                "required": ["tasks"],
+            },
+        },
+        {
+            "name": "subagent_status",
+            "description": "Check live status, progress, and step timeline of a single run_id or a task tree (root_id).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Specific run ID to inspect."},
+                    "root_id": {"type": "string", "description": "Optional root_id to inspect an entire task tree."},
+                },
+                "required": [],
+            },
+        },
+        {
+            "name": "subagent_wait",
+            "description": "Wait for one or more running/queued Subagent runs to finish and return their results.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "List of run IDs to wait for."},
+                    "timeout_seconds": {"type": "integer", "description": "Maximum seconds to wait (default 300)."},
+                },
+                "required": ["run_ids"],
+            },
+        },
+        {
+            "name": "subagent_cancel",
+            "description": "Cancel a queued or running Subagent task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Run ID to cancel."},
+                },
+                "required": ["run_id"],
+            },
+        },
+    ]
+
+
+def _compact_run(run: dict, *, include_result: bool = True) -> dict:
+    out = {
+        "run_id": run["id"],
+        "parent_id": run.get("parent_id"),
+        "root_id": run.get("root_id"),
+        "role": run.get("role"),
+        "title": run.get("title"),
+        "status": run.get("status"),
+        "current_action": run.get("current_action"),
+        "provider_name": run.get("provider_name"),
+        "model": run.get("model"),
+        "api_mode": run.get("api_mode"),
+        "latency_ms": run.get("latency_ms"),
+        "usage": {
+            "input_tokens": run.get("input_tokens"),
+            "cached_input_tokens": run.get("cached_input_tokens"),
+            "output_tokens": run.get("output_tokens"),
+            "reasoning_tokens": run.get("reasoning_tokens"),
+        },
+    }
+    if run.get("failover_from"):
+        out["failover_from"] = run["failover_from"]
+    if run.get("error_message"):
+        out["error"] = run["error_message"]
+    if include_result and run.get("result_text") is not None:
+        out["result"] = run["result_text"]
+    if "steps" in run:
+        out["steps"] = run["steps"]
+    return out
+
+
+class SubagentMCP:
+    """Handles MCP JSON-RPC requests and client configuration for Codex & Antigravity."""
+
+    def __init__(self, store, subagents, origin: str, *, codex_home: Path | None = None, gemini_home: Path | None = None):
+        self.store = store
+        self.subagents = subagents
+        self.origin = origin
+        self.codex_home = Path(codex_home) if codex_home else Path.home() / ".codex"
+        self.gemini_home = Path(gemini_home) if gemini_home else Path.home() / ".gemini"
+
+    def _mcp_key(self, *, rotate: bool = False) -> str:
+        with self.store.lock:
+            secret = self.store.get_secret("subagent:mcp") or {}
+            if rotate or not secret.get("key"):
+                secret["key"] = secrets.token_urlsafe(24)
+                self.store.put_secret("subagent:mcp", secret)
+            return str(secret["key"])
+
+    def endpoint_url(self) -> str:
+        return f"{self.origin}/mcp/{self._mcp_key()}"
+
+    def rotate_key(self) -> dict:
+        self._mcp_key(rotate=True)
+        return {
+            "status": self.integration_status(),
+            "message": "已重置本地 MCP 密钥。如已接入 Codex 或 Antigravity，请重新点击对应客户端的「启用」更新配置。",
+        }
+
+    def _codex_config_path(self) -> Path:
+        return self.codex_home / "config.toml"
+
+    def _antigravity_mcp_path(self) -> Path:
+        return self.gemini_home / "config" / "mcp_config.json"
+
+    def _read_codex_state(self) -> dict:
+        path = self._codex_config_path()
+        expected = self.endpoint_url()
+        if not path.exists():
+            return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError, UnicodeError):
+            return {"configured": False, "matches_origin": False, "path": str(path), "state": "unreadable"}
+        entry = (data.get("mcp_servers") or {}).get(CODEX_MCP_KEY)
+        if not isinstance(entry, dict) or not entry.get("url"):
+            return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
+        matches = entry.get("url") == expected
+        return {
+            "configured": True,
+            "matches_origin": matches,
+            "path": str(path),
+            "state": "connected" if matches else "needs_update",
+        }
+
+    def _read_antigravity_state(self) -> dict:
+        path = self._antigravity_mcp_path()
+        expected = self.endpoint_url()
+        if not path.exists():
+            return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (ValueError, OSError, UnicodeError):
+            return {"configured": False, "matches_origin": False, "path": str(path), "state": "unreadable"}
+        entry = (data.get("mcpServers") or {}).get(ANTIGRAVITY_MCP_KEY)
+        if not isinstance(entry, dict) or not entry.get("url"):
+            return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
+        matches = entry.get("url") == expected
+        return {
+            "configured": True,
+            "matches_origin": matches,
+            "path": str(path),
+            "state": "connected" if matches else "needs_update",
+        }
+
+    def integration_status(self) -> dict:
+        # Never expose raw MCP secret in ordinary status; return masked display URL for UI preview.
+        masked = f"{self.origin}/mcp/<local-key>"
+        return {
+            "masked_url": masked,
+            "codex": self._read_codex_state(),
+            "antigravity": self._read_antigravity_state(),
+        }
+
+    def configure_codex(self, enable: bool) -> dict:
+        path = self._codex_config_path()
+        with self.store.lock:
+            original = path.read_text(encoding="utf-8") if path.exists() else ""
+            try:
+                doc = tomlkit.parse(original)
+            except Exception:
+                raise ValueError("Codex config.toml 无法解析，已停止修改。") from None
+            self.store.backup("codex-mcp", {"path": str(path), "config_toml": file_snapshot(path)})
+            if enable:
+                if "mcp_servers" not in doc:
+                    doc["mcp_servers"] = tomlkit.table(is_super_table=True)
+                servers = doc["mcp_servers"]
+                if not hasattr(servers, "__setitem__"):
+                    raise ValueError("Codex config.toml 中的 mcp_servers 必须是 TOML 表。")
+                table = tomlkit.table()
+                table["url"] = self.endpoint_url()
+                servers[CODEX_MCP_KEY] = table
+            else:
+                servers = doc.get("mcp_servers")
+                if hasattr(servers, "pop"):
+                    servers.pop(CODEX_MCP_KEY, None)
+            rendered = doc.as_string()
+            if "\r\n" in original:
+                rendered = rendered.replace("\r\n", "\n").replace("\n", "\r\n")
+            if tomllib.loads(rendered) != doc.unwrap():
+                raise ValueError("Codex TOML 校验未通过，未覆盖原文件。")
+            atomic_write(path, rendered.encode("utf-8"))
+        return {
+            "status": self.integration_status(),
+            "message": ("已将 Agent Switch Subagent MCP 写入 Codex 配置（已自动备份）。重启或重开会话后生效。"
+                        if enable else "已从 Codex 配置移除 Subagent MCP（已自动备份）。"),
+        }
+
+    def configure_antigravity(self, enable: bool) -> dict:
+        path = self._antigravity_mcp_path()
+        with self.store.lock:
+            raw = path.read_bytes() if path.exists() else None
+            if raw is not None:
+                try:
+                    data = json.loads(raw.decode("utf-8-sig"))
+                    if not isinstance(data, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeError):
+                    raise ValueError("Antigravity mcp_config.json 无法解析，已停止修改。") from None
+            else:
+                data = {}
+            self.store.backup("antigravity-mcp", {"path": str(path), "mcp_config_json": file_snapshot(path)})
+            servers = data.get("mcpServers")
+            if servers is None:
+                servers = {}
+                data["mcpServers"] = servers
+            if not isinstance(servers, dict):
+                raise ValueError("Antigravity mcp_config.json 中的 mcpServers 必须是 JSON 对象。")
+            if enable:
+                servers[ANTIGRAVITY_MCP_KEY] = {"url": self.endpoint_url()}
+            else:
+                servers.pop(ANTIGRAVITY_MCP_KEY, None)
+            text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+            if raw and b"\r\n" in raw:
+                text = text.replace("\n", "\r\n")
+            atomic_write(path, text.encode("utf-8"))
+        return {
+            "status": self.integration_status(),
+            "message": ("已将 Agent Switch Subagent MCP 写入 Antigravity 配置（已自动备份）。重新加载 MCP 后生效。"
+                        if enable else "已从 Antigravity 配置移除 Subagent MCP（已自动备份）。"),
+        }
+
+    def restore_backup(self, kind: str, payload: dict) -> dict:
+        with self.store.lock:
+            if kind == "codex-mcp":
+                path = self._codex_config_path()
+                self.store.backup("codex-mcp", {"path": str(path), "config_toml": file_snapshot(path)})
+                data = decode_snapshot(payload.get("config_toml"))
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, data)
+                return {"status": self.integration_status(), "message": "已恢复 Codex MCP 备份。"}
+            if kind == "antigravity-mcp":
+                path = self._antigravity_mcp_path()
+                self.store.backup("antigravity-mcp", {"path": str(path), "mcp_config_json": file_snapshot(path)})
+                data = decode_snapshot(payload.get("mcp_config_json"))
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, data)
+                return {"status": self.integration_status(), "message": "已恢复 Antigravity MCP 备份。"}
+            raise ValueError("不支持的 MCP 备份类型。")
+
+    # --- MCP Streamable HTTP Transport ---
+
+    def _detect_client(self, handler) -> str:
+        ua = (handler.headers.get("User-Agent") or "").lower()
+        if "codex" in ua:
+            return "codex"
+        if "antigravity" in ua or "gemini" in ua:
+            return "antigravity"
+        return "mcp"
+
+    def _dispatch_tool(self, name: str, args: dict, client_source: str) -> tuple[dict, bool]:
+        args = args if isinstance(args, dict) else {}
+        try:
+            if name == "subagent_list_pool":
+                nodes = [
+                    {
+                        "node_id": n["node_id"],
+                        "name": n["name"],
+                        "protocol": n["protocol"],
+                        "api_mode": n["api_mode"],
+                        "model": n["model"],
+                        "available_models": n["available_models"],
+                        "tags": n["tags"],
+                        "max_concurrency": n["max_concurrency"],
+                        "active_runs": n["active_runs"],
+                        "queued_runs": n["queued_runs"],
+                        "healthy": n["healthy"],
+                        "cooldown_remaining": n["cooldown_remaining"],
+                        "allow_tools": n["allow_tools"],
+                    }
+                    for n in self.subagents.list_pool()
+                    if n["enabled"]
+                ]
+                return {"enabled_count": len(nodes), "nodes": nodes}, False
+
+            if name == "subagent_spawn":
+                wait = args.get("wait", True)
+                run = self.subagents.spawn(
+                    title=args.get("title") or "",
+                    prompt=args.get("prompt") or "",
+                    role=args.get("role") or "Worker",
+                    node_id=args.get("node_id"),
+                    model=args.get("model"),
+                    effort=args.get("effort"),
+                    tags=args.get("tags"),
+                    permission_mode=args.get("permission_mode") or "none",
+                    workspace_dir=args.get("workspace_dir"),
+                    parent_id=args.get("parent_run_id"),
+                    client_source=client_source,
+                    max_turns=args.get("max_turns") or 8,
+                    timeout_seconds=args.get("timeout_seconds") or 180,
+                )
+                if wait:
+                    final = self.subagents.wait([run["id"]], timeout_seconds=args.get("timeout_seconds") or 180)[0]
+                    return _compact_run(final, include_result=True), final["status"] == "failed"
+                return _compact_run(run, include_result=False), False
+
+            if name == "subagent_spawn_batch":
+                tasks = args.get("tasks")
+                if not isinstance(tasks, list) or not 1 <= len(tasks) <= 16:
+                    raise ValueError("tasks 必须包含 1 至 16 个子任务。")
+                wait = args.get("wait", True)
+                parent_id = args.get("parent_run_id")
+                spawned = []
+                for item in tasks:
+                    if not isinstance(item, dict):
+                        raise ValueError("每个任务必须是 JSON 对象。")
+                    run = self.subagents.spawn(
+                        title=item.get("title") or "",
+                        prompt=item.get("prompt") or "",
+                        role=item.get("role") or "Worker",
+                        node_id=item.get("node_id"),
+                        model=item.get("model"),
+                        effort=item.get("effort"),
+                        tags=item.get("tags"),
+                        permission_mode=item.get("permission_mode") or "none",
+                        workspace_dir=item.get("workspace_dir"),
+                        parent_id=parent_id,
+                        client_source=client_source,
+                    )
+                    spawned.append(run)
+                if wait:
+                    results = self.subagents.wait(
+                        [r["id"] for r in spawned],
+                        timeout_seconds=args.get("timeout_seconds") or 300,
+                        parent_run_id=parent_id,
+                    )
+                    return {"runs": [_compact_run(r, include_result=True) for r in results]}, False
+                return {"runs": [_compact_run(r, include_result=False) for r in spawned]}, False
+
+            if name == "subagent_status":
+                if args.get("run_id"):
+                    return _compact_run(self.subagents.get_run(str(args["run_id"]), include_steps=True)), False
+                if args.get("root_id"):
+                    tree = self.subagents.list_runs(root_id=str(args["root_id"]))
+                    return {"runs": [_compact_run(r, include_result=False) for r in tree["runs"]], "counts": tree["counts"]}, False
+                recent = self.subagents.list_runs(limit=25)
+                return {"runs": [_compact_run(r, include_result=False) for r in recent["runs"]], "counts": recent["counts"]}, False
+
+            if name == "subagent_wait":
+                run_ids = args.get("run_ids")
+                if not isinstance(run_ids, list) or not run_ids:
+                    raise ValueError("请提供至少一个 run_id。")
+                results = self.subagents.wait([str(rid) for rid in run_ids[:16]], timeout_seconds=args.get("timeout_seconds") or 300)
+                return {"runs": [_compact_run(r, include_result=True) for r in results]}, False
+
+            if name == "subagent_cancel":
+                run = self.subagents.cancel(str(args.get("run_id") or ""))
+                return _compact_run(run, include_result=False), False
+
+            return {"error": f"Unknown tool: {name}"}, True
+        except Exception as exc:
+            return {"error": str(exc) or type(exc).__name__}, True
+
+    def handle_http(self, handler, supplied_key: str):
+        try:
+            if not ipaddress.ip_address(handler.client_address[0]).is_loopback:
+                handler.json(403, {"error": "仅允许本机访问 MCP 接口。"})
+                return
+        except ValueError:
+            handler.json(403, {"error": "连接来源无效。"})
+            return
+
+        expected = self._mcp_key()
+        if not isinstance(supplied_key, str) or not hmac.compare_digest(supplied_key.encode(), expected.encode()):
+            handler.json(401, {"error": "MCP 密钥无效。请在 Agent Switch 中重新启用对应客户端配置。"})
+            return
+
+        if handler.command == "DELETE":
+            handler.send_response(204)
+            handler.send_header("Content-Length", "0")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.close_connection = True
+            return
+
+        if handler.command == "GET":
+            # Streamable HTTP spec allows returning 405 when server does not offer an unsolicited GET SSE stream.
+            handler.send_response(405)
+            handler.send_header("Allow", "POST, DELETE")
+            handler.send_header("Content-Length", "0")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.close_connection = True
+            return
+
+        if handler.command != "POST":
+            handler.json(405, {"error": "仅支持 POST / DELETE。"})
+            return
+
+        if handler.headers.get("Transfer-Encoding"):
+            handler.json(400, {"error": "MCP 请求不支持分块传输。"})
+            return
+        try:
+            length = int(handler.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if not 0 < length <= 4 * 1024 * 1024:
+            handler.json(413, {"error": "MCP 请求体大小无效。"})
+            return
+        raw = handler.rfile.read(length)
+        handler._agent_switch_body_read = len(raw)
+        try:
+            msg = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            handler.json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}})
+            return
+
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            handler.json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}})
+            return
+
+        req_id = msg.get("id")
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        session_id = handler.headers.get("Mcp-Session-Id") or uuid.uuid4().hex
+
+        # JSON-RPC notifications have no id -> return 202 Accepted with empty body.
+        if "id" not in msg or req_id is None and method.startswith("notifications/"):
+            handler.send_response(202)
+            handler.send_header("Mcp-Session-Id", session_id)
+            handler.send_header("Content-Length", "0")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.close_connection = True
+            return
+
+        def send_rpc(payload: dict):
+            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json; charset=utf-8")
+            handler.send_header("Content-Length", str(len(encoded)))
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Mcp-Session-Id", session_id)
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.close_connection = True
+            handler.wfile.write(encoded)
+            handler.wfile.flush()
+
+        if method == "initialize":
+            client_proto = str(params.get("protocolVersion") or MCP_PROTOCOL_VERSION)
+            send_rpc({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": client_proto if client_proto in ("2024-11-05", "2025-03-26", "2025-06-18") else MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "agent-switch-subagents", "version": __version__},
+                },
+            })
+            return
+
+        if method == "ping":
+            send_rpc({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            return
+
+        if method == "tools/list":
+            send_rpc({"jsonrpc": "2.0", "id": req_id, "result": {"tools": _mcp_tools()}})
+            return
+
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            # Allow long waits on subagent_spawn / subagent_wait without tripping the default 30s socket timeout.
+            handler.connection.settimeout(660)
+            data, is_error = self._dispatch_tool(tool_name, tool_args, self._detect_client(handler))
+            send_rpc({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+                    "isError": is_error,
+                },
+            })
+            return
+
+        send_rpc({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        })
