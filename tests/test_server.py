@@ -156,9 +156,16 @@ class ServerTests(unittest.TestCase):
                                 and e['request_model'] == catalog[3]['slug'] for e in events))
             single = post('/api/codex/switch', {'kind': 'provider', 'id': members[1]})
             single_cfg = tomllib.loads(self.app.codex.config.read_text())
-            single_models = json.loads(Path(single_cfg['model_catalog_json']).read_bytes())['models']
-            self.assertEqual([m['slug'] for m in single_models], ['same-model', 'extra'])
+            self.assertNotIn('model_catalog_json', single_cfg)
+            self.assertEqual(single_cfg['model'], 'same-model')
+            self.assertEqual(single_cfg['model_providers']['custom']['base_url'], second)
             self.assertEqual(infer(catalog[2]['slug']), 404)
+            post('/api/settings/save', {'codex_proxy_enabled': True})
+            post('/api/codex/switch', {'kind': 'provider', 'id': members[1]})
+            proxied_cfg = tomllib.loads(self.app.codex.config.read_text())
+            proxied_models = json.loads(Path(proxied_cfg['model_catalog_json']).read_bytes())['models']
+            self.assertEqual([m['slug'] for m in proxied_models], ['same-model', 'extra'])
+            post('/api/settings/save', {'codex_proxy_enabled': False})
             self.app.codex.restore_backup(self.store.load_backup(single['backup_id']))
             self.assertEqual(infer(catalog[2]['slug']), 200)
             post('/api/providers/save', {'client': 'codex', 'id': members[1], 'name': 'Moved', 'base_url': first, 'api_key': 'new-test-key'})

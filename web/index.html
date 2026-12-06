@@ -74,7 +74,7 @@
           <div role="tabpanel" id="codex-providers-pane" aria-labelledby="codex-providers-tab" tabindex="0">
             <div class="switch-pane-toolbar"><h2>API 服务商 <span id="codex-providers-count"></span></h2><label class="switch-route">启用方式<select id="codex-route"><option value="direct">直连服务商</option><option value="proxy">通过本地代理</option></select></label></div>
             <div class="switch-list" id="codex-providers"></div>
-            <p class="switch-hint">启用时会备份当前配置。切换后请重启 Codex。</p>
+            <p class="switch-hint">直连服务商不写入自定义模型目录（保留 Codex 原生提示词）；通过本地代理会写入模型目录并记录调用。启用时会备份当前配置，切换后请重启 Codex。</p>
           </div>
           <div role="tabpanel" id="codex-accounts-pane" aria-labelledby="codex-accounts-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar"><h2>官方账号 <span id="codex-accounts-count"></span></h2><div class="switch-actions"><button class="button" id="codex-login-button">登录新账号</button><button class="button" id="codex-save-button">保存当前账号</button></div></div>

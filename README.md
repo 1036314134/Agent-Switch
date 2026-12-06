@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：1.1.1。
+当前版本：1.1.2。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.1.1\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.1.2\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.1.1" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.1.2" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -70,7 +70,7 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 
 操作作用于 `CODEX_HOME`（默认 `~/.codex`）中的 `config.toml` / `auth.json`，不会代替另一个独立桌面账号系统的登录操作。已经运行的会话可能继续使用旧凭据并回写。项目级配置、命名 profile、命令行参数和会话选择可以覆盖默认模型和强度。已配置的登录方式/工作区限制发生冲突时停止切换，不会移除这些限制。
 
-第三方服务商默认直连。直连时，Codex 从本机 `config.toml` 读取服务商密钥。需要采集服务端返回的模型、强度或 HTTP 状态时，在「API 服务商」把连接方式改为「通过本地代理」，再启用目标服务商。代理模式只向 Codex 配置写入本地代理密钥，并要求 Agent Switch 保持运行。两种模式均要求服务商兼容 Responses API。
+第三方服务商默认直连。直连时，Codex 从本机 `config.toml` 读取服务商密钥，不写入自定义 `model_catalog_json`，以保留 Codex 原生系统提示词。需要自定义多模型目录或采集服务端返回的模型、强度及 HTTP 状态时，在「API 服务商」把连接方式改为「通过本地代理」，再启用目标服务商。代理模式只向 Codex 配置写入本地代理密钥，并要求 Agent Switch 保持运行。两种模式均要求服务商兼容 Responses API。
 
 Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。若两端使用同一家服务商，请在两个页面分别添加。编辑或删除只影响所在客户端。删除正在使用的服务商前，请先切换连接或调整聚合成员。删除后保留调用历史和已有的客户端配置备份，依赖已删除服务商的转发配置需要重新设置。
 

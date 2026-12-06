@@ -170,18 +170,27 @@ class CodexTests(TemporaryStoreCase):
         self.assertEqual(tomllib.loads(self.manager.config.read_text())["model"], "changed elsewhere")
         self.assertEqual(json.loads(self.manager.auth.read_text()), official())
 
-    def test_single_provider_catalog_persists_across_proxy_and_direct_switches_and_backups(self):
+    def test_single_provider_direct_omits_catalog_and_proxy_persists_catalog_across_backups(self):
         self.store.update(lambda state: state["providers"][0].update(extra_models=["model-b", "model-c"]))
-        for relay in (False, True):
-            with self.subTest(relay=relay):
-                self.store.update(lambda state: state["settings"].update(codex_proxy_enabled=relay))
-                self.manager.activate(self.manager.plan("provider", "provider1")["plan_id"])
-                config = tomllib.loads(self.manager.config.read_text())
-                catalog_path = Path(config["model_catalog_json"])
-                before = catalog_path.read_bytes()
-                self.assertEqual([m["slug"] for m in json.loads(before)["models"]], ["third-party-model", "model-b", "model-c"])
-                self.assertEqual(config["model"], "third-party-model")
-                self.assertNotIn("model_reasoning_effort", config)
+        self.store.update(lambda state: state["settings"].update(codex_proxy_enabled=False))
+        direct_plan = self.manager.plan("provider", "provider1")
+        self.assertEqual(direct_plan["files"], [str(self.manager.config)])
+        self.manager.activate(direct_plan["plan_id"])
+        direct_config = tomllib.loads(self.manager.config.read_text())
+        self.assertNotIn("model_catalog_json", direct_config)
+        self.assertEqual(direct_config["model"], "third-party-model")
+        self.assertEqual(direct_config["model_reasoning_effort"], "low")
+        self.assertFalse((self.store.root / "catalogs").exists())
+
+        self.store.update(lambda state: state["settings"].update(codex_proxy_enabled=True))
+        self.manager.activate(self.manager.plan("provider", "provider1")["plan_id"])
+        config = tomllib.loads(self.manager.config.read_text())
+        catalog_path = Path(config["model_catalog_json"])
+        before = catalog_path.read_bytes()
+        self.assertEqual([m["slug"] for m in json.loads(before)["models"]], ["third-party-model", "model-b", "model-c"])
+        self.assertEqual(config["model"], "third-party-model")
+        self.assertNotIn("model_reasoning_effort", config)
+
         self.store.update(lambda state: state["providers"][0].update(model="model-c", extra_models=["third-party-model"]))
         activation = self.manager.activate(self.manager.plan("provider", "provider1")["plan_id"])
         config = tomllib.loads(self.manager.config.read_text())
@@ -190,6 +199,13 @@ class CodexTests(TemporaryStoreCase):
         self.assertEqual(catalog_path.read_bytes(), before)
         self.manager.restore_backup(self.store.load_backup(activation['backup_id']))
         self.assertEqual(tomllib.loads(self.manager.config.read_text())["model_catalog_json"], str(catalog_path))
+
+        self.store.update(lambda state: state["settings"].update(codex_proxy_enabled=False))
+        self.manager.activate(self.manager.plan("provider", "provider1")["plan_id"])
+        cleared = tomllib.loads(self.manager.config.read_text())
+        self.assertNotIn("model_catalog_json", cleared)
+        self.assertEqual(cleared["model"], "model-c")
+        self.assertEqual(cleared["model_reasoning_effort"], "low")
 
     def test_changed_target_invalidates_preview(self):
         preview = self.manager.plan("provider", "provider1")

@@ -258,14 +258,15 @@ class CodexManager:
                 if config.get('forced_login_method') == 'chatgpt' and not _official(auth):
                     raise ValueError('当前配置要求保留 ChatGPT 登录，目标缺少官方文件登录态。')
                 defaults = {'model': item['model'], 'model_reasoning_effort': item.get('effort') or None}
-                catalog = model_catalog(group['routes'] if group else provider_routes(item))
-                catalog_name = item_id if group else 'provider-' + _digest(catalog)
-                catalog_path = self.store.root / 'catalogs' / (catalog_name + '.json')
-                defaults['model_catalog_json'] = str(catalog_path)
+                if proxied:
+                    catalog = model_catalog(group['routes'] if group else provider_routes(item))
+                    catalog_name = item_id if group else 'provider-' + _digest(catalog)
+                    catalog_path = self.store.root / 'catalogs' / (catalog_name + '.json')
+                    defaults['model_catalog_json'] = str(catalog_path)
+                    if group or len(catalog['models']) > 1:
+                        # Each selected model takes its reasoning default from the catalog.
+                        defaults['model_reasoning_effort'] = None
                 base_url = (self.proxy_origin + '/proxy/' + item_id + '/v1') if proxied else item['base_url']
-                if group or len(catalog['models']) > 1:
-                    # Each selected model takes its reasoning default from the catalog.
-                    defaults['model_reasoning_effort'] = None
                 if group:
                     base_url = f'{self.proxy_origin}/aggregate/{item_id}/v1'
                     key = secrets.token_urlsafe(32)
