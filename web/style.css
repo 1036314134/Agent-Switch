@@ -511,8 +511,15 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-model-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid #eceef5;border-radius:8px;background:#fcfcfe;font-size:12px}
 .sa-model-item.is-current{border-color:#c4bef6;background:#f5f3ff}
 .sa-model-item code{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#2e364a;overflow-wrap:anywhere}
+.sa-model-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .sa-inline-picker{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .sa-inline-picker select{flex:1;min-width:180px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;color:var(--ink)}
+.sa-hidden-pool{margin-top:16px;border:1px dashed var(--switch-edge);border-radius:10px;background:#fafbfe;padding:10px 14px}
+.sa-hidden-pool summary{cursor:pointer;font-size:12px;color:#5c6578;font-weight:500;list-style:none;display:flex;align-items:center;gap:6px}
+.sa-hidden-pool summary::before{content:"▸";font-size:10px;transition:transform .12s}
+.sa-hidden-pool[open] summary::before{transform:rotate(90deg)}
+.sa-hidden-list{display:grid;gap:8px;margin-top:10px}
+.sa-hidden-row{opacity:.82}
 @container switch-page (max-width: 860px){
   .sa-monitor-grid{grid-template-columns:minmax(0,1fr)}
   .sa-detail-facts{grid-template-columns:repeat(2,minmax(0,1fr))}

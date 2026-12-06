@@ -149,8 +149,9 @@
               <h2>可选公益站与服务商链接 <span id="sa-pool-count"></span></h2>
               <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
             </div>
-            <div class="notice"><strong>严格白名单控制：</strong>已有 Codex / Antigravity 服务商默认<strong>不启用</strong>，保存或勾选时不会发起任何测试请求。仅勾选「允许作为 Subagent 调用」的链接才会被 Antigravity、Codex 或手动派发使用。</div>
+            <div class="notice"><strong>严格白名单控制：</strong>已有 Codex / Antigravity 服务商默认<strong>不启用</strong>，保存或勾选时不会发起任何测试请求。仅勾选「允许作为 Subagent 调用」的链接才会被 Antigravity、Codex 或手动派发使用；不支持子代理的公益站（如仅限 Codex 客户端的站点）可点击「移出调度池」在本页隐藏，不会删除原供应商配置。</div>
             <div class="switch-list" id="sa-pool-list"></div>
+            <div id="sa-pool-hidden"></div>
           </div>
           <div role="tabpanel" id="sa-mcp-pane" aria-labelledby="sa-mcp-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar">

@@ -713,6 +713,70 @@ class SubagentTests(unittest.TestCase):
         code, _ = self._mcp("ping", {})
         self.assertEqual(code, 200)
 
+    def test_hide_and_restore_provider_in_subagent_pool(self):
+        # Create Codex and Antigravity providers + one standalone endpoint
+        codex_prov = self.app.save_provider({
+            "client": "codex", "name": "AgentRouterOnlyCodex", "protocol": "openai",
+            "base_url": self.upstream.origin, "model": "gpt-6.2-sol", "api_key": "sk-codex-only",
+        })["provider"]
+        agy_prov = self.app.save_provider({
+            "client": "antigravity", "name": "AgyRelay", "protocol": "gemini",
+            "base_url": self.upstream.origin, "model": "gemini-2.5-pro", "api_key": "AIza-agy-relay",
+        })["provider"]
+        ep = self.app.subagents.save_endpoint({
+            "name": "StandaloneSite", "protocol": "openai", "api_mode": "chat",
+            "base_url": self.upstream.origin, "model": "gpt-4.1-mini", "api_key": "sk-ep", "enabled": True,
+        })["endpoint"]
+        codex_nid = "provider:" + codex_prov["id"]
+        agy_nid = "provider:" + agy_prov["id"]
+        ep_nid = "endpoint:" + ep["id"]
+
+        # Enable codex provider first, then hide it from Subagent pool
+        self._api("/api/subagents/pool/update", {"node_id": codex_nid, "enabled": True})
+        _, res = self._api("/api/subagents/pool/update", {"node_id": codex_nid, "hidden": True})
+        self.assertTrue(all(n["node_id"] != codex_nid for n in res["pool"]))
+        self.assertEqual([n["node_id"] for n in res["hidden_pool"]], [codex_nid])
+        self.assertFalse(res["hidden_pool"][0]["enabled"])
+
+        # Underlying Codex provider & secret remain completely intact
+        providers = self.app.store.read()["providers"]
+        self.assertTrue(any(p["id"] == codex_prov["id"] for p in providers))
+        self.assertEqual(self.app.store.get_secret("provider:" + codex_prov["id"])["api_key"], "sk-codex-only")
+
+        # Snapshot and MCP subagent_list_pool both exclude the hidden provider
+        snap = self.app.subagents.snapshot()
+        self.assertNotIn(codex_nid, [n["node_id"] for n in snap["pool"]])
+        self.assertIn(codex_nid, [n["node_id"] for n in snap["hidden_pool"]])
+        _, listed = self._mcp("tools/call", {"name": "subagent_list_pool", "arguments": {}})
+        mcp_nodes = json.loads(listed["result"]["content"][0]["text"])["nodes"]
+        self.assertNotIn(codex_nid, [n["node_id"] for n in mcp_nodes])
+
+        # Cannot enable or dispatch to a hidden provider directly
+        with self.assertRaises(urllib.error.HTTPError) as ctx_en:
+            self._api("/api/subagents/pool/update", {"node_id": codex_nid, "enabled": True})
+        self.assertEqual(ctx_en.exception.code, 400)
+        with self.assertRaises(ValueError):
+            self.app.subagents.spawn(title="Should fail", prompt="hi", node_id=codex_nid)
+
+        # Standalone endpoint cannot be hidden (must use delete)
+        with self.assertRaises(urllib.error.HTTPError) as ctx_ep:
+            self._api("/api/subagents/pool/update", {"node_id": ep_nid, "hidden": True})
+        self.assertEqual(ctx_ep.exception.code, 400)
+
+        # Restore provider back to Subagent pool -> returns disabled (strict whitelist)
+        _, restored = self._api("/api/subagents/pool/update", {"node_id": codex_nid, "hidden": False})
+        self.assertEqual(restored["hidden_pool"], [])
+        found = next(n for n in restored["pool"] if n["node_id"] == codex_nid)
+        self.assertFalse(found["enabled"])
+        self.assertFalse(found["hidden"])
+
+        # Antigravity provider & Codex provider can both fetch models via /api/providers/models
+        _, codex_models = self._api("/api/providers/models", {"client": "codex", "id": codex_prov["id"]})
+        self.assertEqual(codex_models["models"], ["gpt-6.1-sol", "gpt-6.2-sol"])
+        _, agy_models = self._api("/api/providers/models", {"client": "antigravity", "id": agy_prov["id"]})
+        self.assertEqual(agy_models["models"], ["gemini-2.5-flash", "gemini-2.5-pro"])
+        self.assertIn(agy_nid, [n["node_id"] for n in self.app.subagents.list_pool()])
+
 
 if __name__ == "__main__":
     unittest.main()

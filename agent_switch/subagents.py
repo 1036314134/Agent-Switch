@@ -1263,8 +1263,8 @@ class SubagentManager:
         msg = "Subagent 全局策略已保存。" + (f" 已自动清理 {pruned} 条过期历史记录。" if pruned else "")
         return {"settings": updated, "pruned": pruned, "message": msg}
 
-    def list_pool(self) -> list[dict]:
-        """Return all candidate nodes (existing Codex/Antigravity providers + standalone endpoints)."""
+    def list_pool(self, *, include_hidden: bool = False) -> list[dict]:
+        """Return candidate nodes (existing Codex/Antigravity providers + standalone endpoints)."""
         state = self.store.read()
         rules = self._pool_map(state)
         now = time.monotonic()
@@ -1275,6 +1275,9 @@ class SubagentManager:
                 continue
             node_id = "provider:" + prov["id"]
             cfg = rules.get(node_id) if isinstance(rules.get(node_id), dict) else {}
+            hidden = bool(cfg.get("hidden", False))
+            if hidden and not include_hidden:
+                continue
             cached = [m for m in (cfg.get("cached_models") or []) if isinstance(m, str) and MODEL_ID.fullmatch(m)]
             models = model_list(prov["model"], list(prov.get("extra_models", [])) + cached)
             selected_model = cfg.get("model") if cfg.get("model") in models or (isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"])) else prov["model"]
@@ -1300,7 +1303,8 @@ class SubagentManager:
                 "model": selected_model,
                 "available_models": models,
                 "effort": cfg.get("effort", prov.get("effort", "")),
-                "enabled": bool(cfg.get("enabled", False)),
+                "enabled": False if hidden else bool(cfg.get("enabled", False)),
+                "hidden": hidden,
                 "tags": _clean_tags(cfg.get("tags", [])),
                 "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or 2))),
                 "priority": max(1, min(999, int(cfg.get("priority") or 50))),
@@ -1342,6 +1346,7 @@ class SubagentManager:
                 "available_models": models,
                 "effort": cfg.get("effort", ep.get("effort", "")),
                 "enabled": bool(cfg.get("enabled", True)),
+                "hidden": False,
                 "tags": _clean_tags(cfg.get("tags", ep.get("tags", []))),
                 "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or ep.get("max_concurrency") or 2))),
                 "priority": max(1, min(999, int(cfg.get("priority") or ep.get("priority") or 50))),
@@ -1354,11 +1359,15 @@ class SubagentManager:
                 "healthy": cooldown_rem == 0,
             })
 
-        nodes.sort(key=lambda item: (not item["enabled"], item["priority"], item["name"].lower()))
+        nodes.sort(key=lambda item: (item["hidden"], not item["enabled"], item["priority"], item["name"].lower()))
         return nodes
 
-    def _find_node(self, node_id: str) -> dict | None:
-        return next((item for item in self.list_pool() if item["node_id"] == node_id), None)
+    def list_hidden_pool(self) -> list[dict]:
+        """Return reused providers currently hidden from the Subagent pool."""
+        return [item for item in self.list_pool(include_hidden=True) if item.get("hidden")]
+
+    def _find_node(self, node_id: str, *, include_hidden: bool = False) -> dict | None:
+        return next((item for item in self.list_pool(include_hidden=include_hidden) if item["node_id"] == node_id), None)
 
     def _node_api_key(self, node: dict) -> str:
         secret_key = ("provider:" if node["source_kind"] == "provider" else "subagent_endpoint:") + node["provider_id"]
@@ -1459,6 +1468,7 @@ class SubagentManager:
             "models": models,
             "count": len(models),
             "pool": self.list_pool(),
+            "hidden_pool": self.list_hidden_pool(),
             "message": f"已从「{node['name']}」获取到 {len(models)} 个可用模型。" if models else f"「{node['name']}」返回了空模型列表。",
         }
 
@@ -1467,12 +1477,29 @@ class SubagentManager:
         if not node_id:
             raise ValueError("缺少节点标识。")
         with self.store.lock:
-            node = self._find_node(node_id)
+            node = self._find_node(node_id, include_hidden=True)
             if not node:
                 raise ValueError("指定的节点不存在，请刷新后重试。")
-            enabled = data.get("enabled", node["enabled"])
-            if not isinstance(enabled, bool):
-                raise ValueError("启用开关必须是布尔值。")
+            was_hidden = bool(node.get("hidden", False))
+            if "hidden" in data:
+                if not isinstance(data["hidden"], bool):
+                    raise ValueError("移出调度池参数必须是布尔值。")
+                hidden = data["hidden"]
+                if hidden and node["source_kind"] != "provider":
+                    raise ValueError("独立公益站节点请直接使用「删除」移除。")
+            else:
+                hidden = was_hidden
+
+            if hidden:
+                if data.get("enabled") is True:
+                    raise ValueError("该供应商已从 Subagent 调度池移出，请先恢复后再启用。")
+                enabled = False
+            elif was_hidden and "enabled" not in data:
+                enabled = False
+            else:
+                enabled = data.get("enabled", node["enabled"])
+                if not isinstance(enabled, bool):
+                    raise ValueError("启用开关必须是布尔值。")
             api_mode = str(data.get("api_mode", node["api_mode"])).strip()
             if node["protocol"] == "gemini":
                 api_mode = "gemini"
@@ -1513,12 +1540,20 @@ class SubagentManager:
                 "max_permission_mode": max_perm,
                 "allow_tools": max_perm != "none",
             }
+            if hidden:
+                entry["hidden"] = True
             if isinstance(old_cached, list) and old_cached:
                 entry["cached_models"] = old_cached[:200]
             self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).__setitem__(node_id, entry))
-        updated = self._find_node(node_id)
+        updated = self._find_node(node_id, include_hidden=True)
         self._broadcast("pool_updated", {"node_id": node_id})
-        return {"node": updated, "pool": self.list_pool(), "message": "Subagent 节点配置已保存；未发起任何上游请求。"}
+        if "hidden" in data and hidden and not was_hidden:
+            msg = f"已将「{node['name']}」从 Subagent 调度池移出，不会影响 Codex / Antigravity 供应商配置。"
+        elif "hidden" in data and not hidden and was_hidden:
+            msg = f"已将「{node['name']}」恢复到 Subagent 调度池（默认未启用，如需调用请手动勾选）。"
+        else:
+            msg = "Subagent 节点配置已保存；未发起任何上游请求。"
+        return {"node": updated, "pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": msg}
 
     def save_endpoint(self, data: dict) -> dict:
         """Save a standalone Subagent-only endpoint without affecting Codex/Antigravity providers."""
@@ -1597,7 +1632,7 @@ class SubagentManager:
 
             self.store.update(mutate)
         self._broadcast("pool_updated", {"node_id": node_id})
-        return {"endpoint": item, "pool": self.list_pool(), "message": "独立公益站节点已保存；未发起任何模型调用。"}
+        return {"endpoint": item, "pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": "独立公益站节点已保存；未发起任何模型调用。"}
 
     def delete_endpoint(self, eid: str) -> dict:
         eid = str(eid or "").strip()
@@ -1617,14 +1652,14 @@ class SubagentManager:
             except OSError:
                 pass
         self._broadcast("pool_updated", {"node_id": node_id})
-        return {"deleted": True, "pool": self.list_pool(), "message": "独立节点及加密密钥已删除。"}
+        return {"deleted": True, "pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": "独立节点及加密密钥已删除。"}
 
     def clear_cooldown(self, node_id: str) -> dict:
         with self._sched_cond:
             self._cooldowns.pop(node_id, None)
             self._sched_cond.notify_all()
         self._broadcast("pool_updated", {"node_id": node_id})
-        return {"pool": self.list_pool(), "message": "节点冷却状态已重置。"}
+        return {"pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": "节点冷却状态已重置。"}
 
     # --- Run Persistence & Querying ---
 
@@ -1792,12 +1827,15 @@ class SubagentManager:
         return {"cleared": len(ids), "message": f"已清理 {len(ids)} 条已结束的任务记录。"}
 
     def snapshot(self) -> dict:
-        pool = self.list_pool()
+        all_nodes = self.list_pool(include_hidden=True)
+        pool = [n for n in all_nodes if not n.get("hidden")]
+        hidden_pool = [n for n in all_nodes if n.get("hidden")]
         runs_data = self.list_runs(limit=120)
         enabled_nodes = [n for n in pool if n["enabled"]]
         idle_nodes = sum(1 for n in enabled_nodes if n["active_runs"] == 0 and n["healthy"])
         return {
             "pool": pool,
+            "hidden_pool": hidden_pool,
             "runs": runs_data["runs"],
             "settings": self.get_settings(),
             "counts": {**runs_data["counts"], "enabled_nodes": len(enabled_nodes), "idle_nodes": idle_nodes},
@@ -1814,6 +1852,12 @@ class SubagentManager:
         if node_id:
             node = next((n for n in pool if n["node_id"] == node_id or n["name"] == node_id), None)
             if not node:
+                hidden_match = next(
+                    (n for n in self.list_hidden_pool() if n["node_id"] == node_id or n["name"] == node_id),
+                    None,
+                )
+                if hidden_match:
+                    raise ValueError(f"节点「{hidden_match['name']}」已从 Subagent 调度池移出，未启用。")
                 raise ValueError(f"未找到节点「{node_id}」。")
             if not node["enabled"]:
                 raise ValueError(f"节点「{node['name']}」尚未在 Subagent 链接池中勾选启用。")
