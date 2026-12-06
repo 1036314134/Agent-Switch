@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：1.2.0。
+当前版本：1.3.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.2.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.3.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.2.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.3.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -46,14 +46,16 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | Antigravity 官方多账号 | Windows 指定凭据条目快照、切换前备份、回存更新后的凭据、运行中拒绝切换 |
 | Antigravity CLI 第三方 | 使用官方 Gemini API 模式、每服务商独立配置目录、仅子进程环境变量；需要已安装 `agy` CLI |
 | Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
-| Subagent 调度（公益站池 + MCP） | 可将任务派发给已启用的 OpenAI / Gemini 服务商，在桌面端或 Codex / Antigravity 的本地 MCP 中查看进度、结果和重试状态。每个节点可设置权限上限 |
+| Subagent 调度（公益站池 + MCP） | 将任务派发给已启用的 OpenAI / Gemini 服务商，在桌面或 MCP 查看进度和交付摘要。OpenAI 兼容节点可选择本机 Codex CLI 直连，支持两档任务权限 |
 | 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
 | 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、模型、供应商、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
 | 估价 | 内置可溯源的模型参考价，支持自定义报价。按输入、缓存读取、可核对的缓存写入及输出用量计算，调用详情显示估价依据 |
 
-子代理任务有纯文本、工作区只读、工作区修改和完全访问四档权限。工作区修改允许创建、编辑和删除指定目录中的文件。完全访问允许在当前 Windows 用户权限下执行命令和访问工作区外的文件，执行时不会逐项询问。任务提示和工具返回的内容会发给参与该任务的模型服务商。
+子代理任务有两档权限。**工作区修改**需要指定工作目录。API 模式提供目录内的文件工具，原生 Codex CLI 使用自身的工作区写入沙箱，可以读取沙箱允许访问的文件，并在沙箱内执行命令。**完全访问**允许以当前 Windows 用户的权限执行命令并读写工作区外的文件。两档均受节点权限上限约束。升级后，原先限制为纯文本或只读的节点会暂停派发；在节点策略中选择新权限并启用后即可恢复。
 
-子代理默认启用输出隔离。MCP 默认返回交付摘要，原始回复保存在本机。任务有工作区读取权限时，可以用 Git 核对实际变更和申报的文件范围。纯文本任务跳过这项检查。只有任务权限和节点权限上限均为「完全访问」时，才能运行派发时填写的本地验证命令，或通过 MCP 指定外部隔离目录。
+使用 **Codex CLI 直连**需要在本机安装官方 Codex CLI。两档权限都调用本机 `codex exec`，由原生 CLI 按自身请求格式和系统指令直接访问所选上游。每次任务使用独立的 CLI 配置目录，跳过项目级 Codex 配置，进度从本地事件读取。直连任务关闭上游错误重试、跨站切换和摘要补写。API 模式可限制模型轮数，原生 CLI 自行管理轮数，可通过任务超时限制运行时间。
+
+子代理默认启用输出隔离，会将交付摘要要求附加到用户任务提示中。任务提示和工具返回的内容会发给所选模型服务商。MCP 默认返回交付摘要，原始回复保存在本机。指定 Git 工作目录后可核对实际变更和申报范围。任务和节点都设为「完全访问」时，才能运行派发时填写的本地验证命令或指定外部隔离目录。
 
 ## 校园网宽带重拨
 

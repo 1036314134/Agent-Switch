@@ -397,26 +397,38 @@ class SubagentTests(unittest.TestCase):
                 read.assert_called_once_with((self.workspace / "hello.txt").resolve())
                 self.assertIn("hello.txt:2: needle_value", out)
 
-    def test_legacy_node_permissions_remain_read_only(self):
+    def test_legacy_node_requires_explicit_permission_before_reenabling(self):
         manager = self.app.subagents
         endpoint = manager.save_endpoint({
             "name": "Legacy", "base_url": self.upstream.origin, "model": "test", "api_key": "test",
-            "allow_tools": True,
+            "api_mode": "responses",
         })["endpoint"]
         eid = endpoint["id"]
         node_id = "endpoint:" + eid
-        self.assertEqual(manager.list_pool()[0]["max_permission_mode"], "read_only")
-        for rule, expected in (({}, "read_only"), ({"allow_tools": True}, "read_only"), ({"allow_tools": False}, "none")):
+        legacy_rules = [
+            ({}, "read_only"),
+            ({"allow_tools": True}, "read_only"),
+            ({"allow_tools": False}, "none"),
+            ({"enabled": True, "max_permission_mode": "read_only"}, "read_only"),
+            ({"enabled": True, "max_permission_mode": "none"}, "none"),
+        ]
+        for rule, expected in legacy_rules:
             with self.subTest(rule=rule):
-                self.store.update(lambda s: s["settings"]["subagent_pool"].__setitem__(node_id, rule))
+                self.store.update(lambda state: state["settings"]["subagent_pool"].__setitem__(node_id, rule))
                 self.assertEqual(manager.list_pool()[0]["max_permission_mode"], expected)
-                saved = manager.save_endpoint({"id": eid})
-                self.assertEqual(saved["pool"][0]["max_permission_mode"], expected)
-        updated = manager.update_pool_node({"node_id": node_id, "allow_tools": True})
-        self.assertEqual(updated["node"]["max_permission_mode"], "read_only")
-        manager.update_pool_node({"node_id": node_id, "max_permission_mode": "workspace_write"})
-        self.assertEqual(manager.save_endpoint({"id": eid})["pool"][0]["max_permission_mode"], "workspace_write")
-        self.assertEqual(manager.save_endpoint({"id": eid, "allow_tools": True})["pool"][0]["max_permission_mode"], "read_only")
+                self.assertFalse(manager.list_pool()[0]["enabled"])
+                self.assertTrue(manager.list_pool()[0]["permission_review_required"])
+                self.assertFalse(manager.save_endpoint({"id": eid})["pool"][0]["enabled"])
+                with self.assertRaisesRegex(ValueError, "旧权限"):
+                    manager.update_pool_node({"node_id": node_id, "enabled": True})
+                with self.assertRaisesRegex(ValueError, "旧权限"):
+                    manager.spawn(title="Legacy", prompt="test", node_id=node_id, workspace_dir=str(self.workspace))
+        restored = manager.update_pool_node({"node_id": node_id, "max_permission_mode": "workspace_write", "enabled": True})
+        self.assertTrue(restored["node"]["enabled"])
+        self.assertFalse(restored["node"]["permission_review_required"])
+        self.assertEqual(manager.save_endpoint({"id": eid})["pool"][0]["api_mode"], "responses")
+        self.assertFalse(manager.update_pool_node({"node_id": node_id, "allow_tools": False})["node"]["enabled"])
+        self.assertEqual(manager.list_runs()["runs"], [])
 
     def test_workspace_write_and_full_access_tools_and_node_caps(self):
         # workspace_write: create, edit, delete inside workspace; reject outside
@@ -441,10 +453,10 @@ class SubagentTests(unittest.TestCase):
         self.assertIn("FULL_ACCESS_OK", out)
 
         # Node max_permission_mode enforcement & permission-aware auto-routing
-        ep_ro = self.app.subagents.save_endpoint({
-            "name": "ReadOnlyNode", "protocol": "openai", "api_mode": "chat",
+        ep_ws = self.app.subagents.save_endpoint({
+            "name": "WorkspaceNode", "protocol": "openai", "api_mode": "chat",
             "base_url": self.upstream.origin, "model": "m-ro", "api_key": "sk-ro",
-            "priority": 10, "max_permission_mode": "read_only", "enabled": True,
+            "priority": 10, "max_permission_mode": "workspace_write", "enabled": True,
         })["endpoint"]
         ep_full = self.app.subagents.save_endpoint({
             "name": "FullNode", "protocol": "openai", "api_mode": "chat",
@@ -453,10 +465,10 @@ class SubagentTests(unittest.TestCase):
         })["endpoint"]
         with self.assertRaises(ValueError):
             self.app.subagents.spawn(
-                title="Blocked write", prompt="edit", node_id="endpoint:" + ep_ro["id"],
-                permission_mode="workspace_write", workspace_dir=str(self.workspace),
+                title="Blocked full access", prompt="edit", node_id="endpoint:" + ep_ws["id"],
+                permission_mode="full_access", workspace_dir=str(self.workspace),
             )
-        # Auto-routing for full_access skips ReadOnlyNode (higher priority) and selects FullNode
+        # Auto-routing for full_access skips WorkspaceNode (higher priority) and selects FullNode
         run = self.app.subagents.spawn(title="Full auto", prompt="run", permission_mode="full_access")
         done = self.app.subagents.wait([run["id"]], timeout_seconds=10)[0]
         self.assertEqual(done["status"], "completed")
@@ -473,7 +485,7 @@ class SubagentTests(unittest.TestCase):
         self.upstream.fail_turn2_once_keys.add("Bearer sk-retry")
         run = self.app.subagents.spawn(
             title="Transient 502", prompt="read hello", node_id="endpoint:" + ep["id"],
-            permission_mode="read_only", workspace_dir=str(self.workspace), allow_failover=False,
+            permission_mode="workspace_write", workspace_dir=str(self.workspace), allow_failover=False,
         )
         done = self.app.subagents.wait([run["id"]], timeout_seconds=10)[0]
         self.assertEqual(done["status"], "completed")
@@ -486,7 +498,7 @@ class SubagentTests(unittest.TestCase):
         self.upstream.fail_turn2_always_keys.add("Bearer sk-retry")
         run2 = self.app.subagents.spawn(
             title="Persistent 502", prompt="read hello", node_id="endpoint:" + ep["id"],
-            permission_mode="read_only", workspace_dir=str(self.workspace), allow_failover=False,
+            permission_mode="workspace_write", workspace_dir=str(self.workspace), allow_failover=False,
         )
         done2 = self.app.subagents.wait([run2["id"]], timeout_seconds=10)[0]
         self.assertEqual(done2["status"], "failed")
@@ -506,11 +518,11 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(len(self.upstream.requests), 0)
 
         with self.assertRaises(ValueError):
-            self.app.subagents.spawn(title="T1", prompt="hi", node_id="provider:" + pid)
+            self.app.subagents.spawn(title="T1", prompt="hi", node_id="provider:" + pid, workspace_dir=str(self.workspace))
         self.assertEqual(len(self.upstream.requests), 0)
 
-    def test_responses_chat_gemini_and_readonly_tools(self):
-        # 1. Codex provider -> Responses API + read-only tool loop
+    def test_responses_chat_gemini_and_workspace_tools(self):
+        # 1. Codex provider -> Responses API + workspace reading tool loop
         p1 = self.app.save_provider({
             "client": "codex", "name": "RespNode", "protocol": "openai",
             "base_url": self.upstream.origin, "model": "gpt-6.1-sol", "api_key": "sk-resp",
@@ -520,7 +532,7 @@ class SubagentTests(unittest.TestCase):
         self.upstream.tool_call_once = True
         run = self.app.subagents.spawn(
             title="Read file", prompt="Inspect hello.txt", role="Researcher",
-            node_id="provider:" + p1["id"], permission_mode="read_only", workspace_dir=str(self.workspace),
+            node_id="provider:" + p1["id"], permission_mode="workspace_write", workspace_dir=str(self.workspace),
             output_isolation=False,
         )
         done = self.app.subagents.wait([run["id"]], timeout_seconds=10)[0]
@@ -539,7 +551,7 @@ class SubagentTests(unittest.TestCase):
         self.upstream.tool_call_once = True
         run2 = self.app.subagents.spawn(
             title="Search", prompt="Find needle", node_id="endpoint:" + ep_chat["id"],
-            permission_mode="read_only", workspace_dir=str(self.workspace),
+            permission_mode="workspace_write", workspace_dir=str(self.workspace),
             output_isolation=False,
         )
         done2 = self.app.subagents.wait([run2["id"]], timeout_seconds=10)[0]
@@ -554,7 +566,7 @@ class SubagentTests(unittest.TestCase):
         self.upstream.tool_call_once = True
         run3 = self.app.subagents.spawn(
             title="List", prompt="List workspace", node_id="endpoint:" + ep_gem["id"],
-            permission_mode="read_only", workspace_dir=str(self.workspace),
+            permission_mode="workspace_write", workspace_dir=str(self.workspace),
             output_isolation=False,
         )
         done3 = self.app.subagents.wait([run3["id"]], timeout_seconds=10)[0]
@@ -580,7 +592,7 @@ class SubagentTests(unittest.TestCase):
 
         # Trigger persistent 429 on PrimarySite -> exhausts in-place retries, cools down, and fails over to BackupSite
         self.upstream.fail_always_keys.add("Bearer sk-primary")
-        r = self.app.subagents.spawn(title="Failover test", prompt="hello", node_id="endpoint:" + ep1["id"])
+        r = self.app.subagents.spawn(title="Failover test", prompt="hello", node_id="endpoint:" + ep1["id"], workspace_dir=str(self.workspace))
         done = self.app.subagents.wait([r["id"]], timeout_seconds=10)[0]
         self.upstream.fail_always_keys.discard("Bearer sk-primary")
         self.assertEqual(done["status"], "completed")
@@ -592,8 +604,8 @@ class SubagentTests(unittest.TestCase):
         # Reset cooldown and test concurrency queue on single explicit node
         self.app.subagents.clear_cooldown("endpoint:" + ep1["id"])
         self.upstream.delay = 0.25
-        a = self.app.subagents.spawn(title="Slot A", prompt="a", node_id="endpoint:" + ep1["id"])
-        b = self.app.subagents.spawn(title="Slot B", prompt="b", node_id="endpoint:" + ep1["id"])
+        a = self.app.subagents.spawn(title="Slot A", prompt="a", node_id="endpoint:" + ep1["id"], workspace_dir=str(self.workspace))
+        b = self.app.subagents.spawn(title="Slot B", prompt="b", node_id="endpoint:" + ep1["id"], workspace_dir=str(self.workspace))
         res = self.app.subagents.wait([a["id"], b["id"]], timeout_seconds=10)
         self.assertEqual([x["status"] for x in res], ["completed", "completed"])
         steps_b = self.app.subagents.get_run(b["id"], include_steps=True)["steps"]
@@ -632,7 +644,10 @@ class SubagentTests(unittest.TestCase):
         _, batch = self._mcp("tools/call", {
             "name": "subagent_spawn_batch",
             "arguments": {
-                "tasks": [{"title": "Task 1", "prompt": "p1"}, {"title": "Task 2", "prompt": "p2"}],
+                "tasks": [
+                    {"title": "Task 1", "prompt": "p1", "workspace_dir": str(self.workspace)},
+                    {"title": "Task 2", "prompt": "p2", "workspace_dir": str(self.workspace)},
+                ],
                 "wait": True,
             },
         })
@@ -687,9 +702,9 @@ class SubagentTests(unittest.TestCase):
         # Save tight retention policy (keep 2 finished runs)
         self._api("/api/subagents/settings/save", {
             "retention_max_runs": 2, "retention_days": 7,
-            "notify_on_complete": True, "default_permission_mode": "read_only",
+            "notify_on_complete": True, "default_permission_mode": "workspace_write",
         })
-        r1 = self.app.subagents.spawn(title="Run 1", prompt="p1")
+        r1 = self.app.subagents.spawn(title="Run 1", prompt="p1", workspace_dir=str(self.workspace))
         self.app.subagents.wait([r1["id"]], timeout_seconds=10)
         self.assertGreaterEqual(len(notices), 1)
         self.assertIn("Run 1", notices[-1][1])
@@ -700,7 +715,7 @@ class SubagentTests(unittest.TestCase):
         self.app.subagents.wait([r2_id], timeout_seconds=10)
 
         # Spawn third -> auto-retention prunes oldest so only 2 remain
-        r3 = self.app.subagents.spawn(title="Run 3", prompt="p3")
+        r3 = self.app.subagents.spawn(title="Run 3", prompt="p3", workspace_dir=str(self.workspace))
         self.app.subagents.wait([r3["id"]], timeout_seconds=10)
         runs = self.app.subagents.list_runs(limit=20)["runs"]
         self.assertEqual(len(runs), 2)
@@ -741,7 +756,7 @@ class SubagentTests(unittest.TestCase):
         self.assertIn("gpt-6.2-sol", pool_map["endpoint:" + ep_oai["id"]]["available_models"])
 
         # 2. Gemini 2.5 sends thinkingBudget (not thinkingLevel)
-        rg = self.app.subagents.spawn(title="Gem25", prompt="hi", node_id="endpoint:" + ep_gem["id"], output_isolation=False)
+        rg = self.app.subagents.spawn(title="Gem25", prompt="hi", node_id="endpoint:" + ep_gem["id"], output_isolation=False, workspace_dir=str(self.workspace))
         self.app.subagents.wait([rg["id"]], timeout_seconds=10)
         gem_req = [r for r in self.upstream.requests if ":generateContent" in r["path"]][-1]
         self.assertEqual(gem_req["body"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 8192})
@@ -769,7 +784,7 @@ class SubagentTests(unittest.TestCase):
 
         # 4. In-flight cancellation cannot be overwritten to completed & parent finished run not resurrected
         self.upstream.delay = 0.35
-        rc = self.app.subagents.spawn(title="Cancel race", prompt="slow", node_id="endpoint:" + ep_bak["id"])
+        rc = self.app.subagents.spawn(title="Cancel race", prompt="slow", node_id="endpoint:" + ep_bak["id"], workspace_dir=str(self.workspace))
         time.sleep(0.08)
         self.app.subagents.cancel(rc["id"])
         final_c = self.app.subagents.wait([rc["id"]], timeout_seconds=10)[0]
@@ -777,7 +792,7 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(final_c["status"], "cancelled")
 
         # Finished parent stays finished when wait(parent_run_id=...) is called
-        child = self.app.subagents.spawn(title="Child", prompt="ok", node_id="endpoint:" + ep_bak["id"], parent_id=rg["id"])
+        child = self.app.subagents.spawn(title="Child", prompt="ok", node_id="endpoint:" + ep_bak["id"], parent_id=rg["id"], workspace_dir=str(self.workspace))
         self.app.subagents.wait([child["id"]], timeout_seconds=10, parent_run_id=rg["id"])
         self.assertEqual(self.app.subagents.get_run(rg["id"], include_steps=False)["status"], "completed")
 
@@ -833,7 +848,7 @@ class SubagentTests(unittest.TestCase):
             self._api("/api/subagents/pool/update", {"node_id": codex_nid, "enabled": True})
         self.assertEqual(ctx_en.exception.code, 400)
         with self.assertRaises(ValueError):
-            self.app.subagents.spawn(title="Should fail", prompt="hi", node_id=codex_nid)
+            self.app.subagents.spawn(title="Should fail", prompt="hi", node_id=codex_nid, workspace_dir=str(self.workspace))
 
         # Standalone endpoint cannot be hidden (must use delete)
         with self.assertRaises(urllib.error.HTTPError) as ctx_ep:
@@ -859,7 +874,7 @@ class SubagentTests(unittest.TestCase):
         self.app.subagents.save_endpoint({
             "name": "IsoChat", "protocol": "openai", "api_mode": "chat",
             "base_url": self.upstream.origin, "model": "gpt-6.2-astra", "api_key": "sk-iso",
-            "max_permission_mode": "read_only", "enabled": True,
+            "max_permission_mode": "workspace_write", "enabled": True,
         })
 
         structured_reply = (
@@ -880,6 +895,7 @@ class SubagentTests(unittest.TestCase):
             "name": "subagent_spawn",
             "arguments": {
                 "title": "Audit Task",
+                "workspace_dir": str(self.workspace),
                 "prompt": "Check invariants.",
                 "baseline_assumptions": ["Keep public API unchanged."],
                 "allowed_paths": ["agent_switch/"],
@@ -953,7 +969,7 @@ class SubagentTests(unittest.TestCase):
             "arguments": {
                 "title": "Repair OK",
                 "prompt": "Analyze workspace",
-                "permission_mode": "read_only",
+                "permission_mode": "workspace_write",
                 "workspace_dir": str(self.workspace),
                 "wait": True,
             },
@@ -974,7 +990,7 @@ class SubagentTests(unittest.TestCase):
         ])
         _, spawned_b = self._mcp("tools/call", {
             "name": "subagent_spawn",
-            "arguments": {"title": "Repair Fail", "prompt": "Say hi", "wait": True},
+            "arguments": {"title": "Repair Fail", "prompt": "Say hi", "workspace_dir": str(self.workspace), "wait": True},
         })
         res_b = json.loads(spawned_b["result"]["content"][0]["text"])
         self.assertEqual(res_b["format_status"], "quarantined_unstructured")
@@ -992,11 +1008,10 @@ class SubagentTests(unittest.TestCase):
             "enabled": True, "max_permission_mode": "workspace_write",
         })["endpoint"]
         external = self.root / "external_quarantine"
-        for mode in ("none", "read_only", "workspace_write"):
-            for options in ({"verification_commands": ["test"]}, {"quarantine_dir": str(external)}):
-                with self.subTest(mode=mode, options=options), self.assertRaisesRegex(ValueError, "full_access"):
-                    manager.spawn(title="Permissions", prompt="test", permission_mode=mode,
-                                  workspace_dir=str(self.workspace), **options)
+        for options in ({"verification_commands": ["test"]}, {"quarantine_dir": str(external)}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "full_access"):
+                manager.spawn(title="Permissions", prompt="test", permission_mode="workspace_write",
+                              workspace_dir=str(self.workspace), **options)
         for node_id in (None, "endpoint:" + ep["id"]):
             with self.subTest(node_id=node_id), self.assertRaisesRegex(ValueError, "权限"):
                 manager.spawn(title="Node cap", prompt="test", node_id=node_id, permission_mode="full_access",
@@ -1006,23 +1021,91 @@ class SubagentTests(unittest.TestCase):
         self.assertFalse(manager.quarantine_root.exists())
         self.assertEqual(self.upstream.requests, [])
 
-    def test_text_only_run_skips_workspace_audit_even_with_directory(self):
+    def test_retired_task_modes_and_missing_workspace_fail_before_audit(self):
+        manager = self.app.subagents
+        self.store.update(lambda s: s["settings"].__setitem__("subagent_settings", {"default_permission_mode": "read_only"}))
+        self.assertEqual(manager.get_settings()["default_permission_mode"], "workspace_write")
+        with patch("agent_switch.subagents.capture_git_snapshot") as snapshot:
+            for mode in ("none", "read_only"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "权限模式"):
+                    manager.spawn(title="Legacy", prompt="test", permission_mode=mode, workspace_dir=str(self.workspace))
+                with self.assertRaisesRegex(ValueError, "权限"):
+                    manager.save_settings({"default_permission_mode": mode})
+            with self.assertRaisesRegex(ValueError, "workspace_dir"):
+                manager.spawn(title="Workspace", prompt="test")
+            with self.assertRaisesRegex(ValueError, "工作目录不存在"):
+                manager.spawn(title="Workspace", prompt="test", workspace_dir=str(self.root / "missing"))
+            snapshot.assert_not_called()
+        self.assertEqual(manager.list_runs()["runs"], [])
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_queued_run_stops_on_downgrade_without_dispatch_or_failover(self):
+        manager = self.app.subagents
+        ep = manager.save_endpoint({
+            "name": "Queued", "api_mode": "chat", "base_url": self.upstream.origin,
+            "model": "test", "api_key": "test", "max_permission_mode": "full_access",
+        })["endpoint"]
+        manager.save_endpoint({
+            "name": "Backup", "api_mode": "chat", "base_url": self.upstream.origin,
+            "model": "backup", "api_key": "backup", "max_permission_mode": "full_access",
+        })
+        node_id = "endpoint:" + ep["id"]
+        with manager._sched_cond:
+            manager._cooldowns[node_id] = time.monotonic() + 60
+        run = manager.spawn(title="Queued", prompt="test", permission_mode="full_access", node_id=node_id)
+        deadline = time.monotonic() + 5
+        while manager.get_run(run["id"])["status"] != "queued" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(manager.get_run(run["id"])["status"], "queued")
+        manager.update_pool_node({"node_id": node_id, "max_permission_mode": "workspace_write"})
+        done = manager.wait([run["id"]], timeout_seconds=4)[0]
+        self.assertEqual(done["status"], "failed")
+        self.assertIn("权限", done["error_message"])
+        self.assertIsNone(done["failover_from"])
+        self.assertEqual(manager._find_node(node_id)["queued_runs"], 0)
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_historical_permissions_remain_readable_without_retry_escalation(self):
         manager = self.app.subagents
         manager.save_endpoint({
-            "name": "TextOnly", "protocol": "openai", "api_mode": "chat",
-            "base_url": self.upstream.origin, "model": "test", "api_key": "test",
-            "enabled": True, "max_permission_mode": "none",
+            "name": "History", "api_mode": "chat", "base_url": self.upstream.origin,
+            "model": "test", "api_key": "test",
         })
-        with (patch("agent_switch.subagents.capture_git_snapshot") as snapshot,
-              patch("agent_switch.subagents.compute_scope_audit") as audit):
-            run = manager.spawn(title="Text only", prompt="test", permission_mode="none",
-                                workspace_dir=str(self.workspace), quarantine_dir=str(manager.quarantine_root),
-                                auto_repair_format=False)
-            done = manager.wait([run["id"]], timeout_seconds=10)[0]
-            self.assertEqual(done["status"], "completed", done.get("error_message"))
-            self.assertIsNone(done["isolation"]["scope_audit"])
-            snapshot.assert_not_called()
-            audit.assert_not_called()
+        run = manager.spawn(title="Historical", prompt="test", workspace_dir=str(self.workspace), output_isolation=False)
+        done = manager.wait([run["id"]], timeout_seconds=5)[0]
+        self.assertEqual(done["status"], "completed")
+        for old_mode in ("none", "read_only"):
+            with self.subTest(mode=old_mode):
+                with manager._connect() as db:
+                    db.execute("UPDATE runs SET permission_mode=? WHERE id=?", (old_mode, run["id"]))
+                detail = manager.get_run(run["id"])
+                self.assertEqual(detail["permission_mode"], old_mode)
+                self.assertEqual(detail["result_text"], done["result_text"])
+                with self.assertRaisesRegex(ValueError, "权限模式"):
+                    manager.retry_run(run["id"])
+        self.assertEqual(len(manager.list_runs()["runs"]), 1)
+
+    def test_codex_node_defaults_and_existing_provider_transport_are_preserved(self):
+        manager = self.app.subagents
+        provider = self.app.save_provider({
+            "client": "codex", "name": "Existing provider", "protocol": "openai",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test",
+        })["provider"]
+        node_id = "provider:" + provider["id"]
+        self.assertEqual(manager._find_node(node_id)["api_mode"], "codex_cli")
+        rule = {"enabled": True, "max_permission_mode": "workspace_write"}
+        self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).__setitem__(node_id, rule))
+        self.assertEqual(manager._find_node(node_id)["api_mode"], "responses")
+        ep = manager.save_endpoint({"name": "New", "base_url": self.upstream.origin, "model": "test", "api_key": "test"})["endpoint"]
+        standalone = manager._find_node("endpoint:" + ep["id"])
+        self.assertEqual(standalone["api_mode"], "codex_cli")
+        self.assertEqual(standalone["max_concurrency"], 1)
+        manager.update_pool_node({"node_id": standalone["node_id"], "api_mode": "responses", "max_concurrency": 3})
+        manager.save_endpoint({"id": ep["id"], "name": "Renamed"})
+        saved = manager._find_node(standalone["node_id"])
+        self.assertEqual(saved["api_mode"], "responses")
+        self.assertEqual(saved["max_concurrency"], 3)
+        self.assertEqual(self.upstream.requests, [])
 
     def test_verification_rechecks_node_permission_after_provider_returns(self):
         manager = self.app.subagents
@@ -1036,7 +1119,7 @@ class SubagentTests(unittest.TestCase):
 
         def lower_permission_after_reply(*args, **kwargs):
             reply = run_on_node(*args, **kwargs)
-            manager.update_pool_node({"node_id": node_id, "max_permission_mode": "read_only"})
+            manager.update_pool_node({"node_id": node_id, "max_permission_mode": "workspace_write"})
             return reply
 
         with (patch.object(manager, "_run_on_node", side_effect=lower_permission_after_reply),

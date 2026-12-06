@@ -1518,8 +1518,8 @@
     failed: "执行失败",
     cancelled: "已中止",
   };
-  const saPermRank = { none: 0, read_only: 1, workspace_write: 2, full_access: 3 };
-  const saApiModeLabels = { responses: "OpenAI Responses", chat: "OpenAI Chat", gemini: "Gemini 原生" };
+  const saPermRank = { workspace_write: 1, full_access: 2 };
+  const saApiModeLabels = { codex_cli: "Codex CLI 直连（本地监听）", responses: "OpenAI Responses", chat: "OpenAI Chat", gemini: "Gemini 原生" };
   const saPermLabels = {
     none: "纯文本推理",
     read_only: "只读工作区",
@@ -1527,9 +1527,7 @@
     full_access: "完全访问 (Full Access)",
   };
   const saPermOptions = [
-    ["none", "纯文本推理（无本地工具）"],
-    ["read_only", "只读工作区（列目录 / 读文件 / 搜索）"],
-    ["workspace_write", "工作区修改（只读 + 写/改/删工作区文件）"],
+    ["workspace_write", "工作区修改（原生 CLI 可在沙箱内执行命令）"],
     ["full_access", "完全访问 Full Access（读写 + 免审批执行命令）"],
   ];
   const saStepLabels = { status: "状态", model_call: "推理", tool_call: "工具", retry: "重试", failover: "切换", isolation: "隔离", verify: "验证", output: "输出", error: "错误" };
@@ -1983,6 +1981,10 @@
         editBtn.disabled = true;
         delBtn.disabled = true;
       }
+      if (!saPermRank[run.permission_mode]) {
+        retryBtn.disabled = true;
+        retryBtn.title = "原权限已停用。请使用「编辑重跑」选择新的任务权限。";
+      }
       actions.append(retryBtn, editBtn, delBtn);
     }
     const head = append(
@@ -2010,7 +2012,7 @@
     const facts = [
       ["公益站节点", run.provider_name || run.node_id],
       ["协议 / 模型 / 强度", modelAndEffort],
-      ["权限模式", saPermLabels[run.permission_mode] || run.permission_mode || "纯文本推理"],
+      ["权限模式", saPermLabels[run.permission_mode] || run.permission_mode || "未记录"],
       ["耗时 / HTTP", `${known(run.latency_ms) ? number(run.latency_ms) + " ms" : saElapsedText(run)} · HTTP ${display(run.http_status, "—")}`],
       ["Token 用量", tokenText],
       ["输出隔离 / 切换", fmtEntry[0] + (run.failover_from ? ` · 切换自 ${run.failover_from}` : "")],
@@ -2137,7 +2139,7 @@
         const badgeText = node.healthy ? sourceLabel : `冷却中 (${node.cooldown_remaining}s)`;
         const identity = switchIdentity(node.name, node.base_url, badgeText, node.protocol);
         const tagsText = node.tags?.length ? " · 标签：" + node.tags.join(", ") : "";
-        const permText = saPermLabels[node.max_permission_mode] || "工作区修改";
+        const permText = node.permission_review_required ? "旧权限已停用，请在策略中重新选择" : saPermLabels[node.max_permission_mode];
         const meta = append(
           el("div", "switch-row-meta"),
           el("strong", "", `${node.model} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
@@ -2148,6 +2150,7 @@
         const checkbox = el("input");
         checkbox.type = "checkbox";
         checkbox.checked = node.enabled;
+        checkbox.disabled = Boolean(node.permission_review_required);
         checkbox.setAttribute("aria-label", `允许将 ${node.name} 作为 Subagent 调用`);
         checkbox.addEventListener("change", async () => {
           checkbox.disabled = true;
@@ -2378,7 +2381,13 @@
       toast(res.message);
     });
     const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node.enabled }), el("span", "", "允许将此链接作为 Subagent 调用"));
-    const apiOptions = node.protocol === "gemini" ? [["gemini", "Gemini 原生 API"]] : [["responses", "OpenAI Responses (/v1/responses)"], ["chat", "OpenAI Chat Completions (/v1/chat/completions)"]];
+    const apiOptions = node.protocol === "gemini"
+      ? [["gemini", "Gemini 原生 API"]]
+      : [
+        ["codex_cli", "Codex CLI 直连（本地监听）"],
+        ["responses", "OpenAI Responses (/v1/responses)"],
+        ["chat", "OpenAI Chat Completions (/v1/chat/completions)"],
+      ];
     const modelField = field("模型 ID", "model", { value: node.model, required: true, help: node.available_models?.length > 1 ? `已登记/缓存 ${node.available_models.length} 个模型，也可点击下方按钮实时获取。` : "填写该站支持的模型 ID，或点击下方按钮获取。" });
     const modelPicker = el("div", "sa-inline-picker full-width");
     const populateSelect = (models) => {
@@ -2403,9 +2412,9 @@
       el("div", "form-grid"),
       enabledRow,
       modelField,
-      field("接口模式", "api_mode", { value: node.api_mode, options: apiOptions }),
+      field("接口模式", "api_mode", { value: node.api_mode, options: apiOptions, help: "Codex CLI 直连使用本机官方 codex exec 的请求格式和系统指令。直连任务关闭错误重试和跨站切换，进度在本地记录。" }),
       modelPicker,
-      field("最高允许权限（免审批直通）", "max_permission_mode", { value: node.max_permission_mode || "workspace_write", options: saPermOptions, full: true, help: "子代理在该节点执行时可获得的最高本地工具权限，执行过程不会弹窗要求审批。" }),
+      field("最高允许权限（免审批直通）", "max_permission_mode", { value: node.permission_review_required ? "" : node.max_permission_mode, options: saPermOptions, required: true, full: true, help: node.permission_review_required ? "旧权限已停用。请选择新的权限，并勾选允许调用以重新启用节点。" : "该权限是此节点可接受的任务权限上限。" }),
       field("思考强度（可选）", "effort", { value: node.effort, placeholder: "例如 low / medium / high", help: "留空则继承服务商配置；若服务商也留空则不发送推理强度参数。" }),
       field("用途标签（逗号分隔）", "tags", { value: arr(node.tags).join(", "), placeholder: "例如 coding, review, fast" }),
       field("单站最大并发", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node.max_concurrency, required: true, help: "超出上限的任务将进入并发队列排队（1-16）。" }),
@@ -2417,7 +2426,7 @@
   }
 
   function subagentSettingsDialog() {
-    const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "read_only", output_isolation: true };
+    const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "workspace_write", output_isolation: true };
     const { form, footer } = modalForm("保存全局设置", async (formNode) => {
       const v = formObject(formNode);
       const maxRuns = Number(v.retention_max_runs);
@@ -2448,7 +2457,7 @@
     );
     const grid = append(
       el("div", "form-grid"),
-      field("默认派发权限", "default_permission_mode", { value: cfg.default_permission_mode || "read_only", options: saPermOptions, full: true, help: "当调用方未指定 permission_mode 时的默认值（仍受所选节点最高权限约束）。" }),
+      field("默认派发权限", "default_permission_mode", { value: cfg.default_permission_mode || "workspace_write", options: saPermOptions, full: true, help: "当调用方未指定 permission_mode 时的默认值（仍受所选节点最高权限约束）。" }),
       field("自动保留最近条数", "retention_max_runs", { type: "number", min: 0, max: 2000, step: 1, value: cfg.retention_max_runs ?? 100, required: true, help: "仅针对已结束任务；0 表示不限制条数（0-2000）。" }),
       field("自动清理过期天数", "retention_days", { type: "number", min: 0, max: 365, step: 1, value: cfg.retention_days ?? 7, required: true, help: "超过该天数的已结束记录自动清理；0 表示不按天清理（0-365）。" }),
       isoRow,
@@ -2488,9 +2497,23 @@
       toast(res.message);
     });
     const protoField = field("协议", "protocol", { value: node?.protocol || "openai", options: [["openai", "OpenAI 兼容"], ["gemini", "Gemini 原生"]] });
-    const modeField = field("OpenAI 接口模式", "api_mode", { value: node?.api_mode === "responses" ? "responses" : "chat", options: [["chat", "Chat Completions (/v1/chat/completions)"], ["responses", "Responses API (/v1/responses)"]] });
-    const syncProto = () => { modeField.hidden = $("select", protoField).value === "gemini"; };
+    const modeField = field("OpenAI 接口模式", "api_mode", {
+      value: node?.api_mode && node.api_mode !== "gemini" ? node.api_mode : "codex_cli",
+      options: [
+        ["codex_cli", "Codex CLI 直连（本地监听）"],
+        ["responses", "Responses API (/v1/responses)"],
+        ["chat", "Chat Completions (/v1/chat/completions)"],
+      ],
+    });
+    const concurrencyField = field("并发上限", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node?.max_concurrency ?? 1, required: true });
+    let useDefaultConcurrency = !node;
+    $("input", concurrencyField).addEventListener("input", () => { useDefaultConcurrency = false; });
+    const syncProto = () => {
+      modeField.hidden = $("select", protoField).value === "gemini";
+      if (useDefaultConcurrency) $("input", concurrencyField).value = !modeField.hidden && $("select", modeField).value === "codex_cli" ? "1" : "2";
+    };
     $("select", protoField).addEventListener("change", syncProto);
+    $("select", modeField).addEventListener("change", syncProto);
     syncProto();
     const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node ? node.enabled : true }), el("span", "", "保存后立即允许作为 Subagent 调用"));
     const grid = append(
@@ -2502,9 +2525,9 @@
       field("API 密钥", "api_key", { type: "password", placeholder: node ? "留空保持已保存密钥不变" : "sk-... 或 AIza...", required: !node, full: true }),
       field("默认模型 ID", "model", { value: node?.model || "", placeholder: "例如 gpt-4.1-mini / gemini-2.5-pro", required: true }),
       field("思考强度（可选）", "effort", { value: node?.effort || "", placeholder: "留空默认" }),
-      field("最高允许权限（免审批直通）", "max_permission_mode", { value: node?.max_permission_mode || "workspace_write", options: saPermOptions, full: true }),
+      field("最高允许权限（免审批直通）", "max_permission_mode", { value: node?.permission_review_required ? "" : (node?.max_permission_mode || "workspace_write"), options: saPermOptions, required: true, full: true }),
       field("用途标签（可选）", "tags", { value: arr(node?.tags).join(", "), placeholder: "fast, review, research" }),
-      field("并发上限", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node?.max_concurrency || 2, required: true }),
+      concurrencyField,
       field("优先级", "priority", { type: "number", min: 1, max: 999, step: 1, value: node?.priority || 50, required: true }),
       enabledRow,
     );
@@ -2555,7 +2578,8 @@
       await loadSubagents();
       if (res.run?.id) await loadSubagentDetail(res.run.id, true);
     });
-    const defaultPerm = prefill.permission_mode || subagentsState.settings?.default_permission_mode || "read_only";
+    const requestedPerm = prefill.permission_mode || subagentsState.settings?.default_permission_mode || "workspace_write";
+    const defaultPerm = saPermRank[requestedPerm] ? requestedPerm : "";
     const stalePrefillNode = Boolean(prefill.node_id && !enabled.some((n) => n.node_id === prefill.node_id));
     const nodeOptions = [
       ...(stalePrefillNode ? [["__invalid__", "原节点已停用或移除（请重新选择）"]] : []),
@@ -2563,17 +2587,18 @@
       ...enabled.map((n) => [n.node_id, `${n.name} · ${n.model} (${saPermLabels[n.max_permission_mode] || n.max_permission_mode})`]),
     ];
     const nodeField = field("目标公益站节点", "node_id", { value: stalePrefillNode ? "__invalid__" : (prefill.node_id || ""), options: nodeOptions, full: true });
-    const permField = field("工具权限（免审批直通）", "permission_mode", { value: defaultPerm, options: saPermOptions, full: true });
-    const wsField = field("工作目录（只读 / 修改模式必填，Full Access 可选）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 E:\\ZMY\\Github\\Agent Switch", full: true });
+    const permField = field("工具权限（免审批直通）", "permission_mode", { value: defaultPerm, options: saPermOptions, required: true, full: true });
+    const wsField = field("工作目录（工作区修改必填，完全访问可选）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 D:\\projects\\demo", full: true });
     const compatHint = el("div", "full-width");
     const submitBtn = $("button[type=submit]", footer);
     const syncPermAndNode = () => {
       const mode = $("select", permField).value;
       const chosenId = $("select", nodeField).value;
-      wsField.hidden = mode === "none";
-      $("input", wsField).required = mode === "read_only" || mode === "workspace_write";
+      $("input", wsField).required = mode === "workspace_write";
       let blockReason = "";
-      if (chosenId === "__invalid__") {
+      if (!mode) {
+        blockReason = "原任务的权限已停用，请为新任务选择权限。";
+      } else if (chosenId === "__invalid__") {
         blockReason = "原任务使用的节点已停用或移除，请重新选择一个已启用节点或切换为「自动路由」。";
       } else if (chosenId) {
         const targetNode = enabled.find((n) => n.node_id === chosenId);
@@ -2605,7 +2630,7 @@
           el("span", "", "启用双区输出契约与原始回复本地隔离"),
         ),
         field("基线假设与约束（每行一条，可选）", "baseline_assumptions", { type: "textarea", value: prefill.baseline_assumptions || "", placeholder: "例如：保持公开接口签名不变", full: true }),
-        field("预期改动路径（每行一条，可选）", "allowed_paths", { type: "textarea", value: prefill.allowed_paths || "", placeholder: "例如：agent_switch/\ntests/", full: true, help: "用于核对 Git 变更。纯文本任务跳过这项检查。" }),
+        field("预期改动路径（每行一条，可选）", "allowed_paths", { type: "textarea", value: prefill.allowed_paths || "", placeholder: "例如：agent_switch/\ntests/", full: true, help: "用于核对指定工作目录中的 Git 变更。" }),
         field("本地验证命令（每行一条，可选）", "verification_commands", { type: "textarea", value: prefill.verification_commands || "", placeholder: "例如：python -m unittest discover -s tests", full: true, help: "任务权限和节点权限上限均为「完全访问」时才可使用。命令由当前 Windows 用户执行。" }),
       ),
     );

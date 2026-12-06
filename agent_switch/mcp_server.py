@@ -21,6 +21,16 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 
 def _mcp_tools() -> list[dict]:
+    permission = {
+        "type": "string",
+        "enum": ["workspace_write", "full_access"],
+        "description": (
+            "workspace_write requires workspace_dir. API tools can edit files there. The native Codex CLI "
+            "can also run commands in its workspace sandbox. full_access can execute commands and access "
+            "files with the current user's permissions."
+        ),
+    }
+    turns = {"type": "integer", "description": "Maximum Agent Switch API turns (1-30, default 10). Native Codex CLI manages its own turns and is limited by timeout_seconds."}
     return [
         {
             "name": "subagent_list_pool",
@@ -38,15 +48,20 @@ def _mcp_tools() -> list[dict]:
             "name": "subagent_spawn",
             "description": (
                 "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
-                "Supports four approval-free permission modes: 'none', 'read_only', 'workspace_write', and 'full_access' "
+                "For nodes configured with api_mode='codex_cli', Agent Switch launches the native local `codex exec` CLI "
+                "directly against the upstream Responses endpoint with an isolated CODEX_HOME (no custom model_catalog_json "
+                "prompt override, no proxy relay, no automatic retries, and no cross-site failover) while passively "
+                "monitoring JSONL progress and notifying upon completion. "
+                "Supports two permission modes, 'workspace_write' and 'full_access' "
                 "(capped by each node's max_permission_mode; tools execute directly without interactive approval). "
                 "Output isolation & audit firewall is ENABLED BY DEFAULT for all subagents: prompts automatically receive "
                 "the two-zone <DERIVATION_LOG> + <DELIVERY_SUMMARY_JSON> contract, raw prose is quarantined to disk and "
                 "excluded from default MCP responses. Tasks with workspace read access can audit Git changes against "
                 "allowed_paths. Local verification commands and external quarantine directories require full_access "
                 "for both the task and the node. "
-                "For long tasks, set wait=false to return run_id immediately with zero idle token cost, then check progress "
-                "later via subagent_status (in Antigravity, you can pair wait=false with the schedule tool to wake up automatically)."
+                "For long tasks (especially codex_cli runs), set wait=false to return run_id immediately with zero idle "
+                "token cost; Agent Switch monitors the child process and notifies on completion, then check progress "
+                "via subagent_status."
             ),
             "inputSchema": {
                 "type": "object",
@@ -58,20 +73,16 @@ def _mcp_tools() -> list[dict]:
                     "model": {"type": "string", "description": "Optional model ID override supported by the chosen node."},
                     "effort": {"type": "string", "description": "Optional reasoning/thinking effort (e.g. low, medium, high)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional routing tags when node_id is omitted."},
-                    "permission_mode": {
-                        "type": "string",
-                        "enum": ["none", "read_only", "workspace_write", "full_access"],
-                        "description": "Approval-free tool tier: 'none' (text only), 'read_only' (list/read/search in workspace_dir), 'workspace_write' (also write/edit/delete in workspace_dir), or 'full_access' (also run_command).",
-                    },
-                    "workspace_dir": {"type": "string", "description": "Absolute path to workspace directory (required for read_only and workspace_write; optional default cwd for full_access)."},
+                    "permission_mode": permission,
+                    "workspace_dir": {"type": "string", "description": "Absolute path to the workspace. Required for workspace_write and optional for full_access."},
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
                     "wait": {"type": "boolean", "description": "If true, wait for completion and return the quarantined summary (default true). Set false for async fire-and-check."},
-                    "allow_failover": {"type": "boolean", "description": "Auto-switch to another healthy enabled node on 429/5xx after in-place retries (default true)."},
-                    "max_turns": {"type": "integer", "description": "Maximum LLM/tool turns (1-30, default 10)."},
-                    "timeout_seconds": {"type": "integer", "description": "Per-request/wait timeout in seconds (15-600, default 180)."},
+                    "allow_failover": {"type": "boolean", "description": "Allow API tasks to switch nodes after transient failures (default true). Native Codex CLI tasks stay on their selected node."},
+                    "max_turns": turns,
+                    "timeout_seconds": {"type": "integer", "description": "Per-request/wait timeout in seconds (15-1800, default 180)."},
                     "output_isolation": {"type": "boolean", "description": "Enable output isolation firewall & audit (defaults to Agent Switch setting, true by default)."},
                     "baseline_assumptions": {"type": "array", "items": {"type": "string"}, "description": "Baseline assumptions/invariants the subagent must preserve or explicitly report in assumption_changes."},
-                    "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected relative paths for the Git change audit. Text-only tasks skip this audit."},
+                    "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected paths relative to workspace_dir for the Git change audit."},
                     "verification_commands": {"type": "array", "items": {"type": "string"}, "description": "Local commands to run after completion, with output saved on disk. Both permission_mode and the node's max_permission_mode must be full_access."},
                     "verify_timeout_seconds": {"type": "integer", "description": "Per-command timeout for verification_commands in seconds (5-300, default 120)."},
                     "auto_repair_format": {"type": "boolean", "description": "If the subagent omits <DELIVERY_SUMMARY_JSON>, trigger a 1-shot format-only repair turn on the subagent (default true)."},
@@ -94,7 +105,7 @@ def _mcp_tools() -> list[dict]:
                 "properties": {
                     "tasks": {
                         "type": "array",
-                        "description": "List of task objects (title, prompt, role, node_id, model, effort, tags, permission_mode, workspace_dir, max_turns, allow_failover, output_isolation, baseline_assumptions, allowed_paths, verification_commands, verify_timeout_seconds, auto_repair_format, quarantine_dir).",
+                        "description": "Subtasks to dispatch. Each task specifies its own workspace, permissions, and execution timeout.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -105,9 +116,10 @@ def _mcp_tools() -> list[dict]:
                                 "model": {"type": "string"},
                                 "effort": {"type": "string"},
                                 "tags": {"type": "array", "items": {"type": "string"}},
-                                "permission_mode": {"type": "string", "enum": ["none", "read_only", "workspace_write", "full_access"]},
+                                "permission_mode": permission,
                                 "workspace_dir": {"type": "string"},
-                                "max_turns": {"type": "integer"},
+                                "max_turns": turns,
+                                "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (15-1800, default 180)."},
                                 "allow_failover": {"type": "boolean"},
                                 "output_isolation": {"type": "boolean"},
                                 "baseline_assumptions": {"type": "array", "items": {"type": "string"}},
@@ -507,6 +519,7 @@ class SubagentMCP:
                         parent_id=parent_id,
                         client_source=client_source,
                         max_turns=item.get("max_turns") or 10,
+                        timeout_seconds=item.get("timeout_seconds") or 180,
                         allow_failover=item.get("allow_failover"),
                         **_isolation_spawn_kwargs(item),
                     )

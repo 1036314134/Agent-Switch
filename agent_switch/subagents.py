@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 
 from .aggregation import MODEL_ID, model_list
+from .codex_cli_runner import run_codex_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, _normalize_anyrouter_tool_limits, validate_upstream
 from .subagent_isolation import (
@@ -41,8 +42,8 @@ from .subagent_isolation import (
 from .telemetry import count, utc_now
 
 
-API_MODES = ("responses", "chat", "gemini")
-PERMISSION_MODES = ("none", "read_only", "workspace_write", "full_access")
+API_MODES = ("codex_cli", "responses", "chat", "gemini")
+PERMISSION_MODES = ("workspace_write", "full_access")
 PERMISSION_RANK = {"none": 0, "read_only": 1, "workspace_write": 2, "full_access": 3}
 PERMISSION_LABELS = {
     "none": "纯文本推理",
@@ -73,7 +74,7 @@ DEFAULT_SUBAGENT_SETTINGS = {
     "retention_max_runs": 100,
     "retention_days": 7,
     "notify_on_complete": True,
-    "default_permission_mode": "read_only",
+    "default_permission_mode": "workspace_write",
     "output_isolation": True,
 }
 
@@ -144,8 +145,12 @@ def _default_api_mode(provider: dict) -> str:
     if provider.get("protocol") == "gemini":
         return "gemini"
     if provider.get("client") == "codex":
-        return "responses"
+        return "codex_cli"
     return "chat"
+
+
+def _default_concurrency(api_mode: str) -> int:
+    return 1 if api_mode == "codex_cli" else 2
 
 
 def _normalize_endpoint_url(url: str, protocol: str, allow_local: bool) -> str:
@@ -157,12 +162,16 @@ def _normalize_endpoint_url(url: str, protocol: str, allow_local: bool) -> str:
     return cleaned
 
 
-def _resolve_node_max_permission(cfg: dict) -> str:
+def _resolve_node_max_permission(cfg: dict, *, new_node: bool = False) -> str:
     mode = cfg.get("max_permission_mode")
-    if mode in PERMISSION_MODES:
+    if cfg.get("allow_tools") is False:
+        return "none"
+    if mode in PERMISSION_RANK:
         return mode
-    # Before permission tiers, enabling tools granted read-only workspace access.
-    return "read_only" if cfg.get("allow_tools", True) is True else "none"
+    if new_node and "allow_tools" not in cfg:
+        return "workspace_write"
+    # A pre-tier rule granted, at most, workspace reads. Never upgrade it implicitly.
+    return "read_only"
 
 
 def _check_isolation_permission(mode: str, verification_commands: list[str], custom_quarantine: bool):
@@ -174,13 +183,24 @@ def _requested_node_permission(data: dict, current: str) -> str:
     if "max_permission_mode" in data:
         mode = str(data["max_permission_mode"] or "").strip()
         if mode not in PERMISSION_MODES:
-            raise ValueError("最高允许权限必须是 none、read_only、workspace_write 或 full_access。")
+            raise ValueError("最高允许权限必须是 workspace_write 或 full_access。")
         return mode
     if "allow_tools" in data:
         if not isinstance(data["allow_tools"], bool):
             raise ValueError("工具权限设置必须是布尔值。")
         return _resolve_node_max_permission(data)
     return current
+
+
+def _node_enabled(data: dict, default: bool, mode: str) -> bool:
+    enabled = data.get("enabled", default)
+    if not isinstance(enabled, bool):
+        raise ValueError("启用开关必须是布尔值。")
+    if mode not in PERMISSION_MODES:
+        if data.get("enabled") is True:
+            raise ValueError("此节点使用旧权限，请先选择 workspace_write 或 full_access 再启用。")
+        return False
+    return enabled
 
 
 def _tool_definitions(permission_mode: str = "read_only") -> list[dict]:
@@ -1109,12 +1129,13 @@ class SubagentManager:
     """Manages Subagent pool rules, concurrency scheduling, run trees, and SSE updates."""
 
     def __init__(self, store, telemetry, origin: str, *, allow_local_upstream: bool = False,
-                 on_notify=None):
+                 on_notify=None, codex_command=None):
         self.store = store
         self.telemetry = telemetry
         self.origin = origin
         self.allow_local = allow_local_upstream
         self._on_notify = on_notify
+        self.codex_command = codex_command
         self.turn_retry_delays = DEFAULT_TURN_RETRY_DELAYS
         self.db_path = Path(store.root) / "subagents.sqlite3"
         self.quarantine_root = Path(store.root) / "subagent_quarantine"
@@ -1319,12 +1340,16 @@ class SubagentManager:
             cached = [m for m in (cfg.get("cached_models") or []) if isinstance(m, str) and MODEL_ID.fullmatch(m)]
             models = model_list(prov["model"], list(prov.get("extra_models", [])) + cached)
             selected_model = cfg.get("model") if cfg.get("model") in models or (isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"])) else prov["model"]
-            api_mode = cfg.get("api_mode") if cfg.get("api_mode") in API_MODES else _default_api_mode(prov)
+            new_node = node_id not in rules or set(cfg) == {"cached_models"}
+            default_api = _default_api_mode(prov)
+            if not new_node and default_api == "codex_cli":
+                default_api = "responses"
+            api_mode = cfg.get("api_mode") if cfg.get("api_mode") in API_MODES else default_api
             if prov.get("protocol") == "gemini":
                 api_mode = "gemini"
             elif api_mode == "gemini":
-                api_mode = _default_api_mode(prov)
-            max_perm = _resolve_node_max_permission(cfg)
+                api_mode = default_api
+            max_perm = _resolve_node_max_permission(cfg, new_node=new_node)
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -1341,14 +1366,15 @@ class SubagentManager:
                 "model": selected_model,
                 "available_models": models,
                 "effort": cfg.get("effort", prov.get("effort", "")),
-                "enabled": False if hidden else bool(cfg.get("enabled", False)),
+                "enabled": not hidden and max_perm in PERMISSION_MODES and bool(cfg.get("enabled", False)),
                 "hidden": hidden,
                 "tags": _clean_tags(cfg.get("tags", [])),
-                "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or 2))),
+                "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or _default_concurrency(api_mode)))),
                 "priority": max(1, min(999, int(cfg.get("priority") or 50))),
                 "cooldown_seconds": max(5, min(600, int(cfg.get("cooldown_seconds") or 60))),
                 "max_permission_mode": max_perm,
-                "allow_tools": max_perm != "none",
+                "permission_review_required": max_perm not in PERMISSION_MODES,
+                "allow_tools": max_perm in PERMISSION_MODES,
                 "active_runs": active,
                 "queued_runs": queued,
                 "cooldown_remaining": cooldown_rem,
@@ -1366,7 +1392,7 @@ class SubagentManager:
             api_mode = cfg.get("api_mode") if cfg.get("api_mode") in API_MODES else ep.get("api_mode", "chat")
             if ep.get("protocol") == "gemini":
                 api_mode = "gemini"
-            max_perm = _resolve_node_max_permission(cfg)
+            max_perm = _resolve_node_max_permission({**ep, **cfg})
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -1383,14 +1409,15 @@ class SubagentManager:
                 "model": selected_model,
                 "available_models": models,
                 "effort": cfg.get("effort", ep.get("effort", "")),
-                "enabled": bool(cfg.get("enabled", True)),
+                "enabled": max_perm in PERMISSION_MODES and bool(cfg.get("enabled", True)),
                 "hidden": False,
                 "tags": _clean_tags(cfg.get("tags", ep.get("tags", []))),
-                "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or ep.get("max_concurrency") or 2))),
+                "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or ep.get("max_concurrency") or _default_concurrency(api_mode)))),
                 "priority": max(1, min(999, int(cfg.get("priority") or ep.get("priority") or 50))),
                 "cooldown_seconds": max(5, min(600, int(cfg.get("cooldown_seconds") or 60))),
                 "max_permission_mode": max_perm,
-                "allow_tools": max_perm != "none",
+                "permission_review_required": max_perm not in PERMISSION_MODES,
+                "allow_tools": max_perm in PERMISSION_MODES,
                 "active_runs": active,
                 "queued_runs": queued,
                 "cooldown_remaining": cooldown_rem,
@@ -1415,16 +1442,13 @@ class SubagentManager:
             raise ValueError(f"节点「{node['name']}」缺少 API 密钥。")
         return api_key
 
-    def _resolve_live_node_and_key(self, expected_node: dict) -> tuple[dict, str]:
-        """Atomically read current node config & key under store.lock to avoid base_url/key mismatch."""
-        with self.store.lock:
-            live = self._find_node(expected_node["node_id"])
-            if not live or not live.get("enabled"):
-                raise UpstreamCallError(f"节点「{expected_node['name']}」已被删除或停用。", retryable=True)
-            if live["base_url"] != expected_node["base_url"] or live["protocol"] != expected_node["protocol"]:
-                raise ValueError(f"节点「{live['name']}」的地址或协议在排队期间已变更，已中止旧任务以防密钥错发。")
-            api_key = self._node_api_key(live)
-            return live, api_key
+    def _require_execution_node(self, expected: dict, permission_mode: str) -> dict:
+        live = self._find_node(expected["node_id"])
+        if not live or not live["enabled"] or PERMISSION_RANK[live["max_permission_mode"]] < PERMISSION_RANK[permission_mode]:
+            raise ValueError(f"节点「{expected['name']}」已停用或权限已调低，已停止此任务。")
+        if any(live[key] != expected[key] for key in ("base_url", "protocol", "api_mode")):
+            raise ValueError(f"节点「{live['name']}」的地址、协议或接口模式已变更，已停止此任务。")
+        return live
 
     def fetch_node_models(self, node_id: str) -> dict:
         """Explicit user-triggered model discovery for a single configured node (never called automatically)."""
@@ -1541,8 +1565,8 @@ class SubagentManager:
             api_mode = str(data.get("api_mode", node["api_mode"])).strip()
             if node["protocol"] == "gemini":
                 api_mode = "gemini"
-            elif api_mode not in ("responses", "chat"):
-                raise ValueError("OpenAI 协议节点的接口模式仅支持 responses 或 chat。")
+            elif api_mode not in ("codex_cli", "responses", "chat"):
+                raise ValueError("OpenAI 协议节点的接口模式仅支持 codex_cli、responses 或 chat。")
             model = str(data.get("model", node["model"])).strip()
             if not model or not MODEL_ID.fullmatch(model):
                 raise ValueError("模型 ID 格式无效。")
@@ -1551,8 +1575,12 @@ class SubagentManager:
             effort = str(data.get("effort", node["effort"])).strip()
             if effort and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", effort):
                 raise ValueError("思考强度格式无效。")
+            old_rule = self._pool_map(self.store.read()).get(node_id) or {}
+            default_concurrency = node["max_concurrency"]
+            if node["api_mode"] != api_mode and "max_concurrency" not in old_rule:
+                default_concurrency = _default_concurrency(api_mode)
             try:
-                max_conc = int(data.get("max_concurrency", node["max_concurrency"]))
+                max_conc = int(data.get("max_concurrency", default_concurrency))
                 priority = int(data.get("priority", node["priority"]))
                 cooldown = int(data.get("cooldown_seconds", node["cooldown_seconds"]))
             except (TypeError, ValueError):
@@ -1564,8 +1592,9 @@ class SubagentManager:
             if not 5 <= cooldown <= 600:
                 raise ValueError("熔断冷却时间需在 5 至 600 秒之间。")
             max_perm = _requested_node_permission(data, node["max_permission_mode"])
+            enabled = _node_enabled(data, enabled, max_perm)
             tags = _clean_tags(data.get("tags", node["tags"]))
-            old_cached = (self._pool_map(self.store.read()).get(node_id) or {}).get("cached_models")
+            old_cached = old_rule.get("cached_models")
             entry = {
                 "enabled": enabled,
                 "api_mode": api_mode,
@@ -1602,17 +1631,19 @@ class SubagentManager:
             old = next((item for item in endpoints if item["id"] == eid), {}) if eid else {}
             if eid and not old:
                 raise ValueError("指定的独立节点不存在。")
+            old_rule = self._pool_map(state).get("endpoint:" + eid) or {}
             name = str(data.get("name", old.get("name", ""))).strip()
             if not name or len(name) > 80:
                 raise ValueError("请输入 1–80 字符的节点名称。")
             protocol = str(data.get("protocol", old.get("protocol", "openai"))).strip()
             if protocol not in ("openai", "gemini"):
                 raise ValueError("协议仅支持 openai 或 gemini。")
-            api_mode = str(data.get("api_mode", old.get("api_mode", "gemini" if protocol == "gemini" else "chat"))).strip()
+            previous_mode = old_rule.get("api_mode", old.get("api_mode", "chat" if old else "codex_cli"))
+            api_mode = str(data.get("api_mode", previous_mode)).strip()
             if protocol == "gemini":
                 api_mode = "gemini"
-            elif api_mode not in ("chat", "responses"):
-                raise ValueError("OpenAI 节点接口模式仅支持 chat 或 responses。")
+            elif api_mode not in ("codex_cli", "chat", "responses"):
+                raise ValueError("OpenAI 节点接口模式仅支持 codex_cli、chat 或 responses。")
             url = _normalize_endpoint_url(data.get("base_url", old.get("base_url", "")), protocol, self.allow_local)
             if url.startswith(self.origin + "/") or url == self.origin:
                 raise ValueError("上游地址不能指向 Agent Switch 自身。")
@@ -1637,9 +1668,11 @@ class SubagentManager:
             if not secret.get("api_key"):
                 raise ValueError("请输入该节点的 API 密钥。")
             node_id = "endpoint:" + eid
-            old_rule = self._pool_map(state).get(node_id) or {}
-            max_perm = _requested_node_permission(data, _resolve_node_max_permission(old_rule))
-            self.store.put_secret("subagent_endpoint:" + eid, secret)
+            old_perm = _resolve_node_max_permission({**old, **old_rule}, new_node=not old)
+            max_perm = _requested_node_permission(data, old_perm)
+            previously_enabled = bool(old_rule.get("enabled", True)) and (not old or old_perm in PERMISSION_MODES)
+            enabled = _node_enabled(data, previously_enabled, max_perm)
+            max_concurrency = data.get("max_concurrency", old_rule.get("max_concurrency")) or _default_concurrency(api_mode)
             item = {
                 "id": eid,
                 "name": name,
@@ -1652,14 +1685,14 @@ class SubagentManager:
                 "has_key": True,
             }
             pool_entry = {
-                "enabled": bool(data.get("enabled", True)),
+                "enabled": enabled,
                 "api_mode": api_mode,
                 "model": model,
                 "effort": effort,
-                "tags": _clean_tags(data.get("tags", [])),
-                "max_concurrency": max(1, min(16, int(data.get("max_concurrency") or 2))),
-                "priority": max(1, min(999, int(data.get("priority") or 50))),
-                "cooldown_seconds": max(5, min(600, int(data.get("cooldown_seconds") or 60))),
+                "tags": _clean_tags(data.get("tags", old_rule.get("tags", []))),
+                "max_concurrency": max(1, min(16, int(max_concurrency))),
+                "priority": max(1, min(999, int(data.get("priority", old_rule.get("priority")) or 50))),
+                "cooldown_seconds": max(5, min(600, int(data.get("cooldown_seconds", old_rule.get("cooldown_seconds")) or 60))),
                 "max_permission_mode": max_perm,
                 "allow_tools": max_perm != "none",
             }
@@ -1668,6 +1701,7 @@ class SubagentManager:
                 s["subagent_endpoints"] = [e for e in s.get("subagent_endpoints", []) if e["id"] != eid] + [item]
                 s["settings"].setdefault("subagent_pool", {})[node_id] = pool_entry
 
+            self.store.put_secret("subagent_endpoint:" + eid, secret)
             self.store.update(mutate)
         self._broadcast("pool_updated", {"node_id": node_id})
         return {"endpoint": item, "pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": "独立公益站节点已保存；未发起任何模型调用。"}
@@ -1905,7 +1939,7 @@ class SubagentManager:
 
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
                      model: str | None = None, exclude: set[str] | None = None,
-                     min_permission: str = "none") -> dict:
+                     min_permission: str = "workspace_write") -> dict:
         exclude = exclude or set()
         req_rank = PERMISSION_RANK.get(min_permission, 0)
         pool = self.list_pool()
@@ -1919,6 +1953,8 @@ class SubagentManager:
                 if hidden_match:
                     raise ValueError(f"节点「{hidden_match['name']}」已从 Subagent 调度池移出，未启用。")
                 raise ValueError(f"未找到节点「{node_id}」。")
+            if node["permission_review_required"]:
+                raise ValueError(f"节点「{node['name']}」的旧权限已停用，请重新选择最高允许权限后启用。")
             if not node["enabled"]:
                 raise ValueError(f"节点「{node['name']}」尚未在 Subagent 链接池中勾选启用。")
             if PERMISSION_RANK.get(node.get("max_permission_mode", "none"), 0) < req_rank:
@@ -1957,57 +1993,45 @@ class SubagentManager:
         ))
         return chosen_pool[0]
 
-    def _acquire_slot(self, run_id: str, node: dict, cancel_event: threading.Event):
+    def _acquire_slot(self, run_id: str, node: dict, permission_mode: str, cancel_event: threading.Event):
         node_id = node["node_id"]
-        max_conc = node["max_concurrency"]
-        queued_marked = False
-        cooldown_logged = False
-        with self._sched_cond:
+        queue_reason = None
+        try:
             while True:
                 if cancel_event.is_set() or self._closing:
-                    if queued_marked:
-                        self._queued_counts[node_id] = max(0, self._queued_counts.get(node_id, 0) - 1)
                     raise RunCancelled()
-                cd_rem = self._cooldowns.get(node_id, 0.0) - time.monotonic()
-                if cd_rem > 0:
-                    if not queued_marked:
-                        queued_marked = True
-                        self._queued_counts[node_id] = self._queued_counts.get(node_id, 0) + 1
-                    if not cooldown_logged:
-                        cooldown_logged = True
-                        self._sched_cond.release()
-                        try:
-                            self._update_run(
-                                run_id, only_if_active=True, status="queued",
-                                current_action=f"节点熔断冷却中 · 等待 {node['name']} 恢复",
-                            )
-                            self._add_step(run_id, "status", "等待冷却恢复", f"节点 {node['name']} 冷却剩余约 {max(1, int(cd_rem))}s")
-                            self._broadcast("pool_updated", {"node_id": node_id})
-                        finally:
-                            self._sched_cond.acquire()
-                    self._sched_cond.wait(timeout=min(0.5, cd_rem))
-                    continue
-                active = self._active_slots.get(node_id, 0)
-                if active < max_conc:
-                    if queued_marked:
-                        self._queued_counts[node_id] = max(0, self._queued_counts.get(node_id, 0) - 1)
-                    self._active_slots[node_id] = active + 1
-                    self._broadcast("pool_updated", {"node_id": node_id})
-                    return
-                if not queued_marked:
-                    queued_marked = True
-                    self._queued_counts[node_id] = self._queued_counts.get(node_id, 0) + 1
-                    self._sched_cond.release()
-                    try:
-                        self._update_run(
-                            run_id, only_if_active=True, status="queued",
-                            current_action=f"并发队列 · 等待 {node['name']} 空闲槽位",
-                        )
-                        self._add_step(run_id, "status", "进入并发队列", f"节点 {node['name']} 已达并发上限 ({max_conc})")
+                # Do not acquire the store lock while holding the scheduler lock.
+                live = self._require_execution_node(node, permission_mode)
+                with self._sched_cond:
+                    cooldown = self._cooldowns.get(node_id, 0.0) - time.monotonic()
+                    active = self._active_slots.get(node_id, 0)
+                    if cooldown <= 0 and active < live["max_concurrency"]:
+                        self._active_slots[node_id] = active + 1
                         self._broadcast("pool_updated", {"node_id": node_id})
-                    finally:
-                        self._sched_cond.acquire()
-                self._sched_cond.wait(timeout=0.5)
+                        return
+                    reason = "cooldown" if cooldown > 0 else "capacity"
+                    if reason == queue_reason:
+                        self._sched_cond.wait(timeout=min(0.5, cooldown) if cooldown > 0 else 0.5)
+                        continue
+                    if queue_reason is None:
+                        self._queued_counts[node_id] = self._queued_counts.get(node_id, 0) + 1
+                    queue_reason = reason
+                if reason == "cooldown":
+                    action = f"节点熔断冷却中 · 等待 {node['name']} 恢复"
+                    title = "等待冷却恢复"
+                    detail = f"节点 {node['name']} 冷却剩余约 {max(1, int(cooldown))}s"
+                else:
+                    action = f"并发队列 · 等待 {node['name']} 空闲槽位"
+                    title = "进入并发队列"
+                    detail = f"节点 {node['name']} 已达并发上限 ({live['max_concurrency']})"
+                self._update_run(run_id, only_if_active=True, status="queued", current_action=action)
+                self._add_step(run_id, "status", title, detail)
+                self._broadcast("pool_updated", {"node_id": node_id})
+        finally:
+            if queue_reason is not None:
+                with self._sched_cond:
+                    self._queued_counts[node_id] -= 1
+                self._broadcast("pool_updated", {"node_id": node_id})
 
     def _release_slot(self, node_id: str):
         with self._sched_cond:
@@ -2041,29 +2065,25 @@ class SubagentManager:
         role = _clip(str(role or "Worker").strip() or "Worker", 40)
         settings = self.get_settings()
         if not permission_mode or not str(permission_mode).strip():
-            default_perm = settings["default_permission_mode"]
-            if default_perm in ("read_only", "workspace_write") and not (workspace_dir and str(workspace_dir).strip()):
-                permission_mode = "none"
-            else:
-                permission_mode = default_perm
+            permission_mode = settings["default_permission_mode"]
         permission_mode = str(permission_mode).strip()
         if permission_mode not in PERMISSION_MODES:
-            raise ValueError("权限模式仅支持 none、read_only、workspace_write 或 full_access。")
+            raise ValueError("权限模式仅支持 workspace_write 或 full_access。")
         verify_cmds = to_string_list(verification_commands)[:16]
         requested_quarantine = str(quarantine_dir or "").strip()
         custom_quarantine = bool(requested_quarantine and Path(requested_quarantine) != self.quarantine_root)
         _check_isolation_permission(permission_mode, verify_cmds, custom_quarantine)
         resolved_workspace = None
-        if permission_mode != "none" and workspace_dir and str(workspace_dir).strip():
+        if workspace_dir and str(workspace_dir).strip():
             wp = Path(str(workspace_dir).strip()).expanduser().resolve()
             if not wp.is_dir():
                 raise ValueError(f"工作目录不存在：{workspace_dir}")
             resolved_workspace = str(wp)
-        elif permission_mode in ("read_only", "workspace_write"):
+        elif permission_mode == "workspace_write":
             raise ValueError(f"使用「{PERMISSION_LABELS[permission_mode]}」模式时，必须提供有效的 workspace_dir。")
         try:
             max_turns = max(1, min(MAX_TURNS_LIMIT, int(max_turns or DEFAULT_MAX_TURNS)))
-            timeout_seconds = max(15, min(600, int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)))
+            timeout_seconds = max(15, min(1800, int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)))
             verify_timeout = max(5, min(300, int(verify_timeout_seconds or DEFAULT_VERIFY_TIMEOUT_SECONDS)))
         except (TypeError, ValueError):
             raise ValueError("轮次上限、超时时间和验证超时必须是整数。") from None
@@ -2079,7 +2099,11 @@ class SubagentManager:
                                    min_permission=permission_mode)
         chosen_model = str(model).strip() if model and MODEL_ID.fullmatch(str(model).strip()) else chosen["model"]
         chosen_effort = str(effort).strip() if effort is not None and str(effort).strip() else chosen.get("effort", "")
-        if allow_failover is None:
+        if chosen["api_mode"] == "codex_cli":
+            # The native session handles the conversation on its selected endpoint.
+            allow_failover = False
+            auto_repair = False
+        elif allow_failover is None:
             allow_failover = True
 
         run_id = uuid.uuid4().hex[:16]
@@ -2193,7 +2217,7 @@ class SubagentManager:
         return run_obj
 
     def wait(self, run_ids: list[str], *, timeout_seconds: int = 300, parent_run_id: str | None = None) -> list[dict]:
-        deadline = time.monotonic() + max(1, min(900, int(timeout_seconds or 300)))
+        deadline = time.monotonic() + max(1, min(1800, int(timeout_seconds or 300)))
         parent_prev_status = None
         parent_prev_action = None
         if parent_run_id:
@@ -2261,7 +2285,8 @@ class SubagentManager:
     # --- Execution Loop ---
 
     def _record_telemetry(self, node: dict, model: str, effort: str, resp: dict | None,
-                          latency_ms: int, status: str, http_status: int | None, error_code: str | None = None):
+                          latency_ms: int, status: str, http_status: int | None, error_code: str | None = None,
+                          *, usage_source: str | None = None):
         event = {
             "timestamp": utc_now(),
             "source": "subagent",
@@ -2285,7 +2310,7 @@ class SubagentManager:
             "cached_input_tokens": (resp or {}).get("cached_input_tokens"),
             "output_tokens": (resp or {}).get("output_tokens"),
             "reasoning_tokens": (resp or {}).get("reasoning_tokens"),
-            "usage_source": "subagent_response" if resp else None,
+            "usage_source": usage_source or ("subagent_response" if resp else None),
         }
         if urllib.parse.urlsplit(node["base_url"]).hostname == "anyrouter.top":
             event["pricing_origin"] = "anyrouter.top"
@@ -2312,21 +2337,129 @@ class SubagentManager:
             gemini_contents, tools, effort, timeout_seconds,
         )
 
+    def _run_on_codex_cli(self, run_id: str, node: dict, api_key: str, model: str, effort: str, prompt: str,
+                          effective_mode: str, workspace_dir: str | None, timeout_seconds: int,
+                          cancel_event: threading.Event, acc_usage: dict, exec_state: dict,
+                          isolation_cfg: dict) -> dict:
+        self._update_run(
+            run_id, only_if_active=True, status="running",
+            current_action=f"启动 Codex CLI 直连 · {node['name']} ({model})",
+            node_id=node["node_id"], provider_id=node["provider_id"],
+            provider_name=node["name"], protocol=node["protocol"],
+            api_mode="codex_cli", model=model, effort=effort,
+        )
+        started = time.monotonic()
+
+        def on_action(text: str):
+            self._update_run(run_id, only_if_active=True, status="running", current_action=text)
+
+        def on_step(kind: str, title: str, detail: str):
+            self._add_step(run_id, kind, title, detail)
+
+        def on_usage(usage: dict):
+            for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"):
+                val = usage.get(key)
+                if val is not None:
+                    acc_usage[key] = val
+                    acc_usage["has_usage"] = True
+            if acc_usage["has_usage"]:
+                self._update_run(
+                    run_id, only_if_active=True,
+                    input_tokens=acc_usage["input_tokens"],
+                    cached_input_tokens=acc_usage["cached_input_tokens"],
+                    output_tokens=acc_usage["output_tokens"],
+                    reasoning_tokens=acc_usage["reasoning_tokens"],
+                )
+
+        def on_side_effect():
+            exec_state["side_effect"] = True
+
+        def check_cli_state():
+            if self._closing:
+                return True
+            self._require_execution_node(node, effective_mode)
+            return False
+
+        q_dir = isolation_cfg.get("quarantine_dir") if isolation_cfg.get("enabled") else None
+        cli_result = run_codex_cli_direct(
+            base_url=_normalize_endpoint_url(node["base_url"], "openai", self.allow_local),
+            api_key=api_key,
+            model=model,
+            effort=effort,
+            prompt=prompt,
+            permission_mode=effective_mode,
+            workspace_dir=workspace_dir,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+            closing_check=check_cli_state,
+            node_name=node["name"],
+            quarantine_dir=q_dir,
+            runtime_root=Path(self.store.root) / "codex_cli_runs",
+            codex_command=self.codex_command,
+            on_action=on_action,
+            on_step=on_step,
+            on_usage=on_usage,
+            on_side_effect=on_side_effect,
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+
+        if cli_result.get("cancelled"):
+            raise RunCancelled()
+
+        usage_obj = cli_result.get("usage")
+        if isinstance(usage_obj, dict):
+            on_usage(usage_obj)
+
+        if cli_result.get("failed"):
+            http_status = cli_result.get("http_status")
+            self._record_telemetry(
+                node, model, effort, usage_obj, elapsed_ms, "error", http_status,
+                "upstream_http_error" if http_status else "codex_cli_failed",
+                usage_source="codex_cli_json" if usage_obj else None,
+            )
+            if http_status in RETRYABLE_HTTP_CODES:
+                with self._sched_cond:
+                    self._cooldowns[node["node_id"]] = time.monotonic() + node["cooldown_seconds"]
+                self._broadcast("pool_updated", {"node_id": node["node_id"]})
+            raise UpstreamCallError(
+                cli_result.get("error_message") or "Codex CLI 执行失败。",
+                http_status=http_status,
+                retryable=False,
+            )
+
+        self._record_telemetry(
+            node, model, effort, usage_obj, elapsed_ms, "success", cli_result.get("http_status") or 200,
+            usage_source="codex_cli_json" if usage_obj else None,
+        )
+        final_text = cli_result.get("text") or ""
+        iso_enabled = bool(isolation_cfg.get("enabled"))
+        extraction = extract_and_sanitize_message(final_text) if iso_enabled else None
+        format_status = ("sanitized_ok" if extraction["parsed_ok"] else "quarantined_unstructured") if iso_enabled else "bypassed"
+        return {
+            "text": final_text[:MAX_RESULT_TEXT],
+            "http_status": cli_result.get("http_status") or 200,
+            "usage": {k: acc_usage[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")} if acc_usage["has_usage"] else None,
+            "extraction": extraction,
+            "format_status": format_status,
+            "cli_events_path": cli_result.get("cli_events_path"),
+            "cli_stderr_path": cli_result.get("cli_stderr_path"),
+        }
+
     def _run_on_node(self, run_id: str, node: dict, model: str, effort: str, prompt: str,
                      permission_mode: str, workspace_dir: str | None, max_turns: int,
                      timeout_seconds: int, cancel_event: threading.Event,
                      acc_usage: dict, exec_state: dict, isolation_cfg: dict) -> dict:
-        live_node, api_key = self._resolve_live_node_and_key(node)
-        node = live_node
+        with self.store.lock:
+            node = self._require_execution_node(node, permission_mode)
+            api_key = self._node_api_key(node)
         validate_upstream(node["base_url"], self.allow_local)
-        eff_rank = min(
-            PERMISSION_RANK.get(permission_mode, 0),
-            PERMISSION_RANK[_resolve_node_max_permission(node)],
-        )
-        effective_mode = PERMISSION_MODES[eff_rank]
-        _check_isolation_permission(effective_mode, isolation_cfg["verification_commands"], isolation_cfg["custom_quarantine"])
-        tools = _tool_definitions(effective_mode)
-        use_tools = bool(tools) and (effective_mode == "full_access" or bool(workspace_dir))
+        _check_isolation_permission(permission_mode, isolation_cfg["verification_commands"], isolation_cfg["custom_quarantine"])
+        if node["api_mode"] == "codex_cli":
+            return self._run_on_codex_cli(
+                run_id, node, api_key, model, effort, prompt, permission_mode,
+                workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
+            )
+        tools = _tool_definitions(permission_mode)
         workspace = Path(workspace_dir) if workspace_dir else None
 
         system_prompt = (
@@ -2335,23 +2468,17 @@ class SubagentManager:
             "All granted tools run directly without interactive user approval—never stop to ask for confirmation or approval; "
             "execute the task directly and report what you did."
         )
-        if use_tools:
-            if effective_mode == "read_only":
-                system_prompt += (
-                    f" You have read-only tools confined to workspace '{workspace_dir}'. "
-                    "Inspect only the necessary files and then provide your final answer."
-                )
-            elif effective_mode == "workspace_write":
-                system_prompt += (
-                    f" You have workspace read/write tools (list_dir, read_file, search_text, write_file, edit_file, delete_file) "
-                    f"confined to '{workspace_dir}'. Apply changes carefully and verify what you modified."
-                )
-            else:
-                ws_note = f" Default working directory is '{workspace_dir}'." if workspace_dir else ""
-                system_prompt += (
-                    " You have full_access tools including file read/write/edit/delete and direct shell execution (run_command)."
-                    + ws_note + " Execute commands directly without asking for approval and summarize verified results."
-                )
+        if permission_mode == "workspace_write":
+            system_prompt += (
+                f" You have workspace read/write tools (list_dir, read_file, search_text, write_file, edit_file, delete_file) "
+                f"confined to '{workspace_dir}'. Apply changes carefully and verify what you modified."
+            )
+        else:
+            ws_note = f" Default working directory is '{workspace_dir}'." if workspace_dir else ""
+            system_prompt += (
+                " You have full_access tools including file read/write/edit/delete and direct shell execution (run_command)."
+                + ws_note + " Execute commands directly without asking for approval and summarize verified results."
+            )
 
         api_mode = node["api_mode"]
         responses_input = [{"role": "user", "content": prompt}]
@@ -2376,12 +2503,13 @@ class SubagentManager:
             for retry_idx in range(len(retry_delays) + 1):
                 if cancel_event.is_set() or self._closing:
                     raise RunCancelled()
+                self._require_execution_node(node, permission_mode)
                 turn_started = time.monotonic()
                 try:
                     resp = self._call_upstream_once(
                         api_mode, node, api_key, model, system_prompt,
                         responses_input, chat_messages, gemini_contents,
-                        tools if use_tools else [], effort, timeout_seconds,
+                        tools, effort, timeout_seconds,
                     )
                     break
                 except UpstreamCallError as exc:
@@ -2430,10 +2558,8 @@ class SubagentManager:
                 raise RunCancelled()
 
             tool_calls = resp.get("tool_calls") or []
-            if not tool_calls or not use_tools:
+            if not tool_calls:
                 final_text = resp.get("text") or ""
-                if not final_text and tool_calls:
-                    final_text = "(模型请求了工具调用，但当前权限或节点设置禁用了工具。)"
                 break
 
             # Append assistant tool calls (preserving Responses reasoning items when present).
@@ -2468,12 +2594,13 @@ class SubagentManager:
             for tc in tool_calls:
                 if cancel_event.is_set() or self._closing:
                     raise RunCancelled()
+                self._require_execution_node(node, permission_mode)
                 if tc["name"] in SIDE_EFFECT_TOOLS:
                     exec_state["side_effect"] = True
                 try:
                     summary, output = execute_tool(
                         workspace, tc["name"], tc["arguments"],
-                        permission_mode=effective_mode, cancel_event=cancel_event,
+                        permission_mode=permission_mode, cancel_event=cancel_event,
                     )
                 except ValueError as exc:
                     summary, output = f"工具受限 {tc['name']}", f"Error: {exc}"
@@ -2529,6 +2656,7 @@ class SubagentManager:
                 repair_effort = "low" if effort else ""
                 repair_resp = None
                 repair_started = time.monotonic()
+                self._require_execution_node(node, permission_mode)
                 try:
                     repair_resp = self._call_upstream_once(
                         api_mode, node, api_key, model, system_prompt,
@@ -2537,6 +2665,7 @@ class SubagentManager:
                     )
                 except UpstreamCallError:
                     if repair_effort != effort and not (cancel_event.is_set() or self._closing):
+                        self._require_execution_node(node, permission_mode)
                         try:
                             repair_started = time.monotonic()
                             repair_resp = self._call_upstream_once(
@@ -2644,7 +2773,7 @@ class SubagentManager:
             for attempt in range(3):
                 acquired_node_id = node["node_id"]
                 tried.add(acquired_node_id)
-                self._acquire_slot(run_id, node, cancel_event)
+                self._acquire_slot(run_id, node, permission_mode, cancel_event)
                 try:
                     if attempt == 0:
                         self._update_run(run_id, only_if_active=True, status="running", started_at=utc_now(),
@@ -2689,6 +2818,7 @@ class SubagentManager:
                 if cancel_event.is_set() or self._closing:
                     raise RunCancelled()
 
+                self._require_execution_node(node, permission_mode)
                 iso_enabled = bool(isolation_cfg.get("enabled"))
                 format_status = result.get("format_status") or ("sanitized_ok" if iso_enabled else "bypassed")
                 isolation_payload = None
@@ -2699,14 +2829,9 @@ class SubagentManager:
                     verify_cmds = isolation_cfg["verification_commands"]
 
                     def check_node_permission():
-                        live_node = self._find_node(node["node_id"])
-                        if (not live_node or not live_node.get("enabled") or
-                                PERMISSION_RANK[_resolve_node_max_permission(live_node)] < PERMISSION_RANK[permission_mode]):
-                            raise ValueError("节点已停用或权限已调低，已停止本地审计及验证。")
+                        self._require_execution_node(node, permission_mode)
 
                     _check_isolation_permission(permission_mode, verify_cmds, isolation_cfg["custom_quarantine"])
-                    if workspace_dir or verify_cmds or isolation_cfg["custom_quarantine"]:
-                        check_node_permission()
                     extraction = result.get("extraction") or extract_and_sanitize_message(result["text"])
                     delivery_summary = extraction.get("delivery_summary")
                     derivation_text = extraction.get("derivation_text") or ""
@@ -2720,7 +2845,7 @@ class SubagentManager:
 
                     claimed_files = (delivery_summary or {}).get("changed_files") or []
                     scope_audit = None
-                    if workspace_dir and permission_mode != "none":
+                    if workspace_dir:
                         scope_audit = compute_scope_audit(
                             workspace_dir, isolation_cfg.get("git_before"),
                             claimed_files, isolation_cfg.get("allowed_paths") or [],
@@ -2758,6 +2883,8 @@ class SubagentManager:
                         "full_message_path": full_msg_path,
                         "derivation_path": derivation_path,
                         "verification_log_path": verification_report.get("quarantined_log_path"),
+                        "cli_events_path": result.get("cli_events_path"),
+                        "cli_stderr_path": result.get("cli_stderr_path"),
                         "full_message_chars": len(result["text"]),
                         "derivation_chars": len(derivation_text),
                         "policy": QUARANTINE_POLICY_NOTICE,

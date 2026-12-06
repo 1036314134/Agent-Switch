@@ -1,0 +1,623 @@
+"""Direct Codex CLI runner with isolated CODEX_HOME and local JSONL event monitoring.
+
+Runs the native `codex exec` binary directly against the configured upstream
+Responses endpoint without routing through Agent Switch's local HTTP proxy or
+writing a custom `model_catalog_json` (preserving native Codex instructions).
+Agent Switch only supervises the child process lifecycle and parses stdout
+JSONL progress events so the desktop monitor, MCP status tools, and completion
+notifications reflect live progress and finish state.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+import tomlkit
+
+from .telemetry import count
+
+
+MAX_STDERR_BYTES = 256 * 1024
+MAX_EVENT_LOG_BYTES = 4 * 1024 * 1024
+MAX_EVENT_LINE_BYTES = 1024 * 1024
+PROVIDER_KEY_ENV = "AGENT_SWITCH_CODEX_PROVIDER_KEY"
+# Pass only operating-system, locale and transport settings to the provider client.
+_CLI_ENV = frozenset("""
+    PATH PATHEXT SYSTEMROOT WINDIR COMSPEC SYSTEMDRIVE USERPROFILE HOMEDRIVE HOMEPATH
+    APPDATA LOCALAPPDATA PROGRAMDATA PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432
+    TEMP TMP TMPDIR HOME LANG LC_ALL LC_CTYPE USER USERNAME
+    HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR
+""".split())
+CODEX_CLI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
+_HTTP_STATUS_RE = re.compile(r"\b(400|401|403|404|405|408|409|413|422|429|500|502|503|504)\b")
+
+
+def normalize_codex_cli_effort(effort: str | None) -> str:
+    """Normalize reasoning effort to values accepted by Codex CLI."""
+    val = str(effort or "").strip().lower()
+    if not val:
+        return ""
+    if val in CODEX_CLI_EFFORTS:
+        return val
+    if val in ("max", "ultra"):
+        return "xhigh"
+    return ""
+
+
+def _clip(text: str | None, limit: int = 300) -> str:
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _redact_secret(text: str, api_key: str) -> str:
+    if not text or not api_key:
+        return text
+    return text.replace(api_key, "[REDACTED]")
+
+
+def _redact_event(value, api_key: str):
+    if isinstance(value, str):
+        return _redact_secret(value, api_key)
+    if isinstance(value, list):
+        return [_redact_event(entry, api_key) for entry in value]
+    if isinstance(value, dict):
+        return {_redact_secret(k, api_key): _redact_event(v, api_key) for k, v in value.items()}
+    return value
+
+
+def find_codex_command(explicit: list[str] | str | None = None) -> list[str]:
+    """Resolve the native Codex CLI command without invoking a shell."""
+    if explicit:
+        parts = [explicit] if isinstance(explicit, str) else list(explicit)
+        if not parts or not parts[0] or (os.name == "nt" and Path(parts[0]).suffix.lower() != ".exe"):
+            raise ValueError("Codex CLI 启动程序必须是本机可执行文件。")
+        return parts
+
+    if os.name == "nt":
+        dirs = [Path(p.strip('"')) for p in os.get_exec_path() if Path(p.strip('"')).is_absolute()]
+        native = next((d / "codex.exe" for d in dirs if (d / "codex.exe").is_file()), None)
+        if native:
+            return [str(native)]
+        node = next((d / "node.exe" for d in dirs if (d / "node.exe").is_file()), None)
+        if node:
+            for directory in dirs:
+                modules = directory.parent if directory.name == ".bin" else directory / "node_modules"
+                entry = modules / "@openai" / "codex" / "bin" / "codex.js"
+                if (directory / "codex.cmd").is_file() and entry.is_file():
+                    return [str(node), str(entry)]
+    else:
+        found = shutil.which("codex")
+        if found:
+            return [found]
+
+    raise ValueError("未找到本机 Codex CLI（codex）。请先安装官方 Codex CLI 并加入 PATH，或将该节点切换为 OpenAI Responses 模式。")
+
+
+def build_direct_codex_config(base_url: str, model: str, effort: str = "", *, workspace: Path | None = None) -> str:
+    """Build a minimal direct-connection config.toml with no model_catalog_json."""
+    norm_effort = normalize_codex_cli_effort(effort)
+    doc = tomlkit.document()
+    doc["model_provider"] = "custom"
+    doc["model"] = model
+    doc["approval_policy"] = "never"
+    doc["shell_environment_policy"] = {"exclude": [PROVIDER_KEY_ENV]}
+    if workspace is not None:
+        # Project-local Codex configs must not replace the selected provider or credential policy.
+        cwd = workspace.resolve()
+        repo = next((directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), cwd)
+        doc["projects"] = {str(directory): {"trust_level": "untrusted"} for directory in (cwd, repo)}
+    if norm_effort:
+        doc["model_reasoning_effort"] = norm_effort
+    providers = tomlkit.table(is_super_table=True)
+    custom = tomlkit.table()
+    custom["name"] = "custom"
+    custom["base_url"] = base_url
+    custom["wire_api"] = "responses"
+    custom["env_key"] = PROVIDER_KEY_ENV
+    custom["request_max_retries"] = 0
+    custom["stream_max_retries"] = 0
+    custom["requires_openai_auth"] = False
+    providers["custom"] = custom
+    doc["model_providers"] = providers
+    return doc.as_string()
+
+
+def _kill_process_tree(proc: subprocess.Popen):
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                [str(Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"), "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=True,
+            )
+            proc.wait(timeout=3)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _extract_item_text(item: dict) -> str:
+    text = item.get("text")
+    if isinstance(text, str) and text.strip():
+        return text
+    content = item.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        parts = []
+        for entry in content:
+            if isinstance(entry, dict):
+                val = entry.get("text") or entry.get("output_text")
+                if isinstance(val, str) and val:
+                    parts.append(val)
+            elif isinstance(entry, str) and entry:
+                parts.append(entry)
+        return "".join(parts)
+    return ""
+
+
+def _extract_error_message(obj: dict) -> str:
+    err = obj.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("detail") or err.get("code")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    elif isinstance(err, str) and err.strip():
+        return err.strip()
+    msg = obj.get("message")
+    if isinstance(msg, str) and msg.strip():
+        return msg.strip()
+    return ""
+
+
+def _detect_http_status(*texts: str) -> int | None:
+    for text in texts:
+        if not text:
+            continue
+        match = _HTTP_STATUS_RE.search(text)
+        if match:
+            try:
+                return int(match.group(1))
+            except ValueError:
+                pass
+    return None
+
+
+def _extract_usage(usage_obj: dict | None) -> dict | None:
+    if not isinstance(usage_obj, dict):
+        return None
+    details_in = usage_obj.get("input_tokens_details") if isinstance(usage_obj.get("input_tokens_details"), dict) else {}
+    details_out = usage_obj.get("output_tokens_details") if isinstance(usage_obj.get("output_tokens_details"), dict) else {}
+    in_tok = count(usage_obj.get("input_tokens", usage_obj.get("prompt_tokens")))
+    cached_tok = count(usage_obj.get("cached_input_tokens", details_in.get("cached_tokens")))
+    out_tok = count(usage_obj.get("output_tokens", usage_obj.get("completion_tokens")))
+    reason_tok = count(usage_obj.get("reasoning_tokens", details_out.get("reasoning_tokens")))
+    if all(v is None for v in (in_tok, cached_tok, out_tok, reason_tok)):
+        return None
+    return {
+        "input_tokens": in_tok or 0,
+        "cached_input_tokens": cached_tok or 0,
+        "output_tokens": out_tok or 0,
+        "reasoning_tokens": reason_tok or 0,
+    }
+
+
+def _describe_file_changes(item: dict) -> str:
+    changes = item.get("changes")
+    if isinstance(changes, list) and changes:
+        paths = []
+        for change in changes[:10]:
+            if isinstance(change, dict) and change.get("path"):
+                kind = change.get("kind") or "edit"
+                paths.append(f"{kind}:{change['path']}")
+            elif isinstance(change, str):
+                paths.append(change)
+        if paths:
+            suffix = f" 等 {len(changes)} 个文件" if len(changes) > len(paths) else ""
+            return ", ".join(paths) + suffix
+    path = item.get("path")
+    if isinstance(path, str) and path:
+        return path
+    return "工作区文件已更新"
+
+
+def run_codex_cli_direct(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    effort: str,
+    prompt: str,
+    permission_mode: str,
+    workspace_dir: str | None,
+    timeout_seconds: int,
+    cancel_event: threading.Event,
+    closing_check,
+    node_name: str,
+    quarantine_dir: Path | None = None,
+    runtime_root: Path | None = None,
+    codex_command: list[str] | str | None = None,
+    on_action=None,
+    on_step=None,
+    on_usage=None,
+    on_side_effect=None,
+) -> dict:
+    """Execute a direct `codex exec` subprocess and monitor its JSONL event stream."""
+    if permission_mode not in ("workspace_write", "full_access"):
+        raise ValueError("Codex CLI 直连仅支持工作区修改或完全访问。")
+    if permission_mode == "workspace_write" and (not workspace_dir or not Path(workspace_dir).is_dir()):
+        raise ValueError("使用工作区修改模式必须提供有效的 workspace_dir。")
+    if cancel_event.is_set() or closing_check():
+        return {"cancelled": True}
+    cmd_prefix = find_codex_command(codex_command)
+    norm_effort = normalize_codex_cli_effort(effort)
+
+    def _emit_action(text: str):
+        if on_action:
+            try:
+                on_action(_clip(_redact_secret(text, api_key), 180))
+            except Exception:
+                pass
+
+    def _emit_step(kind: str, title: str, detail: str = ""):
+        if on_step:
+            try:
+                on_step(kind, _clip(_redact_secret(title, api_key), 200), _clip(_redact_secret(detail, api_key), 2000))
+            except Exception:
+                pass
+
+    def _mark_side_effect():
+        if on_side_effect:
+            try:
+                on_side_effect()
+            except Exception:
+                pass
+
+    if runtime_root is not None:
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        tmp_root = Path(tempfile.mkdtemp(prefix="run-", dir=str(runtime_root)))
+    else:
+        tmp_root = Path(tempfile.mkdtemp(prefix="agent-switch-codex-cli-"))
+    codex_home = tmp_root / "codex_home"
+    config_path = codex_home / "config.toml"
+    try:
+        codex_home.mkdir(parents=True, exist_ok=True)
+        if not workspace_dir:
+            work_cwd = tmp_root / "empty_workspace"
+            work_cwd.mkdir(parents=True, exist_ok=True)
+        else:
+            work_cwd = Path(workspace_dir)
+        config_text = build_direct_codex_config(base_url, model, norm_effort, workspace=work_cwd)
+        config_path.write_text(config_text, encoding="utf-8")
+        last_msg_path = tmp_root / "last_message.md"
+
+        cmd = [
+            *cmd_prefix,
+            "exec",
+            "--json",
+            "--color", "never",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--disable", "plugins",
+            "--disable", "multi_agent",
+            "-o", str(last_msg_path),
+            "-C", str(work_cwd),
+            "-m", model,
+        ]
+        if norm_effort:
+            cmd.extend(["-c", f"model_reasoning_effort={json.dumps(norm_effort)}"])
+        if permission_mode == "full_access":
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        else:
+            cmd.extend(["-s", "workspace-write"])
+        cmd.append("-")
+
+        env = {k: v for k, v in os.environ.items() if k.upper() in _CLI_ENV}
+        env[PROVIDER_KEY_ENV] = api_key
+        env["CODEX_HOME"] = str(codex_home)
+        env["NO_COLOR"] = "1"
+        env["PYTHONUTF8"] = "1"
+
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        _emit_action(f"启动 Codex CLI 直连 · {node_name} ({model})")
+        effort_note = ""
+        if norm_effort:
+            effort_note = f" · 强度：{norm_effort}" + (f"（由 {effort} 兼容映射）" if effort and effort.strip().lower() != norm_effort else "")
+        _emit_step(
+            "model_call",
+            "启动 Codex CLI 直连",
+            f"节点：{node_name} · 模型：{model}{effort_note} · 独立 CODEX_HOME（禁用插件克隆与嵌套子代理，无自定义提示词覆盖）",
+        )
+
+        deadline = time.monotonic() + max(15, int(timeout_seconds))
+        if cancel_event.is_set() or closing_check():
+            return {"cancelled": True}
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(work_cwd),
+                env=env,
+                creationflags=creationflags,
+                start_new_session=os.name != "nt",
+            )
+        except OSError as exc:
+            raise RuntimeError(f"无法启动本机 Codex CLI：{_redact_secret(str(exc), api_key)}") from None
+
+        state = {
+            "thread_id": None,
+            "last_agent_message": "",
+            "last_error": "",
+            "turn_failed": False,
+            "usage": None,
+            "events": bytearray(),
+            "stderr": bytearray(),
+            "turn_completed": False,
+        }
+
+        def _handle_event(obj: dict):
+            ev_type = str(obj.get("type") or "")
+            if ev_type == "thread.started":
+                tid = obj.get("thread_id")
+                if isinstance(tid, str) and tid:
+                    state["thread_id"] = _redact_secret(tid, api_key)
+                _emit_action(f"Codex CLI 已连接 · {node_name}")
+                return
+
+            if ev_type == "turn.started":
+                state["turn_completed"] = False
+                _emit_action(f"Codex CLI 推理中 · {node_name} ({model})")
+                return
+
+            if ev_type in ("item.started", "item.updated", "item.completed"):
+                item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+                item_type = str(item.get("type") or "")
+                if item_type == "command_execution":
+                    _mark_side_effect()
+                    cmd_str = _redact_secret(str(item.get("command") or ""), api_key).strip()
+                    if ev_type == "item.started":
+                        _emit_action(f"CLI 执行命令：{_clip(cmd_str, 70)}")
+                    elif ev_type == "item.completed":
+                        exit_code = item.get("exit_code")
+                        out_preview = _clip(_redact_secret(str(item.get("aggregated_output") or ""), api_key), 600)
+                        detail = f"$ {cmd_str}\nexit={exit_code}" + (f"\n{out_preview}" if out_preview else "")
+                        _emit_step("tool_call", f"CLI 命令：{_clip(cmd_str, 70)}", detail)
+                        _emit_action(f"Codex CLI 处理中 · {node_name}")
+                elif item_type in ("file_change", "patch_apply"):
+                    _mark_side_effect()
+                    desc = _redact_secret(_describe_file_changes(item), api_key)
+                    if ev_type == "item.completed":
+                        _emit_step("tool_call", "CLI 文件修改", desc)
+                    else:
+                        _emit_action(f"CLI 修改文件：{_clip(desc, 60)}")
+                elif item_type in ("mcp_tool_call", "web_search", "tool_call"):
+                    tool_name = str(item.get("tool") or item.get("name") or item_type)
+                    if ev_type == "item.started":
+                        _emit_action(f"CLI 调用工具：{tool_name}")
+                    elif ev_type == "item.completed":
+                        detail = json.dumps(_redact_event(item, api_key), ensure_ascii=False)
+                        _emit_step("tool_call", f"CLI 工具：{tool_name}", _clip(detail, 800))
+                elif item_type == "reasoning":
+                    _emit_action(f"Codex CLI 思考中 · {node_name}")
+                elif item_type == "agent_message":
+                    msg_text = _extract_item_text(item)
+                    if msg_text:
+                        state["last_agent_message"] = _redact_secret(msg_text, api_key)
+                    if ev_type == "item.completed":
+                        _emit_action("Codex CLI 已输出回答，收尾中…")
+                elif item_type == "error":
+                    msg = _extract_error_message(item) or _extract_item_text(item)
+                    if msg:
+                        state["last_error"] = _redact_secret(msg, api_key)
+                return
+
+            if ev_type == "turn.completed":
+                state["turn_completed"] = True
+                usage = _extract_usage(obj.get("usage"))
+                if usage:
+                    state["usage"] = usage
+                    if on_usage:
+                        try:
+                            on_usage(usage)
+                        except Exception:
+                            pass
+                _emit_action("Codex CLI 回答完成，正在汇总…")
+                return
+
+            if ev_type in ("turn.failed", "error"):
+                if ev_type == "turn.failed":
+                    state["turn_failed"] = True
+                msg = _extract_error_message(obj)
+                if msg:
+                    state["last_error"] = _redact_secret(msg, api_key)
+                _emit_action("Codex CLI 返回异常")
+
+        def _read_stdout():
+            assert proc.stdout is not None
+            try:
+                while raw_line := proc.stdout.readline(MAX_EVENT_LINE_BYTES + 1):
+                    if len(raw_line) > MAX_EVENT_LINE_BYTES:
+                        while raw_line and not raw_line.endswith(b"\n"):
+                            raw_line = proc.stdout.readline(MAX_EVENT_LINE_BYTES + 1)
+                        continue
+                    try:
+                        parsed = json.loads(raw_line)
+                        if not isinstance(parsed, dict):
+                            continue
+                        if quarantine_dir is not None and len(state["events"]) < MAX_EVENT_LOG_BYTES:
+                            safe_event = _redact_event(parsed, api_key)
+                            safe_line = json.dumps(safe_event, ensure_ascii=False).encode("utf-8", errors="replace") + b"\n"
+                            if len(safe_line) <= MAX_EVENT_LOG_BYTES - len(state["events"]):
+                                state["events"].extend(safe_line)
+                        _handle_event(parsed)
+                    except (ValueError, OverflowError, RecursionError):
+                        continue
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+        def _read_stderr():
+            assert proc.stderr is not None
+            try:
+                while True:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    remaining = MAX_STDERR_BYTES + 1 - len(state["stderr"])
+                    if remaining > 0:
+                        state["stderr"].extend(chunk[:remaining])
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+        def _write_stdin():
+            assert proc.stdin is not None
+            try:
+                with proc.stdin as stream:
+                    stream.write(prompt.encode("utf-8"))
+            except (OSError, ValueError):
+                pass
+
+        workers = [threading.Thread(target=target, daemon=True) for target in (_read_stdout, _read_stderr, _write_stdin)]
+        for worker in workers:
+            worker.start()
+        cancelled = False
+        timed_out = False
+        try:
+            while proc.poll() is None:
+                if cancel_event.is_set() or closing_check():
+                    cancelled = True
+                    break
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    break
+                cancel_event.wait(timeout=0.2)
+        finally:
+            if proc.poll() is None:
+                _kill_process_tree(proc)
+            for worker in workers:
+                worker.join(timeout=2)
+
+        if cancelled or cancel_event.is_set() or closing_check():
+            return {"cancelled": True}
+        if timed_out:
+            return {
+                "failed": True,
+                "error_message": f"Codex CLI 执行超时（超过 {timeout_seconds} 秒），已终止子进程。",
+                "http_status": None,
+                "usage": state["usage"],
+            }
+        if any(worker.is_alive() for worker in workers):
+            return {"failed": True, "error_message": "Codex CLI 输出管道未关闭。", "usage": state["usage"]}
+
+        if len(state["stderr"]) > MAX_STDERR_BYTES:
+            stderr_text = "Codex CLI 标准错误输出超过大小限制。"
+        else:
+            stderr_text = _redact_secret(state["stderr"].decode("utf-8", errors="replace"), api_key).strip()
+
+        cli_events_path = None
+        cli_stderr_path = None
+        if quarantine_dir is not None:
+            try:
+                quarantine_dir.mkdir(parents=True, exist_ok=True)
+                if state["events"]:
+                    p_ev = quarantine_dir / "codex_events.jsonl"
+                    p_ev.write_bytes(state["events"])
+                    cli_events_path = str(p_ev)
+                if stderr_text:
+                    p_err = quarantine_dir / "codex_stderr.log"
+                    p_err.write_text(stderr_text + "\n", encoding="utf-8")
+                    cli_stderr_path = str(p_err)
+            except OSError:
+                pass
+
+        rc = proc.returncode
+        if rc != 0 or state["turn_failed"] or not state["turn_completed"]:
+            raw_err = state["last_error"] or (stderr_text.splitlines()[-1] if stderr_text else "")
+            http_status = _detect_http_status(state["last_error"], stderr_text)
+            detail = _clip(_redact_secret(raw_err, api_key), 300) if raw_err else (
+                "没有收到完成事件" if rc == 0 else f"退出码 {rc}"
+            )
+            prefix = f"Codex CLI 返回失败（HTTP {http_status}）" if http_status else f"Codex CLI 返回失败（exit={rc}）"
+            return {
+                "failed": True,
+                "error_message": f"{prefix}：{detail}",
+                "http_status": http_status,
+                "usage": state["usage"],
+            }
+
+        final_text = ""
+        if last_msg_path.is_file():
+            try:
+                with last_msg_path.open("rb") as stream:
+                    raw_final = stream.read(MAX_EVENT_LINE_BYTES + 1)
+                if len(raw_final) > MAX_EVENT_LINE_BYTES:
+                    return {"failed": True, "error_message": "Codex CLI 最终回答超过大小限制。", "usage": state["usage"]}
+                final_text = _redact_secret(raw_final.decode("utf-8", errors="replace"), api_key).strip()
+            except OSError:
+                final_text = ""
+        if not final_text:
+            final_text = state["last_agent_message"].strip()
+        if not final_text:
+            return {"failed": True, "error_message": "Codex CLI 没有返回最终回答。", "usage": state["usage"]}
+
+        if cancel_event.is_set() or closing_check():
+            return {"cancelled": True}
+        return {
+            "cancelled": False,
+            "failed": False,
+            "text": final_text,
+            "http_status": 200,
+            "usage": state["usage"],
+            "thread_id": state["thread_id"],
+            "cli_events_path": cli_events_path,
+            "cli_stderr_path": cli_stderr_path,
+        }
+    finally:
+        for attempt in range(2):
+            try:
+                shutil.rmtree(tmp_root, ignore_errors=(attempt == 1))
+                break
+            except OSError:
+                time.sleep(0.2)
