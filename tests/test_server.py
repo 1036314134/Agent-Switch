@@ -158,7 +158,7 @@ class ServerTests(unittest.TestCase):
             single_cfg = tomllib.loads(self.app.codex.config.read_text())
             self.assertNotIn('model_catalog_json', single_cfg)
             self.assertEqual(single_cfg['model'], 'same-model')
-            self.assertEqual(single_cfg['model_providers']['custom']['base_url'], second)
+            self.assertEqual(single_cfg['model_providers']['custom']['base_url'], second + '/v1')
             self.assertEqual(infer(catalog[2]['slug']), 404)
             post('/api/settings/save', {'codex_proxy_enabled': True})
             post('/api/codex/switch', {'kind': 'provider', 'id': members[1]})
