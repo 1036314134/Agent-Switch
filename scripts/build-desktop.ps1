@@ -3,11 +3,27 @@ param([switch]$Zip, [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$')][stri
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $python = Join-Path $projectRoot '.venv\Scripts\python.exe'
+function Assert-NoReparsePoint([string]$Path) {
+    $current = [IO.Path]::GetFullPath($Path)
+    while ($current -and $current.Length -ge $projectRoot.Length) {
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to use symlink/junction path during build: $current"
+            }
+        }
+        if ($current.Equals($projectRoot, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $parent = Split-Path -Path $current -Parent
+        if (-not $parent -or $parent -eq $current) { break }
+        $current = $parent
+    }
+}
 function Assert-WorkspacePath([string]$Path) {
     $resolved = [IO.Path]::GetFullPath($Path)
     if (-not $resolved.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'A build path resolves outside the project workspace.'
     }
+    Assert-NoReparsePoint $resolved
     return $resolved
 }
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
@@ -26,11 +42,16 @@ try {
     & $python (Join-Path $projectRoot 'scripts\make-icon.py')
     if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed.' }
 
-    # Build into a fresh task directory; preserve any previously delivered bundle.
+    # Build into a fresh task directory; validate all workspace paths before running PyInstaller.
     $buildStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-    $stagingRoot = Join-Path $projectRoot ('.scratch\desktop-build\' + $buildStamp)
-    $stagingDist = Join-Path $stagingRoot 'dist'
-    & $python -m PyInstaller --noconfirm --distpath $stagingDist --workpath (Join-Path $stagingRoot 'work') (Join-Path $projectRoot 'AgentSwitch.spec')
+    $stagingRoot = Assert-WorkspacePath (Join-Path $projectRoot ('.scratch\desktop-build\' + $buildStamp))
+    $stagingDist = Assert-WorkspacePath (Join-Path $stagingRoot 'dist')
+    $stagingWork = Assert-WorkspacePath (Join-Path $stagingRoot 'work')
+    $dist = Assert-WorkspacePath (Join-Path $projectRoot 'dist')
+    $destination = Assert-WorkspacePath (Join-Path $dist $BundleName)
+    $extensionSource = Assert-WorkspacePath (Join-Path $projectRoot 'browser-extension\agentrouter')
+
+    & $python -m PyInstaller --noconfirm --distpath $stagingDist --workpath $stagingWork (Join-Path $projectRoot 'AgentSwitch.spec')
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed; see the build output.' }
 
     $bundle = Assert-WorkspacePath (Join-Path $stagingDist 'Agent Switch')
@@ -38,33 +59,42 @@ try {
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw 'The expected desktop executable was not generated.'
     }
-    $extensionSource = Assert-WorkspacePath (Join-Path $projectRoot 'browser-extension\agentrouter')
-    if (-not (Test-Path -LiteralPath (Join-Path $extensionSource 'manifest.json') -PathType Leaf)) {
-        throw 'The AgentRouter Chrome connection component is missing.'
+    $extensionAllowlist = @(
+        'background.js', 'content.js', 'extension.css', 'manifest.json',
+        'options.html', 'options.js', 'profile-flow.js', 'profile-page.js',
+        'protocol.js', 'README.md'
+    )
+    $bundleExtensionDir = Assert-WorkspacePath (Join-Path $bundle 'browser-extension\agentrouter')
+    New-Item -ItemType Directory -Path $bundleExtensionDir -Force | Out-Null
+    foreach ($extFile in $extensionAllowlist) {
+        $srcFile = Assert-WorkspacePath (Join-Path $extensionSource $extFile)
+        if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {
+            throw "Required Chrome connection component file is missing: $extFile"
+        }
+        Copy-Item -LiteralPath $srcFile -Destination (Join-Path $bundleExtensionDir $extFile)
     }
-    $bundleExtensions = Assert-WorkspacePath (Join-Path $bundle 'browser-extension')
-    New-Item -ItemType Directory -Path $bundleExtensions -Force | Out-Null
-    Copy-Item -LiteralPath $extensionSource -Destination $bundleExtensions -Recurse
-    if (-not (Test-Path -LiteralPath (Join-Path $bundleExtensions 'agentrouter\manifest.json') -PathType Leaf)) {
-        throw 'The Chrome connection component was not copied into the portable bundle.'
-    }
-    $unexpected = Get-ChildItem -LiteralPath $bundle -File -Recurse | Where-Object {
-        $_.Name -in @('state.json', 'auth.json', 'usage.sqlite3') -or
-        $_.Extension -in @('.dpapi', '.sqlite3') -or
-        $_.FullName -match '[\\/]\.runtime[\\/]'
-    }
-    if ($unexpected) { throw 'User-data filenames were found in the bundle; publication stopped.' }
 
     Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $bundle 'README.md')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'requirements-desktop.txt') -Destination (Join-Path $bundle 'requirements-desktop.txt')
-    $bundleDocs = Join-Path $bundle 'docs'
+    $bundleDocs = Assert-WorkspacePath (Join-Path $bundle 'docs')
     New-Item -ItemType Directory -Path $bundleDocs -Force | Out-Null
     foreach ($document in @('desktop.md', 'research.md', 'version-control.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot ('docs\' + $document)) -Destination (Join-Path $bundleDocs $document)
     }
-    $dist = Join-Path $projectRoot 'dist'
+
+    # Final post-copy audit including hidden files and reparse points.
+    $allItems = Get-ChildItem -LiteralPath $bundle -Force -Recurse
+    $reparse = $allItems | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
+    if ($reparse) { throw 'Symlink or junction found in the bundle; publication stopped.' }
+    $unexpected = $allItems | Where-Object { -not $_.PSIsContainer } | Where-Object {
+        $_.Name -in @('state.json', 'auth.json', 'usage.sqlite3', 'subagents.sqlite3', 'mcp_config.json', 'config.toml') -or
+        $_.Extension -in @('.dpapi', '.sqlite3', '.db', '.bak', '.key', '.pem') -or
+        $_.Name -like '.env*' -or
+        $_.FullName -match '[\\/](?:\.runtime|backups)[\\/]'
+    }
+    if ($unexpected) { throw 'User-data or sensitive filenames were found in the bundle; publication stopped.' }
+
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
-    $destination = Assert-WorkspacePath (Join-Path $dist $BundleName)
     $previous = $null
     if (Test-Path -LiteralPath $destination) {
         $previous = Assert-WorkspacePath (Join-Path $dist ($BundleName + '.previous-' + $buildStamp))

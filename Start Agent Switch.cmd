@@ -1,8 +1,10 @@
 @echo off
 cd /d "%~dp0"
-if exist "dist\Agent Switch 1.0.1\Agent Switch.exe" (
-    start "" "dist\Agent Switch 1.0.1\Agent Switch.exe"
-    exit /b 0
+for /f "tokens=1,3" %%A in (agent_switch\__init__.py) do (
+    if "%%A"=="__version__" if exist "dist\Agent Switch %%~B\Agent Switch.exe" (
+        start "" "dist\Agent Switch %%~B\Agent Switch.exe"
+        exit /b 0
+    )
 )
 if exist "dist\Agent Switch\Agent Switch.exe" (
     start "" "dist\Agent Switch\Agent Switch.exe"

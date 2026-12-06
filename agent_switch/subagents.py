@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -33,8 +34,10 @@ PERMISSION_LABELS = {
     "workspace_write": "工作区修改",
     "full_access": "完全访问 (Full Access)",
 }
-ACTIVE_STATUSES = ("pending", "queued", "running", "waiting")
+ACTIVE_STATUSES = ("pending", "queued", "running", "waiting", "cancelling")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+SIDE_EFFECT_TOOLS = frozenset({"write_file", "edit_file", "delete_file", "run_command"})
+MAX_SSE_SUBSCRIBERS = 32
 IGNORED_DIRS = frozenset({
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
     ".pytest_cache", ".mypy_cache", "dist", "build", ".runtime", ".test-tmp",
@@ -42,6 +45,7 @@ IGNORED_DIRS = frozenset({
 })
 RETRYABLE_HTTP_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
 MAX_TOOL_OUTPUT = 24 * 1024
+MAX_READ_FILE_BYTES = 16 * 1024 * 1024
 MAX_WRITE_BYTES = 2 * 1024 * 1024
 MAX_RESULT_TEXT = 128 * 1024
 MAX_PROMPT_TEXT = 128 * 1024
@@ -57,17 +61,31 @@ DEFAULT_SUBAGENT_SETTINGS = {
 }
 
 _FILE_LOCKS_GUARD = threading.Lock()
-_FILE_LOCKS: dict[str, threading.Lock] = {}
+_FILE_LOCKS: dict[str, list] = {}
 
 
-def _file_lock(path: Path) -> threading.Lock:
+@contextmanager
+def _acquire_file_lock(path: Path):
+    """Reference-counted per-path file lock so entries are reclaimed when idle."""
     key = str(path.resolve()).lower()
     with _FILE_LOCKS_GUARD:
-        lock = _FILE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _FILE_LOCKS[key] = lock
-        return lock
+        entry = _FILE_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _FILE_LOCKS[key] = entry
+        entry[1] += 1
+        lock = entry[0]
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _FILE_LOCKS_GUARD:
+            cur = _FILE_LOCKS.get(key)
+            if cur is not None:
+                cur[1] -= 1
+                if cur[1] <= 0:
+                    _FILE_LOCKS.pop(key, None)
 
 
 class UpstreamCallError(RuntimeError):
@@ -284,6 +302,35 @@ def _atomic_write_text(target: Path, text: str):
         raise
 
 
+def _kill_process_tree(proc: subprocess.Popen):
+    """Terminate the spawned shell and its descendant processes cleanly."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def _run_shell_command(command: str, cwd: Path, timeout_seconds: int,
                        cancel_event: threading.Event | None = None) -> tuple[int, str, bool]:
     cmd = (["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
@@ -295,7 +342,12 @@ def _run_shell_command(command: str, cwd: Path, timeout_seconds: int,
         "stderr": subprocess.STDOUT,
     }
     if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
     chunks: list[bytes] = []
     collected = 0
@@ -313,7 +365,7 @@ def _run_shell_command(command: str, cwd: Path, timeout_seconds: int,
                     take = buf[: cap - collected]
                     chunks.append(take)
                     collected += len(take)
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             try:
@@ -328,14 +380,23 @@ def _run_shell_command(command: str, cwd: Path, timeout_seconds: int,
     try:
         while proc.poll() is None:
             if cancel_event and cancel_event.is_set():
-                proc.kill()
+                _kill_process_tree(proc)
                 raise RunCancelled()
             if time.monotonic() >= deadline:
                 timed_out = True
-                proc.kill()
+                _kill_process_tree(proc)
                 break
             time.sleep(0.1)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
     finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         t.join(timeout=2.0)
     rc = proc.returncode if proc.returncode is not None else -1
     raw = b"".join(chunks)
@@ -392,25 +453,44 @@ def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
         except (TypeError, ValueError):
             start, end = 1, 200
         end = min(end, start + 399)
+        snippet: list[str] = []
+        total = 0
+        bytes_read = 0
+        truncated_read = False
         try:
-            raw = target.read_bytes()
+            with target.open("rb") as fh:
+                head = fh.read(4096)
+                if b"\x00" in head:
+                    return f"读取 {rel}", "Error: binary file cannot be read as text."
+                fh.seek(0)
+                for lineno, raw_line in enumerate(fh, 1):
+                    if cancel_event and cancel_event.is_set():
+                        raise RunCancelled()
+                    bytes_read += len(raw_line)
+                    total = lineno
+                    if start <= lineno <= end:
+                        snippet.append(f"{lineno}: {raw_line.decode('utf-8', errors='replace').rstrip(chr(13) + chr(10))}")
+                    if bytes_read >= MAX_READ_FILE_BYTES and lineno >= end:
+                        truncated_read = True
+                        break
+                    if bytes_read >= MAX_READ_FILE_BYTES and lineno < start:
+                        return f"读取 {rel}", "Error: file exceeds 16 MiB streaming read limit before requested start_line."
         except OSError as exc:
             return f"读取 {rel}", f"Error reading file: {exc}"
-        if b"\x00" in raw[:4096]:
-            return f"读取 {rel}", "Error: binary file cannot be read as text."
-        lines = raw.decode("utf-8", errors="replace").splitlines()
-        total = len(lines)
-        snippet = [f"{idx}: {lines[idx - 1]}" for idx in range(start, min(end, total) + 1)]
         text = "\n".join(snippet)
         if len(text) > MAX_TOOL_OUTPUT:
             text = text[:MAX_TOOL_OUTPUT] + "\n... (output truncated)"
-        header = f"File: {rel} (lines {start}-{min(end, total)} of {total})\n"
-        return f"读取 {rel} (L{start}-{min(end, total)})", header + text
+        total_label = f"{total}+" if truncated_read else str(total)
+        actual_end = min(end, total) if snippet else end
+        header = f"File: {rel} (lines {start}-{actual_end} of {total_label})\n"
+        return f"读取 {rel} (L{start}-{actual_end})", header + text
 
     if name == "search_text":
         query = str(args.get("query") or "").strip()
         if not query:
             return "搜索代码", "Error: 'query' is required."
+        if len(query) > 256:
+            return "搜索代码", "Error: search query exceeds 256-character limit."
         rel = str(args.get("path") or ".").strip() or "."
         target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
         if not target.exists():
@@ -426,10 +506,26 @@ def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
         root = workspace.resolve() if workspace else target.resolve()
         matches = []
         scanned = 0
+        search_deadline = time.monotonic() + 15.0
+        timed_out = False
         files = [target] if target.is_file() else []
         if target.is_dir():
-            for current_root, dirs, filenames in os.walk(target):
-                dirs[:] = [d for d in sorted(dirs) if d not in IGNORED_DIRS]
+            for current_root, dirs, filenames in os.walk(target, followlinks=False):
+                if cancel_event and cancel_event.is_set():
+                    raise RunCancelled()
+                kept_dirs = []
+                for d in sorted(dirs):
+                    if d in IGNORED_DIRS:
+                        continue
+                    dpath = Path(current_root) / d
+                    if not allow_outside:
+                        try:
+                            if dpath.is_symlink() and not dpath.resolve().is_relative_to(root):
+                                continue
+                        except OSError:
+                            continue
+                    kept_dirs.append(d)
+                dirs[:] = kept_dirs
                 for fname in sorted(filenames):
                     files.append(Path(current_root) / fname)
                     if len(files) >= 1500:
@@ -437,11 +533,16 @@ def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
                 if len(files) >= 1500:
                     break
         for fpath in files:
-            scanned += 1
+            if cancel_event and cancel_event.is_set():
+                raise RunCancelled()
+            if time.monotonic() >= search_deadline:
+                timed_out = True
+                break
             try:
                 resolved_f = fpath.resolve(strict=True)
                 if not allow_outside and not resolved_f.is_relative_to(root):
                     continue
+                scanned += 1
                 if resolved_f.stat().st_size > 512 * 1024:
                     continue
                 data = resolved_f.read_bytes()
@@ -454,13 +555,23 @@ def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
             except ValueError:
                 rel_name = str(resolved_f)
             for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+                if time.monotonic() >= search_deadline:
+                    timed_out = True
+                    break
                 if pattern.search(line):
                     matches.append(f"{rel_name}:{lineno}: {line.strip()[:220]}")
                     if len(matches) >= limit:
                         break
-            if len(matches) >= limit:
+            if len(matches) >= limit or timed_out:
                 break
-        output = "\n".join(matches) if matches else f"No matches found for '{query}' (scanned {scanned} files)."
+        if matches:
+            output = "\n".join(matches)
+            if timed_out:
+                output += "\n... (search stopped at 15s time limit)"
+        elif timed_out:
+            output = f"Search timed out after 15s (scanned {scanned} files); use a simpler pattern or narrower path."
+        else:
+            output = f"No matches found for '{query}' (scanned {scanned} files)."
         if len(output) > MAX_TOOL_OUTPUT:
             output = output[:MAX_TOOL_OUTPUT] + "\n... (output truncated)"
         return f"搜索 “{_clip(query, 30)}”", output
@@ -476,7 +587,7 @@ def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
         target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
         append_mode = bool(args.get("append", False))
         content = args["content"]
-        with _file_lock(target):
+        with _acquire_file_lock(target):
             if append_mode and target.exists():
                 existing = target.read_text(encoding="utf-8", errors="replace")
                 _atomic_write_text(target, existing + content)
@@ -502,7 +613,7 @@ def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
         target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
         if not target.exists() or not target.is_file():
             return f"编辑 {rel}", f"Error: file not found: {rel}"
-        with _file_lock(target):
+        with _acquire_file_lock(target):
             raw = target.read_bytes()
             if b"\x00" in raw[:4096]:
                 return f"编辑 {rel}", "Error: binary file cannot be edited as text."
@@ -530,7 +641,7 @@ def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
             return f"删除 {rel}", f"Error: file not found: {rel}"
         if target.is_dir():
             return f"删除 {rel}", f"Error: '{rel}' is a directory; delete_file only removes files."
-        with _file_lock(target):
+        with _acquire_file_lock(target):
             target.unlink()
         return f"删除 {rel}", f"OK: deleted {rel}."
 
@@ -639,7 +750,10 @@ def _open_upstream(opener, request: urllib.request.Request, timeout: int):
         code = response.status
         if 300 <= code < 400:
             raise UpstreamCallError("已阻止上游重定向，密钥未转发。", http_status=502, retryable=False)
-        media_type, raw = _parse_json_or_sse(response)
+        try:
+            media_type, raw = _parse_json_or_sse(response)
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise UpstreamCallError(f"上游读取超时或连接中断: {type(exc).__name__}", http_status=None, retryable=True) from None
         if code >= 400:
             msg = _extract_error_message(raw, f"上游返回 HTTP {code}")
             raise UpstreamCallError(f"HTTP {code}: {msg}", http_status=code, retryable=code in RETRYABLE_HTTP_CODES)
@@ -678,6 +792,8 @@ def _call_openai_responses(opener, base_url: str, api_key: str, model: str, syst
     text_parts = []
     tool_calls = []
     seen_call_ids = set()
+    reasoning_items = []
+    seen_reasoning_ids = set()
     response_model = None
     response_id = None
     usage = {}
@@ -689,7 +805,14 @@ def _call_openai_responses(opener, base_url: str, api_key: str, model: str, syst
             if not isinstance(item, dict):
                 continue
             itype = item.get("type")
-            if itype == "function_call":
+            if itype == "reasoning":
+                rid = str(item.get("id") or "")
+                if rid and rid in seen_reasoning_ids:
+                    continue
+                if rid:
+                    seen_reasoning_ids.add(rid)
+                reasoning_items.append(item)
+            elif itype == "function_call":
                 cid = str(item.get("call_id") or item.get("id") or uuid.uuid4().hex)
                 if cid in seen_call_ids:
                     continue
@@ -714,7 +837,7 @@ def _call_openai_responses(opener, base_url: str, api_key: str, model: str, syst
                 delta_parts.append(evt["delta"])
             elif etype == "response.output_item.done" and isinstance(evt.get("item"), dict):
                 item = evt["item"]
-                if item.get("type") == "function_call":
+                if item.get("type") in ("function_call", "reasoning"):
                     consume_output_items([item])
             elif etype in ("response.completed", "response.incomplete") and isinstance(evt.get("response"), dict):
                 resp = evt["response"]
@@ -749,6 +872,7 @@ def _call_openai_responses(opener, base_url: str, api_key: str, model: str, syst
     return {
         "text": "".join(text_parts).strip(),
         "tool_calls": tool_calls,
+        "reasoning_items": reasoning_items,
         "http_status": code,
         "response_model": response_model,
         "response_id": response_id,
@@ -893,7 +1017,15 @@ def _call_gemini_native(opener, base_url: str, api_key: str, model: str, system_
         if urllib.parse.urlsplit(base_url).hostname == "anyrouter.top":
             _normalize_anyrouter_tool_limits(payload["tools"])
     if effort:
-        payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
+        if re.search(r"gemini-2\.5", model, re.IGNORECASE):
+            budget_map = {"none": 0, "off": 0, "minimal": 512, "low": 1024, "medium": 4096, "high": 8192, "xhigh": 16384, "ultra": 24576}
+            low_eff = effort.lower()
+            if low_eff in budget_map:
+                payload["generationConfig"] = {"thinkingConfig": {"thinkingBudget": budget_map[low_eff]}}
+            elif low_eff.isdigit():
+                payload["generationConfig"] = {"thinkingConfig": {"thinkingBudget": int(low_eff)}}
+        else:
+            payload["generationConfig"] = {"thinkingConfig": {"thinkingLevel": effort}}
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -971,6 +1103,8 @@ class SubagentManager:
         self._cooldowns: dict[str, float] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._done_events: dict[str, threading.Event] = {}
+        self._active_workers: set[str] = set()
+        self._wait_pinned: dict[str, int] = {}
         self._wave_active: set[str] = set()
         self._wave_results: list[dict] = []
         self._subscribers: set[queue.Queue] = set()
@@ -1042,13 +1176,15 @@ class SubagentManager:
                 """UPDATE runs SET status='failed', current_action='进程已重启，任务中止',
                    error_message=COALESCE(error_message, '本地服务已重启，该任务未完成。'),
                    finished_at=COALESCE(finished_at, ?)
-                   WHERE status IN ('pending', 'queued', 'running', 'waiting')""",
+                   WHERE status IN ('pending', 'queued', 'running', 'waiting', 'cancelling')""",
                 (utc_now(),),
             )
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=256)
         with self._lock:
+            if len(self._subscribers) >= MAX_SSE_SUBSCRIBERS:
+                raise ValueError("实时监控连接数已达上限，请关闭多余页面后重试。")
             self._subscribers.add(q)
         return q
 
@@ -1139,7 +1275,8 @@ class SubagentManager:
                 continue
             node_id = "provider:" + prov["id"]
             cfg = rules.get(node_id) if isinstance(rules.get(node_id), dict) else {}
-            models = model_list(prov["model"], prov.get("extra_models", []))
+            cached = [m for m in (cfg.get("cached_models") or []) if isinstance(m, str) and MODEL_ID.fullmatch(m)]
+            models = model_list(prov["model"], list(prov.get("extra_models", [])) + cached)
             selected_model = cfg.get("model") if cfg.get("model") in models or (isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"])) else prov["model"]
             api_mode = cfg.get("api_mode") if cfg.get("api_mode") in API_MODES else _default_api_mode(prov)
             if prov.get("protocol") == "gemini":
@@ -1181,7 +1318,8 @@ class SubagentManager:
                 continue
             node_id = "endpoint:" + ep["id"]
             cfg = rules.get(node_id) if isinstance(rules.get(node_id), dict) else {}
-            models = model_list(ep["model"], ep.get("extra_models", []))
+            cached = [m for m in (cfg.get("cached_models") or []) if isinstance(m, str) and MODEL_ID.fullmatch(m)]
+            models = model_list(ep["model"], list(ep.get("extra_models", [])) + cached)
             selected_model = cfg.get("model") if isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"]) else ep["model"]
             api_mode = cfg.get("api_mode") if cfg.get("api_mode") in API_MODES else ep.get("api_mode", "chat")
             if ep.get("protocol") == "gemini":
@@ -1230,6 +1368,100 @@ class SubagentManager:
             raise ValueError(f"节点「{node['name']}」缺少 API 密钥。")
         return api_key
 
+    def _resolve_live_node_and_key(self, expected_node: dict) -> tuple[dict, str]:
+        """Atomically read current node config & key under store.lock to avoid base_url/key mismatch."""
+        with self.store.lock:
+            live = self._find_node(expected_node["node_id"])
+            if not live or not live.get("enabled"):
+                raise UpstreamCallError(f"节点「{expected_node['name']}」已被删除或停用。", retryable=True)
+            if live["base_url"] != expected_node["base_url"] or live["protocol"] != expected_node["protocol"]:
+                raise ValueError(f"节点「{live['name']}」的地址或协议在排队期间已变更，已中止旧任务以防密钥错发。")
+            api_key = self._node_api_key(live)
+            return live, api_key
+
+    def fetch_node_models(self, node_id: str) -> dict:
+        """Explicit user-triggered model discovery for a single configured node (never called automatically)."""
+        node_id = str(node_id or "").strip()
+        if not node_id:
+            raise ValueError("缺少节点标识。")
+        with self.store.lock:
+            node = self._find_node(node_id)
+            if not node:
+                raise ValueError("指定的节点不存在，请刷新后重试。")
+            api_key = self._node_api_key(node)
+        validate_upstream(node["base_url"], self.allow_local)
+        gemini = node["protocol"] == "gemini"
+        base = re.sub(r"/v1(?:beta)?$", "", node["base_url"].rstrip("/")) if gemini else node["base_url"].rstrip("/")
+        endpoint = (base + "/v1beta/models") if gemini else (base + ("/models" if base.endswith("/v1") else "/v1/models"))
+        headers = {
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+            "User-Agent": "AgentSwitch-Subagent/0.1",
+        }
+        if gemini:
+            headers["x-goog-api-key"] = api_key
+        else:
+            headers["Authorization"] = "Bearer " + api_key
+
+        url = endpoint
+        discovered: set[str] = set()
+        seen_tokens: set[str] = set()
+        while True:
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                _, _, raw = _open_upstream(self.opener, req, 20)
+            except UpstreamCallError as exc:
+                raise ValueError(f"获取模型列表失败：{exc}") from None
+            try:
+                reply = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                raise ValueError("该公益站未返回有效的模型列表 JSON。") from None
+            if not isinstance(reply, dict):
+                raise ValueError("该公益站返回的模型列表结构无效。")
+            entries = reply.get("models" if gemini else "data")
+            if not isinstance(entries, list):
+                raise ValueError("该公益站未返回可识别的模型目录（缺少 data/models 列表）。")
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                mid = entry.get("name" if gemini else "id")
+                if not isinstance(mid, str):
+                    continue
+                if gemini:
+                    mid = mid.removeprefix("models/")
+                    if not re.fullmatch(r"[A-Za-z0-9_.-]+", mid):
+                        continue
+                if MODEL_ID.fullmatch(mid):
+                    discovered.add(mid)
+            next_token = reply.get("nextPageToken") if gemini else None
+            if not next_token:
+                break
+            if not isinstance(next_token, str) or len(next_token) > 4096 or next_token in seen_tokens or len(seen_tokens) >= 10:
+                break
+            seen_tokens.add(next_token)
+            url = endpoint + "?" + urllib.parse.urlencode({"pageToken": next_token})
+
+        models = sorted(discovered)
+        if models:
+            with self.store.lock:
+                def cache_models(s):
+                    pool_cfg = s["settings"].setdefault("subagent_pool", {})
+                    cur = dict(pool_cfg.get(node_id) or {})
+                    cur["cached_models"] = models[:200]
+                    pool_cfg[node_id] = cur
+                self.store.update(cache_models)
+            self._broadcast("pool_updated", {"node_id": node_id})
+        return {
+            "node_id": node_id,
+            "name": node["name"],
+            "protocol": node["protocol"],
+            "current_model": node["model"],
+            "models": models,
+            "count": len(models),
+            "pool": self.list_pool(),
+            "message": f"已从「{node['name']}」获取到 {len(models)} 个可用模型。" if models else f"「{node['name']}」返回了空模型列表。",
+        }
+
     def update_pool_node(self, data: dict) -> dict:
         node_id = str(data.get("node_id") or "").strip()
         if not node_id:
@@ -1268,6 +1500,7 @@ class SubagentManager:
                 raise ValueError("熔断冷却时间需在 5 至 600 秒之间。")
             max_perm = _requested_node_permission(data, node["max_permission_mode"])
             tags = _clean_tags(data.get("tags", node["tags"]))
+            old_cached = (self._pool_map(self.store.read()).get(node_id) or {}).get("cached_models")
             entry = {
                 "enabled": enabled,
                 "api_mode": api_mode,
@@ -1280,6 +1513,8 @@ class SubagentManager:
                 "max_permission_mode": max_perm,
                 "allow_tools": max_perm != "none",
             }
+            if isinstance(old_cached, list) and old_cached:
+                entry["cached_models"] = old_cached[:200]
             self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).__setitem__(node_id, entry))
         updated = self._find_node(node_id)
         self._broadcast("pool_updated", {"node_id": node_id})
@@ -1385,8 +1620,9 @@ class SubagentManager:
         return {"deleted": True, "pool": self.list_pool(), "message": "独立节点及加密密钥已删除。"}
 
     def clear_cooldown(self, node_id: str) -> dict:
-        with self._lock:
+        with self._sched_cond:
             self._cooldowns.pop(node_id, None)
+            self._sched_cond.notify_all()
         self._broadcast("pool_updated", {"node_id": node_id})
         return {"pool": self.list_pool(), "message": "节点冷却状态已重置。"}
 
@@ -1406,13 +1642,16 @@ class SubagentManager:
             )
         self._broadcast("step_added", {"run_id": run_id, "seq": seq, "kind": kind, "title": _clip(title, 200), "created_at": now})
 
-    def _update_run(self, run_id: str, **fields):
+    def _update_run(self, run_id: str, *, only_if_active: bool = False, **fields):
         if not fields:
             return
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [run_id]
+        where = "id=? AND status IN ('pending', 'queued', 'running', 'waiting', 'cancelling')" if only_if_active else "id=?"
         with self._connect() as db:
-            db.execute(f"UPDATE runs SET {cols} WHERE id=?", vals)
+            cur = db.execute(f"UPDATE runs SET {cols} WHERE {where}", vals)
+            if cur.rowcount == 0:
+                return
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         if row:
             self._broadcast("run_updated", self._row_to_run(row))
@@ -1443,10 +1682,27 @@ class SubagentManager:
                 counts[st] += 1
         return {"runs": runs, "counts": counts}
 
+    def _reclaim_done_events(self, removed_ids: list[str] | None = None):
+        with self._lock:
+            if removed_ids:
+                for rid in removed_ids:
+                    if rid not in self._wait_pinned and rid not in self._active_workers:
+                        self._done_events.pop(rid, None)
+            if len(self._done_events) > 200:
+                stale = [
+                    rid for rid, ev in self._done_events.items()
+                    if ev.is_set() and rid not in self._wait_pinned and rid not in self._active_workers
+                ]
+                for rid in stale[: len(self._done_events) - 100]:
+                    self._done_events.pop(rid, None)
+
     def delete_run(self, run_id: str) -> dict:
         run_id = str(run_id or "").strip()
         if not run_id:
             raise ValueError("缺少任务 ID。")
+        with self._lock:
+            if run_id in self._active_workers:
+                raise ValueError("任务正在中止或运行中，请稍后再删除。")
         with self._connect() as db:
             row = db.execute("SELECT id, status, title FROM runs WHERE id=?", (run_id,)).fetchone()
             if not row:
@@ -1455,6 +1711,7 @@ class SubagentManager:
                 raise ValueError("运行中的任务无法直接删除，请先中止该任务。")
             db.execute("DELETE FROM steps WHERE run_id=?", (run_id,))
             db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+        self._reclaim_done_events([run_id])
         self._broadcast("run_deleted", {"run_id": run_id})
         return {"deleted": True, "run_id": run_id, "message": f"已删除任务记录「{row['title']}」。"}
 
@@ -1486,6 +1743,8 @@ class SubagentManager:
         days = cfg["retention_days"]
         if max_runs == 0 and days == 0:
             return 0
+        with self._lock:
+            pinned = set(self._wait_pinned.keys()) | set(self._active_workers)
         to_delete: set[str] = set()
         with self._connect() as db:
             if days > 0:
@@ -1495,7 +1754,7 @@ class SubagentManager:
                        AND COALESCE(finished_at, created_at) < ?""",
                     (cutoff,),
                 ).fetchall()
-                to_delete.update(r[0] for r in rows)
+                to_delete.update(r[0] for r in rows if r[0] not in pinned)
             if max_runs > 0:
                 rows = db.execute(
                     """SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
@@ -1503,23 +1762,32 @@ class SubagentManager:
                 ).fetchall()
                 kept = [r[0] for r in rows if r[0] not in to_delete]
                 if len(kept) > max_runs:
-                    to_delete.update(kept[max_runs:])
+                    to_delete.update(rid for rid in kept[max_runs:] if rid not in pinned)
             if to_delete:
                 ids = list(to_delete)
                 placeholders = ",".join("?" for _ in ids)
                 db.execute(f"DELETE FROM steps WHERE run_id IN ({placeholders})", ids)
                 db.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", ids)
         if to_delete:
+            self._reclaim_done_events(list(to_delete))
             self._broadcast("runs_cleared", {"count": len(to_delete), "auto": True})
         return len(to_delete)
 
     def clear_finished_runs(self) -> dict:
+        with self._lock:
+            pinned = set(self._wait_pinned.keys()) | set(self._active_workers)
         with self._connect() as db:
-            ids = [r[0] for r in db.execute("SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')").fetchall()]
+            ids = [
+                r[0]
+                for r in db.execute("SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')").fetchall()
+                if r[0] not in pinned
+            ]
             if ids:
                 placeholders = ",".join("?" for _ in ids)
                 db.execute(f"DELETE FROM steps WHERE run_id IN ({placeholders})", ids)
                 db.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", ids)
+        if ids:
+            self._reclaim_done_events(ids)
         self._broadcast("runs_cleared", {"count": len(ids)})
         return {"cleared": len(ids), "message": f"已清理 {len(ids)} 条已结束的任务记录。"}
 
@@ -1589,12 +1857,32 @@ class SubagentManager:
         node_id = node["node_id"]
         max_conc = node["max_concurrency"]
         queued_marked = False
+        cooldown_logged = False
         with self._sched_cond:
             while True:
                 if cancel_event.is_set() or self._closing:
                     if queued_marked:
                         self._queued_counts[node_id] = max(0, self._queued_counts.get(node_id, 0) - 1)
                     raise RunCancelled()
+                cd_rem = self._cooldowns.get(node_id, 0.0) - time.monotonic()
+                if cd_rem > 0:
+                    if not queued_marked:
+                        queued_marked = True
+                        self._queued_counts[node_id] = self._queued_counts.get(node_id, 0) + 1
+                    if not cooldown_logged:
+                        cooldown_logged = True
+                        self._sched_cond.release()
+                        try:
+                            self._update_run(
+                                run_id, only_if_active=True, status="queued",
+                                current_action=f"节点熔断冷却中 · 等待 {node['name']} 恢复",
+                            )
+                            self._add_step(run_id, "status", "等待冷却恢复", f"节点 {node['name']} 冷却剩余约 {max(1, int(cd_rem))}s")
+                            self._broadcast("pool_updated", {"node_id": node_id})
+                        finally:
+                            self._sched_cond.acquire()
+                    self._sched_cond.wait(timeout=min(0.5, cd_rem))
+                    continue
                 active = self._active_slots.get(node_id, 0)
                 if active < max_conc:
                     if queued_marked:
@@ -1607,7 +1895,10 @@ class SubagentManager:
                     self._queued_counts[node_id] = self._queued_counts.get(node_id, 0) + 1
                     self._sched_cond.release()
                     try:
-                        self._update_run(run_id, status="queued", current_action=f"并发队列 · 等待 {node['name']} 空闲槽位")
+                        self._update_run(
+                            run_id, only_if_active=True, status="queued",
+                            current_action=f"并发队列 · 等待 {node['name']} 空闲槽位",
+                        )
                         self._add_step(run_id, "status", "进入并发队列", f"节点 {node['name']} 已达并发上限 ({max_conc})")
                         self._broadcast("pool_updated", {"node_id": node_id})
                     finally:
@@ -1698,6 +1989,7 @@ class SubagentManager:
         with self._lock:
             self._cancel_events[run_id] = cancel_ev
             self._done_events[run_id] = done_ev
+            self._active_workers.add(run_id)
             self._wave_active.add(run_id)
 
         run_obj = self.get_run(run_id, include_steps=False)
@@ -1720,29 +2012,68 @@ class SubagentManager:
 
     def wait(self, run_ids: list[str], *, timeout_seconds: int = 300, parent_run_id: str | None = None) -> list[dict]:
         deadline = time.monotonic() + max(1, min(900, int(timeout_seconds or 300)))
+        parent_prev_status = None
+        parent_prev_action = None
         if parent_run_id:
             try:
-                self._update_run(parent_run_id, status="waiting", current_action=f"等待 {len(run_ids)} 个子任务完成")
+                prow = self.get_run(parent_run_id, include_steps=False)
+                if prow["status"] in ("pending", "queued", "running"):
+                    parent_prev_status = prow["status"]
+                    parent_prev_action = prow.get("current_action")
+                    self._update_run(
+                        parent_run_id, only_if_active=True,
+                        status="waiting", current_action=f"等待 {len(run_ids)} 个子任务完成",
+                    )
             except Exception:
                 pass
-        for rid in run_ids:
+        with self._lock:
+            for rid in run_ids:
+                self._wait_pinned[rid] = self._wait_pinned.get(rid, 0) + 1
+        try:
+            for rid in run_ids:
+                with self._lock:
+                    ev = self._done_events.get(rid)
+                if ev:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    ev.wait(timeout=remaining)
+            return [self.get_run(rid, include_steps=False) for rid in run_ids]
+        finally:
             with self._lock:
-                ev = self._done_events.get(rid)
-            if ev:
-                remaining = max(0.0, deadline - time.monotonic())
-                ev.wait(timeout=remaining)
-        return [self.get_run(rid, include_steps=False) for rid in run_ids]
+                for rid in run_ids:
+                    left = self._wait_pinned.get(rid, 0) - 1
+                    if left <= 0:
+                        self._wait_pinned.pop(rid, None)
+                    else:
+                        self._wait_pinned[rid] = left
+            self._reclaim_done_events()
+            if parent_run_id and parent_prev_status is not None:
+                try:
+                    with self._connect() as db:
+                        cur = db.execute(
+                            "UPDATE runs SET status=?, current_action=? WHERE id=? AND status='waiting'",
+                            (parent_prev_status, parent_prev_action or "继续执行", parent_run_id),
+                        )
+                        row = db.execute("SELECT * FROM runs WHERE id=?", (parent_run_id,)).fetchone() if cur.rowcount else None
+                    if row:
+                        self._broadcast("run_updated", self._row_to_run(row))
+                except Exception:
+                    pass
 
     def cancel(self, run_id: str) -> dict:
         with self._sched_cond:
             ev = self._cancel_events.get(run_id)
             if ev:
                 ev.set()
+            worker_alive = run_id in self._active_workers
             self._sched_cond.notify_all()
         run = self.get_run(run_id, include_steps=False)
         if run["status"] in ACTIVE_STATUSES:
-            self._update_run(run_id, status="cancelled", current_action="已手动中止", finished_at=utc_now())
-            self._add_step(run_id, "status", "任务已中止", "收到取消请求。")
+            if worker_alive:
+                self._update_run(run_id, only_if_active=True, status="cancelling", current_action="正在中止…")
+                self._add_step(run_id, "status", "收到中止请求", "等待工作线程停止并安全退出。")
+            else:
+                self._update_run(run_id, only_if_active=True, status="cancelled", current_action="已手动中止", finished_at=utc_now())
+                self._add_step(run_id, "status", "任务已中止", "收到取消请求。")
         return self.get_run(run_id, include_steps=True)
 
     # --- Execution Loop ---
@@ -1802,9 +2133,10 @@ class SubagentManager:
     def _run_on_node(self, run_id: str, node: dict, model: str, effort: str, prompt: str,
                      permission_mode: str, workspace_dir: str | None, max_turns: int,
                      timeout_seconds: int, cancel_event: threading.Event,
-                     acc_usage: dict) -> dict:
+                     acc_usage: dict, exec_state: dict) -> dict:
+        live_node, api_key = self._resolve_live_node_and_key(node)
+        node = live_node
         validate_upstream(node["base_url"], self.allow_local)
-        api_key = self._node_api_key(node)
         eff_rank = min(
             PERMISSION_RANK.get(permission_mode, 0),
             PERMISSION_RANK[_resolve_node_max_permission(node)],
@@ -1851,7 +2183,7 @@ class SubagentManager:
             if cancel_event.is_set() or self._closing:
                 raise RunCancelled()
             action = f"第 {turn} 轮推理 · {node['name']}" if turn > 1 else f"请求 {node['name']} ({model})"
-            self._update_run(run_id, status="running", current_action=action,
+            self._update_run(run_id, only_if_active=True, status="running", current_action=action,
                              node_id=node["node_id"], provider_id=node["provider_id"],
                              provider_name=node["name"], protocol=node["protocol"],
                              api_mode=api_mode, model=model, effort=effort)
@@ -1875,10 +2207,13 @@ class SubagentManager:
                         "error", exc.http_status,
                         "upstream_http_error" if exc.http_status else "upstream_connection_failed",
                     )
+                    if cancel_event.is_set() or self._closing:
+                        raise RunCancelled()
                     if exc.retryable and retry_idx < len(retry_delays):
                         delay = float(retry_delays[retry_idx])
                         attempt_no = retry_idx + 1
-                        self._update_run(run_id, status="running", current_action=f"上游波动，{delay:g}s 后重试 #{attempt_no}")
+                        self._update_run(run_id, only_if_active=True, status="running",
+                                         current_action=f"上游波动，{delay:g}s 后重试 #{attempt_no}")
                         self._add_step(
                             run_id, "retry",
                             f"第 {turn} 轮瞬态异常，{delay:g}s 后原地重试 ({attempt_no}/{len(retry_delays)})",
@@ -1901,12 +2236,15 @@ class SubagentManager:
             if acc_usage["has_usage"]:
                 self._update_run(
                     run_id,
+                    only_if_active=True,
                     http_status=last_http,
                     input_tokens=acc_usage["input_tokens"],
                     cached_input_tokens=acc_usage["cached_input_tokens"],
                     output_tokens=acc_usage["output_tokens"],
                     reasoning_tokens=acc_usage["reasoning_tokens"],
                 )
+            if cancel_event.is_set() or self._closing:
+                raise RunCancelled()
 
             tool_calls = resp.get("tool_calls") or []
             if not tool_calls or not use_tools:
@@ -1915,8 +2253,10 @@ class SubagentManager:
                     final_text = "(模型请求了工具调用，但当前权限或节点设置禁用了工具。)"
                 break
 
-            # Append assistant tool calls to protocol-specific conversation state.
+            # Append assistant tool calls (preserving Responses reasoning items when present).
             if api_mode == "responses":
+                for r_item in resp.get("reasoning_items") or []:
+                    responses_input.append(r_item)
                 if resp.get("text"):
                     responses_input.append({"role": "assistant", "content": resp["text"]})
                 for tc in tool_calls:
@@ -1945,6 +2285,8 @@ class SubagentManager:
             for tc in tool_calls:
                 if cancel_event.is_set() or self._closing:
                     raise RunCancelled()
+                if tc["name"] in SIDE_EFFECT_TOOLS:
+                    exec_state["side_effect"] = True
                 try:
                     summary, output = execute_tool(
                         workspace, tc["name"], tc["arguments"],
@@ -1952,7 +2294,9 @@ class SubagentManager:
                     )
                 except ValueError as exc:
                     summary, output = f"工具受限 {tc['name']}", f"Error: {exc}"
-                self._update_run(run_id, status="running", current_action=summary)
+                if cancel_event.is_set() or self._closing:
+                    raise RunCancelled()
+                self._update_run(run_id, only_if_active=True, status="running", current_action=summary)
                 self._add_step(run_id, "tool_call", summary, _clip(output, 1200))
                 if api_mode == "responses":
                     responses_input.append({
@@ -2034,6 +2378,7 @@ class SubagentManager:
                 "reasoning_tokens": acc_usage["reasoning_tokens"],
             }
 
+        exec_state = {"side_effect": False}
         try:
             for attempt in range(3):
                 acquired_node_id = node["node_id"]
@@ -2041,18 +2386,25 @@ class SubagentManager:
                 self._acquire_slot(run_id, node, cancel_event)
                 try:
                     if attempt == 0:
-                        self._update_run(run_id, status="running", started_at=utc_now(),
+                        self._update_run(run_id, only_if_active=True, status="running", started_at=utc_now(),
                                          current_action=f"请求 {node['name']} ({model})")
                     result = self._run_on_node(
                         run_id, node, model, effort, prompt, permission_mode,
-                        workspace_dir, max_turns, timeout_seconds, cancel_event, acc_usage,
+                        workspace_dir, max_turns, timeout_seconds, cancel_event, acc_usage, exec_state,
                     )
                 except UpstreamCallError as exc:
                     if exc.retryable:
-                        with self._lock:
+                        with self._sched_cond:
                             self._cooldowns[acquired_node_id] = time.monotonic() + node["cooldown_seconds"]
                         self._broadcast("pool_updated", {"node_id": acquired_node_id})
                     if exc.retryable and allow_failover and attempt < 2:
+                        if exec_state["side_effect"]:
+                            self._add_step(
+                                run_id, "status",
+                                "已产生写入/命令副作用，跳过重放式故障转移",
+                                f"{node['name']} 返回 {exc}；为防止重复写入或重复执行命令，已停止切换节点重跑。",
+                            )
+                            raise
                         try:
                             next_node = self._select_node(tags=tags, exclude=tried, min_permission=permission_mode)
                         except ValueError:
@@ -2064,7 +2416,7 @@ class SubagentManager:
                                 f"节点异常，切换至 {next_node['name']}",
                                 f"{node['name']} 返回 {exc}；已冷却 {node['cooldown_seconds']}s 并切换备用节点。",
                             )
-                            self._update_run(run_id, failover_from=failover_from,
+                            self._update_run(run_id, only_if_active=True, failover_from=failover_from,
                                              current_action=f"已切换至 {next_node['name']}")
                             node = next_node
                             model = next_node["model"]
@@ -2073,10 +2425,13 @@ class SubagentManager:
                 finally:
                     self._release_slot(acquired_node_id)
 
+                if cancel_event.is_set() or self._closing:
+                    raise RunCancelled()
                 latency_ms = round((time.monotonic() - overall_start) * 1000)
                 self._add_step(run_id, "output", "工作已完成", _clip(result["text"], 1200))
                 self._update_run(
                     run_id,
+                    only_if_active=True,
                     status="completed",
                     current_action="工作已完成",
                     finished_at=utc_now(),
@@ -2091,7 +2446,7 @@ class SubagentManager:
         except RunCancelled:
             final_status = "cancelled"
             self._update_run(
-                run_id, status="cancelled", current_action="已中止",
+                run_id, only_if_active=True, status="cancelled", current_action="已中止",
                 finished_at=utc_now(), latency_ms=round((time.monotonic() - overall_start) * 1000),
                 **usage_fields(),
             )
@@ -2102,6 +2457,7 @@ class SubagentManager:
             self._add_step(run_id, "error", "执行失败", err_msg)
             self._update_run(
                 run_id,
+                only_if_active=True,
                 status="failed",
                 current_action="执行失败",
                 finished_at=utc_now(),
@@ -2113,11 +2469,14 @@ class SubagentManager:
             )
         finally:
             try:
+                with self._lock:
+                    self._active_workers.discard(run_id)
                 self._on_run_finished(run_id, title, final_status)
             finally:
                 with self._lock:
                     self._cancel_events.pop(run_id, None)
                 done_event.set()
+                self._reclaim_done_events()
 
     def close(self):
         with self._sched_cond:

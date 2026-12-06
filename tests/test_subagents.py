@@ -15,7 +15,7 @@ import urllib.request
 
 from agent_switch.server import Application, make_server
 from agent_switch.storage import Store
-from agent_switch.subagents import execute_readonly_tool, execute_tool
+from agent_switch.subagents import _FILE_LOCKS, execute_readonly_tool, execute_tool
 
 
 class MemoryCipher:
@@ -39,6 +39,7 @@ class MockUpstream:
         self.fail_turn2_once_keys = set()
         self.fail_turn2_always_keys = set()
         self.tool_call_once = False
+        self.write_tool_once = False
         self._lock = threading.Lock()
         parent = self
 
@@ -55,6 +56,22 @@ class MockUpstream:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization") or self.headers.get("x-goog-api-key") or ""
+                with parent._lock:
+                    parent.requests.append({"method": "GET", "path": self.path, "auth": auth})
+                if self.path.endswith("/models"):
+                    if "/v1beta/" in self.path:
+                        self._send(200, "application/json", json.dumps({
+                            "models": [{"name": "models/gemini-2.5-pro"}, {"name": "models/gemini-2.5-flash"}],
+                        }).encode())
+                        return
+                    self._send(200, "application/json", json.dumps({
+                        "data": [{"id": "gpt-6.2-sol"}, {"id": "gpt-6.1-sol"}],
+                    }).encode())
+                    return
+                self._send(404, "application/json", b'{"error":{"message":"not found"}}')
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
@@ -81,6 +98,9 @@ class MockUpstream:
                     do_tool = parent.tool_call_once
                     if do_tool:
                         parent.tool_call_once = False
+                    do_write = parent.write_tool_once
+                    if do_write:
+                        parent.write_tool_once = False
                     delay = parent.delay
                 if delay:
                     time.sleep(delay)
@@ -92,6 +112,28 @@ class MockUpstream:
                     return
 
                 if self.path.endswith("/responses"):
+                    if do_write:
+                        sse = (
+                            "event: response.output_item.done\n"
+                            + "data: " + json.dumps({
+                                "type": "response.output_item.done",
+                                "item": {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "thinking"}]},
+                            }) + "\n\n"
+                            + "event: response.output_item.done\n"
+                            + "data: " + json.dumps({
+                                "type": "response.output_item.done",
+                                "item": {"type": "function_call", "call_id": "call_w1", "name": "write_file",
+                                         "arguments": json.dumps({"path": "side_effect.txt", "content": "x", "append": True})},
+                            }) + "\n\n"
+                            + "event: response.completed\n"
+                            + "data: " + json.dumps({
+                                "type": "response.completed",
+                                "response": {"id": "resp_w1", "model": body.get("model"), "output": [],
+                                             "usage": {"input_tokens": 12, "output_tokens": 6}},
+                            }) + "\n\n"
+                        ).encode("utf-8")
+                        self._send(200, "text/event-stream; charset=utf-8", sse)
+                        return
                     if do_tool:
                         sse = (
                             "event: response.output_item.done\n"
@@ -590,6 +632,86 @@ class SubagentTests(unittest.TestCase):
         self._api("/api/subagents/delete", {"id": r3["id"]})
         runs_after = self.app.subagents.list_runs(limit=20)["runs"]
         self.assertEqual(len(runs_after), 1)
+        # Verify newest remaining run is r2 (oldest r1 was pruned)
+        self.assertEqual(runs_after[0]["id"], r2_id)
+
+    def test_fetch_models_side_effect_guard_cancel_and_protocol_compat(self):
+        # 1. Explicit fetch_node_models for OpenAI and Gemini nodes + cached_models persistence
+        ep_oai = self.app.subagents.save_endpoint({
+            "name": "ModelSiteOAI", "protocol": "openai", "api_mode": "responses",
+            "base_url": self.upstream.origin, "model": "gpt-6.1-sol", "api_key": "sk-m1",
+            "priority": 10, "max_permission_mode": "workspace_write", "enabled": True,
+        })["endpoint"]
+        ep_bak = self.app.subagents.save_endpoint({
+            "name": "ModelSiteBak", "protocol": "openai", "api_mode": "responses",
+            "base_url": self.upstream.origin, "model": "gpt-6.1-sol", "api_key": "sk-m2",
+            "priority": 20, "max_permission_mode": "workspace_write", "enabled": True,
+        })["endpoint"]
+        ep_gem = self.app.subagents.save_endpoint({
+            "name": "ModelSiteGem", "protocol": "gemini", "api_mode": "gemini",
+            "base_url": self.upstream.origin, "model": "gemini-2.5-pro", "effort": "high",
+            "api_key": "AIza-m3", "priority": 30, "enabled": True,
+        })["endpoint"]
+        # Saving alone sent zero requests
+        self.assertEqual(len(self.upstream.requests), 0)
+
+        _, oai_models = self._api("/api/subagents/pool/models", {"node_id": "endpoint:" + ep_oai["id"]})
+        self.assertEqual(oai_models["models"], ["gpt-6.1-sol", "gpt-6.2-sol"])
+        _, gem_models = self._api("/api/subagents/pool/models", {"node_id": "endpoint:" + ep_gem["id"]})
+        self.assertEqual(gem_models["models"], ["gemini-2.5-flash", "gemini-2.5-pro"])
+        # Cached models persisted in pool listing
+        pool_map = {n["node_id"]: n for n in self.app.subagents.list_pool()}
+        self.assertIn("gpt-6.2-sol", pool_map["endpoint:" + ep_oai["id"]]["available_models"])
+
+        # 2. Gemini 2.5 sends thinkingBudget (not thinkingLevel)
+        rg = self.app.subagents.spawn(title="Gem25", prompt="hi", node_id="endpoint:" + ep_gem["id"])
+        self.app.subagents.wait([rg["id"]], timeout_seconds=10)
+        gem_req = [r for r in self.upstream.requests if ":generateContent" in r["path"]][-1]
+        self.assertEqual(gem_req["body"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 8192})
+
+        # 3. Side-effecting write_file blocks replay failover on turn #2 502 AND preserves Responses reasoning item
+        self.upstream.write_tool_once = True
+        self.upstream.fail_turn2_always_keys.add("Bearer sk-m1")
+        rw = self.app.subagents.spawn(
+            title="Side effect", prompt="append x", node_id="endpoint:" + ep_oai["id"],
+            permission_mode="workspace_write", workspace_dir=str(self.workspace), allow_failover=True,
+        )
+        done_w = self.app.subagents.wait([rw["id"]], timeout_seconds=10)[0]
+        self.upstream.fail_turn2_always_keys.discard("Bearer sk-m1")
+        self.assertEqual(done_w["status"], "failed")
+        self.assertIsNone(done_w["failover_from"])
+        # File was written only ONCE (no replay on backup node) and _FILE_LOCKS reclaimed
+        self.assertEqual((self.workspace / "side_effect.txt").read_text(encoding="utf-8"), "x")
+        self.assertEqual(len(_FILE_LOCKS), 0)
+        # Verify reasoning item rs_1 was forwarded on turn #2 request
+        t2_reqs = [r for r in self.upstream.requests if r.get("auth") == "Bearer sk-m1" and r["path"].endswith("/responses")]
+        self.assertTrue(any(
+            any(isinstance(item, dict) and item.get("type") == "reasoning" and item.get("id") == "rs_1" for item in req["body"].get("input", []))
+            for req in t2_reqs
+        ))
+
+        # 4. In-flight cancellation cannot be overwritten to completed & parent finished run not resurrected
+        self.upstream.delay = 0.35
+        rc = self.app.subagents.spawn(title="Cancel race", prompt="slow", node_id="endpoint:" + ep_bak["id"])
+        time.sleep(0.08)
+        self.app.subagents.cancel(rc["id"])
+        final_c = self.app.subagents.wait([rc["id"]], timeout_seconds=10)[0]
+        self.upstream.delay = 0.0
+        self.assertEqual(final_c["status"], "cancelled")
+
+        # Finished parent stays finished when wait(parent_run_id=...) is called
+        child = self.app.subagents.spawn(title="Child", prompt="ok", node_id="endpoint:" + ep_bak["id"], parent_id=rg["id"])
+        self.app.subagents.wait([child["id"]], timeout_seconds=10, parent_run_id=rg["id"])
+        self.assertEqual(self.app.subagents.get_run(rg["id"], include_steps=False)["status"], "completed")
+
+        # 5. MCP key rotation invalidates old key immediately
+        old_url = self.app.mcp.endpoint_url()
+        self._api("/api/subagents/mcp/rotate-key", {})
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._mcp("ping", {}, url=old_url)
+        self.assertEqual(ctx.exception.code, 401)
+        code, _ = self._mcp("ping", {})
+        self.assertEqual(code, 200)
 
 
 if __name__ == "__main__":

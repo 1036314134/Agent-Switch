@@ -163,6 +163,7 @@ def _compact_run(run: dict, *, include_result: bool = True) -> dict:
         "provider_name": run.get("provider_name"),
         "model": run.get("model"),
         "api_mode": run.get("api_mode"),
+        "effort": run.get("effort") or None,
         "permission_mode": run.get("permission_mode"),
         "latency_ms": run.get("latency_ms"),
         "usage": {
@@ -378,6 +379,7 @@ class SubagentMCP:
                         "api_mode": n["api_mode"],
                         "model": n["model"],
                         "available_models": n["available_models"],
+                        "effort": n.get("effort") or "",
                         "tags": n["tags"],
                         "max_concurrency": n["max_concurrency"],
                         "active_runs": n["active_runs"],

@@ -5,7 +5,13 @@
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const pageNames = { overview: "总览", codex: "Codex", antigravity: "Antigravity", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, antigravity: {}, summary: {} };
-  const subagentsState = { pool: [], runs: [], counts: {}, settings: null, mcp: null, selectedRunId: "", selectedDetail: null, finishedGroupOpen: false, streamAbort: null, streamConnected: false, reconnectTimer: null, tickerTimer: null };
+  const subagentsState = {
+    pool: [], runs: [], counts: {}, settings: null, mcp: null,
+    selectedRunId: "", selectedDetail: null, detailLoading: false,
+    finishedGroupOpen: false, listGen: 0, detailReqId: 0, rosterGen: 0,
+    deletedIds: new Set(),
+    streamAbort: null, streamConnected: false, reconnectTimer: null, tickerTimer: null,
+  };
   const pendingLogins = new Map();
   const pendingSiteLogins = new Map();
   const siteBalances = new Map();
@@ -1415,15 +1421,18 @@
 
   /* --- Subagent Hub (Member Monitor, Pool Whitelist, MCP Bridge) --- */
 
+  const saActiveStatuses = new Set(["pending", "queued", "running", "waiting", "cancelling"]);
   const saStatusLabels = {
     running: "正在工作",
     waiting: "等待子任务",
     queued: "并发队列",
     pending: "尚未开始",
+    cancelling: "正在中止",
     completed: "工作已完成",
     failed: "执行失败",
     cancelled: "已中止",
   };
+  const saPermRank = { none: 0, read_only: 1, workspace_write: 2, full_access: 3 };
   const saApiModeLabels = { responses: "OpenAI Responses", chat: "OpenAI Chat", gemini: "Gemini 原生" };
   const saPermLabels = {
     none: "纯文本推理",
@@ -1444,7 +1453,7 @@
     if (!startRaw) return "";
     const startMs = Date.parse(startRaw);
     if (!Number.isFinite(startMs)) return "";
-    const active = ["pending", "queued", "running", "waiting"].includes(run.status);
+    const active = saActiveStatuses.has(run.status);
     const endMs = active ? Date.now() : (Date.parse(run.finished_at || "") || startMs);
     const diffSec = Math.max(0, Math.floor((active ? endMs - startMs : Date.now() - endMs) / 1000));
     if (active) {
@@ -1475,7 +1484,7 @@
     if (subagentsState.tickerTimer) return;
     subagentsState.tickerTimer = setInterval(() => {
       if (currentPage !== "subagents" || document.hidden) return;
-      const hasActive = subagentsState.runs.some((r) => ["pending", "queued", "running", "waiting"].includes(r.status));
+      const hasActive = subagentsState.runs.some((r) => saActiveStatuses.has(r.status));
       if (hasActive) renderSubagentRoster();
     }, 1000);
   }
@@ -1508,34 +1517,53 @@
 
   async function loadSubagents() {
     if (!token) return;
+    const reqGen = ++subagentsState.listGen;
     const data = await api("/api/subagents/state", undefined, 20000);
+    if (reqGen !== subagentsState.listGen) return;
+    subagentsState.deletedIds.clear();
     subagentsState.pool = arr(data.pool);
     subagentsState.runs = arr(data.runs);
     subagentsState.counts = data.counts || {};
     subagentsState.settings = data.settings || subagentsState.settings;
     subagentsState.mcp = data.mcp || state.subagent_mcp || null;
-    renderSubagents();
     if (subagentsState.selectedRunId) {
       const stillExists = subagentsState.runs.some((r) => r.id === subagentsState.selectedRunId);
-      if (stillExists) loadSubagentDetail(subagentsState.selectedRunId, true).catch(() => {});
-      else {
+      if (stillExists) {
+        renderSubagents();
+        loadSubagentDetail(subagentsState.selectedRunId, true).catch(() => {});
+      } else {
         subagentsState.selectedRunId = "";
         subagentsState.selectedDetail = null;
-        renderSubagentInspector();
+        subagentsState.detailLoading = false;
+        renderSubagents();
       }
+    } else {
+      renderSubagents();
     }
   }
 
   async function loadSubagentDetail(runId, silent = false) {
     if (!runId || !token) return;
+    const switching = subagentsState.selectedRunId !== runId;
     subagentsState.selectedRunId = runId;
+    if (switching || (subagentsState.selectedDetail && subagentsState.selectedDetail.id !== runId)) {
+      subagentsState.selectedDetail = null;
+      subagentsState.detailLoading = true;
+      renderSubagentInspector();
+    }
     renderSubagentRoster();
+    const reqId = ++subagentsState.detailReqId;
     try {
       const data = await api("/api/subagents/run?id=" + encodeURIComponent(runId), undefined, 15000);
-      if (subagentsState.selectedRunId !== runId) return;
+      if (reqId !== subagentsState.detailReqId || subagentsState.selectedRunId !== runId) return;
+      subagentsState.detailLoading = false;
       subagentsState.selectedDetail = data.run || null;
       renderSubagentInspector();
     } catch (error) {
+      if (reqId === subagentsState.detailReqId && subagentsState.selectedRunId === runId) {
+        subagentsState.detailLoading = false;
+        renderSubagentInspector();
+      }
       if (!silent) showError(error);
     }
   }
@@ -1543,20 +1571,35 @@
   function applySubagentEvent(msg) {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "snapshot" && msg.data) {
+      subagentsState.listGen += 1;
+      subagentsState.deletedIds.clear();
       subagentsState.pool = arr(msg.data.pool);
       subagentsState.runs = arr(msg.data.runs);
       subagentsState.counts = msg.data.counts || {};
       subagentsState.settings = msg.data.settings || subagentsState.settings;
       subagentsState.mcp = msg.data.mcp || subagentsState.mcp;
+      if (subagentsState.selectedRunId) {
+        const stillExists = subagentsState.runs.some((r) => r.id === subagentsState.selectedRunId);
+        if (!stillExists) {
+          subagentsState.selectedRunId = "";
+          subagentsState.selectedDetail = null;
+          subagentsState.detailLoading = false;
+        } else {
+          loadSubagentDetail(subagentsState.selectedRunId, true).catch(() => {});
+        }
+      }
       renderSubagents();
       return;
     }
     if (msg.type === "run_deleted" && msg.data?.run_id) {
+      subagentsState.listGen += 1;
       const delId = msg.data.run_id;
+      subagentsState.deletedIds.add(delId);
       subagentsState.runs = subagentsState.runs.filter((r) => r.id !== delId);
       if (subagentsState.selectedRunId === delId) {
         subagentsState.selectedRunId = "";
         subagentsState.selectedDetail = null;
+        subagentsState.detailLoading = false;
         renderSubagentInspector();
       }
       renderSubagentRoster();
@@ -1564,7 +1607,9 @@
       return;
     }
     if (msg.type === "run_updated" && msg.data?.id) {
+      subagentsState.listGen += 1;
       const incoming = msg.data;
+      if (subagentsState.deletedIds.has(incoming.id)) return;
       const idx = subagentsState.runs.findIndex((r) => r.id === incoming.id);
       if (idx >= 0) subagentsState.runs[idx] = incoming;
       else subagentsState.runs.unshift(incoming);
@@ -1630,7 +1675,7 @@
 
   function renderSubagentLiveStatus() {
     const enabledNodes = subagentsState.pool.filter((n) => n.enabled);
-    const activeRuns = subagentsState.runs.filter((r) => ["pending", "queued", "running", "waiting"].includes(r.status)).length;
+    const activeRuns = subagentsState.runs.filter((r) => saActiveStatuses.has(r.status)).length;
     const badge = $("#sa-pool-enabled-badge");
     if (badge) badge.textContent = enabledNodes.length ? `(${enabledNodes.length})` : "";
     const statusText = enabledNodes.length
@@ -1699,8 +1744,8 @@
 
   function renderSubagentRoster() {
     const mcp = subagentsState.mcp || state.subagent_mcp || {};
-    const agyCount = subagentsState.runs.filter((r) => r.client_source === "antigravity" && ["pending", "queued", "running", "waiting"].includes(r.status)).length;
-    const codexCount = subagentsState.runs.filter((r) => r.client_source === "codex" && ["pending", "queued", "running", "waiting"].includes(r.status)).length;
+    const agyCount = subagentsState.runs.filter((r) => r.client_source === "antigravity" && saActiveStatuses.has(r.status)).length;
+    const codexCount = subagentsState.runs.filter((r) => r.client_source === "codex" && saActiveStatuses.has(r.status)).length;
     const orchRows = [
       { name: "Antigravity", logo: "/antigravity.svg", vendor: "gemini", glyph: "✦", active: agyCount, connected: mcp.antigravity?.state === "connected", sub: agyCount ? `正在调度 ${agyCount} 个子任务` : (mcp.antigravity?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
       { name: "Codex", logo: "/codex.png", vendor: "openai", glyph: "◎", active: codexCount, connected: mcp.codex?.state === "connected", sub: codexCount ? `正在调度 ${codexCount} 个子任务` : (mcp.codex?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
@@ -1742,7 +1787,11 @@
       return;
     }
 
-    const activeTreeRuns = runs.filter((r) => ["pending", "queued", "running", "waiting"].includes(r.status));
+    const existingDetails = $("#sa-roster-tree .sa-collapsed");
+    if (existingDetails) subagentsState.finishedGroupOpen = existingDetails.open;
+    const renderGen = ++subagentsState.rosterGen;
+
+    const activeTreeRuns = runs.filter((r) => saActiveStatuses.has(r.status));
     const activeRoots = new Set(activeTreeRuns.map((r) => r.root_id));
     const foreground = runs.filter((r) => activeRoots.has(r.root_id));
     const finishedOnly = runs.filter((r) => !activeRoots.has(r.root_id));
@@ -1762,7 +1811,11 @@
       }
       const details = el("details", "sa-collapsed");
       details.open = !!subagentsState.finishedGroupOpen;
-      details.addEventListener("toggle", () => { subagentsState.finishedGroupOpen = details.open; });
+      details.addEventListener("toggle", () => {
+        if (renderGen === subagentsState.rosterGen && details.isConnected) {
+          subagentsState.finishedGroupOpen = details.open;
+        }
+      });
       details.append(el("summary", "", summaryBits.join("")));
       const list = el("div", "sa-collapsed-list");
       for (const item of buildSubagentTree(finishedOnly)) list.append(subagentMemberRow(item.run, item.depth));
@@ -1773,7 +1826,13 @@
   }
 
   function renderSubagentInspector() {
-    const run = subagentsState.selectedDetail || subagentsState.runs.find((r) => r.id === subagentsState.selectedRunId);
+    const matchedDetail = subagentsState.selectedDetail && subagentsState.selectedDetail.id === subagentsState.selectedRunId
+      ? subagentsState.selectedDetail
+      : null;
+    const summaryRun = subagentsState.selectedRunId
+      ? subagentsState.runs.find((r) => r.id === subagentsState.selectedRunId)
+      : null;
+    const run = matchedDetail || summaryRun;
     if (!run) {
       const enabledCount = subagentsState.pool.filter((n) => n.enabled).length;
       replace("#sa-detail-content", empty(
@@ -1786,33 +1845,46 @@
       ));
       return;
     }
-    const isActive = ["pending", "queued", "running", "waiting"].includes(run.status);
-    const statusKind = run.status === "completed" ? "good" : run.status === "failed" ? "bad" : run.status === "running" ? "purple" : run.status === "waiting" || run.status === "queued" ? "warn" : "neutral";
+    const isActive = saActiveStatuses.has(run.status);
+    const isCancelling = run.status === "cancelling";
+    const statusKind = run.status === "completed" ? "good" : run.status === "failed" ? "bad" : run.status === "running" ? "purple" : run.status === "waiting" || run.status === "queued" || isCancelling ? "warn" : "neutral";
     const actions = el("div", "heading-actions");
+    const targetRunId = run.id;
     if (isActive) {
-      actions.append(button("中止任务", (_, b) => busy(b, async () => {
-        const res = await api("/api/subagents/cancel", { id: run.id });
+      const cancelBtn = button(isCancelling ? "正在中止…" : "中止任务", (_, b) => busy(b, async () => {
+        const res = await api("/api/subagents/cancel", { id: targetRunId });
         toast(res.message);
-        await loadSubagentDetail(run.id, true);
-      }, "中止中"), "button danger compact"));
+        await loadSubagentDetail(targetRunId, true);
+      }, "中止中"), "button danger compact");
+      if (isCancelling || subagentsState.detailLoading) cancelBtn.disabled = true;
+      actions.append(cancelBtn);
     } else {
-      actions.append(button("立即重试", (_, b) => busy(b, async () => {
-        const res = await api("/api/subagents/retry", { id: run.id });
+      const retryBtn = button("立即重试", (_, b) => busy(b, async () => {
+        const res = await api("/api/subagents/retry", { id: targetRunId });
         toast(res.message);
         await loadSubagents();
         if (res.run?.id) await loadSubagentDetail(res.run.id, true);
-      }, "重试中"), "button primary compact"));
-      actions.append(button("编辑重跑", () => subagentDispatchDialog({
+      }, "重试中"), "button primary compact");
+      const editBtn = button("编辑重跑", () => subagentDispatchDialog({
         title: run.title, prompt: run.prompt, role: run.role, node_id: run.node_id,
         model: run.model, effort: run.effort, permission_mode: run.permission_mode, workspace_dir: run.workspace_dir,
-      }), "button compact"));
-      actions.append(button("删除", (_, b) => busy(b, async () => {
-        const res = await api("/api/subagents/delete", { id: run.id });
+      }), "button compact");
+      const delBtn = button("删除", (_, b) => busy(b, async () => {
+        const res = await api("/api/subagents/delete", { id: targetRunId });
         toast(res.message);
-        subagentsState.selectedRunId = "";
-        subagentsState.selectedDetail = null;
+        subagentsState.deletedIds.add(targetRunId);
+        if (subagentsState.selectedRunId === targetRunId) {
+          subagentsState.selectedRunId = "";
+          subagentsState.selectedDetail = null;
+        }
         await loadSubagents();
-      }, "删除中"), "button danger compact"));
+      }, "删除中"), "button danger compact");
+      if (subagentsState.detailLoading) {
+        retryBtn.disabled = true;
+        editBtn.disabled = true;
+        delBtn.disabled = true;
+      }
+      actions.append(retryBtn, editBtn, delBtn);
     }
     const head = append(
       el("div", "sa-detail-head"),
@@ -1832,9 +1904,10 @@
     const tokenText = (known(run.input_tokens) || known(run.output_tokens))
       ? `入 ${number(run.input_tokens)} / 出 ${number(run.output_tokens)}` + (run.reasoning_tokens ? `（推理 ${number(run.reasoning_tokens)}）` : "")
       : "—";
+    const modelAndEffort = `${saApiModeLabels[run.api_mode] || run.api_mode || run.protocol} · ${run.model || "—"}` + (run.effort ? ` (${run.effort})` : "（默认强度）");
     const facts = [
       ["公益站节点", run.provider_name || run.node_id],
-      ["协议 / 模型", `${saApiModeLabels[run.api_mode] || run.api_mode || run.protocol} · ${run.model || "—"}`],
+      ["协议 / 模型 / 强度", modelAndEffort],
       ["权限模式", saPermLabels[run.permission_mode] || run.permission_mode || "纯文本推理"],
       ["耗时 / HTTP", `${known(run.latency_ms) ? number(run.latency_ms) + " ms" : saElapsedText(run)} · HTTP ${display(run.http_status, "—")}`],
       ["Token 用量", tokenText],
@@ -1848,22 +1921,26 @@
     const parts = [head, factsGrid];
     if (run.error_message) parts.push(notice(run.error_message, "danger"));
 
-    parts.push(el("h4", "sa-section-title", "执行时间线"));
-    const steps = arr(run.steps);
-    if (steps.length) {
-      const timeline = el("div", "sa-timeline");
-      for (const step of steps) {
-        timeline.append(append(
-          el("div", "sa-step"),
-          el("span", "sa-step-kind " + (step.kind || "status"), saStepLabels[step.kind] || step.kind),
-          el("strong", "", step.title || ""),
-          el("span", "sa-member-time", date(step.created_at, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })),
-          step.detail ? el("div", "sa-step-detail", step.detail) : null,
-        ));
-      }
-      parts.push(timeline);
+    parts.push(el("h4", "sa-section-title", "执行时间线（最新在上）"));
+    if (subagentsState.detailLoading && !matchedDetail) {
+      parts.push(el("p", "muted", "正在加载成员详情与步骤记录…"));
     } else {
-      parts.push(el("p", "muted", "等待步骤事件上报…"));
+      const steps = [...arr(run.steps)].reverse();
+      if (steps.length) {
+        const timeline = el("div", "sa-timeline");
+        for (const step of steps) {
+          timeline.append(append(
+            el("div", "sa-step"),
+            el("span", "sa-step-kind " + (step.kind || "status"), saStepLabels[step.kind] || step.kind),
+            el("strong", "", step.title || ""),
+            el("span", "sa-member-time", date(step.created_at, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })),
+            step.detail ? el("div", "sa-step-detail", step.detail) : null,
+          ));
+        }
+        parts.push(timeline);
+      } else {
+        parts.push(el("p", "muted", "等待步骤事件上报…"));
+      }
     }
 
     if (run.result_text) {
@@ -1916,7 +1993,17 @@
       });
       toggleLabel.append(checkbox, document.createTextNode(node.enabled ? "已允许调用" : "允许调用"));
 
-      const actions = append(el("div", "card-actions"), toggleLabel, button("策略", () => subagentPolicyDialog(node), "button"));
+      const actions = append(
+        el("div", "card-actions"),
+        toggleLabel,
+        button("获取模型", (_, b) => busy(b, async () => {
+          const res = await api("/api/subagents/pool/models", { node_id: node.node_id }, 30000);
+          if (res.pool) subagentsState.pool = arr(res.pool);
+          renderSubagents();
+          subagentModelsDialog(node, res);
+        }, "获取中"), "button"),
+        button("策略", () => subagentPolicyDialog(node), "button"),
+      );
       if (!node.healthy) {
         actions.append(button("解除冷却", (_, b) => busy(b, async () => {
           const res = await api("/api/subagents/pool/reset-cooldown", { node_id: node.node_id });
@@ -1998,9 +2085,58 @@
     updateSubagentStreamPill();
   }
 
+  function subagentModelsDialog(node, data) {
+    const models = arr(data?.models);
+    const wrap = el("div", "sa-models-modal");
+    const search = el("input", "sa-models-search");
+    search.type = "search";
+    search.placeholder = `搜索模型 ID（共 ${models.length} 个）…`;
+    search.autocomplete = "off";
+    const list = el("div", "sa-models-list");
+
+    const renderList = () => {
+      const q = search.value.trim().toLowerCase();
+      const filtered = q ? models.filter((m) => m.toLowerCase().includes(q)) : models;
+      if (!filtered.length) {
+        list.replaceChildren(el("p", "muted", models.length ? "没有匹配的模型 ID。" : "该公益站返回了空列表，可在「策略」中手动填写模型 ID。"));
+        return;
+      }
+      list.replaceChildren(...filtered.map((mid) => {
+        const isCurrent = mid === node.model;
+        const row = el("div", "sa-model-item" + (isCurrent ? " is-current" : ""));
+        row.append(
+          el("code", "", mid),
+          isCurrent
+            ? tag("当前模型", "good")
+            : button("设为当前模型", (_, b) => busy(b, async () => {
+              const res = await api("/api/subagents/pool/update", { node_id: node.node_id, model: mid });
+              subagentsState.pool = arr(res.pool);
+              node.model = mid;
+              renderSubagents();
+              renderList();
+              toast(`已将「${node.name}」的 Subagent 模型切换为 ${mid}。`);
+            }, "保存中"), "button compact"),
+        );
+        return row;
+      }));
+    };
+
+    search.addEventListener("input", renderList);
+    renderList();
+    const footer = append(el("div", "form-footer"), button("关闭", closeModal, "button primary"));
+    append(wrap, notice(`已从「${node.name}」拉取到 ${models.length} 个可用模型并缓存到本地候选列表（仅本次手动触发，不会自动请求）。`), search, list, footer);
+    openModal("可用模型列表 · " + node.name, `${node.protocol === "gemini" ? "Gemini /v1beta/models" : "OpenAI /v1/models"} 实时查询结果`, wrap);
+  }
+
   function subagentPolicyDialog(node) {
     const { form, footer } = modalForm("保存策略", async (formNode) => {
       const v = formObject(formNode);
+      const maxConc = Number(v.max_concurrency);
+      const priority = Number(v.priority);
+      const cooldown = Number(v.cooldown_seconds);
+      if (!Number.isInteger(maxConc) || maxConc < 1 || maxConc > 16) throw new Error("单站最大并发必须是 1 至 16 的整数。");
+      if (!Number.isInteger(priority) || priority < 1 || priority > 999) throw new Error("路由优先级必须是 1 至 999 的整数。");
+      if (!Number.isInteger(cooldown) || cooldown < 5 || cooldown > 600) throw new Error("熔断冷却时间必须是 5 至 600 的整数。");
       const res = await api("/api/subagents/pool/update", {
         node_id: node.node_id,
         enabled: formNode.elements.enabled.checked,
@@ -2008,9 +2144,9 @@
         api_mode: v.api_mode,
         effort: v.effort.trim(),
         tags: v.tags,
-        max_concurrency: Number(v.max_concurrency),
-        priority: Number(v.priority),
-        cooldown_seconds: Number(v.cooldown_seconds),
+        max_concurrency: maxConc,
+        priority,
+        cooldown_seconds: cooldown,
         max_permission_mode: v.max_permission_mode,
       });
       subagentsState.pool = arr(res.pool);
@@ -2020,30 +2156,55 @@
     });
     const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node.enabled }), el("span", "", "允许将此链接作为 Subagent 调用"));
     const apiOptions = node.protocol === "gemini" ? [["gemini", "Gemini 原生 API"]] : [["responses", "OpenAI Responses (/v1/responses)"], ["chat", "OpenAI Chat Completions (/v1/chat/completions)"]];
+    const modelField = field("模型 ID", "model", { value: node.model, required: true, help: node.available_models?.length > 1 ? `已登记/缓存 ${node.available_models.length} 个模型，也可点击下方按钮实时获取。` : "填写该站支持的模型 ID，或点击下方按钮获取。" });
+    const modelPicker = el("div", "sa-inline-picker full-width");
+    const populateSelect = (models) => {
+      if (!models.length) return;
+      const sel = el("select");
+      sel.append(new Option(`快速选择模型（共 ${models.length} 个）…`, ""));
+      models.forEach((m) => sel.append(new Option(m, m)));
+      sel.addEventListener("change", () => { if (sel.value) $("input", modelField).value = sel.value; });
+      const oldSel = $("select", modelPicker);
+      if (oldSel) oldSel.replaceWith(sel); else modelPicker.append(sel);
+    };
+    const fetchBtn = button("从该站获取模型列表", (_, b) => busy(b, async () => {
+      const res = await api("/api/subagents/pool/models", { node_id: node.node_id }, 30000);
+      if (res.pool) subagentsState.pool = arr(res.pool);
+      populateSelect(arr(res.models));
+      toast(res.message);
+    }, "获取中"), "button subtle compact");
+    modelPicker.append(fetchBtn);
+    if (node.available_models?.length > 1) populateSelect(node.available_models);
+
     const grid = append(
       el("div", "form-grid"),
       enabledRow,
-      field("模型 ID", "model", { value: node.model, required: true, help: node.available_models?.length > 1 ? "该站已登记模型：" + node.available_models.join("、") : "填写该站支持的模型 ID。" }),
+      modelField,
       field("接口模式", "api_mode", { value: node.api_mode, options: apiOptions }),
+      modelPicker,
       field("最高允许权限（免审批直通）", "max_permission_mode", { value: node.max_permission_mode || "workspace_write", options: saPermOptions, full: true, help: "子代理在该节点执行时可获得的最高本地工具权限，执行过程不会弹窗要求审批。" }),
-      field("思考强度（可选）", "effort", { value: node.effort, placeholder: "例如 low / medium / high", help: "留空则不发送推理强度参数。" }),
+      field("思考强度（可选）", "effort", { value: node.effort, placeholder: "例如 low / medium / high", help: "留空则继承服务商配置；若服务商也留空则不发送推理强度参数。" }),
       field("用途标签（逗号分隔）", "tags", { value: arr(node.tags).join(", "), placeholder: "例如 coding, review, fast" }),
-      field("单站最大并发", "max_concurrency", { type: "number", value: node.max_concurrency, required: true, help: "超出上限的任务将进入并发队列排队（1-16）。" }),
-      field("路由优先级", "priority", { type: "number", value: node.priority, required: true, help: "数字越小越优先被自动路由选中（1-999）；相同优先级会按负载自动均衡。" }),
-      field("429/5xx 熔断冷却（秒）", "cooldown_seconds", { type: "number", value: node.cooldown_seconds, required: true, help: "遇限流或上游故障时暂停自动分配的时长（5-600）。" }),
+      field("单站最大并发", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node.max_concurrency, required: true, help: "超出上限的任务将进入并发队列排队（1-16）。" }),
+      field("路由优先级", "priority", { type: "number", min: 1, max: 999, step: 1, value: node.priority, required: true, help: "数字越小越优先被自动路由选中（1-999）；相同优先级会按负载自动均衡。" }),
+      field("429/5xx 熔断冷却（秒）", "cooldown_seconds", { type: "number", min: 5, max: 600, step: 1, value: node.cooldown_seconds, required: true, help: "遇限流或上游故障时暂停自动分配的时长（5-600）。" }),
     );
     append(form, grid, footer);
-    openModal("配置 Subagent 策略 · " + node.name, "只修改本地路由与并发策略，不会发送测试请求。", form);
+    openModal("配置 Subagent 策略 · " + node.name, "保存策略不会发起上游测试；仅手动点击「从该站获取模型列表」时才会查询模型目录。", form);
   }
 
   function subagentSettingsDialog() {
     const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "read_only" };
     const { form, footer } = modalForm("保存全局设置", async (formNode) => {
       const v = formObject(formNode);
+      const maxRuns = Number(v.retention_max_runs);
+      const days = Number(v.retention_days);
+      if (!Number.isInteger(maxRuns) || maxRuns < 0 || maxRuns > 2000) throw new Error("自动保留最近条数必须是 0 至 2000 的整数。");
+      if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error("自动清理过期天数必须是 0 至 365 的整数。");
       const res = await api("/api/subagents/settings/save", {
         default_permission_mode: v.default_permission_mode,
-        retention_max_runs: Number(v.retention_max_runs),
-        retention_days: Number(v.retention_days),
+        retention_max_runs: maxRuns,
+        retention_days: days,
         notify_on_complete: formNode.elements.notify_on_complete.checked,
       });
       subagentsState.settings = res.settings;
@@ -2059,8 +2220,8 @@
     const grid = append(
       el("div", "form-grid"),
       field("默认派发权限", "default_permission_mode", { value: cfg.default_permission_mode || "read_only", options: saPermOptions, full: true, help: "当调用方未指定 permission_mode 时的默认值（仍受所选节点最高权限约束）。" }),
-      field("自动保留最近条数", "retention_max_runs", { type: "number", value: cfg.retention_max_runs ?? 100, required: true, help: "仅针对已结束任务；0 表示不限制条数（0-2000）。" }),
-      field("自动清理过期天数", "retention_days", { type: "number", value: cfg.retention_days ?? 7, required: true, help: "超过该天数的已结束记录自动清理；0 表示不按天清理（0-365）。" }),
+      field("自动保留最近条数", "retention_max_runs", { type: "number", min: 0, max: 2000, step: 1, value: cfg.retention_max_runs ?? 100, required: true, help: "仅针对已结束任务；0 表示不限制条数（0-2000）。" }),
+      field("自动清理过期天数", "retention_days", { type: "number", min: 0, max: 365, step: 1, value: cfg.retention_days ?? 7, required: true, help: "超过该天数的已结束记录自动清理；0 表示不按天清理（0-365）。" }),
       notifyRow,
     );
     append(form, grid, footer);
@@ -2070,6 +2231,10 @@
   function subagentEndpointDialog(node = null) {
     const { form, footer } = modalForm(node ? "保存修改" : "添加公益站节点", async (formNode) => {
       const v = formObject(formNode);
+      const maxConc = Number(v.max_concurrency);
+      const priority = Number(v.priority);
+      if (!Number.isInteger(maxConc) || maxConc < 1 || maxConc > 16) throw new Error("并发上限必须是 1 至 16 的整数。");
+      if (!Number.isInteger(priority) || priority < 1 || priority > 999) throw new Error("优先级必须是 1 至 999 的整数。");
       const payload = {
         name: v.name.trim(),
         protocol: v.protocol,
@@ -2078,8 +2243,8 @@
         model: v.model.trim(),
         effort: v.effort.trim(),
         tags: v.tags,
-        max_concurrency: Number(v.max_concurrency),
-        priority: Number(v.priority),
+        max_concurrency: maxConc,
+        priority,
         max_permission_mode: v.max_permission_mode,
         enabled: formNode.elements.enabled.checked,
       };
@@ -2108,8 +2273,8 @@
       field("思考强度（可选）", "effort", { value: node?.effort || "", placeholder: "留空默认" }),
       field("最高允许权限（免审批直通）", "max_permission_mode", { value: node?.max_permission_mode || "workspace_write", options: saPermOptions, full: true }),
       field("用途标签（可选）", "tags", { value: arr(node?.tags).join(", "), placeholder: "fast, review, research" }),
-      field("并发上限", "max_concurrency", { type: "number", value: node?.max_concurrency || 2, required: true }),
-      field("优先级", "priority", { type: "number", value: node?.priority || 50, required: true }),
+      field("并发上限", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node?.max_concurrency || 2, required: true }),
+      field("优先级", "priority", { type: "number", min: 1, max: 999, step: 1, value: node?.priority || 50, required: true }),
       enabledRow,
     );
     append(form, grid, notice("独立节点仅用于 Subagent 池，不会修改 Codex 或 Antigravity 的主力服务商配置。密钥使用 Windows DPAPI 加密保存。"), footer);
@@ -2155,24 +2320,51 @@
       if (res.run?.id) await loadSubagentDetail(res.run.id, true);
     });
     const defaultPerm = prefill.permission_mode || subagentsState.settings?.default_permission_mode || "read_only";
-    const nodeOptions = [["", "自动路由（优先空闲且健康节点）"], ...enabled.map((n) => [n.node_id, `${n.name} · ${n.model} (${saPermLabels[n.max_permission_mode] || n.max_permission_mode})`])];
+    const stalePrefillNode = Boolean(prefill.node_id && !enabled.some((n) => n.node_id === prefill.node_id));
+    const nodeOptions = [
+      ...(stalePrefillNode ? [["__invalid__", "原节点已停用或移除（请重新选择）"]] : []),
+      ["", "自动路由（优先空闲且健康节点）"],
+      ...enabled.map((n) => [n.node_id, `${n.name} · ${n.model} (${saPermLabels[n.max_permission_mode] || n.max_permission_mode})`]),
+    ];
+    const nodeField = field("目标公益站节点", "node_id", { value: stalePrefillNode ? "__invalid__" : (prefill.node_id || ""), options: nodeOptions, full: true });
     const permField = field("工具权限（免审批直通）", "permission_mode", { value: defaultPerm, options: saPermOptions, full: true });
     const wsField = field("工作目录（只读 / 修改模式必填，Full Access 可选）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 E:\\ZMY\\Github\\Agent Switch", full: true });
-    const syncPerm = () => {
+    const compatHint = el("div", "full-width");
+    const submitBtn = $("button[type=submit]", footer);
+    const syncPermAndNode = () => {
       const mode = $("select", permField).value;
+      const chosenId = $("select", nodeField).value;
       wsField.hidden = mode === "none";
       $("input", wsField).required = mode === "read_only" || mode === "workspace_write";
+      let blockReason = "";
+      if (chosenId === "__invalid__") {
+        blockReason = "原任务使用的节点已停用或移除，请重新选择一个已启用节点或切换为「自动路由」。";
+      } else if (chosenId) {
+        const targetNode = enabled.find((n) => n.node_id === chosenId);
+        if (targetNode && (saPermRank[targetNode.max_permission_mode] ?? 0) < (saPermRank[mode] ?? 0)) {
+          blockReason = `节点「${targetNode.name}」的最高允许权限为「${saPermLabels[targetNode.max_permission_mode] || targetNode.max_permission_mode}」，无法执行「${saPermLabels[mode] || mode}」任务。请降低任务权限或在链接池策略中调高节点权限。`;
+        }
+      } else {
+        const anyCompatible = enabled.some((n) => (saPermRank[n.max_permission_mode] ?? 0) >= (saPermRank[mode] ?? 0));
+        if (!anyCompatible) {
+          blockReason = `当前已启用的公益站节点均未开放「${saPermLabels[mode] || mode}」权限，请先在「公益站链接池 → 策略」中调高至少一个节点的最高允许权限。`;
+        }
+      }
+      compatHint.replaceChildren(blockReason ? notice(blockReason, "warning") : "");
+      submitBtn.disabled = Boolean(blockReason);
     };
-    $("select", permField).addEventListener("change", syncPerm);
-    syncPerm();
+    $("select", permField).addEventListener("change", syncPermAndNode);
+    $("select", nodeField).addEventListener("change", syncPermAndNode);
+    syncPermAndNode();
     const grid = append(
       el("div", "form-grid"),
       field("任务标题", "title", { value: prefill.title || "", placeholder: "例如 审查 proxy.py 异常处理" }),
       field("成员角色", "role", { value: prefill.role || "Researcher", placeholder: "Researcher / Reviewer / Analyst" }),
-      field("目标公益站节点", "node_id", { value: prefill.node_id || "", options: nodeOptions, full: true }),
+      nodeField,
       field("模型覆盖（可选）", "model", { value: prefill.model || "", placeholder: "留空使用节点默认模型" }),
       field("思考强度（可选）", "effort", { value: prefill.effort || "", placeholder: "留空使用节点默认" }),
       permField,
+      compatHint,
       wsField,
       field("任务提示词（Prompt）", "prompt", { type: "textarea", value: prefill.prompt || "", placeholder: "写明需要该 Subagent 完成的具体任务和输出格式…", required: true, full: true }),
     );
@@ -2193,7 +2385,7 @@
     replace("#modal-content");
   }
 
-  function field(labelText, name, { type = "text", value = "", placeholder = "", required = false, help, options, full = false } = {}) {
+  function field(labelText, name, { type = "text", value = "", placeholder = "", required = false, help, options, full = false, min, max, step } = {}) {
     const label = el("label", full ? "full-width" : "");
     label.append(document.createTextNode(labelText));
     let input;
@@ -2207,7 +2399,11 @@
     if (placeholder) input.placeholder = placeholder;
     input.required = required;
     input.autocomplete = type === "password" ? "new-password" : "off";
-    if (type === "number") { input.min = "0"; input.step = "any"; }
+    if (type === "number") {
+      input.min = min !== undefined ? String(min) : "0";
+      if (max !== undefined) input.max = String(max);
+      input.step = step !== undefined ? String(step) : "any";
+    }
     if (name === "effort") input.setAttribute("list", "effort-list");
     if (name === "timezone") input.setAttribute("list", "timezone-list");
     label.append(input);

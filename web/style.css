@@ -428,6 +428,7 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-status-dot.waiting{background:#e59d3a}
 .sa-status-dot.queued{background:#a984ff}
 .sa-status-dot.pending{background:#948f84}
+.sa-status-dot.cancelling{background:#e59d3a}
 .sa-status-dot.completed{background:#52b87d}
 .sa-status-dot.failed{background:#e26874}
 .sa-status-dot.cancelled{background:#7e7a72}
@@ -466,6 +467,7 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-state-label.waiting{color:#efb050}
 .sa-state-label.queued{color:#b797ff}
 .sa-state-label.pending{color:#a8a297}
+.sa-state-label.cancelling{color:#efb050}
 .sa-state-label.completed{color:#59c987}
 .sa-state-label.failed{color:#f07d88}
 .sa-state-label.cancelled{color:#9a958a}
@@ -503,6 +505,14 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-mcp-guide h3{font-size:13px;font-weight:600;color:#313745;margin-bottom:8px}
 .sa-mcp-guide p{font-size:11px;color:#667085;line-height:1.75;margin-bottom:10px}
 .sa-mcp-tools{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 12px}
+.sa-models-modal{display:grid;gap:12px}
+.sa-models-search{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px;background:#fff;color:var(--ink)}
+.sa-models-list{display:grid;gap:6px;max-height:340px;overflow:auto;padding-right:2px}
+.sa-model-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid #eceef5;border-radius:8px;background:#fcfcfe;font-size:12px}
+.sa-model-item.is-current{border-color:#c4bef6;background:#f5f3ff}
+.sa-model-item code{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#2e364a;overflow-wrap:anywhere}
+.sa-inline-picker{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sa-inline-picker select{flex:1;min-width:180px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;color:var(--ink)}
 @container switch-page (max-width: 860px){
   .sa-monitor-grid{grid-template-columns:minmax(0,1fr)}
   .sa-detail-facts{grid-template-columns:repeat(2,minmax(0,1fr))}

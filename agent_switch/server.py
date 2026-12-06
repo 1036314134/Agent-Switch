@@ -403,6 +403,8 @@ class Application:
             return self.subagents.delete_endpoint(data.get('id'))
         if path == '/api/subagents/pool/reset-cooldown':
             return self.subagents.clear_cooldown(str(data.get('node_id') or ''))
+        if path == '/api/subagents/pool/models':
+            return self.subagents.fetch_node_models(str(data.get('node_id') or ''))
         if path == '/api/subagents/spawn':
             run = self.subagents.spawn(
                 title=data.get('title', ''),
@@ -684,7 +686,12 @@ def handler_class(app):
 
         def _subagent_stream(self):
             import queue as _queue
-            self.connection.settimeout(None)
+            try:
+                sub_q = app.subagents.subscribe()
+            except ValueError as exc:
+                self.json(429, {'error': str(exc)})
+                return
+            self.connection.settimeout(15)
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
@@ -692,24 +699,28 @@ def handler_class(app):
             self.send_header('Connection', 'close')
             self.end_headers()
             self.close_connection = True
-            sub_q = app.subagents.subscribe()
             try:
                 initial = json.dumps({'type': 'snapshot', 'data': {**app.subagents.snapshot(), 'mcp': app.mcp.integration_status()}}, ensure_ascii=False).encode('utf-8')
                 self.wfile.write(b'data: ' + initial + b'\n\n')
                 self.wfile.flush()
+                idle_ticks = 0
                 while not app.stop.is_set():
                     try:
-                        event = sub_q.get(timeout=15)
+                        event = sub_q.get(timeout=5)
+                        idle_ticks = 0
                     except _queue.Empty:
-                        self.wfile.write(b': keepalive\n\n')
-                        self.wfile.flush()
+                        idle_ticks += 1
+                        if idle_ticks >= 3:
+                            idle_ticks = 0
+                            self.wfile.write(b': keepalive\n\n')
+                            self.wfile.flush()
                         continue
                     if event is None:
                         break
                     payload = json.dumps(event, ensure_ascii=False).encode('utf-8')
                     self.wfile.write(b'data: ' + payload + b'\n\n')
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, OSError):
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                 pass
             finally:
                 app.subagents.unsubscribe(sub_q)
