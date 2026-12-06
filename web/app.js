@@ -1519,7 +1519,13 @@
     cancelled: "已中止",
   };
   const saPermRank = { workspace_write: 1, full_access: 2 };
-  const saApiModeLabels = { codex_cli: "Codex CLI 直连（本地监听）", responses: "OpenAI Responses", chat: "OpenAI Chat", gemini: "Gemini 原生" };
+  const saApiModeLabels = {
+    codex_cli: "Codex CLI 直连（本地监听）",
+    gemini_cli: "Gemini CLI 直连（本地监听）",
+    responses: "OpenAI Responses（旧版）",
+    chat: "OpenAI Chat（旧版）",
+    gemini: "Gemini 原生（旧版）",
+  };
   const saPermLabels = {
     none: "纯文本推理",
     read_only: "只读工作区",
@@ -2382,12 +2388,9 @@
     });
     const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node.enabled }), el("span", "", "允许将此链接作为 Subagent 调用"));
     const apiOptions = node.protocol === "gemini"
-      ? [["gemini", "Gemini 原生 API"]]
-      : [
-        ["codex_cli", "Codex CLI 直连（本地监听）"],
-        ["responses", "OpenAI Responses (/v1/responses)"],
-        ["chat", "OpenAI Chat Completions (/v1/chat/completions)"],
-      ];
+      ? [["gemini_cli", "Gemini CLI 直连（本地监听）"]]
+      : [["codex_cli", "Codex CLI 直连（本地监听）"]];
+    const cliModeValue = node.protocol === "gemini" ? "gemini_cli" : "codex_cli";
     const modelField = field("模型 ID", "model", { value: node.model, required: true, help: node.available_models?.length > 1 ? `已登记/缓存 ${node.available_models.length} 个模型，也可点击下方按钮实时获取。` : "填写该站支持的模型 ID，或点击下方按钮获取。" });
     const modelPicker = el("div", "sa-inline-picker full-width");
     const populateSelect = (models) => {
@@ -2412,7 +2415,7 @@
       el("div", "form-grid"),
       enabledRow,
       modelField,
-      field("接口模式", "api_mode", { value: node.api_mode, options: apiOptions, help: "Codex CLI 直连使用本机官方 codex exec 的请求格式和系统指令。直连任务关闭错误重试和跨站切换，进度在本地记录。" }),
+      field("接口模式", "api_mode", { value: cliModeValue, options: apiOptions, help: "仅保留本机 CLI 直连 + 本地监听（OpenAI 使用 codex exec，Gemini 使用 gemini CLI）。关闭自动错误重试与跨站切换，默认单并发串行。" }),
       modelPicker,
       field("最高允许权限（免审批直通）", "max_permission_mode", { value: node.permission_review_required ? "" : node.max_permission_mode, options: saPermOptions, required: true, full: true, help: node.permission_review_required ? "旧权限已停用。请选择新的权限，并勾选允许调用以重新启用节点。" : "该权限是此节点可接受的任务权限上限。" }),
       field("思考强度（可选）", "effort", { value: node.effort, placeholder: "例如 low / medium / high", help: "留空则继承服务商配置；若服务商也留空则不发送推理强度参数。" }),
@@ -2477,7 +2480,7 @@
       const payload = {
         name: v.name.trim(),
         protocol: v.protocol,
-        api_mode: v.protocol === "gemini" ? "gemini" : v.api_mode,
+        api_mode: v.protocol === "gemini" ? "gemini_cli" : "codex_cli",
         base_url: v.base_url.trim(),
         model: v.model.trim(),
         effort: v.effort.trim(),
@@ -2496,24 +2499,27 @@
       renderSubagents();
       toast(res.message);
     });
-    const protoField = field("协议", "protocol", { value: node?.protocol || "openai", options: [["openai", "OpenAI 兼容"], ["gemini", "Gemini 原生"]] });
-    const modeField = field("OpenAI 接口模式", "api_mode", {
-      value: node?.api_mode && node.api_mode !== "gemini" ? node.api_mode : "codex_cli",
+    const protoField = field("协议", "protocol", { value: node?.protocol || "openai", options: [["openai", "OpenAI 兼容（Codex CLI）"], ["gemini", "Gemini 原生（Gemini CLI）"]] });
+    const modeField = field("接口模式", "api_mode", {
+      value: node?.protocol === "gemini" ? "gemini_cli" : "codex_cli",
       options: [
         ["codex_cli", "Codex CLI 直连（本地监听）"],
-        ["responses", "Responses API (/v1/responses)"],
-        ["chat", "Chat Completions (/v1/chat/completions)"],
+        ["gemini_cli", "Gemini CLI 直连（本地监听）"],
       ],
+      help: "固定使用对应本机 CLI 直连上游，Agent Switch 仅负责本地进程监听、输出隔离与完成通知。",
     });
     const concurrencyField = field("并发上限", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node?.max_concurrency ?? 1, required: true });
-    let useDefaultConcurrency = !node;
-    $("input", concurrencyField).addEventListener("input", () => { useDefaultConcurrency = false; });
     const syncProto = () => {
-      modeField.hidden = $("select", protoField).value === "gemini";
-      if (useDefaultConcurrency) $("input", concurrencyField).value = !modeField.hidden && $("select", modeField).value === "codex_cli" ? "1" : "2";
+      const isGemini = $("select", protoField).value === "gemini";
+      const modeSelect = $("select", modeField);
+      modeSelect.replaceChildren(
+        isGemini
+          ? new Option("Gemini CLI 直连（本地监听）", "gemini_cli")
+          : new Option("Codex CLI 直连（本地监听）", "codex_cli"),
+      );
+      modeSelect.value = isGemini ? "gemini_cli" : "codex_cli";
     };
     $("select", protoField).addEventListener("change", syncProto);
-    $("select", modeField).addEventListener("change", syncProto);
     syncProto();
     const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node ? node.enabled : true }), el("span", "", "保存后立即允许作为 Subagent 调用"));
     const grid = append(
@@ -2532,7 +2538,7 @@
       enabledRow,
     );
     append(form, grid, notice("独立节点仅用于 Subagent 池，不会修改 Codex 或 Antigravity 的主力服务商配置。密钥使用 Windows DPAPI 加密保存。"), footer);
-    openModal(node ? "编辑独立公益站节点" : "添加独立公益站节点", "支持 OpenAI Chat/Responses 与 Gemini 原生协议；保存时不发起上游测试。", form);
+    openModal(node ? "编辑独立公益站节点" : "添加独立公益站节点", "统一使用本机 CLI 直连（本地监听）：OpenAI 走 Codex CLI，Gemini 走 Gemini CLI；保存时不发起上游测试。", form);
   }
 
   function subagentDeleteEndpointDialog(node) {

@@ -100,7 +100,7 @@ def find_codex_command(explicit: list[str] | str | None = None) -> list[str]:
         if found:
             return [found]
 
-    raise ValueError("未找到本机 Codex CLI（codex）。请先安装官方 Codex CLI 并加入 PATH，或将该节点切换为 OpenAI Responses 模式。")
+    raise ValueError("未找到本机 Codex CLI（codex）。请先安装官方 Codex CLI 并加入 PATH。")
 
 
 def build_direct_codex_config(base_url: str, model: str, effort: str = "", *, workspace: Path | None = None) -> str:

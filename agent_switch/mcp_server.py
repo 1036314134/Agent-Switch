@@ -25,17 +25,16 @@ def _mcp_tools() -> list[dict]:
         "type": "string",
         "enum": ["workspace_write", "full_access"],
         "description": (
-            "workspace_write requires workspace_dir. API tools can edit files there. The native Codex CLI "
-            "can also run commands in its workspace sandbox. full_access can execute commands and access "
-            "files with the current user's permissions."
+            "workspace_write requires workspace_dir (Codex CLI uses workspace-write sandbox; Gemini CLI uses auto_edit). "
+            "full_access executes commands and accesses files with the current user's permissions without interactive approval."
         ),
     }
-    turns = {"type": "integer", "description": "Maximum Agent Switch API turns (1-30, default 10). Native Codex CLI manages its own turns and is limited by timeout_seconds."}
     return [
         {
             "name": "subagent_list_pool",
             "description": (
                 "List enabled community/third-party LLM nodes configured in Agent Switch for Subagent delegation. "
+                "All nodes use native CLI direct execution + local monitoring (codex_cli for OpenAI, gemini_cli for Gemini). "
                 "Call this first to see available node_id values, models, max_permission_mode, tags, and live concurrency load."
             ),
             "inputSchema": {
@@ -48,20 +47,19 @@ def _mcp_tools() -> list[dict]:
             "name": "subagent_spawn",
             "description": (
                 "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
-                "For nodes configured with api_mode='codex_cli', Agent Switch launches the native local `codex exec` CLI "
-                "directly against the upstream Responses endpoint with an isolated CODEX_HOME (no custom model_catalog_json "
-                "prompt override, no proxy relay, no automatic retries, and no cross-site failover) while passively "
-                "monitoring JSONL progress and notifying upon completion. "
+                "All nodes execute via native local CLI direct connection + passive local monitoring: "
+                "OpenAI nodes run `codex exec` (api_mode='codex_cli') with an isolated CODEX_HOME; "
+                "Gemini nodes run `gemini -o stream-json` (api_mode='gemini_cli') with an isolated GEMINI_CLI_HOME. "
+                "No local HTTP proxy relay, no custom system-prompt override, zero automatic retries, and zero cross-site failover. "
                 "Supports two permission modes, 'workspace_write' and 'full_access' "
-                "(capped by each node's max_permission_mode; tools execute directly without interactive approval). "
+                "(capped by each node's max_permission_mode). "
                 "Output isolation & audit firewall is ENABLED BY DEFAULT for all subagents: prompts automatically receive "
                 "the two-zone <DERIVATION_LOG> + <DELIVERY_SUMMARY_JSON> contract, raw prose is quarantined to disk and "
                 "excluded from default MCP responses. Tasks with workspace read access can audit Git changes against "
                 "allowed_paths. Local verification commands and external quarantine directories require full_access "
                 "for both the task and the node. "
-                "For long tasks (especially codex_cli runs), set wait=false to return run_id immediately with zero idle "
-                "token cost; Agent Switch monitors the child process and notifies on completion, then check progress "
-                "via subagent_status."
+                "For long tasks, set wait=false to return run_id immediately with zero idle token cost; Agent Switch "
+                "monitors the CLI subprocess JSONL stream and notifies on completion, then check progress via subagent_status."
             ),
             "inputSchema": {
                 "type": "object",
@@ -77,15 +75,12 @@ def _mcp_tools() -> list[dict]:
                     "workspace_dir": {"type": "string", "description": "Absolute path to the workspace. Required for workspace_write and optional for full_access."},
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
                     "wait": {"type": "boolean", "description": "If true, wait for completion and return the quarantined summary (default true). Set false for async fire-and-check."},
-                    "allow_failover": {"type": "boolean", "description": "Allow API tasks to switch nodes after transient failures (default true). Native Codex CLI tasks stay on their selected node."},
-                    "max_turns": turns,
-                    "timeout_seconds": {"type": "integer", "description": "Per-request/wait timeout in seconds (15-1800, default 180)."},
+                    "timeout_seconds": {"type": "integer", "description": "Execution/wait timeout in seconds (15-1800, default 180)."},
                     "output_isolation": {"type": "boolean", "description": "Enable output isolation firewall & audit (defaults to Agent Switch setting, true by default)."},
                     "baseline_assumptions": {"type": "array", "items": {"type": "string"}, "description": "Baseline assumptions/invariants the subagent must preserve or explicitly report in assumption_changes."},
                     "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected paths relative to workspace_dir for the Git change audit."},
                     "verification_commands": {"type": "array", "items": {"type": "string"}, "description": "Local commands to run after completion, with output saved on disk. Both permission_mode and the node's max_permission_mode must be full_access."},
                     "verify_timeout_seconds": {"type": "integer", "description": "Per-command timeout for verification_commands in seconds (5-300, default 120)."},
-                    "auto_repair_format": {"type": "boolean", "description": "If the subagent omits <DELIVERY_SUMMARY_JSON>, trigger a 1-shot format-only repair turn on the subagent (default true)."},
                     "quarantine_dir": {"type": "string", "description": "Optional destination for raw responses and verification logs. An external directory requires full_access for both the task and the node."},
                 },
                 "required": ["prompt"],
@@ -94,11 +89,11 @@ def _mcp_tools() -> list[dict]:
         {
             "name": "subagent_spawn_batch",
             "description": (
-                "Launch multiple independent non-overlapping Subagent tasks in parallel across the enabled pool. "
+                "Launch multiple independent non-overlapping Subagent tasks in parallel across the enabled CLI-direct pool. "
                 "Output isolation is enabled by default. Text-only tasks skip Git audits. Local verification commands "
                 "and external quarantine directories require full_access for both the task and its node. "
                 "Set wait=false to dispatch asynchronously without spending main-agent quota while waiting; "
-                "then poll via subagent_status(run_ids=[...]) (e.g. on a schedule timer)."
+                "then poll via subagent_status(run_ids=[...])."
             ),
             "inputSchema": {
                 "type": "object",
@@ -118,15 +113,12 @@ def _mcp_tools() -> list[dict]:
                                 "tags": {"type": "array", "items": {"type": "string"}},
                                 "permission_mode": permission,
                                 "workspace_dir": {"type": "string"},
-                                "max_turns": turns,
                                 "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (15-1800, default 180)."},
-                                "allow_failover": {"type": "boolean"},
                                 "output_isolation": {"type": "boolean"},
                                 "baseline_assumptions": {"type": "array", "items": {"type": "string"}},
                                 "allowed_paths": {"type": "array", "items": {"type": "string"}},
                                 "verification_commands": {"type": "array", "items": {"type": "string"}},
                                 "verify_timeout_seconds": {"type": "integer"},
-                                "auto_repair_format": {"type": "boolean"},
                                 "quarantine_dir": {"type": "string"},
                             },
                             "required": ["prompt"],
