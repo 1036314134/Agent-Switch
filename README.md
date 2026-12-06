@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：1.31。
+当前版本：1.4。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.31\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.4\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.31" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.4" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -53,7 +53,11 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 
 子代理任务有两档权限。**工作区修改**需要指定工作目录：Codex CLI 使用自身的工作区写入沙箱，Gemini CLI 使用 `auto_edit` 自动批准编辑。**完全访问**允许以当前 Windows 用户的权限免审批执行命令并读写工作区外的文件。两档均受节点权限上限约束。升级后，原先限制为纯文本或只读的节点会暂停派发；在节点策略中选择新权限并启用后即可恢复。
 
-Subagent 调度统一采用 **CLI 直连（本地监听）**，不再使用旧版 HTTP 直调接口模式：OpenAI 兼容节点调用本机 `codex exec`（`codex_cli`），Gemini 原生节点调用本机 `gemini -o stream-json`（`gemini_cli`）。每次任务使用独立的临时配置目录，保留原生 CLI 请求格式与系统指令，关闭上游自动重试、跨站切换与摘要补写；Agent Switch 仅监听子进程 JSONL 事件流、汇总 Token 用量并触发完成通知。原生 CLI 自行管理轮数，可通过任务超时限制运行时间。
+Subagent 的 OpenAI 兼容节点提供两种接口模式。在节点策略或独立公益站设置中选择 **Codex Exec CLI 直连（本地监听）**，任务通过 `codex exec` 在后台执行；选择 **Codex CLI 直连（可见终端，本地监听）**，Agent Switch 会在指定工作目录打开 Windows 控制台，启动交互式 `codex` 并自动提交任务。已有节点默认使用 Exec 模式。Gemini 节点使用本机 `gemini -o stream-json`。
+
+两种 Codex 模式都使用所选节点的服务地址、模型和独立配置目录。主 Agent 可用 `subagent_spawn(wait=false)` 立即获取 `run_id`，随后通过 `subagent_status` 读取任务状态和结果。「成员监控」同步显示执行进度。可见终端模式从本次会话记录中识别工具调用及所派任务的完成事件；CLI 如显示启动确认，可在终端处理。任务完成后即可读取结果，终端保留本轮输出，按 Enter 可关闭窗口。若提前关闭终端且没有完成记录，任务会显示失败。
+
+任务长度超过 Windows 启动参数可容纳的范围时，Agent Switch 通过临时 UTF-8 文件交付完整任务。工作区修改模式会在所选目录中创建 `.agent-switch-task-*.txt`，以便 Codex 的沙箱读取；任务结束时清理该文件。
 
 子代理默认启用输出隔离，会将交付摘要要求附加到用户任务提示中。任务提示和工具返回的内容会发给所选模型服务商。MCP 默认返回交付摘要，原始回复保存在本机。指定 Git 工作目录后可核对实际变更和申报范围。任务和节点都设为「完全访问」时，才能运行派发时填写的本地验证命令或指定外部隔离目录。
 

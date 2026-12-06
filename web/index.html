@@ -149,7 +149,7 @@
               <h2>可选公益站与服务商链接 <span id="sa-pool-count"></span></h2>
               <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
             </div>
-            <div class="notice"><strong>统一 CLI 直连 + 本地监听：</strong>所有公益站均通过本机官方 CLI 直连上游（OpenAI 节点调用 <code>codex exec</code>，Gemini 节点调用 <code>gemini</code>），不经过本地代理且关闭自动错误重试与跨站切换；Agent Switch 仅监听进度、执行输出隔离与完成通知。保存或勾选时不会发起任何上游测试请求，暂不参与调度的供应商可点击「移出调度池」隐藏。</div>
+            <div class="notice">OpenAI 节点可选择后台运行 <code>codex exec</code>，或打开可见终端运行 <code>codex</code> 并自动带入任务。Gemini 节点使用 <code>gemini</code>。任务进度与隔离结果可在成员监控查看。保存设置或勾选节点不会向公益站发起请求。</div>
             <div class="switch-list" id="sa-pool-list"></div>
             <div id="sa-pool-hidden"></div>
           </div>

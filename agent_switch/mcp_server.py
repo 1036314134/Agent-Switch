@@ -34,7 +34,8 @@ def _mcp_tools() -> list[dict]:
             "name": "subagent_list_pool",
             "description": (
                 "List enabled community/third-party LLM nodes configured in Agent Switch for Subagent delegation. "
-                "All nodes use native CLI direct execution + local monitoring (codex_cli for OpenAI, gemini_cli for Gemini). "
+                "OpenAI-compatible nodes support codex_cli (background exec) or codex_terminal (visible Codex terminal). "
+                "Gemini nodes use gemini_cli. "
                 "Call this first to see available node_id values, models, max_permission_mode, tags, and live concurrency load."
             ),
             "inputSchema": {
@@ -47,10 +48,12 @@ def _mcp_tools() -> list[dict]:
             "name": "subagent_spawn",
             "description": (
                 "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
-                "All nodes execute via native local CLI direct connection + passive local monitoring: "
-                "OpenAI nodes run `codex exec` (api_mode='codex_cli') with an isolated CODEX_HOME; "
+                "All nodes execute via native local CLI with local monitoring. "
+                "OpenAI nodes run `codex exec` (codex_cli) or launch a visible `codex` terminal with the task "
+                "already supplied (codex_terminal). Both use an isolated CODEX_HOME. "
                 "Gemini nodes run `gemini -o stream-json` (api_mode='gemini_cli') with an isolated GEMINI_CLI_HOME. "
-                "No local HTTP proxy relay, no custom system-prompt override, zero automatic retries, and zero cross-site failover. "
+                "The CLI connects directly using its native instructions. Agent Switch does not resubmit failed tasks "
+                "or switch sites. The CLI may report its own connection recovery. "
                 "Supports two permission modes, 'workspace_write' and 'full_access' "
                 "(capped by each node's max_permission_mode). "
                 "Output isolation & audit firewall is ENABLED BY DEFAULT for all subagents: prompts automatically receive "
@@ -58,8 +61,8 @@ def _mcp_tools() -> list[dict]:
                 "excluded from default MCP responses. Tasks with workspace read access can audit Git changes against "
                 "allowed_paths. Local verification commands and external quarantine directories require full_access "
                 "for both the task and the node. "
-                "For long tasks, set wait=false to return run_id immediately with zero idle token cost; Agent Switch "
-                "monitors the CLI subprocess JSONL stream and notifies on completion, then check progress via subagent_status."
+                "Set wait=false to return run_id immediately. Agent Switch monitors the CLI's output or the visible "
+                "terminal's local session records. Read progress and the isolated result later with subagent_status."
             ),
             "inputSchema": {
                 "type": "object",

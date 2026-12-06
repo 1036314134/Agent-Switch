@@ -18,6 +18,7 @@ import urllib.request
 
 from agent_switch.server import Application, make_server
 from agent_switch.storage import Store
+from agent_switch.subagents import MAX_RESULT_TEXT
 from tests.test_codex_cli_runner import FAKE_CODEX_SCRIPT
 from tests.test_gemini_cli_runner import FAKE_GEMINI_SCRIPT
 
@@ -247,7 +248,7 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(manager._find_node(gem_nid)["max_concurrency"], 1)
 
         # Updating or saving endpoints with legacy HTTP modes is rejected
-        for bad_mode in ("responses", "chat", "gemini"):
+        for bad_mode in ("responses", "chat", "gemini", "gemini_cli"):
             with self.assertRaisesRegex(ValueError, "CLI 直连"):
                 manager.update_pool_node({"node_id": codex_nid, "api_mode": bad_mode})
             with self.assertRaisesRegex(ValueError, "CLI 直连"):
@@ -255,7 +256,7 @@ class SubagentTests(unittest.TestCase):
                     "name": "Bad", "protocol": "openai", "api_mode": bad_mode,
                     "base_url": self.upstream.origin, "model": "gpt-6.2-sol", "api_key": "sk-bad",
                 })
-        for bad_gem in ("gemini", "codex_cli", "chat"):
+        for bad_gem in ("gemini", "codex_cli", "codex_terminal", "chat"):
             with self.assertRaisesRegex(ValueError, "CLI 直连"):
                 manager.update_pool_node({"node_id": gem_nid, "api_mode": bad_gem})
             with self.assertRaisesRegex(ValueError, "CLI 直连"):
@@ -263,6 +264,110 @@ class SubagentTests(unittest.TestCase):
                     "name": "BadGem", "protocol": "gemini", "api_mode": bad_gem,
                     "base_url": self.upstream.origin, "model": "gemini-4-neon", "api_key": "AIza-bad",
                 })
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_terminal_mode_survives_partial_updates_and_protocol_changes(self):
+        manager = self.app.subagents
+        provider = self.app.save_provider({
+            "client": "codex", "name": "Terminal provider", "protocol": "openai",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test-key",
+        })["provider"]
+        node_id = "provider:" + provider["id"]
+        manager.update_pool_node({"node_id": node_id, "api_mode": "codex_terminal"})
+        saved = manager.update_pool_node({"node_id": node_id, "enabled": True})
+        self.assertEqual(saved["node"]["api_mode"], "codex_terminal")
+
+        endpoint = manager.save_endpoint({
+            "name": "Terminal endpoint", "protocol": "openai", "api_mode": "codex_terminal",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test-key",
+        })["endpoint"]
+        eid = endpoint["id"]
+        self.assertEqual(manager.save_endpoint({"id": eid, "name": "Renamed"})["endpoint"]["api_mode"], "codex_terminal")
+        manager.update_pool_node({"node_id": "endpoint:" + eid, "api_mode": "codex_cli"})
+        self.assertEqual(manager.save_endpoint({"id": eid})["endpoint"]["api_mode"], "codex_cli")
+        changed = manager.save_endpoint({"id": eid, "protocol": "gemini", "api_key": "test-key"})
+        self.assertEqual(changed["endpoint"]["api_mode"], "gemini_cli")
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_terminal_mode_async_status_and_isolated_delivery(self):
+        manager = self.app.subagents
+        endpoint = manager.save_endpoint({
+            "name": "Visible", "protocol": "openai", "api_mode": "codex_terminal",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test-key",
+        })["endpoint"]
+        ready = threading.Event()
+        finish = threading.Event()
+        final_message = ("<DERIVATION_LOG>private test text" + "x" * MAX_RESULT_TEXT + "</DERIVATION_LOG>\n"
+                         '<DELIVERY_SUMMARY_JSON>{"summary":"Checked hello.txt"}</DELIVERY_SUMMARY_JSON>')
+
+        def terminal(**kwargs):
+            self.assertIn("Read hello.txt", kwargs["prompt"])
+            self.assertIn("<DELIVERY_SUMMARY_JSON>", kwargs["prompt"])
+            self.assertEqual(kwargs["workspace_dir"], str(self.workspace))
+            kwargs["on_action"]("终端正在执行任务")
+            kwargs["on_step"]("tool_call", "工具调用完成", "")
+            ready.set()
+            self.assertTrue(finish.wait(8))
+            return {"text": final_message}
+
+        def call(name, arguments):
+            _, response = self._mcp("tools/call", {"name": name, "arguments": arguments})
+            return json.loads(response["result"]["content"][0]["text"])
+
+        with patch("agent_switch.subagents.run_codex_terminal_direct", side_effect=terminal) as launched:
+            started = call("subagent_spawn", {
+                "title": "Terminal review", "node_id": "endpoint:" + endpoint["id"], "wait": False,
+                "prompt": "Read hello.txt", "workspace_dir": str(self.workspace),
+            })
+            rid = started["run_id"]
+            try:
+                self.assertTrue(ready.wait(8))
+                current = call("subagent_status", {"run_id": rid, "include_steps": True})
+                self.assertEqual(current["api_mode"], "codex_terminal")
+                self.assertEqual(current["status"], "running")
+                self.assertEqual(current["current_action"], "终端正在执行任务")
+                self.assertIn("工具调用完成", [step["title"] for step in current["steps"]])
+            finally:
+                finish.set()
+            done = call("subagent_wait", {"run_ids": [rid], "timeout_seconds": 10})["runs"][0]
+        launched.assert_called_once()
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["format_status"], "sanitized_ok")
+        self.assertEqual(done["delivery_summary"]["summary"], "Checked hello.txt")
+        self.assertNotIn("private test text", json.dumps(done))
+        raw = Path(done["quarantine"]["full_message_path"]).read_text(encoding="utf-8")
+        self.assertEqual(raw, final_message)
+        self.assertEqual(done["quarantine"]["full_message_chars"], len(final_message))
+        self.assertEqual(len(manager.get_run(rid)["result_text"]), MAX_RESULT_TEXT)
+        self.assertEqual(self.upstream.requests, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows console integration")
+    def test_manager_close_waits_for_visible_cli_to_exit(self):
+        manager = self.app.subagents
+        endpoint = manager.save_endpoint({
+            "name": "Visible", "protocol": "openai", "api_mode": "codex_terminal",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test-key",
+        })["endpoint"]
+        manager.codex_command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        proc_started = threading.Event()
+        launched = []
+        popen = subprocess.Popen
+
+        def capture_process(command, *args, **kwargs):
+            proc = popen(command, *args, **kwargs)
+            if command[:len(manager.codex_command)] == manager.codex_command:
+                launched.append(proc)
+                proc_started.set()
+            return proc
+
+        with patch("agent_switch.codex_terminal_runner.subprocess.Popen", side_effect=capture_process):
+            run = manager.spawn(title="Visible shutdown", prompt="Local fixture",
+                                node_id="endpoint:" + endpoint["id"], workspace_dir=str(self.workspace))
+            self.assertTrue(proc_started.wait(8))
+            manager.close()
+        self.assertIsNotNone(launched[0].poll())
+        self.assertEqual(manager.get_run(run["id"])["status"], "cancelled")
+        self.assertEqual(list((self.store.root / "codex_terminal_runs").iterdir()), [])
         self.assertEqual(self.upstream.requests, [])
 
     def test_legacy_node_requires_explicit_permission_before_reenabling(self):

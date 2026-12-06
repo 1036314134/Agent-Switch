@@ -18,6 +18,7 @@ import uuid
 
 from .aggregation import MODEL_ID, model_list
 from .codex_cli_runner import run_codex_cli_direct
+from .codex_terminal_runner import run_codex_terminal_direct
 from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
@@ -39,7 +40,7 @@ from .subagent_isolation import (
 from .telemetry import utc_now
 
 
-API_MODES = ("codex_cli", "gemini_cli")
+CLI_MODES_BY_PROTOCOL = {"openai": ("codex_cli", "codex_terminal"), "gemini": ("gemini_cli",)}
 PERMISSION_MODES = ("workspace_write", "full_access")
 PERMISSION_RANK = {"none": 0, "read_only": 1, "workspace_write": 2, "full_access": 3}
 PERMISSION_LABELS = {
@@ -99,8 +100,16 @@ def _clean_tags(value) -> list[str]:
     return result
 
 
-def _cli_api_mode_for_protocol(protocol: str | None) -> str:
-    return "gemini_cli" if protocol == "gemini" else "codex_cli"
+def _cli_api_mode(protocol: str, mode, *, validate: bool = False) -> str:
+    choices = CLI_MODES_BY_PROTOCOL[protocol]
+    if isinstance(mode, str):
+        mode = mode.strip()
+    if mode in choices:
+        return mode
+    if validate and mode != "":
+        raise ValueError(f"该协议的 CLI 直连模式支持 {'、'.join(choices)}。")
+    # Older HTTP modes and unset rules retain the protocol's existing CLI default.
+    return choices[0]
 
 
 def _default_concurrency(_api_mode: str = "") -> int:
@@ -426,7 +435,7 @@ class SubagentManager:
             models = model_list(prov["model"], list(prov.get("extra_models", [])) + cached)
             selected_model = cfg.get("model") if cfg.get("model") in models or (isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"])) else prov["model"]
             new_node = node_id not in rules or set(cfg) == {"cached_models"}
-            api_mode = _cli_api_mode_for_protocol(prov.get("protocol"))
+            api_mode = _cli_api_mode(prov["protocol"], cfg.get("api_mode"))
             max_perm = _resolve_node_max_permission(cfg, new_node=new_node)
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
@@ -467,7 +476,7 @@ class SubagentManager:
             cached = [m for m in (cfg.get("cached_models") or []) if isinstance(m, str) and MODEL_ID.fullmatch(m)]
             models = model_list(ep["model"], list(ep.get("extra_models", [])) + cached)
             selected_model = cfg.get("model") if isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"]) else ep["model"]
-            api_mode = _cli_api_mode_for_protocol(ep.get("protocol"))
+            api_mode = _cli_api_mode(ep["protocol"], cfg.get("api_mode", ep.get("api_mode")))
             max_perm = _resolve_node_max_permission({**ep, **cfg})
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
@@ -638,13 +647,7 @@ class SubagentManager:
                 enabled = data.get("enabled", node["enabled"])
                 if not isinstance(enabled, bool):
                     raise ValueError("启用开关必须是布尔值。")
-            expected_mode = _cli_api_mode_for_protocol(node["protocol"])
-            api_mode = str(data.get("api_mode", expected_mode)).strip() or expected_mode
-            if api_mode != expected_mode:
-                raise ValueError(
-                    f"接口模式仅支持 CLI 直连（本地监听）："
-                    f"{'Gemini 协议节点固定为 gemini_cli' if node['protocol'] == 'gemini' else 'OpenAI 协议节点固定为 codex_cli'}。"
-                )
+            api_mode = _cli_api_mode(node["protocol"], data.get("api_mode", node["api_mode"]), validate=True)
             model = str(data.get("model", node["model"])).strip()
             if not model or not MODEL_ID.fullmatch(model):
                 raise ValueError("模型 ID 格式无效。")
@@ -713,13 +716,8 @@ class SubagentManager:
             protocol = str(data.get("protocol", old.get("protocol", "openai"))).strip()
             if protocol not in ("openai", "gemini"):
                 raise ValueError("协议仅支持 openai 或 gemini。")
-            expected_mode = _cli_api_mode_for_protocol(protocol)
-            api_mode = str(data.get("api_mode", expected_mode)).strip() or expected_mode
-            if api_mode != expected_mode:
-                raise ValueError(
-                    f"接口模式仅支持 CLI 直连（本地监听）："
-                    f"{'Gemini 协议节点固定为 gemini_cli' if protocol == 'gemini' else 'OpenAI 协议节点固定为 codex_cli'}。"
-                )
+            saved_mode = old_rule.get("api_mode", old.get("api_mode"))
+            api_mode = _cli_api_mode(protocol, data.get("api_mode", saved_mode), validate="api_mode" in data)
             url = _normalize_endpoint_url(data.get("base_url", old.get("base_url", "")), protocol, self.allow_local)
             if url.startswith(self.origin + "/") or url == self.origin:
                 raise ValueError("上游地址不能指向 Agent Switch 自身。")
@@ -1395,8 +1393,8 @@ class SubagentManager:
         validate_upstream(node["base_url"], self.allow_local)
         _check_isolation_permission(permission_mode, isolation_cfg["verification_commands"], isolation_cfg["custom_quarantine"])
 
-        is_gemini = node["api_mode"] == "gemini_cli"
-        cli_label = "Gemini CLI" if is_gemini else "Codex CLI"
+        mode = node["api_mode"]
+        cli_label = {"gemini_cli": "Gemini CLI", "codex_terminal": "Codex 可见终端", "codex_cli": "Codex Exec CLI"}[mode]
         self._update_run(
             run_id, only_if_active=True, status="running",
             current_action=f"启动 {cli_label} 直连 · {node['name']} ({model})",
@@ -1449,27 +1447,18 @@ class SubagentManager:
             closing_check=closing_or_revoked,
             node_name=node["name"],
             quarantine_dir=isolation_cfg["quarantine_dir"] if isolation_cfg.get("enabled") else None,
+            runtime_root=Path(self.store.root) / f"{mode}_runs",
             on_action=on_action,
             on_step=on_step,
             on_usage=on_usage,
             on_side_effect=on_side_effect,
         )
-        if is_gemini:
-            cli_result = run_gemini_cli_direct(
-                **common_kwargs,
-                runtime_root=Path(self.store.root) / "gemini_cli_runs",
-                gemini_command=self.gemini_command,
-            )
-            usage_src = "gemini_cli_json"
-            fail_code = "gemini_cli_failed"
+        if mode == "gemini_cli":
+            cli_result = run_gemini_cli_direct(**common_kwargs, gemini_command=self.gemini_command)
         else:
-            cli_result = run_codex_cli_direct(
-                **common_kwargs,
-                runtime_root=Path(self.store.root) / "codex_cli_runs",
-                codex_command=self.codex_command,
-            )
-            usage_src = "codex_cli_json"
-            fail_code = "codex_cli_failed"
+            runner = run_codex_terminal_direct if mode == "codex_terminal" else run_codex_cli_direct
+            cli_result = runner(**common_kwargs, codex_command=self.codex_command)
+        usage_src = "codex_terminal_rollout" if mode == "codex_terminal" else f"{mode}_json"
         elapsed_ms = round((time.monotonic() - started) * 1000)
 
         if cli_result.get("cancelled"):
@@ -1483,7 +1472,7 @@ class SubagentManager:
             http_status = cli_result.get("http_status")
             self._record_telemetry(
                 node, model, effort, usage_obj, elapsed_ms, "error", http_status,
-                "upstream_http_error" if http_status else fail_code,
+                "upstream_http_error" if http_status else f"{mode}_failed",
                 usage_source=usage_src if usage_obj else None,
             )
             if http_status in RETRYABLE_HTTP_CODES:
@@ -1496,8 +1485,9 @@ class SubagentManager:
                 retryable=False,
             )
 
+        http_status = cli_result.get("http_status")
         self._record_telemetry(
-            node, model, effort, usage_obj, elapsed_ms, "success", cli_result.get("http_status") or 200,
+            node, model, effort, usage_obj, elapsed_ms, "success", http_status,
             usage_source=usage_src if usage_obj else None,
         )
         final_text = cli_result.get("text") or ""
@@ -1505,8 +1495,8 @@ class SubagentManager:
         extraction = extract_and_sanitize_message(final_text) if iso_enabled else None
         format_status = ("sanitized_ok" if extraction["parsed_ok"] else "quarantined_unstructured") if iso_enabled else "bypassed"
         return {
-            "text": final_text[:MAX_RESULT_TEXT],
-            "http_status": cli_result.get("http_status") or 200,
+            "text": final_text,
+            "http_status": http_status,
             "usage": {k: acc_usage[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")} if acc_usage["has_usage"] else None,
             "extraction": extraction,
             "format_status": format_status,
@@ -1700,7 +1690,7 @@ class SubagentManager:
                 finished_at=utc_now(),
                 latency_ms=latency_ms,
                 http_status=result["http_status"],
-                result_text=result["text"],
+                result_text=result["text"][:MAX_RESULT_TEXT],
                 failover_from=None,
                 format_status=format_status,
                 isolation_json=json.dumps(isolation_payload, ensure_ascii=False),
@@ -1745,6 +1735,7 @@ class SubagentManager:
     def close(self):
         with self._sched_cond:
             self._closing = True
+            pending = [self._done_events[rid] for rid in self._active_workers]
             for ev in self._cancel_events.values():
                 ev.set()
             self._sched_cond.notify_all()
@@ -1754,3 +1745,8 @@ class SubagentManager:
                 q.put_nowait(None)
             except queue.Full:
                 pass
+        # Daemon workers must get a chance to terminate their CLI trees before the app exits.
+        deadline = time.monotonic() + 20
+        for done in pending:
+            if not done.wait(max(0, deadline - time.monotonic())):
+                break
