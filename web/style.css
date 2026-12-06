@@ -494,6 +494,8 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-step-kind.tool_call{background:#eef6ff;color:#2164b0}
 .sa-step-kind.retry{background:#fef6e6;color:#a56510}
 .sa-step-kind.failover{background:var(--amber-bg);color:var(--amber)}
+.sa-step-kind.isolation{background:#f2effe;color:#5a46b8}
+.sa-step-kind.verify{background:#eaf7f1;color:#1e7a4d}
 .sa-step-kind.error{background:var(--red-bg);color:var(--red)}
 .sa-step-kind.output{background:var(--green-bg);color:var(--green)}
 .sa-step-detail{grid-column:2 / -1;color:#687189;font-size:10px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:90px;overflow:auto}
@@ -520,6 +522,19 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-hidden-pool[open] summary::before{transform:rotate(90deg)}
 .sa-hidden-list{display:grid;gap:8px;margin-top:10px}
 .sa-hidden-row{opacity:.82}
+.sa-iso-card{margin:12px 0;padding:12px 14px;border:1px solid #dcd9f6;border-radius:10px;background:#faf9ff;display:grid;gap:8px;font-size:12px}
+.sa-iso-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.sa-iso-summary{color:var(--ink);line-height:1.65;margin:0}
+.sa-iso-meta{color:#5c6478;font-size:11px;line-height:1.6}
+.sa-iso-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:#353d52}
+.sa-iso-list{margin:0;padding-left:18px;font-size:11px;color:#4a5368;display:grid;gap:3px;font-family:ui-monospace,Consolas,monospace}
+.sa-iso-path{font-size:10px;color:#7a8296;overflow-wrap:anywhere;font-family:ui-monospace,Consolas,monospace}
+.sa-raw-fold{margin-top:14px;border:1px dashed var(--switch-edge);border-radius:9px;padding:8px 12px;background:#fafbfe}
+.sa-raw-fold summary{cursor:pointer;font-size:12px;color:#556074;font-weight:500}
+.sa-raw-fold .code-block{margin-top:10px}
+.sa-dispatch-iso{border:1px solid var(--line);border-radius:9px;padding:8px 12px;background:#fafbfe}
+.sa-dispatch-iso summary{cursor:pointer;font-size:12px;color:#465066;font-weight:500}
+.sa-dispatch-iso .form-grid{margin-top:10px}
 @container switch-page (max-width: 860px){
   .sa-monitor-grid{grid-template-columns:minmax(0,1fr)}
   .sa-detail-facts{grid-template-columns:repeat(2,minmax(0,1fr))}

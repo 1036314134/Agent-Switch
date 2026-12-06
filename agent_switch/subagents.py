@@ -22,6 +22,22 @@ import uuid
 from .aggregation import MODEL_ID, model_list
 from .network import validate_url
 from .proxy import NoRedirect, _normalize_anyrouter_tool_limits, validate_upstream
+from .subagent_isolation import (
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    FORMAT_REPAIR_PROMPT,
+    QUARANTINE_POLICY_NOTICE,
+    UNSTRUCTURED_NOTICE,
+    capture_git_snapshot,
+    cleanup_managed_quarantine,
+    compile_prompt_with_contract,
+    compute_scope_audit,
+    extract_and_sanitize_message,
+    run_verification_gate,
+    safe_file_token,
+    save_quarantine_contract,
+    to_string_list,
+    write_quarantine_file,
+)
 from .telemetry import count, utc_now
 
 
@@ -58,6 +74,7 @@ DEFAULT_SUBAGENT_SETTINGS = {
     "retention_days": 7,
     "notify_on_complete": True,
     "default_permission_mode": "read_only",
+    "output_isolation": True,
 }
 
 _FILE_LOCKS_GUARD = threading.Lock()
@@ -146,6 +163,11 @@ def _resolve_node_max_permission(cfg: dict) -> str:
         return mode
     # Before permission tiers, enabling tools granted read-only workspace access.
     return "read_only" if cfg.get("allow_tools", True) is True else "none"
+
+
+def _check_isolation_permission(mode: str, verification_commands: list[str], custom_quarantine: bool):
+    if mode != "full_access" and (verification_commands or custom_quarantine):
+        raise ValueError("本地验证命令和自定义隔离目录需要完全访问权限（full_access）。")
 
 
 def _requested_node_permission(data: dict, current: str) -> str:
@@ -1095,6 +1117,7 @@ class SubagentManager:
         self._on_notify = on_notify
         self.turn_retry_delays = DEFAULT_TURN_RETRY_DELAYS
         self.db_path = Path(store.root) / "subagents.sqlite3"
+        self.quarantine_root = Path(store.root) / "subagent_quarantine"
         self.opener = urllib.request.build_opener(NoRedirect())
         self._lock = threading.RLock()
         self._sched_cond = threading.Condition(self._lock)
@@ -1156,7 +1179,10 @@ class SubagentManager:
                     http_status INTEGER,
                     result_text TEXT,
                     error_message TEXT,
-                    failover_from TEXT
+                    failover_from TEXT,
+                    output_isolation INTEGER NOT NULL DEFAULT 1,
+                    format_status TEXT,
+                    isolation_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS runs_created ON runs(created_at DESC);
                 CREATE INDEX IF NOT EXISTS runs_root ON runs(root_id);
@@ -1171,6 +1197,13 @@ class SubagentManager:
                 );
                 CREATE INDEX IF NOT EXISTS steps_run ON steps(run_id, seq);
             """)
+            existing_cols = {row[1] for row in db.execute("PRAGMA table_info(runs)").fetchall()}
+            if "output_isolation" not in existing_cols:
+                db.execute("ALTER TABLE runs ADD COLUMN output_isolation INTEGER NOT NULL DEFAULT 1")
+            if "format_status" not in existing_cols:
+                db.execute("ALTER TABLE runs ADD COLUMN format_status TEXT")
+            if "isolation_json" not in existing_cols:
+                db.execute("ALTER TABLE runs ADD COLUMN isolation_json TEXT")
             # Mark orphaned in-flight runs from a previous process exit as interrupted.
             db.execute(
                 """UPDATE runs SET status='failed', current_action='进程已重启，任务中止',
@@ -1231,6 +1264,7 @@ class SubagentManager:
             "retention_days": days,
             "notify_on_complete": bool(cfg.get("notify_on_complete", DEFAULT_SUBAGENT_SETTINGS["notify_on_complete"])),
             "default_permission_mode": default_perm,
+            "output_isolation": bool(cfg.get("output_isolation", DEFAULT_SUBAGENT_SETTINGS["output_isolation"])),
         }
 
     def save_settings(self, data: dict) -> dict:
@@ -1250,11 +1284,15 @@ class SubagentManager:
         default_perm = str(data.get("default_permission_mode", current["default_permission_mode"])).strip()
         if default_perm not in PERMISSION_MODES:
             raise ValueError("默认权限模式无效。")
+        output_isolation = data.get("output_isolation", current["output_isolation"])
+        if not isinstance(output_isolation, bool):
+            raise ValueError("默认输出隔离设置必须是布尔值。")
         updated = {
             "retention_max_runs": max_runs,
             "retention_days": days,
             "notify_on_complete": notify,
             "default_permission_mode": default_perm,
+            "output_isolation": output_isolation,
         }
         with self.store.lock:
             self.store.update(lambda s: s["settings"].__setitem__("subagent_settings", updated))
@@ -1665,7 +1703,19 @@ class SubagentManager:
 
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> dict:
-        return dict(row)
+        data = dict(row)
+        data["output_isolation"] = bool(data.get("output_isolation", 1))
+        raw_iso = data.pop("isolation_json", None)
+        parsed_iso = None
+        if isinstance(raw_iso, str) and raw_iso.strip():
+            try:
+                loaded = json.loads(raw_iso)
+                if isinstance(loaded, dict):
+                    parsed_iso = loaded
+            except (ValueError, TypeError):
+                parsed_iso = None
+        data["isolation"] = parsed_iso
+        return data
 
     def _add_step(self, run_id: str, kind: str, title: str, detail: str = ""):
         now = utc_now()
@@ -1747,6 +1797,7 @@ class SubagentManager:
             db.execute("DELETE FROM steps WHERE run_id=?", (run_id,))
             db.execute("DELETE FROM runs WHERE id=?", (run_id,))
         self._reclaim_done_events([run_id])
+        cleanup_managed_quarantine(self.quarantine_root, [run_id])
         self._broadcast("run_deleted", {"run_id": run_id})
         return {"deleted": True, "run_id": run_id, "message": f"已删除任务记录「{row['title']}」。"}
 
@@ -1757,6 +1808,7 @@ class SubagentManager:
             found = self._find_node(node_id)
             if not found or not found.get("enabled"):
                 node_id = None
+        iso = orig.get("isolation") if isinstance(orig.get("isolation"), dict) else {}
         new_run = self.spawn(
             title=orig["title"],
             prompt=orig["prompt"],
@@ -1769,6 +1821,12 @@ class SubagentManager:
             parent_id=orig.get("parent_id"),
             client_source=orig.get("client_source") or "ui",
             allow_failover=True,
+            output_isolation=orig.get("output_isolation", True),
+            baseline_assumptions=iso.get("baseline_assumptions"),
+            allowed_paths=iso.get("allowed_paths"),
+            verification_commands=iso.get("verification_commands"),
+            verify_timeout_seconds=iso.get("verify_timeout_seconds"),
+            auto_repair_format=iso.get("auto_repair_format", True),
         )
         return {"run": new_run, "message": f"已重新派发任务「{new_run['title']}」至 {new_run['provider_name']}。"}
 
@@ -1805,6 +1863,7 @@ class SubagentManager:
                 db.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", ids)
         if to_delete:
             self._reclaim_done_events(list(to_delete))
+            cleanup_managed_quarantine(self.quarantine_root, list(to_delete))
             self._broadcast("runs_cleared", {"count": len(to_delete), "auto": True})
         return len(to_delete)
 
@@ -1823,6 +1882,7 @@ class SubagentManager:
                 db.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", ids)
         if ids:
             self._reclaim_done_events(ids)
+            cleanup_managed_quarantine(self.quarantine_root, ids)
         self._broadcast("runs_cleared", {"count": len(ids)})
         return {"cleared": len(ids), "message": f"已清理 {len(ids)} 条已结束的任务记录。"}
 
@@ -1962,7 +2022,14 @@ class SubagentManager:
               permission_mode: str | None = None, workspace_dir: str | None = None,
               parent_id: str | None = None, client_source: str = "ui",
               max_turns: int = DEFAULT_MAX_TURNS, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
-              allow_failover: bool | None = None) -> dict:
+              allow_failover: bool | None = None,
+              output_isolation: bool | None = None,
+              baseline_assumptions: list[str] | str | None = None,
+              allowed_paths: list[str] | str | None = None,
+              verification_commands: list[str] | str | None = None,
+              verify_timeout_seconds: int | None = None,
+              auto_repair_format: bool = True,
+              quarantine_dir: str | None = None) -> dict:
         title = _clip(str(title or "").strip(), 160)
         prompt = str(prompt or "").strip()
         if not prompt:
@@ -1972,8 +2039,9 @@ class SubagentManager:
         if not title:
             title = _clip(prompt.splitlines()[0], 60)
         role = _clip(str(role or "Worker").strip() or "Worker", 40)
+        settings = self.get_settings()
         if not permission_mode or not str(permission_mode).strip():
-            default_perm = self.get_settings()["default_permission_mode"]
+            default_perm = settings["default_permission_mode"]
             if default_perm in ("read_only", "workspace_write") and not (workspace_dir and str(workspace_dir).strip()):
                 permission_mode = "none"
             else:
@@ -1981,8 +2049,12 @@ class SubagentManager:
         permission_mode = str(permission_mode).strip()
         if permission_mode not in PERMISSION_MODES:
             raise ValueError("权限模式仅支持 none、read_only、workspace_write 或 full_access。")
+        verify_cmds = to_string_list(verification_commands)[:16]
+        requested_quarantine = str(quarantine_dir or "").strip()
+        custom_quarantine = bool(requested_quarantine and Path(requested_quarantine) != self.quarantine_root)
+        _check_isolation_permission(permission_mode, verify_cmds, custom_quarantine)
         resolved_workspace = None
-        if workspace_dir and str(workspace_dir).strip():
+        if permission_mode != "none" and workspace_dir and str(workspace_dir).strip():
             wp = Path(str(workspace_dir).strip()).expanduser().resolve()
             if not wp.is_dir():
                 raise ValueError(f"工作目录不存在：{workspace_dir}")
@@ -1992,8 +2064,14 @@ class SubagentManager:
         try:
             max_turns = max(1, min(MAX_TURNS_LIMIT, int(max_turns or DEFAULT_MAX_TURNS)))
             timeout_seconds = max(15, min(600, int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)))
+            verify_timeout = max(5, min(300, int(verify_timeout_seconds or DEFAULT_VERIFY_TIMEOUT_SECONDS)))
         except (TypeError, ValueError):
-            raise ValueError("轮次上限和超时时间必须是整数。") from None
+            raise ValueError("轮次上限、超时时间和验证超时必须是整数。") from None
+
+        iso_enabled = settings["output_isolation"] if output_isolation is None else bool(output_isolation)
+        assumptions = to_string_list(baseline_assumptions)[:32]
+        paths = to_string_list(allowed_paths)[:64]
+        auto_repair = bool(auto_repair_format)
 
         explicit_node = bool(node_id and str(node_id).strip())
         chosen = self._select_node(node_id=str(node_id).strip() if explicit_node else None,
@@ -2015,18 +2093,77 @@ class SubagentManager:
                 else:
                     parent_id = None
 
+        run_token = safe_file_token(run_id)
+        if custom_quarantine:
+            base_q = Path(requested_quarantine).expanduser().resolve()
+            resolved_q_dir = base_q if base_q.name == run_token else (base_q / run_token)
+        else:
+            resolved_q_dir = self.quarantine_root / run_token
+
+        compiled_prompt, contract_injected = compile_prompt_with_contract(
+            prompt,
+            baseline_assumptions=assumptions,
+            allowed_paths=paths,
+            verification_commands=verify_cmds,
+            enabled=iso_enabled,
+        )
+        git_before = capture_git_snapshot(resolved_workspace) if iso_enabled and resolved_workspace else None
+        if iso_enabled:
+            try:
+                save_quarantine_contract(resolved_q_dir, {
+                    "run_id": run_id,
+                    "title": title,
+                    "cwd": resolved_workspace,
+                    "baseline_assumptions": assumptions,
+                    "allowed_paths": paths,
+                    "verification_commands": verify_cmds,
+                    "verify_timeout_seconds": verify_timeout,
+                    "auto_repair_format": auto_repair,
+                    "contract_injected": contract_injected,
+                    "git_baseline_captured_at": git_before["captured_at"] if git_before else None,
+                })
+                write_quarantine_file(resolved_q_dir, "compiled_prompt.md", compiled_prompt)
+            except OSError:
+                pass
+
+        initial_iso = {
+            "enabled": iso_enabled,
+            "contract_injected": contract_injected,
+            "baseline_assumptions": assumptions,
+            "allowed_paths": paths,
+            "verification_commands": verify_cmds,
+            "verify_timeout_seconds": verify_timeout,
+            "auto_repair_format": auto_repair,
+            "quarantine": {"dir": str(resolved_q_dir)} if iso_enabled else None,
+        }
+        isolation_cfg = {
+            "enabled": iso_enabled,
+            "contract_injected": contract_injected,
+            "baseline_assumptions": assumptions,
+            "allowed_paths": paths,
+            "verification_commands": verify_cmds,
+            "verify_timeout_seconds": verify_timeout,
+            "auto_repair_format": auto_repair,
+            "quarantine_dir": resolved_q_dir,
+            "custom_quarantine": custom_quarantine,
+            "git_before": git_before,
+        }
+
         now = utc_now()
         with self._connect() as db:
             db.execute(
                 """INSERT INTO runs (
                     id, parent_id, root_id, client_source, role, title, prompt,
                     node_id, provider_id, provider_name, protocol, api_mode, model, effort,
-                    permission_mode, workspace_dir, status, current_action, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    permission_mode, workspace_dir, status, current_action, created_at,
+                    output_isolation, format_status, isolation_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (run_id, parent_id, root_id, client_source, role, title, prompt,
                  chosen["node_id"], chosen["provider_id"], chosen["name"], chosen["protocol"], chosen["api_mode"],
                  chosen_model, chosen_effort, permission_mode, resolved_workspace,
-                 "pending", f"准备调用 {chosen['name']} · {chosen_model}", now),
+                 "pending", f"准备调用 {chosen['name']} · {chosen_model}", now,
+                 1 if iso_enabled else 0, None if iso_enabled else "bypassed",
+                 json.dumps(initial_iso, ensure_ascii=False)),
             )
         cancel_ev = threading.Event()
         done_ev = threading.Event()
@@ -2038,16 +2175,17 @@ class SubagentManager:
 
         run_obj = self.get_run(run_id, include_steps=False)
         self._broadcast("run_updated", run_obj)
+        iso_note = " · 输出隔离已开启" if iso_enabled else " · 输出隔离已关闭"
         self._add_step(
             run_id, "status", "任务已创建",
-            f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model} · {PERMISSION_LABELS[permission_mode]}）",
+            f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model} · {PERMISSION_LABELS[permission_mode]}{iso_note}）",
         )
 
         worker = threading.Thread(
             target=self._execute_run,
-            args=(run_id, title, chosen, chosen_model, chosen_effort, prompt, permission_mode,
+            args=(run_id, title, chosen, chosen_model, chosen_effort, compiled_prompt, permission_mode,
                   resolved_workspace, max_turns, timeout_seconds, bool(allow_failover), _clean_tags(tags or []),
-                  cancel_ev, done_ev),
+                  isolation_cfg, cancel_ev, done_ev),
             daemon=True,
             name=f"subagent-{run_id[:8]}",
         )
@@ -2177,7 +2315,7 @@ class SubagentManager:
     def _run_on_node(self, run_id: str, node: dict, model: str, effort: str, prompt: str,
                      permission_mode: str, workspace_dir: str | None, max_turns: int,
                      timeout_seconds: int, cancel_event: threading.Event,
-                     acc_usage: dict, exec_state: dict) -> dict:
+                     acc_usage: dict, exec_state: dict, isolation_cfg: dict) -> dict:
         live_node, api_key = self._resolve_live_node_and_key(node)
         node = live_node
         validate_upstream(node["base_url"], self.allow_local)
@@ -2186,6 +2324,7 @@ class SubagentManager:
             PERMISSION_RANK[_resolve_node_max_permission(node)],
         )
         effective_mode = PERMISSION_MODES[eff_rank]
+        _check_isolation_permission(effective_mode, isolation_cfg["verification_commands"], isolation_cfg["custom_quarantine"])
         tools = _tool_definitions(effective_mode)
         use_tools = bool(tools) and (effective_mode == "full_access" or bool(workspace_dir))
         workspace = Path(workspace_dir) if workspace_dir else None
@@ -2360,10 +2499,88 @@ class SubagentManager:
             if not final_text:
                 final_text = "(已达到最大推理轮次上限，请查看步骤记录或增大轮次。)"
 
+        iso_enabled = bool(isolation_cfg.get("enabled"))
+        extraction = None
+        format_status = "bypassed"
+        if iso_enabled:
+            extraction = extract_and_sanitize_message(final_text)
+            format_status = "sanitized_ok" if extraction["parsed_ok"] else "quarantined_unstructured"
+            if (
+                not extraction["parsed_ok"]
+                and isolation_cfg.get("auto_repair_format", True)
+                and final_text.strip()
+                and not (cancel_event.is_set() or self._closing)
+            ):
+                self._update_run(run_id, only_if_active=True, status="running", current_action="摘要格式补修（无工具）…")
+                self._add_step(
+                    run_id, "isolation", "触发 1 次摘要格式补修",
+                    "模型未输出 <DELIVERY_SUMMARY_JSON>，在当前子代理会话补发纯格式整理请求（禁用工具，不消耗主 Agent 额度）。",
+                )
+                if api_mode == "responses":
+                    responses_input.append({"role": "assistant", "content": final_text})
+                    responses_input.append({"role": "user", "content": FORMAT_REPAIR_PROMPT})
+                elif api_mode == "chat":
+                    chat_messages.append({"role": "assistant", "content": final_text})
+                    chat_messages.append({"role": "user", "content": FORMAT_REPAIR_PROMPT})
+                else:
+                    gemini_contents.append({"role": "model", "parts": [{"text": final_text}]})
+                    gemini_contents.append({"role": "user", "parts": [{"text": FORMAT_REPAIR_PROMPT}]})
+
+                repair_effort = "low" if effort else ""
+                repair_resp = None
+                repair_started = time.monotonic()
+                try:
+                    repair_resp = self._call_upstream_once(
+                        api_mode, node, api_key, model, system_prompt,
+                        responses_input, chat_messages, gemini_contents,
+                        [], repair_effort, min(timeout_seconds, 60),
+                    )
+                except UpstreamCallError:
+                    if repair_effort != effort and not (cancel_event.is_set() or self._closing):
+                        try:
+                            repair_started = time.monotonic()
+                            repair_resp = self._call_upstream_once(
+                                api_mode, node, api_key, model, system_prompt,
+                                responses_input, chat_messages, gemini_contents,
+                                [], effort, min(timeout_seconds, 60),
+                            )
+                        except UpstreamCallError:
+                            repair_resp = None
+                if repair_resp is not None:
+                    repair_ms = round((time.monotonic() - repair_started) * 1000)
+                    last_http = repair_resp.get("http_status") or last_http
+                    self._record_telemetry(node, model, repair_effort or effort, repair_resp, repair_ms, "success", last_http)
+                    for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"):
+                        val = repair_resp.get(key)
+                        if val is not None:
+                            acc_usage[key] += val
+                            acc_usage["has_usage"] = True
+                    if acc_usage["has_usage"]:
+                        self._update_run(
+                            run_id, only_if_active=True, http_status=last_http,
+                            input_tokens=acc_usage["input_tokens"],
+                            cached_input_tokens=acc_usage["cached_input_tokens"],
+                            output_tokens=acc_usage["output_tokens"],
+                            reasoning_tokens=acc_usage["reasoning_tokens"],
+                        )
+                    repair_ext = extract_and_sanitize_message(repair_resp.get("text"))
+                    if repair_ext["parsed_ok"]:
+                        extraction = {
+                            "parsed_ok": True,
+                            "delivery_summary": repair_ext["delivery_summary"],
+                            "derivation_text": extraction["derivation_text"],
+                        }
+                        format_status = "repaired_via_subagent"
+                        self._add_step(run_id, "isolation", "格式补修成功", "已提取并清洗结构化交付摘要。")
+                    else:
+                        self._add_step(run_id, "isolation", "格式补修未返回有效 JSON", "原始回复已隔离存盘，不会透传给主 Agent。")
+
         return {
             "text": final_text[:MAX_RESULT_TEXT],
             "http_status": last_http,
             "usage": {k: acc_usage[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")} if acc_usage["has_usage"] else None,
+            "extraction": extraction,
+            "format_status": format_status,
         }
 
     def _on_run_finished(self, run_id: str, title: str, status: str):
@@ -2397,7 +2614,7 @@ class SubagentManager:
     def _execute_run(self, run_id: str, title: str, initial_node: dict, initial_model: str, effort: str,
                      prompt: str, permission_mode: str, workspace_dir: str | None,
                      max_turns: int, timeout_seconds: int, allow_failover: bool, tags: list[str],
-                     cancel_event: threading.Event, done_event: threading.Event):
+                     isolation_cfg: dict, cancel_event: threading.Event, done_event: threading.Event):
         overall_start = time.monotonic()
         tried: set[str] = set()
         node = initial_node
@@ -2434,7 +2651,7 @@ class SubagentManager:
                                          current_action=f"请求 {node['name']} ({model})")
                     result = self._run_on_node(
                         run_id, node, model, effort, prompt, permission_mode,
-                        workspace_dir, max_turns, timeout_seconds, cancel_event, acc_usage, exec_state,
+                        workspace_dir, max_turns, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
                     )
                 except UpstreamCallError as exc:
                     if exc.retryable:
@@ -2471,8 +2688,118 @@ class SubagentManager:
 
                 if cancel_event.is_set() or self._closing:
                     raise RunCancelled()
+
+                iso_enabled = bool(isolation_cfg.get("enabled"))
+                format_status = result.get("format_status") or ("sanitized_ok" if iso_enabled else "bypassed")
+                isolation_payload = None
+                step_output_preview = _clip(result["text"], 1200)
+
+                if iso_enabled:
+                    q_dir: Path = isolation_cfg["quarantine_dir"]
+                    verify_cmds = isolation_cfg["verification_commands"]
+
+                    def check_node_permission():
+                        live_node = self._find_node(node["node_id"])
+                        if (not live_node or not live_node.get("enabled") or
+                                PERMISSION_RANK[_resolve_node_max_permission(live_node)] < PERMISSION_RANK[permission_mode]):
+                            raise ValueError("节点已停用或权限已调低，已停止本地审计及验证。")
+
+                    _check_isolation_permission(permission_mode, verify_cmds, isolation_cfg["custom_quarantine"])
+                    if workspace_dir or verify_cmds or isolation_cfg["custom_quarantine"]:
+                        check_node_permission()
+                    extraction = result.get("extraction") or extract_and_sanitize_message(result["text"])
+                    delivery_summary = extraction.get("delivery_summary")
+                    derivation_text = extraction.get("derivation_text") or ""
+                    full_msg_path = None
+                    derivation_path = None
+                    try:
+                        full_msg_path = write_quarantine_file(q_dir, "full_message.md", result["text"])
+                        derivation_path = write_quarantine_file(q_dir, "derivation.md", derivation_text)
+                    except OSError:
+                        pass
+
+                    claimed_files = (delivery_summary or {}).get("changed_files") or []
+                    scope_audit = None
+                    if workspace_dir and permission_mode != "none":
+                        scope_audit = compute_scope_audit(
+                            workspace_dir, isolation_cfg.get("git_before"),
+                            claimed_files, isolation_cfg.get("allowed_paths") or [],
+                        )
+
+                    if verify_cmds:
+                        self._update_run(run_id, only_if_active=True, status="running", current_action=f"独立本地验证 ({len(verify_cmds)} 条)…")
+                        self._add_step(run_id, "verify", "执行独立本地验证", "\n".join(verify_cmds))
+                        verification_report = run_verification_gate(
+                            cwd=workspace_dir,
+                            verification_commands=verify_cmds,
+                            quarantine_dir=q_dir,
+                            timeout_seconds=isolation_cfg.get("verify_timeout_seconds") or DEFAULT_VERIFY_TIMEOUT_SECONDS,
+                            cancel_event=cancel_event,
+                            before_command=check_node_permission,
+                        )
+                        if cancel_event.is_set() or self._closing:
+                            raise RunCancelled()
+                        verdict = "本地验证全部通过" if verification_report.get("all_passed") else "本地验证存在失败"
+                        check_lines = [
+                            f"[{'PASS' if c['passed'] else 'FAIL'}] {c['command']} (exit={c['exit_code']}, {c['duration_ms']}ms)"
+                            for c in verification_report.get("checks") or []
+                        ]
+                        self._add_step(run_id, "verify", verdict, "\n".join(check_lines))
+                    else:
+                        verification_report = {
+                            "configured": False,
+                            "all_passed": None,
+                            "checks": [],
+                            "quarantined_log_path": None,
+                        }
+
+                    quarantine_info = {
+                        "dir": str(q_dir),
+                        "full_message_path": full_msg_path,
+                        "derivation_path": derivation_path,
+                        "verification_log_path": verification_report.get("quarantined_log_path"),
+                        "full_message_chars": len(result["text"]),
+                        "derivation_chars": len(derivation_text),
+                        "policy": QUARANTINE_POLICY_NOTICE,
+                    }
+                    isolation_payload = {
+                        "enabled": True,
+                        "contract_injected": bool(isolation_cfg.get("contract_injected")),
+                        "format_status": format_status,
+                        "delivery_summary": delivery_summary,
+                        "unstructured_notice": None if extraction.get("parsed_ok") else UNSTRUCTURED_NOTICE,
+                        "scope_audit": scope_audit,
+                        "verification_report": verification_report,
+                        "quarantine": quarantine_info,
+                        "baseline_assumptions": isolation_cfg.get("baseline_assumptions") or [],
+                        "allowed_paths": isolation_cfg.get("allowed_paths") or [],
+                        "verification_commands": verify_cmds,
+                        "verify_timeout_seconds": isolation_cfg.get("verify_timeout_seconds") or DEFAULT_VERIFY_TIMEOUT_SECONDS,
+                        "auto_repair_format": isolation_cfg.get("auto_repair_format", True),
+                    }
+                    try:
+                        save_quarantine_contract(q_dir, {
+                            "format_status": format_status,
+                            "delivery_summary": delivery_summary,
+                            "scope_audit": scope_audit,
+                            "verification_report": verification_report,
+                        })
+                    except OSError:
+                        pass
+
+                    if delivery_summary and delivery_summary.get("summary"):
+                        step_output_preview = delivery_summary["summary"]
+                    else:
+                        step_output_preview = "原始输出未包含 <DELIVERY_SUMMARY_JSON>，已完整隔离存盘。"
+                else:
+                    isolation_payload = {
+                        "enabled": False,
+                        "contract_injected": False,
+                        "format_status": "bypassed",
+                    }
+
                 latency_ms = round((time.monotonic() - overall_start) * 1000)
-                self._add_step(run_id, "output", "工作已完成", _clip(result["text"], 1200))
+                self._add_step(run_id, "output", "工作已完成", _clip(step_output_preview, 1200))
                 self._update_run(
                     run_id,
                     only_if_active=True,
@@ -2483,6 +2810,8 @@ class SubagentManager:
                     http_status=result["http_status"],
                     result_text=result["text"],
                     failover_from=failover_from,
+                    format_status=format_status,
+                    isolation_json=json.dumps(isolation_payload, ensure_ascii=False),
                     **usage_fields(),
                 )
                 final_status = "completed"

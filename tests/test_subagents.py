@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import time
@@ -40,6 +42,8 @@ class MockUpstream:
         self.fail_turn2_always_keys = set()
         self.tool_call_once = False
         self.write_tool_once = False
+        self.chat_reply_queue = []
+        self.responses_reply_queue = []
         self._lock = threading.Lock()
         parent = self
 
@@ -101,6 +105,8 @@ class MockUpstream:
                     do_write = parent.write_tool_once
                     if do_write:
                         parent.write_tool_once = False
+                    queued_chat = parent.chat_reply_queue.pop(0) if (self.path.endswith("/chat/completions") and parent.chat_reply_queue) else None
+                    queued_resp = parent.responses_reply_queue.pop(0) if (self.path.endswith("/responses") and parent.responses_reply_queue) else None
                     delay = parent.delay
                 if delay:
                     time.sleep(delay)
@@ -112,6 +118,47 @@ class MockUpstream:
                     return
 
                 if self.path.endswith("/responses"):
+                    if queued_resp is not None:
+                        if isinstance(queued_resp, dict) and queued_resp.get("tool_calls"):
+                            events = []
+                            for tc in queued_resp["tool_calls"]:
+                                events.append(
+                                    "event: response.output_item.done\n"
+                                    + "data: " + json.dumps({
+                                        "type": "response.output_item.done",
+                                        "item": {
+                                            "type": "function_call",
+                                            "call_id": tc["id"],
+                                            "name": tc["name"],
+                                            "arguments": json.dumps(tc["arguments"]),
+                                        },
+                                    }) + "\n\n"
+                                )
+                            events.append(
+                                "event: response.completed\n"
+                                + "data: " + json.dumps({
+                                    "type": "response.completed",
+                                    "response": {"id": "resp_q_tool", "model": body.get("model"), "output": [],
+                                                 "usage": {"input_tokens": 10, "output_tokens": 5}},
+                                }) + "\n\n"
+                            )
+                            self._send(200, "text/event-stream; charset=utf-8", "".join(events).encode("utf-8"))
+                            return
+                        text_val = queued_resp if isinstance(queued_resp, str) else str(queued_resp.get("text", ""))
+                        sse = (
+                            "event: response.completed\n"
+                            + "data: " + json.dumps({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_q_text",
+                                    "model": body.get("model"),
+                                    "output": [{"type": "message", "content": [{"type": "output_text", "text": text_val}]}],
+                                    "usage": {"input_tokens": 11, "output_tokens": 7},
+                                },
+                            }) + "\n\n"
+                        ).encode("utf-8")
+                        self._send(200, "text/event-stream; charset=utf-8", sse)
+                        return
                     if do_write:
                         sse = (
                             "event: response.output_item.done\n"
@@ -180,6 +227,33 @@ class MockUpstream:
                     return
 
                 if self.path.endswith("/chat/completions"):
+                    if queued_chat is not None:
+                        if isinstance(queued_chat, dict) and queued_chat.get("tool_calls"):
+                            reply = {
+                                "id": "chat_q_tool",
+                                "model": body.get("model"),
+                                "choices": [{"message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {"id": tc["id"], "type": "function",
+                                         "function": {"name": tc["name"], "arguments": json.dumps(tc["arguments"])}}
+                                        for tc in queued_chat["tool_calls"]
+                                    ],
+                                }}],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                            }
+                            self._send(200, "application/json", json.dumps(reply).encode())
+                            return
+                        text_val = queued_chat if isinstance(queued_chat, str) else str(queued_chat.get("text", ""))
+                        reply = {
+                            "id": "chat_q_text",
+                            "model": body.get("model"),
+                            "choices": [{"message": {"role": "assistant", "content": text_val}}],
+                            "usage": {"prompt_tokens": 14, "completion_tokens": 9},
+                        }
+                        self._send(200, "application/json", json.dumps(reply).encode())
+                        return
                     if do_tool:
                         reply = {
                             "id": "chat_tool_1",
@@ -447,6 +521,7 @@ class SubagentTests(unittest.TestCase):
         run = self.app.subagents.spawn(
             title="Read file", prompt="Inspect hello.txt", role="Researcher",
             node_id="provider:" + p1["id"], permission_mode="read_only", workspace_dir=str(self.workspace),
+            output_isolation=False,
         )
         done = self.app.subagents.wait([run["id"]], timeout_seconds=10)[0]
         self.assertEqual(done["status"], "completed")
@@ -465,6 +540,7 @@ class SubagentTests(unittest.TestCase):
         run2 = self.app.subagents.spawn(
             title="Search", prompt="Find needle", node_id="endpoint:" + ep_chat["id"],
             permission_mode="read_only", workspace_dir=str(self.workspace),
+            output_isolation=False,
         )
         done2 = self.app.subagents.wait([run2["id"]], timeout_seconds=10)[0]
         self.assertEqual(done2["status"], "completed")
@@ -479,6 +555,7 @@ class SubagentTests(unittest.TestCase):
         run3 = self.app.subagents.spawn(
             title="List", prompt="List workspace", node_id="endpoint:" + ep_gem["id"],
             permission_mode="read_only", workspace_dir=str(self.workspace),
+            output_isolation=False,
         )
         done3 = self.app.subagents.wait([run3["id"]], timeout_seconds=10)[0]
         self.assertEqual(done3["status"], "completed")
@@ -664,7 +741,7 @@ class SubagentTests(unittest.TestCase):
         self.assertIn("gpt-6.2-sol", pool_map["endpoint:" + ep_oai["id"]]["available_models"])
 
         # 2. Gemini 2.5 sends thinkingBudget (not thinkingLevel)
-        rg = self.app.subagents.spawn(title="Gem25", prompt="hi", node_id="endpoint:" + ep_gem["id"])
+        rg = self.app.subagents.spawn(title="Gem25", prompt="hi", node_id="endpoint:" + ep_gem["id"], output_isolation=False)
         self.app.subagents.wait([rg["id"]], timeout_seconds=10)
         gem_req = [r for r in self.upstream.requests if ":generateContent" in r["path"]][-1]
         self.assertEqual(gem_req["body"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 8192})
@@ -776,6 +853,293 @@ class SubagentTests(unittest.TestCase):
         _, agy_models = self._api("/api/providers/models", {"client": "antigravity", "id": agy_prov["id"]})
         self.assertEqual(agy_models["models"], ["gemini-2.5-flash", "gemini-2.5-pro"])
         self.assertIn(agy_nid, [n["node_id"] for n in self.app.subagents.list_pool()])
+
+    def test_output_isolation_default_contract_quarantine_and_mcp_firewall(self):
+        self.assertTrue(self.app.subagents.get_settings()["output_isolation"])
+        self.app.subagents.save_endpoint({
+            "name": "IsoChat", "protocol": "openai", "api_mode": "chat",
+            "base_url": self.upstream.origin, "model": "gpt-6.2-astra", "api_key": "sk-iso",
+            "max_permission_mode": "read_only", "enabled": True,
+        })
+
+        structured_reply = (
+            "<DERIVATION_LOG>\nSECRET_RAW_DERIVATION_LINE_12345\nDetailed proof steps.\n</DERIVATION_LOG>\n"
+            "<DELIVERY_SUMMARY_JSON>\n"
+            "{\n"
+            '  "summary": "Completed audit ```python\\nprint(1)\\n``` cleanly.",\n'
+            '  "assumption_changes": [{"id": "A1", "change": "Narrowed scope to core module"}],\n'
+            '  "changed_files": ["./agent_switch\\\\subagents.py"],\n'
+            '  "self_check": "Ran 12 unit tests, all passed.",\n'
+            '  "open_risks": ["None observed"]\n'
+            "}\n"
+            "</DELIVERY_SUMMARY_JSON>"
+        )
+        self.upstream.chat_reply_queue.append(structured_reply)
+
+        _, spawned = self._mcp("tools/call", {
+            "name": "subagent_spawn",
+            "arguments": {
+                "title": "Audit Task",
+                "prompt": "Check invariants.",
+                "baseline_assumptions": ["Keep public API unchanged."],
+                "allowed_paths": ["agent_switch/"],
+                "wait": True,
+            },
+        })
+        reply = json.loads(spawned["result"]["content"][0]["text"])
+        self.assertEqual(reply["status"], "completed")
+        self.assertTrue(reply["output_isolation"])
+        self.assertEqual(reply["format_status"], "sanitized_ok")
+        # Raw prose is stripped from MCP response
+        self.assertNotIn("result", reply)
+        self.assertNotIn("SECRET_RAW_DERIVATION_LINE_12345", json.dumps(reply, ensure_ascii=False))
+        # Sanitized summary strips code blocks and normalizes paths
+        ds = reply["delivery_summary"]
+        self.assertIn("[code omitted]", ds["summary"])
+        self.assertEqual(ds["assumption_changes"], ["A1: Narrowed scope to core module"])
+        self.assertEqual(ds["changed_files"], ["agent_switch/subagents.py"])
+        self.assertEqual(ds["self_check"], "Ran 12 unit tests, all passed.")
+
+        # Prompt sent to upstream contained two-zone contract & baseline assumption
+        sent_user = self.upstream.requests[-1]["body"]["messages"][-1]["content"]
+        self.assertIn("<DELIVERY_SUMMARY_JSON>", sent_user)
+        self.assertIn("Keep public API unchanged.", sent_user)
+        self.assertIn("`agent_switch/`", sent_user)
+
+        # Quarantine files written on disk
+        q_info = reply["quarantine"]
+        q_dir = Path(q_info["dir"])
+        self.assertTrue((q_dir / "full_message.md").is_file())
+        self.assertTrue((q_dir / "derivation.md").is_file())
+        self.assertTrue((q_dir / "compiled_prompt.md").is_file())
+        self.assertTrue((q_dir / "contract.json").is_file())
+        self.assertIn("SECRET_RAW_DERIVATION_LINE_12345", (q_dir / "derivation.md").read_text(encoding="utf-8"))
+        self.assertNotIn("<DELIVERY_SUMMARY_JSON>", (q_dir / "derivation.md").read_text(encoding="utf-8"))
+
+        # subagent_status blocks raw by default, and returns raw only when allow_raw=True
+        _, status_default = self._mcp("tools/call", {
+            "name": "subagent_status",
+            "arguments": {"run_id": reply["run_id"]},
+        })
+        status_obj = json.loads(status_default["result"]["content"][0]["text"])
+        self.assertNotIn("result", status_obj)
+        self.assertEqual(status_obj["format_status"], "sanitized_ok")
+
+        _, status_raw = self._mcp("tools/call", {
+            "name": "subagent_status",
+            "arguments": {"run_id": reply["run_id"], "allow_raw": True},
+        })
+        status_raw_obj = json.loads(status_raw["result"]["content"][0]["text"])
+        self.assertIn("SECRET_RAW_DERIVATION_LINE_12345", status_raw_obj["result"])
+
+        # Deleting the run removes managed quarantine directory
+        self.app.subagents.delete_run(reply["run_id"])
+        self.assertFalse(q_dir.exists())
+
+    def test_output_isolation_auto_format_repair_and_unstructured_fallback(self):
+        self.app.subagents.save_endpoint({
+            "name": "RepairNode", "protocol": "openai", "api_mode": "chat",
+            "base_url": self.upstream.origin, "model": "gpt-6.2-astra", "api_key": "sk-rep",
+            "max_permission_mode": "workspace_write", "enabled": True,
+        })
+
+        # Case A: First response omits tag -> 1-shot format-only repair succeeds with tools=[]
+        self.upstream.chat_reply_queue.extend([
+            "UNSTRUCTURED_PROSE_SECRET_A with long derivations.",
+            '<DELIVERY_SUMMARY_JSON>{"summary":"Repaired summary ok.","assumption_changes":[],"changed_files":[],"self_check":"none","open_risks":[]}</DELIVERY_SUMMARY_JSON>',
+        ])
+        _, spawned_a = self._mcp("tools/call", {
+            "name": "subagent_spawn",
+            "arguments": {
+                "title": "Repair OK",
+                "prompt": "Analyze workspace",
+                "permission_mode": "read_only",
+                "workspace_dir": str(self.workspace),
+                "wait": True,
+            },
+        })
+        res_a = json.loads(spawned_a["result"]["content"][0]["text"])
+        self.assertEqual(res_a["format_status"], "repaired_via_subagent")
+        self.assertEqual(res_a["delivery_summary"]["summary"], "Repaired summary ok.")
+        self.assertNotIn("result", res_a)
+        self.assertNotIn("UNSTRUCTURED_PROSE_SECRET_A", json.dumps(res_a, ensure_ascii=False))
+        # Verify the repair request had NO tools enabled
+        repair_req = self.upstream.requests[-1]["body"]
+        self.assertNotIn("tools", repair_req)
+
+        # Case B: Both initial and repair omit tag -> quarantined_unstructured, raw prose NEVER leaked
+        self.upstream.chat_reply_queue.extend([
+            "UNSTRUCTURED_PROSE_SECRET_B raw dump.",
+            "Still not valid JSON sorry.",
+        ])
+        _, spawned_b = self._mcp("tools/call", {
+            "name": "subagent_spawn",
+            "arguments": {"title": "Repair Fail", "prompt": "Say hi", "wait": True},
+        })
+        res_b = json.loads(spawned_b["result"]["content"][0]["text"])
+        self.assertEqual(res_b["format_status"], "quarantined_unstructured")
+        self.assertIsNone(res_b["delivery_summary"])
+        self.assertIn("unstructured_notice", res_b)
+        self.assertNotIn("result", res_b)
+        self.assertNotIn("UNSTRUCTURED_PROSE_SECRET_B", json.dumps(res_b, ensure_ascii=False))
+        self.assertIn("UNSTRUCTURED_PROSE_SECRET_B", Path(res_b["quarantine"]["full_message_path"]).read_text(encoding="utf-8"))
+
+    def test_isolation_rejects_privileged_options_before_task_creation(self):
+        manager = self.app.subagents
+        ep = manager.save_endpoint({
+            "name": "Restricted", "protocol": "openai", "api_mode": "chat",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test",
+            "enabled": True, "max_permission_mode": "workspace_write",
+        })["endpoint"]
+        external = self.root / "external_quarantine"
+        for mode in ("none", "read_only", "workspace_write"):
+            for options in ({"verification_commands": ["test"]}, {"quarantine_dir": str(external)}):
+                with self.subTest(mode=mode, options=options), self.assertRaisesRegex(ValueError, "full_access"):
+                    manager.spawn(title="Permissions", prompt="test", permission_mode=mode,
+                                  workspace_dir=str(self.workspace), **options)
+        for node_id in (None, "endpoint:" + ep["id"]):
+            with self.subTest(node_id=node_id), self.assertRaisesRegex(ValueError, "权限"):
+                manager.spawn(title="Node cap", prompt="test", node_id=node_id, permission_mode="full_access",
+                              verification_commands=["test"], quarantine_dir=str(external))
+        self.assertEqual(manager.list_runs()["runs"], [])
+        self.assertFalse(external.exists())
+        self.assertFalse(manager.quarantine_root.exists())
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_text_only_run_skips_workspace_audit_even_with_directory(self):
+        manager = self.app.subagents
+        manager.save_endpoint({
+            "name": "TextOnly", "protocol": "openai", "api_mode": "chat",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test",
+            "enabled": True, "max_permission_mode": "none",
+        })
+        with (patch("agent_switch.subagents.capture_git_snapshot") as snapshot,
+              patch("agent_switch.subagents.compute_scope_audit") as audit):
+            run = manager.spawn(title="Text only", prompt="test", permission_mode="none",
+                                workspace_dir=str(self.workspace), quarantine_dir=str(manager.quarantine_root),
+                                auto_repair_format=False)
+            done = manager.wait([run["id"]], timeout_seconds=10)[0]
+            self.assertEqual(done["status"], "completed", done.get("error_message"))
+            self.assertIsNone(done["isolation"]["scope_audit"])
+            snapshot.assert_not_called()
+            audit.assert_not_called()
+
+    def test_verification_rechecks_node_permission_after_provider_returns(self):
+        manager = self.app.subagents
+        ep = manager.save_endpoint({
+            "name": "Verify", "protocol": "openai", "api_mode": "chat",
+            "base_url": self.upstream.origin, "model": "test", "api_key": "test",
+            "enabled": True, "max_permission_mode": "full_access",
+        })["endpoint"]
+        node_id = "endpoint:" + ep["id"]
+        run_on_node = manager._run_on_node
+
+        def lower_permission_after_reply(*args, **kwargs):
+            reply = run_on_node(*args, **kwargs)
+            manager.update_pool_node({"node_id": node_id, "max_permission_mode": "read_only"})
+            return reply
+
+        with (patch.object(manager, "_run_on_node", side_effect=lower_permission_after_reply),
+              patch("agent_switch.subagents.run_verification_gate") as verify):
+            run = manager.spawn(title="Verify", prompt="test", node_id=node_id, permission_mode="full_access",
+                                verification_commands=["test"], auto_repair_format=False)
+            done = manager.wait([run["id"]], timeout_seconds=10)[0]
+            self.assertEqual(done["status"], "failed")
+            self.assertIn("权限", done["error_message"])
+            verify.assert_not_called()
+
+    def test_output_isolation_git_scope_audit_and_verification_gate(self):
+        repo = self.root / "git_repo"
+        repo.mkdir()
+        (repo / "src").mkdir()
+        (repo / "src" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (repo / "preexisting.txt").write_text("before\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        # Dirty file BEFORE dispatch — must not be blamed on the subagent
+        (repo / "preexisting.txt").write_text("dirty before dispatch\n", encoding="utf-8")
+
+        self.app.subagents.save_endpoint({
+            "name": "AuditBuilder", "protocol": "openai", "api_mode": "responses",
+            "base_url": self.upstream.origin, "model": "gpt-6.2-sol", "api_key": "sk-audit",
+            "max_permission_mode": "full_access", "enabled": True,
+        })
+
+        self.upstream.responses_reply_queue.extend([
+            {
+                "tool_calls": [
+                    {"id": "c1", "name": "write_file", "arguments": {"path": "src/ok.py", "content": "VALUE = 2\n"}},
+                    {"id": "c2", "name": "write_file", "arguments": {"path": "src/unclaimed.py", "content": "# extra\n"}},
+                    {"id": "c3", "name": "write_file", "arguments": {"path": "outside/leak.txt", "content": "leak\n"}},
+                ]
+            },
+            (
+                "<DERIVATION_LOG>Applied edits.</DERIVATION_LOG>\n"
+                '<DELIVERY_SUMMARY_JSON>{"summary":"Updated VALUE to 2.","assumption_changes":[],'
+                '"changed_files":["src/ok.py"],"self_check":"edited ok.py","open_risks":[]}</DELIVERY_SUMMARY_JSON>'
+            ),
+        ])
+
+        external_q = self.root / "external_quarantine"
+        _, spawned = self._mcp("tools/call", {
+            "name": "subagent_spawn",
+            "arguments": {
+                "title": "Scoped Edit + Verify",
+                "prompt": "Update src/ok.py",
+                "permission_mode": "full_access",
+                "workspace_dir": str(repo),
+                "baseline_assumptions": ["Do not touch outside/."],
+                "allowed_paths": ["src/"],
+                "verification_commands": [
+                    "Write-Output ('VERIFY_' + 'RUNTIME_STDOUT_999')" if os.name == "nt" else "printf '%s%s\\n' VERIFY_ RUNTIME_STDOUT_999",
+                    "exit 2",
+                ],
+                "quarantine_dir": str(external_q),
+                "wait": True,
+            },
+        })
+        reply = json.loads(spawned["result"]["content"][0]["text"])
+        self.assertEqual(reply["status"], "completed")
+        self.assertEqual(reply["format_status"], "sanitized_ok")
+
+        # Scope audit excludes untouched preexisting.txt, flags unclaimed & out-of-scope files
+        sa = reply["scope_audit"]
+        self.assertTrue(sa["git_available"])
+        self.assertTrue(sa["baseline_captured_before_dispatch"])
+        self.assertNotIn("preexisting.txt", sa["actual_changed_files"])
+        self.assertEqual(sa["actual_changed_files"], ["outside/leak.txt", "src/ok.py", "src/unclaimed.py"])
+        self.assertEqual(sa["unclaimed_changes"], ["outside/leak.txt", "src/unclaimed.py"])
+        self.assertEqual(sa["out_of_scope_files"], ["outside/leak.txt"])
+
+        # Verification report captures pass & fail while keeping raw command output quarantined
+        vr = reply["verification_report"]
+        self.assertTrue(vr["configured"])
+        self.assertFalse(vr["all_passed"])
+        self.assertEqual(len(vr["checks"]), 2)
+        self.assertTrue(vr["checks"][0]["passed"])
+        self.assertFalse(vr["checks"][1]["passed"])
+        self.assertEqual(vr["checks"][1]["exit_code"], 2)
+        self.assertNotIn("VERIFY_RUNTIME_STDOUT_999", json.dumps(reply, ensure_ascii=False))
+        vlog = Path(vr["quarantined_log_path"])
+        self.assertTrue(vlog.is_file())
+        self.assertIn("VERIFY_RUNTIME_STDOUT_999", vlog.read_text(encoding="utf-8"))
+
+        # retry_run preserves isolation contract fields
+        self.upstream.responses_reply_queue.append(
+            '<DELIVERY_SUMMARY_JSON>{"summary":"Retried.","assumption_changes":[],"changed_files":[],"self_check":"","open_risks":[]}</DELIVERY_SUMMARY_JSON>'
+        )
+        retried = self.app.subagents.retry_run(reply["run_id"])["run"]
+        retried_done = self.app.subagents.wait([retried["id"]], timeout_seconds=10)[0]
+        self.assertTrue(retried_done["output_isolation"])
+        self.assertEqual(retried_done["isolation"]["allowed_paths"], ["src/"])
+        self.assertEqual(retried_done["isolation"]["baseline_assumptions"], ["Do not touch outside/."])
+
+        # Deleting a run with external custom quarantine_dir does NOT delete external user directory
+        self.app.subagents.delete_run(reply["run_id"])
+        self.assertTrue(vlog.is_file())
 
 
 if __name__ == "__main__":

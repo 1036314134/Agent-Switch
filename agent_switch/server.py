@@ -421,6 +421,12 @@ class Application:
                 max_turns=data.get('max_turns') or 10,
                 timeout_seconds=data.get('timeout_seconds') or 180,
                 allow_failover=data.get('allow_failover'),
+                output_isolation=data.get('output_isolation'),
+                baseline_assumptions=data.get('baseline_assumptions'),
+                allowed_paths=data.get('allowed_paths'),
+                verification_commands=data.get('verification_commands'),
+                verify_timeout_seconds=data.get('verify_timeout_seconds'),
+                auto_repair_format=data.get('auto_repair_format', True),
             )
             return {'run': run, 'message': f'已派发任务「{run["title"]}」至 {run["provider_name"]}。'}
         if path == '/api/subagents/cancel':

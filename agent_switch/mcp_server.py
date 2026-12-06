@@ -40,6 +40,11 @@ def _mcp_tools() -> list[dict]:
                 "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
                 "Supports four approval-free permission modes: 'none', 'read_only', 'workspace_write', and 'full_access' "
                 "(capped by each node's max_permission_mode; tools execute directly without interactive approval). "
+                "Output isolation & audit firewall is ENABLED BY DEFAULT for all subagents: prompts automatically receive "
+                "the two-zone <DERIVATION_LOG> + <DELIVERY_SUMMARY_JSON> contract, raw prose is quarantined to disk and "
+                "excluded from default MCP responses. Tasks with workspace read access can audit Git changes against "
+                "allowed_paths. Local verification commands and external quarantine directories require full_access "
+                "for both the task and the node. "
                 "For long tasks, set wait=false to return run_id immediately with zero idle token cost, then check progress "
                 "later via subagent_status (in Antigravity, you can pair wait=false with the schedule tool to wake up automatically)."
             ),
@@ -60,10 +65,17 @@ def _mcp_tools() -> list[dict]:
                     },
                     "workspace_dir": {"type": "string", "description": "Absolute path to workspace directory (required for read_only and workspace_write; optional default cwd for full_access)."},
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
-                    "wait": {"type": "boolean", "description": "If true, wait for completion and return the final output (default true). Set false for async fire-and-check."},
+                    "wait": {"type": "boolean", "description": "If true, wait for completion and return the quarantined summary (default true). Set false for async fire-and-check."},
                     "allow_failover": {"type": "boolean", "description": "Auto-switch to another healthy enabled node on 429/5xx after in-place retries (default true)."},
                     "max_turns": {"type": "integer", "description": "Maximum LLM/tool turns (1-30, default 10)."},
                     "timeout_seconds": {"type": "integer", "description": "Per-request/wait timeout in seconds (15-600, default 180)."},
+                    "output_isolation": {"type": "boolean", "description": "Enable output isolation firewall & audit (defaults to Agent Switch setting, true by default)."},
+                    "baseline_assumptions": {"type": "array", "items": {"type": "string"}, "description": "Baseline assumptions/invariants the subagent must preserve or explicitly report in assumption_changes."},
+                    "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected relative paths for the Git change audit. Text-only tasks skip this audit."},
+                    "verification_commands": {"type": "array", "items": {"type": "string"}, "description": "Local commands to run after completion, with output saved on disk. Both permission_mode and the node's max_permission_mode must be full_access."},
+                    "verify_timeout_seconds": {"type": "integer", "description": "Per-command timeout for verification_commands in seconds (5-300, default 120)."},
+                    "auto_repair_format": {"type": "boolean", "description": "If the subagent omits <DELIVERY_SUMMARY_JSON>, trigger a 1-shot format-only repair turn on the subagent (default true)."},
+                    "quarantine_dir": {"type": "string", "description": "Optional destination for raw responses and verification logs. An external directory requires full_access for both the task and the node."},
                 },
                 "required": ["prompt"],
             },
@@ -72,15 +84,17 @@ def _mcp_tools() -> list[dict]:
             "name": "subagent_spawn_batch",
             "description": (
                 "Launch multiple independent non-overlapping Subagent tasks in parallel across the enabled pool. "
+                "Output isolation is enabled by default. Text-only tasks skip Git audits. Local verification commands "
+                "and external quarantine directories require full_access for both the task and its node. "
                 "Set wait=false to dispatch asynchronously without spending main-agent quota while waiting; "
-                "then poll via subagent_status(run_ids=[...], compact=true) (e.g. on a schedule timer)."
+                "then poll via subagent_status(run_ids=[...]) (e.g. on a schedule timer)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tasks": {
                         "type": "array",
-                        "description": "List of task objects (title, prompt, role, node_id, model, effort, tags, permission_mode, workspace_dir, max_turns, allow_failover).",
+                        "description": "List of task objects (title, prompt, role, node_id, model, effort, tags, permission_mode, workspace_dir, max_turns, allow_failover, output_isolation, baseline_assumptions, allowed_paths, verification_commands, verify_timeout_seconds, auto_repair_format, quarantine_dir).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -95,6 +109,13 @@ def _mcp_tools() -> list[dict]:
                                 "workspace_dir": {"type": "string"},
                                 "max_turns": {"type": "integer"},
                                 "allow_failover": {"type": "boolean"},
+                                "output_isolation": {"type": "boolean"},
+                                "baseline_assumptions": {"type": "array", "items": {"type": "string"}},
+                                "allowed_paths": {"type": "array", "items": {"type": "string"}},
+                                "verification_commands": {"type": "array", "items": {"type": "string"}},
+                                "verify_timeout_seconds": {"type": "integer"},
+                                "auto_repair_format": {"type": "boolean"},
+                                "quarantine_dir": {"type": "string"},
                             },
                             "required": ["prompt"],
                         },
@@ -109,9 +130,9 @@ def _mcp_tools() -> list[dict]:
         {
             "name": "subagent_status",
             "description": (
-                "Check live status and completion summary of one run (run_id), a batch (run_ids), or a task tree (root_id). "
-                "Defaults to compact summary (omitting verbose step logs) so scheduled async polling consumes minimal tokens; "
-                "returns all_done=true once every queried run reaches completed/failed/cancelled."
+                "Check live status and quarantined completion summary of one run (run_id), a batch (run_ids), or a task tree (root_id). "
+                "Defaults to compact summary (omitting verbose step logs and stripping raw prose for isolated runs) so scheduled async polling "
+                "consumes minimal tokens and prevents context pollution; returns all_done=true once every queried run finishes."
             ),
             "inputSchema": {
                 "type": "object",
@@ -120,7 +141,8 @@ def _mcp_tools() -> list[dict]:
                     "run_ids": {"type": "array", "items": {"type": "string"}, "description": "List of run IDs for lightweight batch status polling."},
                     "root_id": {"type": "string", "description": "Optional root_id to inspect an entire task tree."},
                     "include_steps": {"type": "boolean", "description": "Include full step timeline (default false to save tokens)."},
-                    "include_results": {"type": "boolean", "description": "Include final result text for completed runs (default true)."},
+                    "include_results": {"type": "boolean", "description": "Include sanitized delivery_summary / audit results for completed runs (default true)."},
+                    "allow_raw": {"type": "boolean", "description": "Include quarantined raw response text (default false). Use ONLY inside an isolated research subagent when verification failed or the user explicitly asks for derivation details."},
                 },
                 "required": [],
             },
@@ -151,7 +173,9 @@ def _mcp_tools() -> list[dict]:
     ]
 
 
-def _compact_run(run: dict, *, include_result: bool = True) -> dict:
+def _compact_run(run: dict, *, include_result: bool = True, allow_raw: bool = False) -> dict:
+    iso = run.get("isolation") if isinstance(run.get("isolation"), dict) else {}
+    isolated = bool(run.get("output_isolation", False) and iso.get("enabled"))
     out = {
         "run_id": run["id"],
         "parent_id": run.get("parent_id"),
@@ -165,6 +189,7 @@ def _compact_run(run: dict, *, include_result: bool = True) -> dict:
         "api_mode": run.get("api_mode"),
         "effort": run.get("effort") or None,
         "permission_mode": run.get("permission_mode"),
+        "output_isolation": isolated,
         "latency_ms": run.get("latency_ms"),
         "usage": {
             "input_tokens": run.get("input_tokens"),
@@ -177,11 +202,52 @@ def _compact_run(run: dict, *, include_result: bool = True) -> dict:
         out["failover_from"] = run["failover_from"]
     if run.get("error_message"):
         out["error"] = run["error_message"]
-    if include_result and run.get("result_text") is not None:
-        out["result"] = run["result_text"]
+
+    if isolated:
+        if run.get("format_status"):
+            out["format_status"] = run["format_status"]
+        if include_result and run.get("status") == "completed":
+            out["delivery_summary"] = iso.get("delivery_summary")
+            if iso.get("unstructured_notice"):
+                out["unstructured_notice"] = iso["unstructured_notice"]
+            if iso.get("scope_audit") is not None:
+                out["scope_audit"] = iso["scope_audit"]
+            if iso.get("verification_report") is not None:
+                out["verification_report"] = iso["verification_report"]
+            if iso.get("quarantine") is not None:
+                out["quarantine"] = iso["quarantine"]
+            if allow_raw and run.get("result_text") is not None:
+                out["result"] = run["result_text"]
+        else:
+            q_info = iso.get("quarantine") if isinstance(iso.get("quarantine"), dict) else {}
+            out["isolation"] = {
+                "enabled": True,
+                "contract_injected": bool(iso.get("contract_injected")),
+                "quarantine_dir": q_info.get("dir"),
+            }
+    else:
+        out["format_status"] = run.get("format_status") or "bypassed"
+        if include_result and run.get("result_text") is not None:
+            out["result"] = run["result_text"]
+
     if "steps" in run:
         out["steps"] = run["steps"]
     return out
+
+
+def _isolation_spawn_kwargs(args: dict) -> dict:
+    out_iso = args.get("output_isolation")
+    if out_iso is None and "disableOutputContract" in args:
+        out_iso = not bool(args.get("disableOutputContract"))
+    return {
+        "output_isolation": out_iso,
+        "baseline_assumptions": args.get("baseline_assumptions") if "baseline_assumptions" in args else args.get("baselineAssumptions"),
+        "allowed_paths": args.get("allowed_paths") if "allowed_paths" in args else args.get("allowedPaths"),
+        "verification_commands": args.get("verification_commands") if "verification_commands" in args else args.get("verificationCommands"),
+        "verify_timeout_seconds": args.get("verify_timeout_seconds") if "verify_timeout_seconds" in args else args.get("verifyTimeoutSeconds"),
+        "auto_repair_format": args.get("auto_repair_format", args.get("autoRepairFormat", True)),
+        "quarantine_dir": args.get("quarantine_dir") if "quarantine_dir" in args else args.get("quarantineDir"),
+    }
 
 
 class SubagentMCP:
@@ -411,6 +477,7 @@ class SubagentMCP:
                     max_turns=args.get("max_turns") or 10,
                     timeout_seconds=args.get("timeout_seconds") or 180,
                     allow_failover=args.get("allow_failover"),
+                    **_isolation_spawn_kwargs(args),
                 )
                 if wait:
                     final = self.subagents.wait([run["id"]], timeout_seconds=args.get("timeout_seconds") or 180)[0]
@@ -441,6 +508,7 @@ class SubagentMCP:
                         client_source=client_source,
                         max_turns=item.get("max_turns") or 10,
                         allow_failover=item.get("allow_failover"),
+                        **_isolation_spawn_kwargs(item),
                     )
                     spawned.append(run)
                 if wait:
@@ -458,15 +526,16 @@ class SubagentMCP:
             if name == "subagent_status":
                 include_steps = bool(args.get("include_steps", False))
                 include_results = bool(args.get("include_results", True))
+                allow_raw = bool(args.get("allow_raw", False))
                 if args.get("run_id"):
                     run = self.subagents.get_run(str(args["run_id"]), include_steps=include_steps)
                     done = run["status"] in ("completed", "failed", "cancelled")
-                    out = _compact_run(run, include_result=include_results and done)
+                    out = _compact_run(run, include_result=include_results and done, allow_raw=allow_raw)
                     out["all_done"] = done
                     return out, False
                 if isinstance(args.get("run_ids"), list) and args["run_ids"]:
                     runs = [self.subagents.get_run(str(rid), include_steps=include_steps) for rid in args["run_ids"][:32]]
-                    active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting"))
+                    active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting", "cancelling"))
                     completed = sum(1 for r in runs if r["status"] == "completed")
                     failed = sum(1 for r in runs if r["status"] == "failed")
                     cancelled = sum(1 for r in runs if r["status"] == "cancelled")
@@ -476,21 +545,21 @@ class SubagentMCP:
                         "completed_count": completed,
                         "failed_count": failed,
                         "cancelled_count": cancelled,
-                        "runs": [_compact_run(r, include_result=include_results and r["status"] == "completed") for r in runs],
+                        "runs": [_compact_run(r, include_result=include_results and r["status"] == "completed", allow_raw=allow_raw) for r in runs],
                     }, False
                 if args.get("root_id"):
                     tree = self.subagents.list_runs(root_id=str(args["root_id"]))
                     runs = tree["runs"]
-                    active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting"))
+                    active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting", "cancelling"))
                     return {
                         "all_done": active == 0,
                         "active_count": active,
                         "counts": tree["counts"],
-                        "runs": [_compact_run(r, include_result=include_results and r["status"] == "completed") for r in runs],
+                        "runs": [_compact_run(r, include_result=include_results and r["status"] == "completed", allow_raw=allow_raw) for r in runs],
                     }, False
                 recent = self.subagents.list_runs(limit=25)
                 runs = recent["runs"]
-                active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting"))
+                active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting", "cancelling"))
                 return {
                     "all_done": active == 0,
                     "active_count": active,

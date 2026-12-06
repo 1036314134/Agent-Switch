@@ -1532,7 +1532,13 @@
     ["workspace_write", "工作区修改（只读 + 写/改/删工作区文件）"],
     ["full_access", "完全访问 Full Access（读写 + 免审批执行命令）"],
   ];
-  const saStepLabels = { status: "状态", model_call: "推理", tool_call: "工具", retry: "重试", failover: "切换", output: "输出", error: "错误" };
+  const saStepLabels = { status: "状态", model_call: "推理", tool_call: "工具", retry: "重试", failover: "切换", isolation: "隔离", verify: "验证", output: "输出", error: "错误" };
+  const saFormatLabels = {
+    sanitized_ok: ["已隔离摘要", "good"],
+    repaired_via_subagent: ["自动补修摘要", "good"],
+    quarantined_unstructured: ["未按格式输出 · 原文已隔离", "warn"],
+    bypassed: ["未启用隔离", "neutral"],
+  };
 
   function saElapsedText(run) {
     const startRaw = run.started_at || run.created_at;
@@ -1953,9 +1959,14 @@
         await loadSubagents();
         if (res.run?.id) await loadSubagentDetail(res.run.id, true);
       }, "重试中"), "button primary compact");
+      const iso = run.isolation && typeof run.isolation === "object" ? run.isolation : null;
       const editBtn = button("编辑重跑", () => subagentDispatchDialog({
         title: run.title, prompt: run.prompt, role: run.role, node_id: run.node_id,
         model: run.model, effort: run.effort, permission_mode: run.permission_mode, workspace_dir: run.workspace_dir,
+        output_isolation: run.output_isolation !== false,
+        baseline_assumptions: arr(iso?.baseline_assumptions).join("\n"),
+        allowed_paths: arr(iso?.allowed_paths).join("\n"),
+        verification_commands: arr(iso?.verification_commands).join("\n"),
       }), "button compact");
       const delBtn = button("删除", (_, b) => busy(b, async () => {
         const res = await api("/api/subagents/delete", { id: targetRunId });
@@ -1993,13 +2004,16 @@
       ? `入 ${number(run.input_tokens)} / 出 ${number(run.output_tokens)}` + (run.reasoning_tokens ? `（推理 ${number(run.reasoning_tokens)}）` : "")
       : "—";
     const modelAndEffort = `${saApiModeLabels[run.api_mode] || run.api_mode || run.protocol} · ${run.model || "—"}` + (run.effort ? ` (${run.effort})` : "（默认强度）");
+    const iso = run.isolation && typeof run.isolation === "object" ? run.isolation : null;
+    const isoEnabled = Boolean(run.output_isolation && iso?.enabled);
+    const fmtEntry = saFormatLabels[run.format_status] || (isoEnabled ? ["已开启隔离", "purple"] : ["未启用隔离", "neutral"]);
     const facts = [
       ["公益站节点", run.provider_name || run.node_id],
       ["协议 / 模型 / 强度", modelAndEffort],
       ["权限模式", saPermLabels[run.permission_mode] || run.permission_mode || "纯文本推理"],
       ["耗时 / HTTP", `${known(run.latency_ms) ? number(run.latency_ms) + " ms" : saElapsedText(run)} · HTTP ${display(run.http_status, "—")}`],
       ["Token 用量", tokenText],
-      ["故障切换", run.failover_from ? `由 ${run.failover_from} 自动切换` : "无"],
+      ["输出隔离 / 切换", fmtEntry[0] + (run.failover_from ? ` · 切换自 ${run.failover_from}` : "")],
     ];
     const factsGrid = el("div", "sa-detail-facts");
     for (const [k, v] of facts) {
@@ -2008,6 +2022,65 @@
 
     const parts = [head, factsGrid];
     if (run.error_message) parts.push(notice(run.error_message, "danger"));
+
+    if (isoEnabled && (iso.delivery_summary || iso.unstructured_notice || iso.scope_audit || iso.verification_report)) {
+      const card = el("div", "sa-iso-card");
+      card.append(append(
+        el("div", "sa-iso-head"),
+        el("strong", "", "输出隔离与审计摘要（已同步给主 Agent）"),
+        tag(fmtEntry[0], fmtEntry[1]),
+      ));
+      const ds = iso.delivery_summary;
+      if (ds) {
+        if (ds.summary) card.append(el("p", "sa-iso-summary", ds.summary));
+        if (ds.self_check) card.append(el("div", "sa-iso-meta", "自检说明：" + ds.self_check));
+        const assumptions = arr(ds.assumption_changes);
+        if (assumptions.length) {
+          card.append(notice("假设 / 参数变更（" + assumptions.length + "）：" + assumptions.join("；"), "warning"));
+        }
+        const risks = arr(ds.open_risks);
+        if (risks.length) {
+          card.append(el("div", "sa-iso-meta", "遗留风险：" + risks.join("；")));
+        }
+      } else if (iso.unstructured_notice) {
+        card.append(notice("模型未输出 <DELIVERY_SUMMARY_JSON>，原始回复已隔离存盘，未透传给主 Agent。", "warning"));
+      }
+
+      const sa = iso.scope_audit;
+      if (sa && sa.git_available) {
+        const changed = arr(sa.actual_changed_files);
+        const unclaimed = arr(sa.unclaimed_changes);
+        const outOfScope = arr(sa.out_of_scope_files);
+        const auditBits = [`Git 实际变动 ${changed.length} 个文件`];
+        if (unclaimed.length) auditBits.push(`未声明改动 ${unclaimed.length} 个`);
+        if (outOfScope.length) auditBits.push(`超出 allowed_paths ${outOfScope.length} 个`);
+        const auditBox = append(el("div", "sa-iso-row"), el("strong", "", "范围审计："), el("span", "", auditBits.join(" · ")));
+        card.append(auditBox);
+        if (outOfScope.length) card.append(notice("越界修改文件：" + outOfScope.join(", "), "danger"));
+        else if (unclaimed.length) card.append(notice("未在摘要中声明的改动：" + unclaimed.join(", "), "warning"));
+      }
+
+      const vr = iso.verification_report;
+      if (vr && vr.configured) {
+        const checks = arr(vr.checks);
+        const vHead = append(
+          el("div", "sa-iso-row"),
+          el("strong", "", "独立本地验证："),
+          tag(vr.all_passed ? "全部通过" : "存在失败", vr.all_passed ? "good" : "bad"),
+        );
+        card.append(vHead);
+        const vList = el("ul", "sa-iso-list");
+        for (const c of checks) {
+          vList.append(el("li", "", `${c.passed ? "✓" : "✕"} ${c.command}（exit=${c.exit_code}, ${c.duration_ms}ms）`));
+        }
+        card.append(vList);
+      }
+
+      if (iso.quarantine?.dir) {
+        card.append(el("div", "sa-iso-path", `隔离目录：${iso.quarantine.dir}（原文 ${number(iso.quarantine.full_message_chars || 0)} 字 / 推导 ${number(iso.quarantine.derivation_chars || 0)} 字）`));
+      }
+      parts.push(card);
+    }
 
     parts.push(el("h4", "sa-section-title", "执行时间线（最新在上）"));
     if (subagentsState.detailLoading && !matchedDetail) {
@@ -2032,8 +2105,17 @@
     }
 
     if (run.result_text) {
-      parts.push(el("h4", "sa-section-title", "返回结果"));
-      parts.push(el("pre", "code-block", run.result_text));
+      if (isoEnabled) {
+        const rawFold = el("details", "sa-raw-fold");
+        rawFold.append(
+          el("summary", "", "查看隔离原文（供人工审查，已从主 Agent MCP 返回中剥离）"),
+          el("pre", "code-block", run.result_text),
+        );
+        parts.push(rawFold);
+      } else {
+        parts.push(el("h4", "sa-section-title", "返回结果"));
+        parts.push(el("pre", "code-block", run.result_text));
+      }
     }
     parts.push(el("h4", "sa-section-title", "任务提示词（Prompt）"));
     parts.push(el("pre", "code-block", run.prompt || ""));
@@ -2211,7 +2293,7 @@
       el("h3", "", "在 Antigravity / Codex 中如何调度公益站"),
       el("p", "", "接入 MCP 并勾选至少一个公益站后，主 Agent 会自动读取可用节点及其最高权限，将调研、代码审查、工作区修改或命令执行子任务免审批派发给公益站执行："),
       append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, "purple"))),
-      el("p", "", "省额度异步用法：派发时设置 wait=false 立即返回 run_ids，休眠期 0 消耗；在 Antigravity 中可配合 schedule 定时唤醒调用精简版 subagent_status 巡检进度，任务全部完成后也会弹出 Windows 桌面通知提醒。"),
+      el("p", "", "默认向主 Agent 返回交付摘要，原始回复保存在本机。有工作区读取权限时可核对 Git 变更。使用 wait=false 可在派发后继续其他工作，通过 subagent_status 查询结果。"),
     );
   }
 
@@ -2335,7 +2417,7 @@
   }
 
   function subagentSettingsDialog() {
-    const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "read_only" };
+    const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "read_only", output_isolation: true };
     const { form, footer } = modalForm("保存全局设置", async (formNode) => {
       const v = formObject(formNode);
       const maxRuns = Number(v.retention_max_runs);
@@ -2347,12 +2429,18 @@
         retention_max_runs: maxRuns,
         retention_days: days,
         notify_on_complete: formNode.elements.notify_on_complete.checked,
+        output_isolation: formNode.elements.output_isolation.checked,
       });
       subagentsState.settings = res.settings;
       closeModal();
       await loadSubagents();
       toast(res.message);
     });
+    const isoRow = append(
+      el("label", "field-inline full-width"),
+      Object.assign(el("input"), { type: "checkbox", name: "output_isolation", checked: cfg.output_isolation !== false }),
+      el("span", "", "默认向主 Agent 返回交付摘要，并在本机保存原始回复"),
+    );
     const notifyRow = append(
       el("label", "field-inline full-width"),
       Object.assign(el("input"), { type: "checkbox", name: "notify_on_complete", checked: cfg.notify_on_complete !== false }),
@@ -2363,10 +2451,11 @@
       field("默认派发权限", "default_permission_mode", { value: cfg.default_permission_mode || "read_only", options: saPermOptions, full: true, help: "当调用方未指定 permission_mode 时的默认值（仍受所选节点最高权限约束）。" }),
       field("自动保留最近条数", "retention_max_runs", { type: "number", min: 0, max: 2000, step: 1, value: cfg.retention_max_runs ?? 100, required: true, help: "仅针对已结束任务；0 表示不限制条数（0-2000）。" }),
       field("自动清理过期天数", "retention_days", { type: "number", min: 0, max: 365, step: 1, value: cfg.retention_days ?? 7, required: true, help: "超过该天数的已结束记录自动清理；0 表示不按天清理（0-365）。" }),
+      isoRow,
       notifyRow,
     );
     append(form, grid, footer);
-    openModal("Subagent 全局调度设置", "控制默认免审批权限、历史记录自动清理与完成桌面通知。", form);
+    openModal("Subagent 全局调度设置", "控制默认免审批权限、输出隔离防火墙、历史记录自动清理与完成桌面通知。", form);
   }
 
   function subagentEndpointDialog(node = null) {
@@ -2455,6 +2544,10 @@
         permission_mode: v.permission_mode,
         workspace_dir: v.workspace_dir.trim() || null,
         prompt: v.prompt,
+        output_isolation: formNode.elements.output_isolation.checked,
+        baseline_assumptions: v.baseline_assumptions || "",
+        allowed_paths: v.allowed_paths || "",
+        verification_commands: v.verification_commands || "",
       });
       closeModal();
       toast(res.message);
@@ -2499,6 +2592,23 @@
     $("select", permField).addEventListener("change", syncPermAndNode);
     $("select", nodeField).addEventListener("change", syncPermAndNode);
     syncPermAndNode();
+    const isoDefault = prefill.output_isolation !== undefined ? Boolean(prefill.output_isolation) : (subagentsState.settings?.output_isolation !== false);
+    const isoDetails = el("details", "sa-dispatch-iso full-width");
+    if (prefill.baseline_assumptions || prefill.allowed_paths || prefill.verification_commands) isoDetails.open = true;
+    isoDetails.append(
+      el("summary", "", `输出隔离与审计契约（${isoDefault ? "默认开启" : "默认关闭"}）— 可选填写基线假设、允许目录与验证命令`),
+      append(
+        el("div", "form-grid"),
+        append(
+          el("label", "field-inline full-width"),
+          Object.assign(el("input"), { type: "checkbox", name: "output_isolation", checked: isoDefault }),
+          el("span", "", "启用双区输出契约与原始回复本地隔离"),
+        ),
+        field("基线假设与约束（每行一条，可选）", "baseline_assumptions", { type: "textarea", value: prefill.baseline_assumptions || "", placeholder: "例如：保持公开接口签名不变", full: true }),
+        field("预期改动路径（每行一条，可选）", "allowed_paths", { type: "textarea", value: prefill.allowed_paths || "", placeholder: "例如：agent_switch/\ntests/", full: true, help: "用于核对 Git 变更。纯文本任务跳过这项检查。" }),
+        field("本地验证命令（每行一条，可选）", "verification_commands", { type: "textarea", value: prefill.verification_commands || "", placeholder: "例如：python -m unittest discover -s tests", full: true, help: "任务权限和节点权限上限均为「完全访问」时才可使用。命令由当前 Windows 用户执行。" }),
+      ),
+    );
     const grid = append(
       el("div", "form-grid"),
       field("任务标题", "title", { value: prefill.title || "", placeholder: "例如 审查 proxy.py 异常处理" }),
@@ -2510,6 +2620,7 @@
       compatHint,
       wsField,
       field("任务提示词（Prompt）", "prompt", { type: "textarea", value: prefill.prompt || "", placeholder: "写明需要该 Subagent 完成的具体任务和输出格式…", required: true, full: true }),
+      isoDetails,
     );
     append(form, grid, footer);
     openModal("手动派发 Subagent 任务", "任务将在后台异步运行，并在「成员监控」树中实时更新状态。", form);
