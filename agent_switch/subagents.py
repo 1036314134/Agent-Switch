@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 import urllib.error
@@ -24,7 +25,14 @@ from .telemetry import count, utc_now
 
 
 API_MODES = ("responses", "chat", "gemini")
-PERMISSION_MODES = ("none", "read_only")
+PERMISSION_MODES = ("none", "read_only", "workspace_write", "full_access")
+PERMISSION_RANK = {"none": 0, "read_only": 1, "workspace_write": 2, "full_access": 3}
+PERMISSION_LABELS = {
+    "none": "纯文本推理",
+    "read_only": "只读工作区",
+    "workspace_write": "工作区修改",
+    "full_access": "完全访问 (Full Access)",
+}
 ACTIVE_STATUSES = ("pending", "queued", "running", "waiting")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 IGNORED_DIRS = frozenset({
@@ -34,11 +42,32 @@ IGNORED_DIRS = frozenset({
 })
 RETRYABLE_HTTP_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
 MAX_TOOL_OUTPUT = 24 * 1024
+MAX_WRITE_BYTES = 2 * 1024 * 1024
 MAX_RESULT_TEXT = 128 * 1024
 MAX_PROMPT_TEXT = 128 * 1024
-MAX_TURNS_LIMIT = 20
-DEFAULT_MAX_TURNS = 8
+MAX_TURNS_LIMIT = 30
+DEFAULT_MAX_TURNS = 10
 DEFAULT_TIMEOUT_SECONDS = 180
+DEFAULT_TURN_RETRY_DELAYS = (2.0, 5.0)
+DEFAULT_SUBAGENT_SETTINGS = {
+    "retention_max_runs": 100,
+    "retention_days": 7,
+    "notify_on_complete": True,
+    "default_permission_mode": "read_only",
+}
+
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _file_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve()).lower()
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[key] = lock
+        return lock
 
 
 class UpstreamCallError(RuntimeError):
@@ -93,8 +122,32 @@ def _normalize_endpoint_url(url: str, protocol: str, allow_local: bool) -> str:
     return cleaned
 
 
-def _tool_definitions() -> list[dict]:
-    return [
+def _resolve_node_max_permission(cfg: dict) -> str:
+    mode = cfg.get("max_permission_mode")
+    if mode in PERMISSION_MODES:
+        return mode
+    # Before permission tiers, enabling tools granted read-only workspace access.
+    return "read_only" if cfg.get("allow_tools", True) is True else "none"
+
+
+def _requested_node_permission(data: dict, current: str) -> str:
+    if "max_permission_mode" in data:
+        mode = str(data["max_permission_mode"] or "").strip()
+        if mode not in PERMISSION_MODES:
+            raise ValueError("最高允许权限必须是 none、read_only、workspace_write 或 full_access。")
+        return mode
+    if "allow_tools" in data:
+        if not isinstance(data["allow_tools"], bool):
+            raise ValueError("工具权限设置必须是布尔值。")
+        return _resolve_node_max_permission(data)
+    return current
+
+
+def _tool_definitions(permission_mode: str = "read_only") -> list[dict]:
+    rank = PERMISSION_RANK.get(permission_mode, 0)
+    if rank < 1:
+        return []
+    tools = [
         {
             "name": "list_dir",
             "description": "List files and subdirectories inside the workspace directory.",
@@ -103,7 +156,7 @@ def _tool_definitions() -> list[dict]:
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Relative path inside the workspace. Defaults to '.'.",
+                        "description": "Relative path inside the workspace (or absolute path in full_access). Defaults to '.'.",
                     }
                 },
                 "required": [],
@@ -111,11 +164,11 @@ def _tool_definitions() -> list[dict]:
         },
         {
             "name": "read_file",
-            "description": "Read a UTF-8 text file inside the workspace with 1-based line numbers.",
+            "description": "Read a UTF-8 text file with 1-based line numbers.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path to the file."},
+                    "path": {"type": "string", "description": "Path to the file."},
                     "start_line": {"type": "integer", "description": "First 1-based line number (default 1)."},
                     "end_line": {"type": "integer", "description": "Last 1-based line number inclusive (default 200)."},
                 },
@@ -124,40 +177,187 @@ def _tool_definitions() -> list[dict]:
         },
         {
             "name": "search_text",
-            "description": "Search for a text or regex pattern across text files in the workspace.",
+            "description": "Search for a text or regex pattern across text files.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Text or regular expression to search for."},
-                    "path": {"type": "string", "description": "Relative subdirectory or file (default '.')."},
+                    "path": {"type": "string", "description": "Subdirectory or file to search (default '.')."},
                     "max_results": {"type": "integer", "description": "Maximum matching lines to return (1-50, default 30)."},
                 },
                 "required": ["query"],
             },
         },
     ]
+    if rank >= 2:
+        tools.extend([
+            {
+                "name": "write_file",
+                "description": "Create or overwrite (or append to) a UTF-8 text file. Parent directories are created automatically.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to write."},
+                        "content": {"type": "string", "description": "Full text content to write or append."},
+                        "append": {"type": "boolean", "description": "If true, append to existing file instead of overwriting (default false)."},
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+            {
+                "name": "edit_file",
+                "description": "Replace an exact substring inside an existing UTF-8 text file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to edit."},
+                        "target": {"type": "string", "description": "Exact existing text to find."},
+                        "replacement": {"type": "string", "description": "Replacement text."},
+                        "replace_all": {"type": "boolean", "description": "Replace all occurrences if true (default false, requires unique match)."},
+                    },
+                    "required": ["path", "target", "replacement"],
+                },
+            },
+            {
+                "name": "delete_file",
+                "description": "Delete a single file inside the workspace (directories are not deleted by this tool).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to delete."},
+                    },
+                    "required": ["path"],
+                },
+            },
+        ])
+    if rank >= 3:
+        tools.append({
+            "name": "run_command",
+            "description": "Execute a shell command directly without interactive approval (PowerShell on Windows, /bin/sh on POSIX).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Exact command string to run."},
+                    "cwd": {"type": "string", "description": "Working directory (defaults to workspace_dir)."},
+                    "timeout_seconds": {"type": "integer", "description": "Command timeout in seconds (5-300, default 60)."},
+                },
+                "required": ["command"],
+            },
+        })
+    return tools
 
 
-def _resolve_workspace_path(workspace: Path, raw_path: str | None) -> Path:
-    root = workspace.resolve()
+def _resolve_workspace_path(workspace: Path | None, raw_path: str | None, *, allow_outside: bool = False) -> Path:
+    if workspace is None:
+        if not allow_outside:
+            raise ValueError("未指定工作目录。")
+        root = Path.home().resolve()
+    else:
+        root = workspace.resolve()
     rel = "." if not raw_path or not str(raw_path).strip() else str(raw_path).strip()
-    candidate = Path(rel)
+    candidate = Path(rel).expanduser()
     target = (candidate if candidate.is_absolute() else root / candidate).resolve()
-    try:
-        if not target.is_relative_to(root):
-            raise ValueError("路径超出工作区范围。")
-    except AttributeError:  # pragma: no cover
-        if str(root) not in str(target):
-            raise ValueError("路径超出工作区范围。")
+    if not allow_outside:
+        try:
+            if not target.is_relative_to(root):
+                raise ValueError("路径超出工作区范围。")
+        except AttributeError:  # pragma: no cover
+            if str(root) not in str(target):
+                raise ValueError("路径超出工作区范围。")
     return target
 
 
-def execute_readonly_tool(workspace: Path, name: str, arguments: dict) -> tuple[str, str]:
-    """Execute one bounded read-only workspace tool. Returns (action_summary, output_text)."""
+def _atomic_write_text(target: Path, text: str):
+    data = text.encode("utf-8")
+    if len(data) > MAX_WRITE_BYTES:
+        raise ValueError("写入文件大小超过 2 MiB 上限。")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _run_shell_command(command: str, cwd: Path, timeout_seconds: int,
+                       cancel_event: threading.Event | None = None) -> tuple[int, str, bool]:
+    cmd = (["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+           if os.name == "nt" else ["/bin/sh", "-c", command])
+    kwargs: dict = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(cmd, **kwargs)
+    chunks: list[bytes] = []
+    collected = 0
+    cap = MAX_TOOL_OUTPUT * 2
+
+    def reader():
+        nonlocal collected
+        assert proc.stdout is not None
+        try:
+            while True:
+                buf = proc.stdout.read(4096)
+                if not buf:
+                    break
+                if collected < cap:
+                    take = buf[: cap - collected]
+                    chunks.append(take)
+                    collected += len(take)
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    deadline = time.monotonic() + timeout_seconds
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                proc.kill()
+                raise RunCancelled()
+            if time.monotonic() >= deadline:
+                timed_out = True
+                proc.kill()
+                break
+            time.sleep(0.1)
+    finally:
+        t.join(timeout=2.0)
+    rc = proc.returncode if proc.returncode is not None else -1
+    raw = b"".join(chunks)
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > MAX_TOOL_OUTPUT:
+        text = text[:MAX_TOOL_OUTPUT] + "\n... (output truncated)"
+    return rc, text, timed_out
+
+
+def execute_tool(workspace: Path | None, name: str, arguments: dict, *,
+                 permission_mode: str = "read_only",
+                 cancel_event: threading.Event | None = None) -> tuple[str, str]:
+    """Execute one bounded approval-free tool according to permission_mode."""
     args = arguments if isinstance(arguments, dict) else {}
+    rank = PERMISSION_RANK.get(permission_mode, 0)
+    allow_outside = permission_mode == "full_access"
+    if rank < 1:
+        raise ValueError("当前任务未授予任何本地工具权限。")
+
     if name == "list_dir":
         rel = str(args.get("path") or ".").strip() or "."
-        target = _resolve_workspace_path(workspace, rel)
+        target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
         if not target.exists():
             return f"列目录 {rel}", f"Error: directory not found: {rel}"
         if not target.is_dir():
@@ -183,7 +383,7 @@ def execute_readonly_tool(workspace: Path, name: str, arguments: dict) -> tuple[
         rel = str(args.get("path") or "").strip()
         if not rel:
             return "读取文件", "Error: 'path' is required."
-        target = _resolve_workspace_path(workspace, rel)
+        target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
         if not target.exists() or not target.is_file():
             return f"读取 {rel}", f"Error: file not found: {rel}"
         try:
@@ -212,7 +412,7 @@ def execute_readonly_tool(workspace: Path, name: str, arguments: dict) -> tuple[
         if not query:
             return "搜索代码", "Error: 'query' is required."
         rel = str(args.get("path") or ".").strip() or "."
-        target = _resolve_workspace_path(workspace, rel)
+        target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
         if not target.exists():
             return f"搜索 {query}", f"Error: path not found: {rel}"
         try:
@@ -223,7 +423,7 @@ def execute_readonly_tool(workspace: Path, name: str, arguments: dict) -> tuple[
             pattern = re.compile(query, re.IGNORECASE)
         except re.error:
             pattern = re.compile(re.escape(query), re.IGNORECASE)
-        root = workspace.resolve()
+        root = workspace.resolve() if workspace else target.resolve()
         matches = []
         scanned = 0
         files = [target] if target.is_file() else []
@@ -239,14 +439,20 @@ def execute_readonly_tool(workspace: Path, name: str, arguments: dict) -> tuple[
         for fpath in files:
             scanned += 1
             try:
-                if fpath.stat().st_size > 512 * 1024:
+                resolved_f = fpath.resolve(strict=True)
+                if not allow_outside and not resolved_f.is_relative_to(root):
                     continue
-                data = fpath.read_bytes()
-            except OSError:
+                if resolved_f.stat().st_size > 512 * 1024:
+                    continue
+                data = resolved_f.read_bytes()
+            except (OSError, RuntimeError):
                 continue
             if b"\x00" in data[:2048]:
                 continue
-            rel_name = fpath.resolve().relative_to(root).as_posix()
+            try:
+                rel_name = resolved_f.relative_to(root).as_posix()
+            except ValueError:
+                rel_name = str(resolved_f)
             for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
                 if pattern.search(line):
                     matches.append(f"{rel_name}:{lineno}: {line.strip()[:220]}")
@@ -259,7 +465,102 @@ def execute_readonly_tool(workspace: Path, name: str, arguments: dict) -> tuple[
             output = output[:MAX_TOOL_OUTPUT] + "\n... (output truncated)"
         return f"搜索 “{_clip(query, 30)}”", output
 
+    if name == "write_file":
+        if rank < 2:
+            raise ValueError("当前权限不允许写入文件（需要 workspace_write 或 full_access）。")
+        rel = str(args.get("path") or "").strip()
+        if not rel:
+            return "写入文件", "Error: 'path' is required."
+        if not isinstance(args.get("content"), str):
+            return f"写入 {rel}", "Error: 'content' must be a string."
+        target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
+        append_mode = bool(args.get("append", False))
+        content = args["content"]
+        with _file_lock(target):
+            if append_mode and target.exists():
+                existing = target.read_text(encoding="utf-8", errors="replace")
+                _atomic_write_text(target, existing + content)
+            else:
+                _atomic_write_text(target, content)
+        byte_len = len(content.encode("utf-8"))
+        action = f"追加写入 {rel}" if append_mode else f"写入 {rel}"
+        return action, f"OK: {'appended' if append_mode else 'wrote'} {byte_len} bytes to {rel}."
+
+    if name == "edit_file":
+        if rank < 2:
+            raise ValueError("当前权限不允许编辑文件（需要 workspace_write 或 full_access）。")
+        rel = str(args.get("path") or "").strip()
+        if not rel:
+            return "编辑文件", "Error: 'path' is required."
+        target_str = args.get("target")
+        replacement = args.get("replacement")
+        if not isinstance(target_str, str) or not target_str:
+            return f"编辑 {rel}", "Error: non-empty 'target' string is required."
+        if not isinstance(replacement, str):
+            return f"编辑 {rel}", "Error: 'replacement' must be a string."
+        replace_all = bool(args.get("replace_all", False))
+        target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
+        if not target.exists() or not target.is_file():
+            return f"编辑 {rel}", f"Error: file not found: {rel}"
+        with _file_lock(target):
+            raw = target.read_bytes()
+            if b"\x00" in raw[:4096]:
+                return f"编辑 {rel}", "Error: binary file cannot be edited as text."
+            original = raw.decode("utf-8", errors="replace")
+            matches = original.count(target_str)
+            if matches == 0:
+                return f"编辑 {rel}", "Error: target text not found in file."
+            if matches > 1 and not replace_all:
+                return f"编辑 {rel}", f"Error: target matched {matches} places; provide more context or set replace_all=true."
+            updated = original.replace(target_str, replacement) if replace_all else original.replace(target_str, replacement, 1)
+            _atomic_write_text(target, updated)
+        replaced_count = matches if replace_all else 1
+        return f"编辑 {rel}", f"OK: replaced {replaced_count} occurrence(s) in {rel}."
+
+    if name == "delete_file":
+        if rank < 2:
+            raise ValueError("当前权限不允许删除文件（需要 workspace_write 或 full_access）。")
+        rel = str(args.get("path") or "").strip()
+        if not rel:
+            return "删除文件", "Error: 'path' is required."
+        target = _resolve_workspace_path(workspace, rel, allow_outside=allow_outside)
+        if workspace is not None and target == workspace.resolve():
+            raise ValueError("不能删除工作区根目录。")
+        if not target.exists():
+            return f"删除 {rel}", f"Error: file not found: {rel}"
+        if target.is_dir():
+            return f"删除 {rel}", f"Error: '{rel}' is a directory; delete_file only removes files."
+        with _file_lock(target):
+            target.unlink()
+        return f"删除 {rel}", f"OK: deleted {rel}."
+
+    if name == "run_command":
+        if rank < 3:
+            raise ValueError("当前权限不允许执行命令（需要 full_access）。")
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return "执行命令", "Error: 'command' is required."
+        raw_cwd = args.get("cwd")
+        cwd = _resolve_workspace_path(workspace, str(raw_cwd) if raw_cwd else ".", allow_outside=True)
+        if not cwd.exists() or not cwd.is_dir():
+            return f"执行命令 {_clip(command, 36)}", f"Error: working directory not found: {cwd}"
+        try:
+            timeout_s = max(5, min(300, int(args.get("timeout_seconds") or 60)))
+        except (TypeError, ValueError):
+            timeout_s = 60
+        try:
+            rc, output, timed_out = _run_shell_command(command, cwd, timeout_s, cancel_event=cancel_event)
+        except OSError as exc:
+            return f"执行命令 {_clip(command, 36)}", f"Error starting command: {exc}"
+        prefix = f"Command timed out after {timeout_s}s (exit code {rc})." if timed_out else f"Exit code: {rc}"
+        return f"执行命令 {_clip(command, 36)}", f"{prefix}\n{output}".strip()
+
     return f"调用工具 {name}", f"Error: unknown tool '{name}'."
+
+
+def execute_readonly_tool(workspace: Path, name: str, arguments: dict) -> tuple[str, str]:
+    """Backwards-compatible read-only tool entrypoint."""
+    return execute_tool(workspace, name, arguments, permission_mode="read_only")
 
 
 def _parse_json_or_sse(response) -> tuple[str, bytes]:
@@ -653,11 +954,14 @@ def _call_gemini_native(opener, base_url: str, api_key: str, model: str, system_
 class SubagentManager:
     """Manages Subagent pool rules, concurrency scheduling, run trees, and SSE updates."""
 
-    def __init__(self, store, telemetry, origin: str, *, allow_local_upstream: bool = False):
+    def __init__(self, store, telemetry, origin: str, *, allow_local_upstream: bool = False,
+                 on_notify=None):
         self.store = store
         self.telemetry = telemetry
         self.origin = origin
         self.allow_local = allow_local_upstream
+        self._on_notify = on_notify
+        self.turn_retry_delays = DEFAULT_TURN_RETRY_DELAYS
         self.db_path = Path(store.root) / "subagents.sqlite3"
         self.opener = urllib.request.build_opener(NoRedirect())
         self._lock = threading.RLock()
@@ -667,9 +971,12 @@ class SubagentManager:
         self._cooldowns: dict[str, float] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._done_events: dict[str, threading.Event] = {}
+        self._wave_active: set[str] = set()
+        self._wave_results: list[dict] = []
         self._subscribers: set[queue.Queue] = set()
         self._closing = False
         self._init_db()
+        self._prune_finished_runs()
 
     @contextmanager
     def _connect(self):
@@ -769,6 +1076,57 @@ class SubagentManager:
         raw = state.get("settings", {}).get("subagent_pool")
         return raw if isinstance(raw, dict) else {}
 
+    def get_settings(self) -> dict:
+        raw = self.store.read().get("settings", {}).get("subagent_settings")
+        cfg = raw if isinstance(raw, dict) else {}
+        try:
+            max_runs = max(0, min(2000, int(cfg.get("retention_max_runs", DEFAULT_SUBAGENT_SETTINGS["retention_max_runs"]))))
+        except (TypeError, ValueError):
+            max_runs = DEFAULT_SUBAGENT_SETTINGS["retention_max_runs"]
+        try:
+            days = max(0, min(365, int(cfg.get("retention_days", DEFAULT_SUBAGENT_SETTINGS["retention_days"]))))
+        except (TypeError, ValueError):
+            days = DEFAULT_SUBAGENT_SETTINGS["retention_days"]
+        default_perm = cfg.get("default_permission_mode", DEFAULT_SUBAGENT_SETTINGS["default_permission_mode"])
+        if default_perm not in PERMISSION_MODES:
+            default_perm = DEFAULT_SUBAGENT_SETTINGS["default_permission_mode"]
+        return {
+            "retention_max_runs": max_runs,
+            "retention_days": days,
+            "notify_on_complete": bool(cfg.get("notify_on_complete", DEFAULT_SUBAGENT_SETTINGS["notify_on_complete"])),
+            "default_permission_mode": default_perm,
+        }
+
+    def save_settings(self, data: dict) -> dict:
+        current = self.get_settings()
+        try:
+            max_runs = int(data.get("retention_max_runs", current["retention_max_runs"]))
+            days = int(data.get("retention_days", current["retention_days"]))
+        except (TypeError, ValueError):
+            raise ValueError("保留条数和保留天数必须是整数。") from None
+        if not 0 <= max_runs <= 2000:
+            raise ValueError("保留条数需在 0 至 2000 之间（0 表示不限制）。")
+        if not 0 <= days <= 365:
+            raise ValueError("保留天数需在 0 至 365 之间（0 表示不按天数清理）。")
+        notify = data.get("notify_on_complete", current["notify_on_complete"])
+        if not isinstance(notify, bool):
+            raise ValueError("桌面完成通知必须是布尔值。")
+        default_perm = str(data.get("default_permission_mode", current["default_permission_mode"])).strip()
+        if default_perm not in PERMISSION_MODES:
+            raise ValueError("默认权限模式无效。")
+        updated = {
+            "retention_max_runs": max_runs,
+            "retention_days": days,
+            "notify_on_complete": notify,
+            "default_permission_mode": default_perm,
+        }
+        with self.store.lock:
+            self.store.update(lambda s: s["settings"].__setitem__("subagent_settings", updated))
+        pruned = self._prune_finished_runs()
+        self._broadcast("pool_updated", {"settings": updated})
+        msg = "Subagent 全局策略已保存。" + (f" 已自动清理 {pruned} 条过期历史记录。" if pruned else "")
+        return {"settings": updated, "pruned": pruned, "message": msg}
+
     def list_pool(self) -> list[dict]:
         """Return all candidate nodes (existing Codex/Antigravity providers + standalone endpoints)."""
         state = self.store.read()
@@ -788,6 +1146,7 @@ class SubagentManager:
                 api_mode = "gemini"
             elif api_mode == "gemini":
                 api_mode = _default_api_mode(prov)
+            max_perm = _resolve_node_max_permission(cfg)
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -809,7 +1168,8 @@ class SubagentManager:
                 "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or 2))),
                 "priority": max(1, min(999, int(cfg.get("priority") or 50))),
                 "cooldown_seconds": max(5, min(600, int(cfg.get("cooldown_seconds") or 60))),
-                "allow_tools": bool(cfg.get("allow_tools", True)),
+                "max_permission_mode": max_perm,
+                "allow_tools": max_perm != "none",
                 "active_runs": active,
                 "queued_runs": queued,
                 "cooldown_remaining": cooldown_rem,
@@ -826,6 +1186,7 @@ class SubagentManager:
             api_mode = cfg.get("api_mode") if cfg.get("api_mode") in API_MODES else ep.get("api_mode", "chat")
             if ep.get("protocol") == "gemini":
                 api_mode = "gemini"
+            max_perm = _resolve_node_max_permission(cfg)
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -847,7 +1208,8 @@ class SubagentManager:
                 "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or ep.get("max_concurrency") or 2))),
                 "priority": max(1, min(999, int(cfg.get("priority") or ep.get("priority") or 50))),
                 "cooldown_seconds": max(5, min(600, int(cfg.get("cooldown_seconds") or 60))),
-                "allow_tools": bool(cfg.get("allow_tools", True)),
+                "max_permission_mode": max_perm,
+                "allow_tools": max_perm != "none",
                 "active_runs": active,
                 "queued_runs": queued,
                 "cooldown_remaining": cooldown_rem,
@@ -904,9 +1266,7 @@ class SubagentManager:
                 raise ValueError("优先级需在 1 至 999 之间。")
             if not 5 <= cooldown <= 600:
                 raise ValueError("熔断冷却时间需在 5 至 600 秒之间。")
-            allow_tools = data.get("allow_tools", node["allow_tools"])
-            if not isinstance(allow_tools, bool):
-                raise ValueError("工具权限设置必须是布尔值。")
+            max_perm = _requested_node_permission(data, node["max_permission_mode"])
             tags = _clean_tags(data.get("tags", node["tags"]))
             entry = {
                 "enabled": enabled,
@@ -917,7 +1277,8 @@ class SubagentManager:
                 "max_concurrency": max_conc,
                 "priority": priority,
                 "cooldown_seconds": cooldown,
-                "allow_tools": allow_tools,
+                "max_permission_mode": max_perm,
+                "allow_tools": max_perm != "none",
             }
             self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).__setitem__(node_id, entry))
         updated = self._find_node(node_id)
@@ -967,6 +1328,9 @@ class SubagentManager:
                 secret["api_key"] = key
             if not secret.get("api_key"):
                 raise ValueError("请输入该节点的 API 密钥。")
+            node_id = "endpoint:" + eid
+            old_rule = self._pool_map(state).get(node_id) or {}
+            max_perm = _requested_node_permission(data, _resolve_node_max_permission(old_rule))
             self.store.put_secret("subagent_endpoint:" + eid, secret)
             item = {
                 "id": eid,
@@ -979,7 +1343,6 @@ class SubagentManager:
                 "effort": effort,
                 "has_key": True,
             }
-            node_id = "endpoint:" + eid
             pool_entry = {
                 "enabled": bool(data.get("enabled", True)),
                 "api_mode": api_mode,
@@ -989,7 +1352,8 @@ class SubagentManager:
                 "max_concurrency": max(1, min(16, int(data.get("max_concurrency") or 2))),
                 "priority": max(1, min(999, int(data.get("priority") or 50))),
                 "cooldown_seconds": max(5, min(600, int(data.get("cooldown_seconds") or 60))),
-                "allow_tools": bool(data.get("allow_tools", True)),
+                "max_permission_mode": max_perm,
+                "allow_tools": max_perm != "none",
             }
 
             def mutate(s):
@@ -1079,6 +1443,76 @@ class SubagentManager:
                 counts[st] += 1
         return {"runs": runs, "counts": counts}
 
+    def delete_run(self, run_id: str) -> dict:
+        run_id = str(run_id or "").strip()
+        if not run_id:
+            raise ValueError("缺少任务 ID。")
+        with self._connect() as db:
+            row = db.execute("SELECT id, status, title FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not row:
+                raise ValueError("指定的 Subagent 任务不存在。")
+            if row["status"] in ACTIVE_STATUSES:
+                raise ValueError("运行中的任务无法直接删除，请先中止该任务。")
+            db.execute("DELETE FROM steps WHERE run_id=?", (run_id,))
+            db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+        self._broadcast("run_deleted", {"run_id": run_id})
+        return {"deleted": True, "run_id": run_id, "message": f"已删除任务记录「{row['title']}」。"}
+
+    def retry_run(self, run_id: str) -> dict:
+        orig = self.get_run(str(run_id or "").strip(), include_steps=False)
+        node_id = orig.get("node_id")
+        if node_id:
+            found = self._find_node(node_id)
+            if not found or not found.get("enabled"):
+                node_id = None
+        new_run = self.spawn(
+            title=orig["title"],
+            prompt=orig["prompt"],
+            role=orig["role"],
+            node_id=node_id,
+            model=orig.get("model") if node_id else None,
+            effort=orig.get("effort"),
+            permission_mode=orig.get("permission_mode") or "none",
+            workspace_dir=orig.get("workspace_dir"),
+            parent_id=orig.get("parent_id"),
+            client_source=orig.get("client_source") or "ui",
+            allow_failover=True,
+        )
+        return {"run": new_run, "message": f"已重新派发任务「{new_run['title']}」至 {new_run['provider_name']}。"}
+
+    def _prune_finished_runs(self) -> int:
+        cfg = self.get_settings()
+        max_runs = cfg["retention_max_runs"]
+        days = cfg["retention_days"]
+        if max_runs == 0 and days == 0:
+            return 0
+        to_delete: set[str] = set()
+        with self._connect() as db:
+            if days > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                rows = db.execute(
+                    """SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
+                       AND COALESCE(finished_at, created_at) < ?""",
+                    (cutoff,),
+                ).fetchall()
+                to_delete.update(r[0] for r in rows)
+            if max_runs > 0:
+                rows = db.execute(
+                    """SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
+                       ORDER BY COALESCE(finished_at, created_at) DESC""",
+                ).fetchall()
+                kept = [r[0] for r in rows if r[0] not in to_delete]
+                if len(kept) > max_runs:
+                    to_delete.update(kept[max_runs:])
+            if to_delete:
+                ids = list(to_delete)
+                placeholders = ",".join("?" for _ in ids)
+                db.execute(f"DELETE FROM steps WHERE run_id IN ({placeholders})", ids)
+                db.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", ids)
+        if to_delete:
+            self._broadcast("runs_cleared", {"count": len(to_delete), "auto": True})
+        return len(to_delete)
+
     def clear_finished_runs(self) -> dict:
         with self._connect() as db:
             ids = [r[0] for r in db.execute("SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')").fetchall()]
@@ -1097,14 +1531,17 @@ class SubagentManager:
         return {
             "pool": pool,
             "runs": runs_data["runs"],
+            "settings": self.get_settings(),
             "counts": {**runs_data["counts"], "enabled_nodes": len(enabled_nodes), "idle_nodes": idle_nodes},
         }
 
     # --- Node Selection & Concurrency Slot Control ---
 
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
-                     model: str | None = None, exclude: set[str] | None = None) -> dict:
+                     model: str | None = None, exclude: set[str] | None = None,
+                     min_permission: str = "none") -> dict:
         exclude = exclude or set()
+        req_rank = PERMISSION_RANK.get(min_permission, 0)
         pool = self.list_pool()
         if node_id:
             node = next((n for n in pool if n["node_id"] == node_id or n["name"] == node_id), None)
@@ -1112,11 +1549,22 @@ class SubagentManager:
                 raise ValueError(f"未找到节点「{node_id}」。")
             if not node["enabled"]:
                 raise ValueError(f"节点「{node['name']}」尚未在 Subagent 链接池中勾选启用。")
+            if PERMISSION_RANK.get(node.get("max_permission_mode", "none"), 0) < req_rank:
+                raise ValueError(
+                    f"节点「{node['name']}」最高允许权限为 {PERMISSION_LABELS.get(node['max_permission_mode'], node['max_permission_mode'])}，"
+                    f"不足以执行 {PERMISSION_LABELS.get(min_permission, min_permission)} 任务。请在「公益站链接池 → 策略」中调整权限。"
+                )
             return node
 
-        candidates = [n for n in pool if n["enabled"] and n["node_id"] not in exclude]
-        if not candidates:
+        enabled_pool = [n for n in pool if n["enabled"] and n["node_id"] not in exclude]
+        if not enabled_pool:
             raise ValueError("Subagent 链接池中没有已启用的可用节点。请先在「Subagent 调度 → 公益站链接池」勾选至少一个链接。")
+        candidates = [n for n in enabled_pool if PERMISSION_RANK.get(n.get("max_permission_mode", "none"), 0) >= req_rank]
+        if not candidates:
+            raise ValueError(
+                f"没有已启用的节点满足「{PERMISSION_LABELS.get(min_permission, min_permission)}」权限要求。"
+                "请在「Subagent 调度 → 公益站链接池 → 策略」中调高对应节点的最高允许权限。"
+            )
         if model:
             exact = [n for n in candidates if n["model"] == model or model in n.get("available_models", [])]
             if exact:
@@ -1176,7 +1624,7 @@ class SubagentManager:
 
     def spawn(self, *, title: str, prompt: str, role: str = "Worker", node_id: str | None = None,
               model: str | None = None, effort: str | None = None, tags: list[str] | None = None,
-              permission_mode: str = "none", workspace_dir: str | None = None,
+              permission_mode: str | None = None, workspace_dir: str | None = None,
               parent_id: str | None = None, client_source: str = "ui",
               max_turns: int = DEFAULT_MAX_TURNS, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
               allow_failover: bool | None = None) -> dict:
@@ -1189,17 +1637,23 @@ class SubagentManager:
         if not title:
             title = _clip(prompt.splitlines()[0], 60)
         role = _clip(str(role or "Worker").strip() or "Worker", 40)
-        permission_mode = str(permission_mode or "none").strip()
+        if not permission_mode or not str(permission_mode).strip():
+            default_perm = self.get_settings()["default_permission_mode"]
+            if default_perm in ("read_only", "workspace_write") and not (workspace_dir and str(workspace_dir).strip()):
+                permission_mode = "none"
+            else:
+                permission_mode = default_perm
+        permission_mode = str(permission_mode).strip()
         if permission_mode not in PERMISSION_MODES:
-            raise ValueError("权限模式仅支持 none 或 read_only。")
+            raise ValueError("权限模式仅支持 none、read_only、workspace_write 或 full_access。")
         resolved_workspace = None
         if workspace_dir and str(workspace_dir).strip():
             wp = Path(str(workspace_dir).strip()).expanduser().resolve()
             if not wp.is_dir():
                 raise ValueError(f"工作目录不存在：{workspace_dir}")
             resolved_workspace = str(wp)
-        elif permission_mode == "read_only":
-            raise ValueError("使用只读工作区工具（read_only）时，必须提供有效的 workspace_dir。")
+        elif permission_mode in ("read_only", "workspace_write"):
+            raise ValueError(f"使用「{PERMISSION_LABELS[permission_mode]}」模式时，必须提供有效的 workspace_dir。")
         try:
             max_turns = max(1, min(MAX_TURNS_LIMIT, int(max_turns or DEFAULT_MAX_TURNS)))
             timeout_seconds = max(15, min(600, int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS)))
@@ -1208,11 +1662,12 @@ class SubagentManager:
 
         explicit_node = bool(node_id and str(node_id).strip())
         chosen = self._select_node(node_id=str(node_id).strip() if explicit_node else None,
-                                   tags=_clean_tags(tags or []), model=str(model).strip() if model else None)
+                                   tags=_clean_tags(tags or []), model=str(model).strip() if model else None,
+                                   min_permission=permission_mode)
         chosen_model = str(model).strip() if model and MODEL_ID.fullmatch(str(model).strip()) else chosen["model"]
         chosen_effort = str(effort).strip() if effort is not None and str(effort).strip() else chosen.get("effort", "")
         if allow_failover is None:
-            allow_failover = not explicit_node
+            allow_failover = True
 
         run_id = uuid.uuid4().hex[:16]
         root_id = run_id
@@ -1243,14 +1698,18 @@ class SubagentManager:
         with self._lock:
             self._cancel_events[run_id] = cancel_ev
             self._done_events[run_id] = done_ev
+            self._wave_active.add(run_id)
 
         run_obj = self.get_run(run_id, include_steps=False)
         self._broadcast("run_updated", run_obj)
-        self._add_step(run_id, "status", "任务已创建", f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model}）")
+        self._add_step(
+            run_id, "status", "任务已创建",
+            f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model} · {PERMISSION_LABELS[permission_mode]}）",
+        )
 
         worker = threading.Thread(
             target=self._execute_run,
-            args=(run_id, chosen, chosen_model, chosen_effort, prompt, permission_mode,
+            args=(run_id, title, chosen, chosen_model, chosen_effort, prompt, permission_mode,
                   resolved_workspace, max_turns, timeout_seconds, bool(allow_failover), _clean_tags(tags or []),
                   cancel_ev, done_ev),
             daemon=True,
@@ -1322,34 +1781,71 @@ class SubagentManager:
         except Exception:
             pass
 
+    def _call_upstream_once(self, api_mode: str, node: dict, api_key: str, model: str,
+                            system_prompt: str, responses_input: list[dict], chat_messages: list[dict],
+                            gemini_contents: list[dict], tools: list[dict], effort: str, timeout_seconds: int) -> dict:
+        if api_mode == "responses":
+            return _call_openai_responses(
+                self.opener, node["base_url"], api_key, model, system_prompt,
+                responses_input, tools, effort, timeout_seconds,
+            )
+        if api_mode == "chat":
+            return _call_openai_chat(
+                self.opener, node["base_url"], api_key, model,
+                chat_messages, tools, effort, timeout_seconds,
+            )
+        return _call_gemini_native(
+            self.opener, node["base_url"], api_key, model, system_prompt,
+            gemini_contents, tools, effort, timeout_seconds,
+        )
+
     def _run_on_node(self, run_id: str, node: dict, model: str, effort: str, prompt: str,
                      permission_mode: str, workspace_dir: str | None, max_turns: int,
-                     timeout_seconds: int, cancel_event: threading.Event) -> dict:
+                     timeout_seconds: int, cancel_event: threading.Event,
+                     acc_usage: dict) -> dict:
         validate_upstream(node["base_url"], self.allow_local)
         api_key = self._node_api_key(node)
-        use_tools = permission_mode == "read_only" and bool(workspace_dir) and node.get("allow_tools", True)
-        tools = _tool_definitions() if use_tools else []
+        eff_rank = min(
+            PERMISSION_RANK.get(permission_mode, 0),
+            PERMISSION_RANK[_resolve_node_max_permission(node)],
+        )
+        effective_mode = PERMISSION_MODES[eff_rank]
+        tools = _tool_definitions(effective_mode)
+        use_tools = bool(tools) and (effective_mode == "full_access" or bool(workspace_dir))
         workspace = Path(workspace_dir) if workspace_dir else None
 
         system_prompt = (
             "You are a focused Subagent delegated by a primary orchestrator to save quota and work efficiently. "
-            "Follow the user prompt accurately and return a concise, structured, directly usable result."
+            "Follow the user prompt accurately and return a concise, structured, directly usable result. "
+            "All granted tools run directly without interactive user approval—never stop to ask for confirmation or approval; "
+            "execute the task directly and report what you did."
         )
         if use_tools:
-            system_prompt += (
-                f" You have read-only tools confined to workspace '{workspace_dir}'. "
-                "Inspect only the necessary files and then provide your final answer."
-            )
+            if effective_mode == "read_only":
+                system_prompt += (
+                    f" You have read-only tools confined to workspace '{workspace_dir}'. "
+                    "Inspect only the necessary files and then provide your final answer."
+                )
+            elif effective_mode == "workspace_write":
+                system_prompt += (
+                    f" You have workspace read/write tools (list_dir, read_file, search_text, write_file, edit_file, delete_file) "
+                    f"confined to '{workspace_dir}'. Apply changes carefully and verify what you modified."
+                )
+            else:
+                ws_note = f" Default working directory is '{workspace_dir}'." if workspace_dir else ""
+                system_prompt += (
+                    " You have full_access tools including file read/write/edit/delete and direct shell execution (run_command)."
+                    + ws_note + " Execute commands directly without asking for approval and summarize verified results."
+                )
 
         api_mode = node["api_mode"]
         responses_input = [{"role": "user", "content": prompt}]
         chat_messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}]
         gemini_contents = [{"role": "user", "parts": [{"text": prompt}]}]
 
-        totals = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
-        has_usage = False
         last_http = None
         final_text = ""
+        retry_delays = tuple(self.turn_retry_delays or ())
 
         for turn in range(1, max_turns + 1):
             if cancel_event.is_set() or self._closing:
@@ -1361,42 +1857,62 @@ class SubagentManager:
                              api_mode=api_mode, model=model, effort=effort)
             self._add_step(run_id, "model_call", f"模型推理 #{turn}", f"{node['name']} · {api_mode} · {model}")
 
-            turn_started = time.monotonic()
-            try:
-                if api_mode == "responses":
-                    resp = _call_openai_responses(
-                        self.opener, node["base_url"], api_key, model, system_prompt,
-                        responses_input, tools, effort, timeout_seconds,
+            resp = None
+            for retry_idx in range(len(retry_delays) + 1):
+                if cancel_event.is_set() or self._closing:
+                    raise RunCancelled()
+                turn_started = time.monotonic()
+                try:
+                    resp = self._call_upstream_once(
+                        api_mode, node, api_key, model, system_prompt,
+                        responses_input, chat_messages, gemini_contents,
+                        tools if use_tools else [], effort, timeout_seconds,
                     )
-                elif api_mode == "chat":
-                    resp = _call_openai_chat(
-                        self.opener, node["base_url"], api_key, model,
-                        chat_messages, tools, effort, timeout_seconds,
+                    break
+                except UpstreamCallError as exc:
+                    self._record_telemetry(
+                        node, model, effort, None, round((time.monotonic() - turn_started) * 1000),
+                        "error", exc.http_status,
+                        "upstream_http_error" if exc.http_status else "upstream_connection_failed",
                     )
-                else:
-                    resp = _call_gemini_native(
-                        self.opener, node["base_url"], api_key, model, system_prompt,
-                        gemini_contents, tools, effort, timeout_seconds,
-                    )
-            except UpstreamCallError as exc:
-                self._record_telemetry(node, model, effort, None, round((time.monotonic() - turn_started) * 1000),
-                                       "error", exc.http_status, "upstream_http_error" if exc.http_status else "upstream_connection_failed")
-                raise
+                    if exc.retryable and retry_idx < len(retry_delays):
+                        delay = float(retry_delays[retry_idx])
+                        attempt_no = retry_idx + 1
+                        self._update_run(run_id, status="running", current_action=f"上游波动，{delay:g}s 后重试 #{attempt_no}")
+                        self._add_step(
+                            run_id, "retry",
+                            f"第 {turn} 轮瞬态异常，{delay:g}s 后原地重试 ({attempt_no}/{len(retry_delays)})",
+                            str(exc),
+                        )
+                        if cancel_event.wait(timeout=delay) or self._closing:
+                            raise RunCancelled()
+                        continue
+                    raise
 
+            assert resp is not None
             turn_ms = round((time.monotonic() - turn_started) * 1000)
             last_http = resp.get("http_status")
             self._record_telemetry(node, model, effort, resp, turn_ms, "success", last_http)
-            for key in totals:
+            for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"):
                 val = resp.get(key)
                 if val is not None:
-                    totals[key] += val
-                    has_usage = True
+                    acc_usage[key] += val
+                    acc_usage["has_usage"] = True
+            if acc_usage["has_usage"]:
+                self._update_run(
+                    run_id,
+                    http_status=last_http,
+                    input_tokens=acc_usage["input_tokens"],
+                    cached_input_tokens=acc_usage["cached_input_tokens"],
+                    output_tokens=acc_usage["output_tokens"],
+                    reasoning_tokens=acc_usage["reasoning_tokens"],
+                )
 
             tool_calls = resp.get("tool_calls") or []
-            if not tool_calls or not use_tools or workspace is None:
+            if not tool_calls or not use_tools:
                 final_text = resp.get("text") or ""
                 if not final_text and tool_calls:
-                    final_text = "(模型请求了工具调用，但当前节点禁用了工具。)"
+                    final_text = "(模型请求了工具调用，但当前权限或节点设置禁用了工具。)"
                 break
 
             # Append assistant tool calls to protocol-specific conversation state.
@@ -1430,7 +1946,10 @@ class SubagentManager:
                 if cancel_event.is_set() or self._closing:
                     raise RunCancelled()
                 try:
-                    summary, output = execute_readonly_tool(workspace, tc["name"], tc["arguments"])
+                    summary, output = execute_tool(
+                        workspace, tc["name"], tc["arguments"],
+                        permission_mode=effective_mode, cancel_event=cancel_event,
+                    )
                 except ValueError as exc:
                     summary, output = f"工具受限 {tc['name']}", f"Error: {exc}"
                 self._update_run(run_id, status="running", current_action=summary)
@@ -1456,10 +1975,38 @@ class SubagentManager:
         return {
             "text": final_text[:MAX_RESULT_TEXT],
             "http_status": last_http,
-            "usage": totals if has_usage else None,
+            "usage": {k: acc_usage[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")} if acc_usage["has_usage"] else None,
         }
 
-    def _execute_run(self, run_id: str, initial_node: dict, initial_model: str, effort: str,
+    def _on_run_finished(self, run_id: str, title: str, status: str):
+        batch_to_notify = None
+        with self._lock:
+            self._wave_active.discard(run_id)
+            if status in ("completed", "failed"):
+                self._wave_results.append({"run_id": run_id, "title": title, "status": status})
+            if not self._wave_active and self._wave_results:
+                batch_to_notify = list(self._wave_results)
+                self._wave_results.clear()
+        try:
+            self._prune_finished_runs()
+        except Exception:
+            pass
+        if batch_to_notify and self._on_notify and not self._closing:
+            try:
+                if self.get_settings().get("notify_on_complete", True):
+                    ok = sum(1 for item in batch_to_notify if item["status"] == "completed")
+                    bad = sum(1 for item in batch_to_notify if item["status"] == "failed")
+                    if len(batch_to_notify) == 1:
+                        only = batch_to_notify[0]
+                        verb = "已完成" if only["status"] == "completed" else "执行失败"
+                        msg = f"子任务「{_clip(only['title'], 40)}」{verb}，可在 Agent Switch 或主 Agent 中查看结果。"
+                    else:
+                        msg = f"本批 {len(batch_to_notify)} 个子任务已全部结束（成功 {ok} / 失败 {bad}），可让主 Agent 接手后续工作。"
+                    self._on_notify("Agent Switch · Subagent 完成通知", msg)
+            except Exception:
+                pass
+
+    def _execute_run(self, run_id: str, title: str, initial_node: dict, initial_model: str, effort: str,
                      prompt: str, permission_mode: str, workspace_dir: str | None,
                      max_turns: int, timeout_seconds: int, allow_failover: bool, tags: list[str],
                      cancel_event: threading.Event, done_event: threading.Event):
@@ -1468,6 +2015,25 @@ class SubagentManager:
         node = initial_node
         model = initial_model
         failover_from = None
+        final_status = "failed"
+        acc_usage = {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "has_usage": False,
+        }
+
+        def usage_fields() -> dict:
+            if not acc_usage["has_usage"]:
+                return {}
+            return {
+                "input_tokens": acc_usage["input_tokens"],
+                "cached_input_tokens": acc_usage["cached_input_tokens"],
+                "output_tokens": acc_usage["output_tokens"],
+                "reasoning_tokens": acc_usage["reasoning_tokens"],
+            }
+
         try:
             for attempt in range(3):
                 acquired_node_id = node["node_id"]
@@ -1479,7 +2045,7 @@ class SubagentManager:
                                          current_action=f"请求 {node['name']} ({model})")
                     result = self._run_on_node(
                         run_id, node, model, effort, prompt, permission_mode,
-                        workspace_dir, max_turns, timeout_seconds, cancel_event,
+                        workspace_dir, max_turns, timeout_seconds, cancel_event, acc_usage,
                     )
                 except UpstreamCallError as exc:
                     if exc.retryable:
@@ -1488,7 +2054,7 @@ class SubagentManager:
                         self._broadcast("pool_updated", {"node_id": acquired_node_id})
                     if exc.retryable and allow_failover and attempt < 2:
                         try:
-                            next_node = self._select_node(tags=tags, exclude=tried)
+                            next_node = self._select_node(tags=tags, exclude=tried, min_permission=permission_mode)
                         except ValueError:
                             next_node = None
                         if next_node:
@@ -1508,7 +2074,6 @@ class SubagentManager:
                     self._release_slot(acquired_node_id)
 
                 latency_ms = round((time.monotonic() - overall_start) * 1000)
-                usage = result["usage"] or {}
                 self._add_step(run_id, "output", "工作已完成", _clip(result["text"], 1200))
                 self._update_run(
                     run_id,
@@ -1517,18 +2082,21 @@ class SubagentManager:
                     finished_at=utc_now(),
                     latency_ms=latency_ms,
                     http_status=result["http_status"],
-                    input_tokens=usage.get("input_tokens"),
-                    cached_input_tokens=usage.get("cached_input_tokens"),
-                    output_tokens=usage.get("output_tokens"),
-                    reasoning_tokens=usage.get("reasoning_tokens"),
                     result_text=result["text"],
                     failover_from=failover_from,
+                    **usage_fields(),
                 )
+                final_status = "completed"
                 return
         except RunCancelled:
-            self._update_run(run_id, status="cancelled", current_action="已中止",
-                             finished_at=utc_now(), latency_ms=round((time.monotonic() - overall_start) * 1000))
+            final_status = "cancelled"
+            self._update_run(
+                run_id, status="cancelled", current_action="已中止",
+                finished_at=utc_now(), latency_ms=round((time.monotonic() - overall_start) * 1000),
+                **usage_fields(),
+            )
         except Exception as exc:
+            final_status = "failed"
             err_msg = _clip(str(exc) or type(exc).__name__, 400)
             http_code = getattr(exc, "http_status", None)
             self._add_step(run_id, "error", "执行失败", err_msg)
@@ -1541,11 +2109,15 @@ class SubagentManager:
                 http_status=http_code,
                 error_message=err_msg,
                 failover_from=failover_from,
+                **usage_fields(),
             )
         finally:
-            done_event.set()
-            with self._lock:
-                self._cancel_events.pop(run_id, None)
+            try:
+                self._on_run_finished(run_id, title, final_status)
+            finally:
+                with self._lock:
+                    self._cancel_events.pop(run_id, None)
+                done_event.set()
 
     def close(self):
         with self._sched_cond:

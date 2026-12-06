@@ -112,6 +112,7 @@
               <div><h1 id="title-subagents">Subagent 调度</h1></div>
             </div>
             <div class="heading-actions">
+              <button class="button" id="sa-settings-button">调度设置</button>
               <button class="button" id="sa-endpoint-add-button">＋ 添加公益站节点</button>
               <button class="button switch-add" id="sa-dispatch-button">＋ 派发 Subagent 任务</button>
             </div>
@@ -156,7 +157,7 @@
               <h2>通过本地 MCP 接入主力 Agent</h2>
               <button class="button" id="sa-mcp-rotate-button">重置本地 MCP 密钥</button>
             </div>
-            <div class="notice">Antigravity 和 Codex 均原生支持本地 Streamable HTTP MCP。启用后，你在主力对话中即可让主 Agent 将读代码、调研、审查或文本处理子任务派发给上方勾选的公益站，节省主力额度；运行期间需保持 Agent Switch 运行。</div>
+            <div class="notice">Antigravity 和 Codex 均原生支持本地 Streamable HTTP MCP。启用后，主 Agent 可将调研、审查、代码修改或命令执行子任务异步派发给已勾选的公益站（免审批直通，受各节点最高允许权限约束），任务结束后还会触发桌面完成通知；运行期间需保持 Agent Switch 运行。</div>
             <div class="two-columns sa-mcp-grid" id="sa-mcp-clients"></div>
             <div class="panel sa-mcp-guide" id="sa-mcp-guide"></div>
           </div>

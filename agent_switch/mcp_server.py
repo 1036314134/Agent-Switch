@@ -26,7 +26,7 @@ def _mcp_tools() -> list[dict]:
             "name": "subagent_list_pool",
             "description": (
                 "List enabled community/third-party LLM nodes configured in Agent Switch for Subagent delegation. "
-                "Call this first to see available node_id values, models, tags, and live concurrency load."
+                "Call this first to see available node_id values, models, max_permission_mode, tags, and live concurrency load."
             ),
             "inputSchema": {
                 "type": "object",
@@ -38,8 +38,10 @@ def _mcp_tools() -> list[dict]:
             "name": "subagent_spawn",
             "description": (
                 "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
-                "Supports pure text tasks (permission_mode='none') or read-only workspace inspection "
-                "(permission_mode='read_only' with workspace_dir). Set wait=true to block until done and return the result."
+                "Supports four approval-free permission modes: 'none', 'read_only', 'workspace_write', and 'full_access' "
+                "(capped by each node's max_permission_mode; tools execute directly without interactive approval). "
+                "For long tasks, set wait=false to return run_id immediately with zero idle token cost, then check progress "
+                "later via subagent_status (in Antigravity, you can pair wait=false with the schedule tool to wake up automatically)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -47,16 +49,21 @@ def _mcp_tools() -> list[dict]:
                     "title": {"type": "string", "description": "Short task title shown in the Agent Switch monitor tree."},
                     "prompt": {"type": "string", "description": "Complete self-contained task instruction for the subagent."},
                     "role": {"type": "string", "description": "Short role label such as Researcher, Reviewer, Analyst, Builder (default Worker)."},
-                    "node_id": {"type": "string", "description": "Optional specific node_id or node name from subagent_list_pool. Omit for auto-routing."},
+                    "node_id": {"type": "string", "description": "Optional preferred node_id or node name from subagent_list_pool. Omit for auto-routing."},
                     "model": {"type": "string", "description": "Optional model ID override supported by the chosen node."},
                     "effort": {"type": "string", "description": "Optional reasoning/thinking effort (e.g. low, medium, high)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional routing tags when node_id is omitted."},
-                    "permission_mode": {"type": "string", "enum": ["none", "read_only"], "description": "Use 'none' for pure reasoning/text tasks, 'read_only' to allow reading/searching files in workspace_dir."},
-                    "workspace_dir": {"type": "string", "description": "Absolute path to workspace directory when permission_mode='read_only'."},
+                    "permission_mode": {
+                        "type": "string",
+                        "enum": ["none", "read_only", "workspace_write", "full_access"],
+                        "description": "Approval-free tool tier: 'none' (text only), 'read_only' (list/read/search in workspace_dir), 'workspace_write' (also write/edit/delete in workspace_dir), or 'full_access' (also run_command).",
+                    },
+                    "workspace_dir": {"type": "string", "description": "Absolute path to workspace directory (required for read_only and workspace_write; optional default cwd for full_access)."},
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
-                    "wait": {"type": "boolean", "description": "If true, wait for completion and return the final output (default true)."},
-                    "max_turns": {"type": "integer", "description": "Maximum LLM/tool turns (1-20, default 8)."},
-                    "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (15-600, default 180)."},
+                    "wait": {"type": "boolean", "description": "If true, wait for completion and return the final output (default true). Set false for async fire-and-check."},
+                    "allow_failover": {"type": "boolean", "description": "Auto-switch to another healthy enabled node on 429/5xx after in-place retries (default true)."},
+                    "max_turns": {"type": "integer", "description": "Maximum LLM/tool turns (1-30, default 10)."},
+                    "timeout_seconds": {"type": "integer", "description": "Per-request/wait timeout in seconds (15-600, default 180)."},
                 },
                 "required": ["prompt"],
             },
@@ -64,14 +71,16 @@ def _mcp_tools() -> list[dict]:
         {
             "name": "subagent_spawn_batch",
             "description": (
-                "Launch multiple independent Subagent tasks in parallel across the enabled pool and optionally wait for all results."
+                "Launch multiple independent non-overlapping Subagent tasks in parallel across the enabled pool. "
+                "Set wait=false to dispatch asynchronously without spending main-agent quota while waiting; "
+                "then poll via subagent_status(run_ids=[...], compact=true) (e.g. on a schedule timer)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tasks": {
                         "type": "array",
-                        "description": "List of task objects (same fields as subagent_spawn: title, prompt, role, node_id, model, tags, permission_mode, workspace_dir).",
+                        "description": "List of task objects (title, prompt, role, node_id, model, effort, tags, permission_mode, workspace_dir, max_turns, allow_failover).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -82,14 +91,16 @@ def _mcp_tools() -> list[dict]:
                                 "model": {"type": "string"},
                                 "effort": {"type": "string"},
                                 "tags": {"type": "array", "items": {"type": "string"}},
-                                "permission_mode": {"type": "string", "enum": ["none", "read_only"]},
+                                "permission_mode": {"type": "string", "enum": ["none", "read_only", "workspace_write", "full_access"]},
                                 "workspace_dir": {"type": "string"},
+                                "max_turns": {"type": "integer"},
+                                "allow_failover": {"type": "boolean"},
                             },
                             "required": ["prompt"],
                         },
                     },
                     "parent_run_id": {"type": "string", "description": "Optional shared parent run_id."},
-                    "wait": {"type": "boolean", "description": "Wait for all tasks in the batch to finish (default true)."},
+                    "wait": {"type": "boolean", "description": "Wait for all tasks in the batch to finish (default true). Set false for async dispatch."},
                     "timeout_seconds": {"type": "integer", "description": "Wait timeout in seconds (default 300)."},
                 },
                 "required": ["tasks"],
@@ -97,12 +108,19 @@ def _mcp_tools() -> list[dict]:
         },
         {
             "name": "subagent_status",
-            "description": "Check live status, progress, and step timeline of a single run_id or a task tree (root_id).",
+            "description": (
+                "Check live status and completion summary of one run (run_id), a batch (run_ids), or a task tree (root_id). "
+                "Defaults to compact summary (omitting verbose step logs) so scheduled async polling consumes minimal tokens; "
+                "returns all_done=true once every queried run reaches completed/failed/cancelled."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "run_id": {"type": "string", "description": "Specific run ID to inspect."},
+                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "List of run IDs for lightweight batch status polling."},
                     "root_id": {"type": "string", "description": "Optional root_id to inspect an entire task tree."},
+                    "include_steps": {"type": "boolean", "description": "Include full step timeline (default false to save tokens)."},
+                    "include_results": {"type": "boolean", "description": "Include final result text for completed runs (default true)."},
                 },
                 "required": [],
             },
@@ -145,6 +163,7 @@ def _compact_run(run: dict, *, include_result: bool = True) -> dict:
         "provider_name": run.get("provider_name"),
         "model": run.get("model"),
         "api_mode": run.get("api_mode"),
+        "permission_mode": run.get("permission_mode"),
         "latency_ms": run.get("latency_ms"),
         "usage": {
             "input_tokens": run.get("input_tokens"),
@@ -365,12 +384,13 @@ class SubagentMCP:
                         "queued_runs": n["queued_runs"],
                         "healthy": n["healthy"],
                         "cooldown_remaining": n["cooldown_remaining"],
+                        "max_permission_mode": n["max_permission_mode"],
                         "allow_tools": n["allow_tools"],
                     }
                     for n in self.subagents.list_pool()
                     if n["enabled"]
                 ]
-                return {"enabled_count": len(nodes), "nodes": nodes}, False
+                return {"enabled_count": len(nodes), "nodes": nodes, "settings": self.subagents.get_settings()}, False
 
             if name == "subagent_spawn":
                 wait = args.get("wait", True)
@@ -382,12 +402,13 @@ class SubagentMCP:
                     model=args.get("model"),
                     effort=args.get("effort"),
                     tags=args.get("tags"),
-                    permission_mode=args.get("permission_mode") or "none",
+                    permission_mode=args.get("permission_mode"),
                     workspace_dir=args.get("workspace_dir"),
                     parent_id=args.get("parent_run_id"),
                     client_source=client_source,
-                    max_turns=args.get("max_turns") or 8,
+                    max_turns=args.get("max_turns") or 10,
                     timeout_seconds=args.get("timeout_seconds") or 180,
+                    allow_failover=args.get("allow_failover"),
                 )
                 if wait:
                     final = self.subagents.wait([run["id"]], timeout_seconds=args.get("timeout_seconds") or 180)[0]
@@ -412,10 +433,12 @@ class SubagentMCP:
                         model=item.get("model"),
                         effort=item.get("effort"),
                         tags=item.get("tags"),
-                        permission_mode=item.get("permission_mode") or "none",
+                        permission_mode=item.get("permission_mode"),
                         workspace_dir=item.get("workspace_dir"),
                         parent_id=parent_id,
                         client_source=client_source,
+                        max_turns=item.get("max_turns") or 10,
+                        allow_failover=item.get("allow_failover"),
                     )
                     spawned.append(run)
                 if wait:
@@ -425,16 +448,53 @@ class SubagentMCP:
                         parent_run_id=parent_id,
                     )
                     return {"runs": [_compact_run(r, include_result=True) for r in results]}, False
-                return {"runs": [_compact_run(r, include_result=False) for r in spawned]}, False
+                return {
+                    "run_ids": [r["id"] for r in spawned],
+                    "runs": [_compact_run(r, include_result=False) for r in spawned],
+                }, False
 
             if name == "subagent_status":
+                include_steps = bool(args.get("include_steps", False))
+                include_results = bool(args.get("include_results", True))
                 if args.get("run_id"):
-                    return _compact_run(self.subagents.get_run(str(args["run_id"]), include_steps=True)), False
+                    run = self.subagents.get_run(str(args["run_id"]), include_steps=include_steps)
+                    done = run["status"] in ("completed", "failed", "cancelled")
+                    out = _compact_run(run, include_result=include_results and done)
+                    out["all_done"] = done
+                    return out, False
+                if isinstance(args.get("run_ids"), list) and args["run_ids"]:
+                    runs = [self.subagents.get_run(str(rid), include_steps=include_steps) for rid in args["run_ids"][:32]]
+                    active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting"))
+                    completed = sum(1 for r in runs if r["status"] == "completed")
+                    failed = sum(1 for r in runs if r["status"] == "failed")
+                    cancelled = sum(1 for r in runs if r["status"] == "cancelled")
+                    return {
+                        "all_done": active == 0,
+                        "active_count": active,
+                        "completed_count": completed,
+                        "failed_count": failed,
+                        "cancelled_count": cancelled,
+                        "runs": [_compact_run(r, include_result=include_results and r["status"] == "completed") for r in runs],
+                    }, False
                 if args.get("root_id"):
                     tree = self.subagents.list_runs(root_id=str(args["root_id"]))
-                    return {"runs": [_compact_run(r, include_result=False) for r in tree["runs"]], "counts": tree["counts"]}, False
+                    runs = tree["runs"]
+                    active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting"))
+                    return {
+                        "all_done": active == 0,
+                        "active_count": active,
+                        "counts": tree["counts"],
+                        "runs": [_compact_run(r, include_result=include_results and r["status"] == "completed") for r in runs],
+                    }, False
                 recent = self.subagents.list_runs(limit=25)
-                return {"runs": [_compact_run(r, include_result=False) for r in recent["runs"]], "counts": recent["counts"]}, False
+                runs = recent["runs"]
+                active = sum(1 for r in runs if r["status"] in ("pending", "queued", "running", "waiting"))
+                return {
+                    "all_done": active == 0,
+                    "active_count": active,
+                    "counts": recent["counts"],
+                    "runs": [_compact_run(r, include_result=False) for r in runs],
+                }, False
 
             if name == "subagent_wait":
                 run_ids = args.get("run_ids")

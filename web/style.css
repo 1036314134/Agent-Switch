@@ -471,6 +471,7 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-state-label.cancelled{color:#9a958a}
 .sa-member-action{color:#999488;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sa-member-time{color:#817c72;font-size:10px;flex-shrink:0;font-variant-numeric:tabular-nums}
+.sa-idle-banner{padding:10px 10px 6px;font-size:11px;color:#8e897f;text-align:center}
 .sa-collapsed{margin-top:8px;border-top:1px solid #262420;padding-top:6px}
 .sa-collapsed summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:6px;padding:6px 8px;font-size:11px;color:#9e998e;border-radius:7px}
 .sa-collapsed summary:hover{background:#22201c;color:#ddd8ce}
@@ -489,6 +490,7 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-step{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px 10px;align-items:baseline;padding:8px 10px;border:1px solid #eceef5;border-radius:8px;background:#fcfcfe;font-size:11px}
 .sa-step-kind{font-size:9px;padding:2px 6px;border-radius:4px;background:#eef0f8;color:#5a6582;font-weight:600}
 .sa-step-kind.tool_call{background:#eef6ff;color:#2164b0}
+.sa-step-kind.retry{background:#fef6e6;color:#a56510}
 .sa-step-kind.failover{background:var(--amber-bg);color:var(--amber)}
 .sa-step-kind.error{background:var(--red-bg);color:var(--red)}
 .sa-step-kind.output{background:var(--green-bg);color:var(--green)}

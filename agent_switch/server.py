@@ -47,7 +47,12 @@ class Application:
         self.checkin = CheckinManager(store, allow_local_upstream)
         self.browser_sessions = BridgeManager(store, self.checkin.agentrouter, origin)
         self.proxy = Proxy(store, self.telemetry, allow_local_upstream)
-        self.subagents = SubagentManager(store, self.telemetry, origin, allow_local_upstream=allow_local_upstream)
+        self.desktop_notify = None
+        self.subagents = SubagentManager(
+            store, self.telemetry, origin,
+            allow_local_upstream=allow_local_upstream,
+            on_notify=self._notify_desktop,
+        )
         self.mcp = SubagentMCP(store, self.subagents, origin, codex_home=self.codex.home,
                                gemini_home=gemini_home or Path.home() / '.gemini')
         self.allow_local = allow_local_upstream
@@ -407,17 +412,23 @@ class Application:
                 model=data.get('model') or None,
                 effort=data.get('effort'),
                 tags=data.get('tags'),
-                permission_mode=data.get('permission_mode', 'none'),
+                permission_mode=data.get('permission_mode'),
                 workspace_dir=data.get('workspace_dir') or None,
                 parent_id=data.get('parent_id') or None,
                 client_source='ui',
-                max_turns=data.get('max_turns') or 8,
+                max_turns=data.get('max_turns') or 10,
                 timeout_seconds=data.get('timeout_seconds') or 180,
                 allow_failover=data.get('allow_failover'),
             )
             return {'run': run, 'message': f'已派发任务「{run["title"]}」至 {run["provider_name"]}。'}
         if path == '/api/subagents/cancel':
             return {'run': self.subagents.cancel(str(data.get('id') or '')), 'message': '已请求中止该 Subagent 任务。'}
+        if path == '/api/subagents/delete':
+            return self.subagents.delete_run(str(data.get('id') or ''))
+        if path == '/api/subagents/retry':
+            return self.subagents.retry_run(str(data.get('id') or ''))
+        if path == '/api/subagents/settings/save':
+            return self.subagents.save_settings(data)
         if path == '/api/subagents/clear-finished':
             return self.subagents.clear_finished_runs()
         if path == '/api/subagents/mcp/configure':
@@ -494,6 +505,14 @@ class Application:
                                  creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
                 return
         raise ValueError('找不到已安装的 Chrome。')
+
+    def _notify_desktop(self, title: str, message: str):
+        callback = self.desktop_notify
+        if callable(callback):
+            try:
+                callback(title, message)
+            except Exception:
+                pass
 
     def close(self):
         with self.store.lock:

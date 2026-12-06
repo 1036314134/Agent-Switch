@@ -15,7 +15,7 @@ from .network import NoRedirect, validate_url
 from .storage import atomic_write, find_item
 
 
-PAGES = frozenset(('overview', 'codex', 'antigravity', 'checkin', 'checkin-auto', 'usage', 'settings'))
+PAGES = frozenset(('overview', 'codex', 'antigravity', 'subagents', 'checkin', 'checkin-auto', 'usage', 'settings'))
 
 
 def webview2_available():
@@ -197,6 +197,13 @@ class DesktopHost:
             raise errors[0]
         return result[0] if result else None
 
+    def notify(self, title, message):
+        if not self.exiting and self.tray_ready.is_set() and self.tray:
+            try:
+                self.tray.notify(str(message), str(title))
+            except Exception:
+                pass
+
     def show(self, page=None):
         if page is not None and page not in PAGES:
             raise ValueError('未知页面。')
@@ -268,6 +275,7 @@ class DesktopHost:
             tray_module.Menu.SEPARATOR,
             tray_module.MenuItem('Codex 账号', lambda icon, item: self.show('codex')),
             tray_module.MenuItem('Antigravity 账号', lambda icon, item: self.show('antigravity')),
+            tray_module.MenuItem('Subagent 调度', lambda icon, item: self.show('subagents')),
             tray_module.MenuItem('公益签到', lambda icon, item: self.show('checkin')),
             tray_module.MenuItem('调用明细', lambda icon, item: self.show('usage')),
             tray_module.Menu.SEPARATOR,
@@ -317,6 +325,7 @@ class DesktopHost:
         self.window.events.before_show += self._before_show
         self.window.events.loaded += self._on_loaded
         self.app.desktop_show = self.show
+        self.app.desktop_notify = self.notify
         try:
             try:
                 self._start_tray()
@@ -330,6 +339,7 @@ class DesktopHost:
         finally:
             self.exiting = True
             self.app.desktop_show = None
+            self.app.desktop_notify = None
             if self.tray:
                 try:
                     self.tray.stop()
