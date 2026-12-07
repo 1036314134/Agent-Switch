@@ -13,6 +13,7 @@ import tomlkit
 
 from . import __version__
 from .storage import atomic_write, decode_snapshot, file_snapshot
+from .subagents import DEFAULT_TIMEOUT_SECONDS
 
 
 CODEX_MCP_KEY = "agent_switch_subagents"
@@ -33,10 +34,12 @@ def _mcp_tools() -> list[dict]:
         {
             "name": "subagent_list_pool",
             "description": (
-                "List enabled community/third-party LLM nodes configured in Agent Switch for Subagent delegation. "
+                "List enabled community/third-party LLM nodes configured in Agent Switch for Subagent delegation, "
+                "ordered by user-configured site priority (smaller priority number = higher priority). "
                 "OpenAI-compatible nodes support codex_cli (background exec) or codex_terminal (visible Codex terminal). "
                 "Gemini nodes use gemini_cli. "
-                "Call this first to see available node_id values, models, max_permission_mode, tags, and live concurrency load."
+                "Routing is SITE-FIRST: do NOT pick a lower-priority node just because of its model name; omit node_id "
+                "and model when calling subagent_spawn unless the user explicitly requested a specific site."
             ),
             "inputSchema": {
                 "type": "object",
@@ -52,8 +55,11 @@ def _mcp_tools() -> list[dict]:
                 "OpenAI nodes run `codex exec` (codex_cli) or launch a visible `codex` terminal with the task "
                 "already supplied (codex_terminal). Both use an isolated CODEX_HOME. "
                 "Gemini nodes run `gemini -o stream-json` (api_mode='gemini_cli') with an isolated GEMINI_CLI_HOME. "
-                "The CLI connects directly using its native instructions. Agent Switch does not resubmit failed tasks "
-                "or switch sites. The CLI may report its own connection recovery. "
+                "The CLI connects directly using its native instructions: Codex CLI retries up to 5 times at stream "
+                "or request breakpoints, and if a site still fails continuously, Agent Switch places it in cooldown "
+                "and switches to the next healthy site in priority order. "
+                "Routing is SITE-FIRST: leave node_id and model omitted by default so Agent Switch picks the highest-priority "
+                "healthy site first and uses a model supported by that site. "
                 "Supports two permission modes, 'workspace_write' and 'full_access' "
                 "(capped by each node's max_permission_mode). "
                 "Output isolation & audit firewall is ENABLED BY DEFAULT for all subagents: prompts automatically receive "
@@ -70,15 +76,16 @@ def _mcp_tools() -> list[dict]:
                     "title": {"type": "string", "description": "Short task title shown in the Agent Switch monitor tree."},
                     "prompt": {"type": "string", "description": "Complete self-contained task instruction for the subagent."},
                     "role": {"type": "string", "description": "Short role label such as Researcher, Reviewer, Analyst, Builder (default Worker)."},
-                    "node_id": {"type": "string", "description": "Optional preferred node_id or node name from subagent_list_pool. Omit for auto-routing."},
-                    "model": {"type": "string", "description": "Optional model ID override supported by the chosen node."},
+                    "node_id": {"type": "string", "description": "LEAVE OMITTED by default so Agent Switch routes by user-configured site priority. Set ONLY when the user explicitly names a target site."},
+                    "model": {"type": "string", "description": "LEAVE OMITTED by default to use the selected site's configured model. Site selection runs by priority first; model is applied only if supported by the chosen site."},
                     "effort": {"type": "string", "description": "Optional reasoning/thinking effort (e.g. low, medium, high)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional routing tags when node_id is omitted."},
                     "permission_mode": permission,
                     "workspace_dir": {"type": "string", "description": "Absolute path to the workspace. Required for workspace_write and optional for full_access."},
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
                     "wait": {"type": "boolean", "description": "If true, wait for completion and return the quarantined summary (default true). Set false for async fire-and-check."},
-                    "timeout_seconds": {"type": "integer", "description": "Execution/wait timeout in seconds (15-1800, default 180)."},
+                    "timeout_seconds": {"type": "integer", "description": "Per-step execution/wait timeout in seconds (15-3600, default 600)."},
+                    "allow_failover": {"type": "boolean", "description": "Switch to the next healthy site in priority order if the chosen site still fails after native CLI retries (default true for background CLI modes)."},
                     "output_isolation": {"type": "boolean", "description": "Enable output isolation firewall & audit (defaults to Agent Switch setting, true by default)."},
                     "baseline_assumptions": {"type": "array", "items": {"type": "string"}, "description": "Baseline assumptions/invariants the subagent must preserve or explicitly report in assumption_changes."},
                     "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected paths relative to workspace_dir for the Git change audit."},
@@ -116,7 +123,8 @@ def _mcp_tools() -> list[dict]:
                                 "tags": {"type": "array", "items": {"type": "string"}},
                                 "permission_mode": permission,
                                 "workspace_dir": {"type": "string"},
-                                "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (15-1800, default 180)."},
+                                "timeout_seconds": {"type": "integer", "description": "Per-step execution timeout in seconds (15-3600, default 600)."},
+                                "allow_failover": {"type": "boolean"},
                                 "output_isolation": {"type": "boolean"},
                                 "baseline_assumptions": {"type": "array", "items": {"type": "string"}},
                                 "allowed_paths": {"type": "array", "items": {"type": "string"}},
@@ -448,6 +456,7 @@ class SubagentMCP:
                     {
                         "node_id": n["node_id"],
                         "name": n["name"],
+                        "priority": n["priority"],
                         "protocol": n["protocol"],
                         "api_mode": n["api_mode"],
                         "model": n["model"],
@@ -469,6 +478,7 @@ class SubagentMCP:
 
             if name == "subagent_spawn":
                 wait = args.get("wait", True)
+                timeout_val = args.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS
                 run = self.subagents.spawn(
                     title=args.get("title") or "",
                     prompt=args.get("prompt") or "",
@@ -482,12 +492,12 @@ class SubagentMCP:
                     parent_id=args.get("parent_run_id"),
                     client_source=client_source,
                     max_turns=args.get("max_turns") or 10,
-                    timeout_seconds=args.get("timeout_seconds") or 180,
+                    timeout_seconds=timeout_val,
                     allow_failover=args.get("allow_failover"),
                     **_isolation_spawn_kwargs(args),
                 )
                 if wait:
-                    final = self.subagents.wait([run["id"]], timeout_seconds=args.get("timeout_seconds") or 180)[0]
+                    final = self.subagents.wait([run["id"]], timeout_seconds=timeout_val)[0]
                     return _compact_run(final, include_result=True), final["status"] == "failed"
                 return _compact_run(run, include_result=False), False
 
@@ -514,7 +524,7 @@ class SubagentMCP:
                         parent_id=parent_id,
                         client_source=client_source,
                         max_turns=item.get("max_turns") or 10,
-                        timeout_seconds=item.get("timeout_seconds") or 180,
+                        timeout_seconds=item.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS,
                         allow_failover=item.get("allow_failover"),
                         **_isolation_spawn_kwargs(item),
                     )
@@ -522,7 +532,7 @@ class SubagentMCP:
                 if wait:
                     results = self.subagents.wait(
                         [r["id"] for r in spawned],
-                        timeout_seconds=args.get("timeout_seconds") or 300,
+                        timeout_seconds=args.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS,
                         parent_run_id=parent_id,
                     )
                     return {"runs": [_compact_run(r, include_result=True) for r in results]}, False

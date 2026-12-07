@@ -19,6 +19,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
+import urllib.parse
+import urllib.request
 
 import tomlkit
 
@@ -28,6 +31,7 @@ from .telemetry import count
 MAX_STDERR_BYTES = 256 * 1024
 MAX_EVENT_LOG_BYTES = 4 * 1024 * 1024
 MAX_EVENT_LINE_BYTES = 1024 * 1024
+CODEX_NATIVE_MAX_RETRIES = 5
 PROVIDER_KEY_ENV = "AGENT_SWITCH_CODEX_PROVIDER_KEY"
 # Pass only operating-system, locale and transport settings to the provider client.
 _CLI_ENV = frozenset("""
@@ -38,6 +42,7 @@ _CLI_ENV = frozenset("""
 """.split())
 CODEX_CLI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 _HTTP_STATUS_RE = re.compile(r"\b(400|401|403|404|405|408|409|413|422|429|500|502|503|504)\b")
+_RETRY_NOTICE_RE = re.compile(r"(?:reconnecting|retrying\s+sampling\s+request|\b[1-9]\d*/[1-9]\d*\b)", re.I)
 
 
 def normalize_codex_cli_effort(effort: str | None) -> str:
@@ -103,7 +108,123 @@ def find_codex_command(explicit: list[str] | str | None = None) -> list[str]:
     raise ValueError("未找到本机 Codex CLI（codex）。请先安装官方 Codex CLI 并加入 PATH。")
 
 
-def build_direct_codex_config(base_url: str, model: str, effort: str = "", *, workspace: Path | None = None) -> str:
+def build_cli_env() -> dict[str, str]:
+    """Build sanitized child environment with Windows system proxy fallback and loopback bypass."""
+    env = {k: v for k, v in os.environ.items() if k.upper() in _CLI_ENV}
+    upper_keys = {k.upper() for k in env}
+    if not (upper_keys & {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}):
+        try:
+            sys_proxies = urllib.request.getproxies()
+        except Exception:
+            sys_proxies = {}
+        for scheme, env_name in (("http", "HTTP_PROXY"), ("https", "HTTPS_PROXY")):
+            raw_proxy = sys_proxies.get(scheme)
+            if not isinstance(raw_proxy, str) or not raw_proxy.strip():
+                continue
+            candidate = raw_proxy.strip()
+            if "://" not in candidate:
+                candidate = "http://" + candidate
+            try:
+                parts = urllib.parse.urlsplit(candidate)
+            except ValueError:
+                continue
+            if (parts.scheme in ("http", "https") and parts.hostname
+                    and parts.username is None and parts.password is None
+                    and not any(ch.isspace() for ch in candidate)):
+                env[env_name] = parts.geturl()
+                upper_keys.add(env_name)
+    if (upper_keys & {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}) and "NO_PROXY" not in upper_keys:
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    return env
+
+
+def _is_native_codex_launcher(prefix: list[str]) -> bool:
+    if not prefix:
+        return False
+    first = Path(prefix[0]).name.lower()
+    if first in ("codex", "codex.exe"):
+        return True
+    return first in ("node", "node.exe") and len(prefix) >= 2 and Path(prefix[-1]).name.lower() == "codex.js"
+
+
+def prepare_windows_elevated_sandbox(
+    codex_home: Path,
+    cmd_prefix: list[str],
+    *,
+    host_codex_home: Path | None = None,
+    allow_custom_launcher: bool = False,
+) -> bool:
+    """Mount host Windows Codex sandbox runner into an isolated CODEX_HOME without sharing auth or config."""
+    if os.name != "nt":
+        return False
+    if not allow_custom_launcher and not _is_native_codex_launcher(cmd_prefix):
+        return False
+    src_home = Path(host_codex_home) if host_codex_home is not None else Path(
+        os.environ.get("CODEX_HOME") or (Path.home() / ".codex")
+    )
+    try:
+        src_home = src_home.expanduser().resolve()
+        if src_home == codex_home.resolve():
+            return False
+        host_cfg_path = src_home / "config.toml"
+        if not host_cfg_path.is_file():
+            return False
+        host_cfg = tomllib.loads(host_cfg_path.read_text(encoding="utf-8-sig"))
+        win_cfg = host_cfg.get("windows")
+        if not isinstance(win_cfg, dict) or win_cfg.get("sandbox") != "elevated":
+            return False
+        src_bin = src_home / ".sandbox-bin"
+        src_secrets = src_home / ".sandbox-secrets"
+        src_marker = src_home / ".sandbox" / "setup_marker.json"
+        if not (src_bin / "codex-command-runner.exe").is_file():
+            return False
+        if not (src_secrets / "sandbox_users.json").is_file() or not src_marker.is_file():
+            return False
+
+        import _winapi
+        dst_bin = codex_home / ".sandbox-bin"
+        dst_secrets = codex_home / ".sandbox-secrets"
+        dst_sandbox = codex_home / ".sandbox"
+        _winapi.CreateJunction(str(src_bin), str(dst_bin))
+        _winapi.CreateJunction(str(src_secrets), str(dst_secrets))
+        dst_sandbox.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_marker, dst_sandbox / "setup_marker.json")
+
+        icacls = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe"
+        if icacls.is_file():
+            for target, grant in ((codex_home, "CodexSandboxUsers:(OI)(CI)(RX)"),
+                                  (dst_sandbox, "CodexSandboxUsers:(OI)(CI)(M)")):
+                res = subprocess.run(
+                    [str(icacls), str(target), "/grant", grant],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if res.returncode != 0:
+                    raise OSError(f"icacls exited with {res.returncode}")
+        return True
+    except Exception:
+        for rel in (".sandbox-bin", ".sandbox-secrets"):
+            link = codex_home / rel
+            try:
+                if link.exists() or link.is_symlink():
+                    os.rmdir(link)
+            except OSError:
+                pass
+        shutil.rmtree(codex_home / ".sandbox", ignore_errors=True)
+        return False
+
+
+def build_direct_codex_config(
+    base_url: str,
+    model: str,
+    effort: str = "",
+    *,
+    workspace: Path | None = None,
+    windows_elevated_sandbox: bool = False,
+) -> str:
     """Build a minimal direct-connection config.toml with no model_catalog_json."""
     norm_effort = normalize_codex_cli_effort(effort)
     doc = tomlkit.document()
@@ -118,14 +239,18 @@ def build_direct_codex_config(base_url: str, model: str, effort: str = "", *, wo
         doc["projects"] = {str(directory): {"trust_level": "untrusted"} for directory in (cwd, repo)}
     if norm_effort:
         doc["model_reasoning_effort"] = norm_effort
+    if windows_elevated_sandbox:
+        doc["windows"] = {"sandbox": "elevated"}
+        doc["sandbox_workspace_write"] = {"network_access": True}
     providers = tomlkit.table(is_super_table=True)
     custom = tomlkit.table()
     custom["name"] = "custom"
     custom["base_url"] = base_url
     custom["wire_api"] = "responses"
     custom["env_key"] = PROVIDER_KEY_ENV
-    custom["request_max_retries"] = 0
-    custom["stream_max_retries"] = 0
+    custom["request_max_retries"] = CODEX_NATIVE_MAX_RETRIES
+    custom["stream_max_retries"] = CODEX_NATIVE_MAX_RETRIES
+    custom["supports_websockets"] = False
     custom["requires_openai_auth"] = False
     providers["custom"] = custom
     doc["model_providers"] = providers
@@ -268,6 +393,7 @@ def run_codex_cli_direct(
     quarantine_dir: Path | None = None,
     runtime_root: Path | None = None,
     codex_command: list[str] | str | None = None,
+    host_codex_home: Path | None = None,
     on_action=None,
     on_step=None,
     on_usage=None,
@@ -318,7 +444,13 @@ def run_codex_cli_direct(
             work_cwd.mkdir(parents=True, exist_ok=True)
         else:
             work_cwd = Path(workspace_dir)
-        config_text = build_direct_codex_config(base_url, model, norm_effort, workspace=work_cwd)
+        elevated_sb = (
+            permission_mode == "workspace_write"
+            and prepare_windows_elevated_sandbox(codex_home, cmd_prefix, host_codex_home=host_codex_home)
+        )
+        config_text = build_direct_codex_config(
+            base_url, model, norm_effort, workspace=work_cwd, windows_elevated_sandbox=elevated_sb,
+        )
         config_path.write_text(config_text, encoding="utf-8")
         last_msg_path = tmp_root / "last_message.md"
 
@@ -343,7 +475,7 @@ def run_codex_cli_direct(
             cmd.extend(["-s", "workspace-write"])
         cmd.append("-")
 
-        env = {k: v for k, v in os.environ.items() if k.upper() in _CLI_ENV}
+        env = build_cli_env()
         env[PROVIDER_KEY_ENV] = api_key
         env["CODEX_HOME"] = str(codex_home)
         env["NO_COLOR"] = "1"
@@ -357,10 +489,13 @@ def run_codex_cli_direct(
         _emit_step(
             "model_call",
             "启动 Codex CLI 直连",
-            f"节点：{node_name} · 模型：{model}{effort_note} · 独立 CODEX_HOME（禁用插件克隆与嵌套子代理，无自定义提示词覆盖）",
+            f"节点：{node_name} · 模型：{model}{effort_note} · 原生重试上限：{CODEX_NATIVE_MAX_RETRIES} 次 · 独立 CODEX_HOME（禁用插件克隆与嵌套子代理，无自定义提示词覆盖）",
         )
 
-        deadline = time.monotonic() + max(15, int(timeout_seconds))
+        step_budget = max(15, int(timeout_seconds))
+        started_mono = time.monotonic()
+        hard_deadline = started_mono + (step_budget if step_budget < 60 else min(3600, step_budget * 3))
+        deadline_box = [started_mono + step_budget]
         if cancel_event.is_set() or closing_check():
             return {"cancelled": True}
         try:
@@ -386,11 +521,16 @@ def run_codex_cli_direct(
             "events": bytearray(),
             "stderr": bytearray(),
             "turn_completed": False,
+            "retry_steps": 0,
         }
+
+        def _refresh_deadline():
+            deadline_box[0] = min(hard_deadline, time.monotonic() + step_budget)
 
         def _handle_event(obj: dict):
             ev_type = str(obj.get("type") or "")
             if ev_type == "thread.started":
+                _refresh_deadline()
                 tid = obj.get("thread_id")
                 if isinstance(tid, str) and tid:
                     state["thread_id"] = _redact_secret(tid, api_key)
@@ -398,11 +538,13 @@ def run_codex_cli_direct(
                 return
 
             if ev_type == "turn.started":
+                _refresh_deadline()
                 state["turn_completed"] = False
                 _emit_action(f"Codex CLI 推理中 · {node_name} ({model})")
                 return
 
             if ev_type in ("item.started", "item.updated", "item.completed"):
+                _refresh_deadline()
                 item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
                 item_type = str(item.get("type") or "")
                 if item_type == "command_execution":
@@ -458,11 +600,24 @@ def run_codex_cli_direct(
                 return
 
             if ev_type in ("turn.failed", "error"):
+                msg = _extract_error_message(obj)
+                safe_msg = _redact_secret(msg, api_key) if msg else ""
+                is_retrying = (
+                    ev_type == "error"
+                    and not state["turn_failed"]
+                    and (obj.get("will_retry") is True or bool(_RETRY_NOTICE_RE.search(safe_msg)))
+                )
+                if is_retrying:
+                    _refresh_deadline()
+                    state["retry_steps"] += 1
+                    _emit_action(f"Codex CLI 断点重连中 · {node_name}：{_clip(safe_msg, 90)}")
+                    if state["retry_steps"] <= 10:
+                        _emit_step("retry", f"Codex CLI 原生断点重试 #{state['retry_steps']}", safe_msg)
+                    return
                 if ev_type == "turn.failed":
                     state["turn_failed"] = True
-                msg = _extract_error_message(obj)
-                if msg:
-                    state["last_error"] = _redact_secret(msg, api_key)
+                if safe_msg:
+                    state["last_error"] = safe_msg
                 _emit_action("Codex CLI 返回异常")
 
         def _read_stdout():
@@ -529,7 +684,7 @@ def run_codex_cli_direct(
                 if cancel_event.is_set() or closing_check():
                     cancelled = True
                     break
-                if time.monotonic() > deadline:
+                if time.monotonic() > deadline_box[0]:
                     timed_out = True
                     break
                 cancel_event.wait(timeout=0.2)
@@ -541,15 +696,6 @@ def run_codex_cli_direct(
 
         if cancelled or cancel_event.is_set() or closing_check():
             return {"cancelled": True}
-        if timed_out:
-            return {
-                "failed": True,
-                "error_message": f"Codex CLI 执行超时（超过 {timeout_seconds} 秒），已终止子进程。",
-                "http_status": None,
-                "usage": state["usage"],
-            }
-        if any(worker.is_alive() for worker in workers):
-            return {"failed": True, "error_message": "Codex CLI 输出管道未关闭。", "usage": state["usage"]}
 
         if len(state["stderr"]) > MAX_STDERR_BYTES:
             stderr_text = "Codex CLI 标准错误输出超过大小限制。"
@@ -571,6 +717,25 @@ def run_codex_cli_direct(
                     cli_stderr_path = str(p_err)
             except OSError:
                 pass
+
+        if timed_out:
+            elapsed = max(step_budget, round(time.monotonic() - started_mono))
+            return {
+                "failed": True,
+                "error_message": f"Codex CLI 执行超时（单步超过 {step_budget} 秒或总耗时达 {elapsed} 秒），已终止子进程。",
+                "http_status": None,
+                "usage": state["usage"],
+                "cli_events_path": cli_events_path,
+                "cli_stderr_path": cli_stderr_path,
+            }
+        if any(worker.is_alive() for worker in workers):
+            return {
+                "failed": True,
+                "error_message": "Codex CLI 输出管道未关闭。",
+                "usage": state["usage"],
+                "cli_events_path": cli_events_path,
+                "cli_stderr_path": cli_stderr_path,
+            }
 
         rc = proc.returncode
         if rc != 0 or state["turn_failed"] or not state["turn_completed"]:

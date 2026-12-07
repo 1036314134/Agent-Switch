@@ -64,6 +64,8 @@ class CodexRolloutMonitor:
         self._commentary = ""
         self._usage_responses: set[str] = set()
         self._response_totals: dict[str, int] = {}
+        self._had_stream_error = False
+        self._stream_http_status: int | None = None
         self.status = "waiting"
         self.session_id: str | None = None
         self.final_text = ""
@@ -215,6 +217,14 @@ class CodexRolloutMonitor:
             elif tag in _PROGRESS:
                 if tag.endswith("_begin"):
                     self._answer = ""
+                if tag == "stream_error":
+                    self._had_stream_error = True
+                    msg = p.get("message")
+                    if not isinstance(msg, str) and isinstance(p.get("error"), dict):
+                        msg = p["error"].get("message")
+                    match = _HTTP_STATUS.search(msg) if isinstance(msg, str) else None
+                    if match:
+                        self._stream_http_status = int(match[1])
                 updates.append(_PROGRESS[tag])
             elif tag == "token_count":
                 info = p.get("info")
@@ -224,7 +234,12 @@ class CodexRolloutMonitor:
                 last = p.get("last_agent_message")
                 reply = last.strip() if isinstance(last, str) and last.strip() else self._answer
                 if not reply or (reply == self._commentary and reply != self._answer):
-                    self._fail("任务轮次已结束，但没有可确认的最终回答。")
+                    if not reply and self._had_stream_error:
+                        self.http_status = self._stream_http_status
+                        suffix = f"（HTTP {self.http_status}）" if self.http_status else ""
+                        self._fail(f"交互式 Codex 上游连接中断{suffix}，未收到最终回答。")
+                    else:
+                        self._fail("任务轮次已结束，但没有可确认的最终回答。")
                 elif len(reply.encode("utf-8", errors="replace")) > MAX_REPLY_BYTES:
                     self._fail("交互式 Codex 最终回答超过大小限制。")
                 else:

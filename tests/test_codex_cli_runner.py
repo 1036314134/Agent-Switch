@@ -13,8 +13,9 @@ import unittest
 from unittest.mock import patch
 
 from agent_switch.codex_cli_runner import (
-    PROVIDER_KEY_ENV, build_direct_codex_config, find_codex_command,
-    normalize_codex_cli_effort, run_codex_cli_direct,
+    CODEX_NATIVE_MAX_RETRIES, PROVIDER_KEY_ENV, build_cli_env,
+    build_direct_codex_config, find_codex_command, normalize_codex_cli_effort,
+    prepare_windows_elevated_sandbox, run_codex_cli_direct,
 )
 from agent_switch.mcp_server import SubagentMCP
 from agent_switch.storage import Store
@@ -79,6 +80,23 @@ if mode == "fail_429":
     sys.stderr.write(f"upstream failed: 429 Too Many Requests token={secret}\n")
     sys.stderr.flush()
     sys.exit(1)
+
+if mode == "fail_first_disconnect":
+    if count == 0:
+        emit({"type": "error", "message": "Reconnecting... 1/5 (stream disconnected)"})
+        emit({"type": "error", "message": "stream disconnected before completion: error sending request for url"})
+        emit({"type": "turn.failed", "error": {"message": "stream disconnected before completion: error sending request for url"}})
+        sys.exit(1)
+
+if mode == "recover_after_reconnect":
+    emit({"type": "error", "message": "Reconnecting... 1/5"})
+    emit({"type": "error", "message": "stream disconnected - retrying sampling request (2/5 in 400ms)..."})
+
+if mode == "stall_after_event":
+    emit({"type": "item.started", "item": {"type": "command_execution", "command": "dir"}})
+    sys.stderr.write("partial stderr before timeout\n")
+    sys.stderr.flush()
+    time.sleep(30)
 
 if mode == "early_exit":
     sys.exit(0)
@@ -203,9 +221,16 @@ class CodexCliRunnerTests(unittest.TestCase):
         self.assertEqual(route["env_key"], PROVIDER_KEY_ENV)
         self.assertNotIn("experimental_bearer_token", route)
         self.assertIn(PROVIDER_KEY_ENV, parsed["shell_environment_policy"]["exclude"])
-        self.assertEqual(route["request_max_retries"], 0)
-        self.assertEqual(route["stream_max_retries"], 0)
+        self.assertEqual(route["request_max_retries"], CODEX_NATIVE_MAX_RETRIES)
+        self.assertEqual(route["stream_max_retries"], CODEX_NATIVE_MAX_RETRIES)
+        self.assertFalse(route["supports_websockets"])
         self.assertFalse(route["requires_openai_auth"])
+
+        elevated = tomllib.loads(build_direct_codex_config(
+            "https://strict.example/v1", "gpt-6.2-sol", "medium", windows_elevated_sandbox=True,
+        ))
+        self.assertEqual(elevated["windows"]["sandbox"], "elevated")
+        self.assertTrue(elevated["sandbox_workspace_write"]["network_access"])
 
     def test_nested_workspace_ignores_project_provider_overrides(self):
         (self.workspace / ".git").mkdir()
@@ -276,7 +301,7 @@ class CodexCliRunnerTests(unittest.TestCase):
         self.assertFalse(Path(captured["codex_home"]).exists())
         self.assertEqual(len(self.notifications), 1)
 
-    def test_codex_cli_failure_has_no_retry_no_failover_and_redacts_secret(self):
+    def test_codex_cli_failure_respects_allow_failover_false_and_redacts_secret(self):
         self.mode_path.write_text("fail_429", encoding="utf-8")
         self.subagents.update_pool_node({
             "node_id": "provider:" + self.provider_id,
@@ -285,7 +310,6 @@ class CodexCliRunnerTests(unittest.TestCase):
             "max_permission_mode": "workspace_write",
             "cooldown_seconds": 30,
         })
-        # Add a healthy backup node to ensure codex_cli never triggers cross-site failover.
         self.subagents.save_endpoint({
             "name": "BackupNode",
             "protocol": "openai",
@@ -301,7 +325,7 @@ class CodexCliRunnerTests(unittest.TestCase):
             prompt="Check",
             node_id="provider:" + self.provider_id,
             permission_mode="workspace_write", workspace_dir=str(self.workspace),
-            allow_failover=True,
+            allow_failover=False,
         )
         done = self.subagents.wait([run["id"]], timeout_seconds=15)[0]
         self.assertEqual(done["status"], "failed")
@@ -312,6 +336,95 @@ class CodexCliRunnerTests(unittest.TestCase):
         self.assertEqual(int(self.counter_path.read_text(encoding="utf-8")), 1)
         node = next(n for n in self.subagents.list_pool() if n["node_id"] == "provider:" + self.provider_id)
         self.assertFalse(node["healthy"])
+
+    def test_codex_cli_persistent_disconnect_triggers_cooldown_and_switches_site(self):
+        self.mode_path.write_text("fail_first_disconnect", encoding="utf-8")
+        self.subagents.update_pool_node({
+            "node_id": "provider:" + self.provider_id,
+            "enabled": True,
+            "api_mode": "codex_cli",
+            "priority": 10,
+            "max_permission_mode": "workspace_write",
+            "cooldown_seconds": 30,
+        })
+        ep = self.subagents.save_endpoint({
+            "name": "BackupNode",
+            "protocol": "openai",
+            "api_mode": "codex_cli",
+            "base_url": "http://127.0.0.1:19998/v1",
+            "model": "gpt-6.1-sol",
+            "api_key": "sk-backup-key",
+            "priority": 40,
+            "enabled": True,
+            "max_permission_mode": "workspace_write",
+        })["endpoint"]
+        run = self.subagents.spawn(
+            title="Auto failover",
+            prompt="Check workspace",
+            permission_mode="workspace_write",
+            workspace_dir=str(self.workspace),
+        )
+        done = self.subagents.wait([run["id"]], timeout_seconds=15)[0]
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["failover_from"], "StrictRelay")
+        self.assertEqual(done["node_id"], "endpoint:" + ep["id"])
+        self.assertEqual(done["model"], "gpt-6.1-sol")
+        self.assertEqual(int(self.counter_path.read_text(encoding="utf-8")), 2)
+        first_node = next(n for n in self.subagents.list_pool() if n["node_id"] == "provider:" + self.provider_id)
+        self.assertFalse(first_node["healthy"])
+        steps = self.subagents.get_run(run["id"], include_steps=True)["steps"]
+        self.assertTrue(any(s["kind"] == "failover" for s in steps))
+
+    def test_native_reconnect_warnings_record_retry_steps_and_complete(self):
+        self.mode_path.write_text("recover_after_reconnect", encoding="utf-8")
+        steps = []
+        result = self._run_cli(on_step=lambda *vals: steps.append(vals))
+        self.assertFalse(result["failed"])
+        self.assertGreaterEqual(sum(1 for kind, *_ in steps if kind == "retry"), 2)
+
+    def test_timeout_persists_quarantine_events_and_stderr_for_diagnostics(self):
+        self.mode_path.write_text("stall_after_event", encoding="utf-8")
+        q_dir = self.root / "timeout_q"
+        with patch("agent_switch.codex_cli_runner.max", side_effect=lambda a, b: b):
+            result = self._run_cli(timeout_seconds=1, quarantine_dir=q_dir)
+        self.assertTrue(result["failed"])
+        self.assertIn("执行超时", result["error_message"])
+        self.assertTrue(Path(result["cli_events_path"]).is_file())
+        self.assertTrue(Path(result["cli_stderr_path"]).is_file())
+        self.assertIn("partial stderr", Path(result["cli_stderr_path"]).read_text(encoding="utf-8"))
+
+    def test_cli_env_system_proxy_fallback_and_loopback_bypass(self):
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("urllib.request.getproxies", return_value={"http": "127.0.0.1:7890", "https": "http://127.0.0.1:7890"}):
+            env = build_cli_env()
+        self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:7890")
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7890")
+        self.assertIn("127.0.0.1", env["NO_PROXY"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows sandbox junction setup")
+    def test_windows_elevated_sandbox_mounts_junctions_without_copying_auth(self):
+        host_home = self.root / "host_codex"
+        (host_home / ".sandbox-bin").mkdir(parents=True)
+        (host_home / ".sandbox-bin" / "codex-command-runner.exe").write_bytes(b"MZ")
+        (host_home / ".sandbox-secrets").mkdir()
+        (host_home / ".sandbox-secrets" / "sandbox_users.json").write_text("{}", encoding="utf-8")
+        (host_home / ".sandbox").mkdir()
+        (host_home / ".sandbox" / "setup_marker.json").write_text("{}", encoding="utf-8")
+        (host_home / "auth.json").write_text('{"OPENAI_API_KEY":"secret"}', encoding="utf-8")
+        (host_home / "config.toml").write_text('[windows]\nsandbox = "elevated"\n', encoding="utf-8")
+
+        isolated = self.root / "isolated_home"
+        isolated.mkdir()
+        with patch("agent_switch.codex_cli_runner.subprocess.run") as run_icacls:
+            run_icacls.return_value.returncode = 0
+            mounted = prepare_windows_elevated_sandbox(
+                isolated, ["codex.exe"], host_codex_home=host_home,
+            )
+        self.assertTrue(mounted)
+        self.assertTrue((isolated / ".sandbox-bin" / "codex-command-runner.exe").is_file())
+        self.assertTrue((isolated / ".sandbox-secrets" / "sandbox_users.json").is_file())
+        self.assertTrue((isolated / ".sandbox" / "setup_marker.json").is_file())
+        self.assertFalse((isolated / "auth.json").exists())
 
     def test_codex_cli_unstructured_output_skips_auto_repair_turn(self):
         self.mode_path.write_text("unstructured", encoding="utf-8")

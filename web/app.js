@@ -2583,7 +2583,7 @@
     const stalePrefillNode = Boolean(prefill.node_id && !enabled.some((n) => n.node_id === prefill.node_id));
     const nodeOptions = [
       ...(stalePrefillNode ? [["__invalid__", "原节点已停用或移除（请重新选择）"]] : []),
-      ["", "自动路由（优先空闲且健康节点）"],
+      ["", "自动路由（按站点优先级选择空闲健康节点）"],
       ...enabled.map((n) => [n.node_id, `${n.name} · ${n.model} (${saPermLabels[n.max_permission_mode] || n.max_permission_mode})`]),
     ];
     const nodeField = field("目标公益站节点", "node_id", { value: stalePrefillNode ? "__invalid__" : (prefill.node_id || ""), options: nodeOptions, full: true });

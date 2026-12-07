@@ -864,6 +864,68 @@ class SubagentTests(unittest.TestCase):
         self.assertIn("VERIFY_RUNTIME_STDOUT_999", Path(vr["quarantined_log_path"]).read_text(encoding="utf-8"))
         self.assertTrue(Path(reply["quarantine"]["dir"]).is_relative_to(external_q))
 
+    def test_site_first_priority_routing_and_cached_model_hygiene(self):
+        p_any = self.app.save_provider({
+            "client": "codex", "name": "AnyrouterSite", "protocol": "openai",
+            "base_url": self.upstream.origin, "model": "gpt-6.1-sol",
+            "extra_models": ["gpt-6-astra"], "api_key": "sk-any",
+        })["provider"]
+        p_chat = self.app.save_provider({
+            "client": "codex", "name": "ChatflowsSite", "protocol": "openai",
+            "base_url": self.upstream.origin, "model": "gpt-6.2-sol",
+            "extra_models": ["gpt-6.2-astra"], "api_key": "sk-chat",
+        })["provider"]
+        p_agent = self.app.save_provider({
+            "client": "codex", "name": "AgentrouterSite", "protocol": "openai",
+            "base_url": self.upstream.origin, "model": "gpt-6.2-sol",
+            "extra_models": ["gpt-6.2-astra"], "api_key": "sk-agent",
+        })["provider"]
+        any_nid = "provider:" + p_any["id"]
+        chat_nid = "provider:" + p_chat["id"]
+        agent_nid = "provider:" + p_agent["id"]
+
+        self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).update({
+            any_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.1-sol", "priority": 10, "max_permission_mode": "full_access"},
+            chat_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.1-sol", "priority": 40, "max_permission_mode": "full_access",
+                       "cached_models": ["gpt-6-astra", "gpt-6.1-sol"]},
+            agent_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.2-sol", "priority": 50, "max_permission_mode": "full_access"},
+        }))
+
+        _, listed = self._mcp("tools/call", {"name": "subagent_list_pool", "arguments": {}})
+        mcp_nodes = json.loads(listed["result"]["content"][0]["text"])["nodes"]
+        self.assertEqual([n["priority"] for n in mcp_nodes], [10, 40, 50])
+        chat_entry = next(n for n in mcp_nodes if n["node_id"] == chat_nid)
+        self.assertEqual(chat_entry["available_models"], ["gpt-6.1-sol", "gpt-6-astra"])
+        self.assertNotIn("gpt-6.2-sol", chat_entry["available_models"])
+
+        # Site-first: even if caller passes model="gpt-6.2-sol", priority-10 AnyrouterSite wins first and adapts to gpt-6.1-sol
+        r_prio = self.app.subagents.spawn(
+            title="Priority first", prompt="check", model="gpt-6.2-sol",
+            permission_mode="full_access", workspace_dir=str(self.workspace),
+        )
+        done_prio = self.app.subagents.wait([r_prio["id"]], timeout_seconds=10)[0]
+        self.assertEqual(done_prio["status"], "completed")
+        self.assertEqual(done_prio["node_id"], any_nid)
+        self.assertEqual(done_prio["model"], "gpt-6.1-sol")
+
+        # If the chosen priority-10 site DOES support the requested model, keep it
+        r_supported = self.app.subagents.spawn(
+            title="Supported model on priority site", prompt="check", model="gpt-6-astra",
+            permission_mode="full_access", workspace_dir=str(self.workspace),
+        )
+        done_sup = self.app.subagents.wait([r_supported["id"]], timeout_seconds=10)[0]
+        self.assertEqual(done_sup["node_id"], any_nid)
+        self.assertEqual(done_sup["model"], "gpt-6-astra")
+
+        # Pinned node with verified cached_models rejects unsupported gpt-6.2-sol and adapts to gpt-6.1-sol instead of 404
+        r_chat = self.app.subagents.spawn(
+            title="Pinned chatflows", prompt="check", node_id=chat_nid, model="gpt-6.2-sol",
+            permission_mode="full_access", workspace_dir=str(self.workspace),
+        )
+        done_chat = self.app.subagents.wait([r_chat["id"]], timeout_seconds=10)[0]
+        self.assertEqual(done_chat["node_id"], chat_nid)
+        self.assertEqual(done_chat["model"], "gpt-6.1-sol")
+
 
 if __name__ == "__main__":
     unittest.main()

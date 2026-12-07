@@ -52,6 +52,7 @@ class Application:
             store, self.telemetry, origin,
             allow_local_upstream=allow_local_upstream,
             on_notify=self._notify_desktop,
+            codex_home=self.codex.home,
         )
         self.mcp = SubagentMCP(store, self.subagents, origin, codex_home=self.codex.home,
                                gemini_home=gemini_home or Path.home() / '.gemini')

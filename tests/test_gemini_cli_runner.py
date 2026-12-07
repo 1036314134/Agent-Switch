@@ -277,6 +277,7 @@ class GeminiCliRunnerTests(unittest.TestCase):
             node_id="provider:" + self.provider_id,
             permission_mode="workspace_write",
             workspace_dir=str(self.workspace),
+            allow_failover=False,
         )
         done = self.subagents.wait([run["id"]], timeout_seconds=15)[0]
         self.assertEqual(done["status"], "failed")

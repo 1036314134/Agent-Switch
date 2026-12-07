@@ -130,6 +130,14 @@ class CodexRolloutMonitorTests(unittest.TestCase):
         self.assertEqual((self.monitor.status, self.monitor.http_status), ("failed", 403))
         self.assertNotIn("private", self.monitor.error)
 
+    def test_stream_error_followed_by_empty_turn_surfaces_connection_interruption(self):
+        self.append(self.start
+                    + event("stream_error", message="status 502: upstream gateway reset")
+                    + event("task_complete", turn_id="turn-A", last_agent_message=""))
+        self.monitor.poll()
+        self.assertEqual((self.monitor.status, self.monitor.http_status), ("failed", 502))
+        self.assertIn("上游连接中断", self.monitor.error)
+
     def test_aborted_or_replaced_turn_cannot_deliver_later_result(self):
         for terminal, status in [(event("turn_aborted", turn_id="turn-A"), "cancelled"),
                                  (event("task_started", turn_id="turn-B"), "failed")]:

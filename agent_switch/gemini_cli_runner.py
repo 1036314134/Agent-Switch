@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 
+from .codex_cli_runner import build_cli_env
 from .telemetry import count
 
 
@@ -304,7 +305,7 @@ def run_gemini_cli_direct(
             "-p", "",
         ]
 
-        env = {k: v for k, v in os.environ.items() if k.upper() in _CLI_ENV}
+        env = build_cli_env()
         env["GEMINI_API_KEY"] = api_key
         env["GOOGLE_GEMINI_BASE_URL"] = normalized_url
         env["GEMINI_CLI_HOME"] = str(gemini_home)
@@ -500,15 +501,6 @@ def run_gemini_cli_direct(
 
         if cancelled or cancel_event.is_set() or closing_check():
             return {"cancelled": True}
-        if timed_out:
-            return {
-                "failed": True,
-                "error_message": f"Gemini CLI 执行超时（超过 {timeout_seconds} 秒），已终止子进程。",
-                "http_status": None,
-                "usage": state["usage"],
-            }
-        if any(worker.is_alive() for worker in workers):
-            return {"failed": True, "error_message": "Gemini CLI 输出管道未关闭。", "usage": state["usage"]}
 
         if len(state["stderr"]) > MAX_STDERR_BYTES:
             stderr_text = "Gemini CLI 标准错误输出超过大小限制。"
@@ -530,6 +522,24 @@ def run_gemini_cli_direct(
                     cli_stderr_path = str(p_err)
             except OSError:
                 pass
+
+        if timed_out:
+            return {
+                "failed": True,
+                "error_message": f"Gemini CLI 执行超时（超过 {timeout_seconds} 秒），已终止子进程。",
+                "http_status": None,
+                "usage": state["usage"],
+                "cli_events_path": cli_events_path,
+                "cli_stderr_path": cli_stderr_path,
+            }
+        if any(worker.is_alive() for worker in workers):
+            return {
+                "failed": True,
+                "error_message": "Gemini CLI 输出管道未关闭。",
+                "usage": state["usage"],
+                "cli_events_path": cli_events_path,
+                "cli_stderr_path": cli_stderr_path,
+            }
 
         rc = proc.returncode
         if rc != 0 or state["result_status"] != "success":

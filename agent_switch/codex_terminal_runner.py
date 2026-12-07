@@ -10,8 +10,9 @@ import threading
 import time
 
 from .codex_cli_runner import (
-    _CLI_ENV, _clip, _kill_process_tree, _redact_secret,
-    build_direct_codex_config, find_codex_command, PROVIDER_KEY_ENV,
+    _clip, _kill_process_tree, _redact_secret, build_cli_env,
+    build_direct_codex_config, find_codex_command, prepare_windows_elevated_sandbox,
+    PROVIDER_KEY_ENV,
 )
 from .codex_rollout_monitor import CodexRolloutMonitor
 from .terminal_readback import finish_visible_console
@@ -100,8 +101,8 @@ def run_codex_terminal_direct(
     permission_mode: str, workspace_dir: str | None, timeout_seconds: int,
     cancel_event: threading.Event, closing_check, node_name: str,
     quarantine_dir: Path | None = None, runtime_root: Path | None = None,
-    codex_command: list[str] | str | None = None, on_action=None, on_step=None,
-    on_usage=None, on_side_effect=None,
+    codex_command: list[str] | str | None = None, host_codex_home: Path | None = None,
+    on_action=None, on_step=None, on_usage=None, on_side_effect=None,
 ) -> dict:
     """Run an interactive CLI in a fresh Windows console, without shell or stdio redirection."""
     if os.name != "nt":
@@ -128,12 +129,18 @@ def run_codex_terminal_direct(
         workspace = Path(workspace_dir).resolve() if workspace_dir else task_dir / "empty_workspace"
         if not workspace_dir:
             workspace.mkdir()
-        config = build_direct_codex_config(base_url, model, effort, workspace=workspace)
+        elevated_sb = (
+            permission_mode == "workspace_write"
+            and prepare_windows_elevated_sandbox(home, prefix, host_codex_home=host_codex_home)
+        )
+        config = build_direct_codex_config(
+            base_url, model, effort, workspace=workspace, windows_elevated_sandbox=elevated_sb,
+        )
         # This one-task CLI must use its own session store and must not launch an updater.
         config = "check_for_update_on_startup = false\n" + config
         config += "\n[features]\ndaemon_auto_start = false\ndaemon_updates = false\n"
         (home / "config.toml").write_text(config, encoding="utf-8")
-        env = {key: value for key, value in os.environ.items() if key.upper() in _CLI_ENV}
+        env = build_cli_env()
         env["CODEX_HOME"] = str(home)
         no_daemon = _supports_no_daemon(prefix, home, env)
         env[PROVIDER_KEY_ENV] = api_key
