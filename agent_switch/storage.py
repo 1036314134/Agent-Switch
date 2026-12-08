@@ -165,29 +165,37 @@ class Store:
             encrypted = self.cipher.encrypt(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
             atomic_write(self._secret_path(key), encrypted)
 
-    def finish_provider_deletions(self):
-        """Finish unlinking keys after their provider rows have been removed atomically."""
+    def _finish_secret_deletions(self, pending_key, collection, prefix):
         with self.lock:
             state = self.read()
-            pending = state.get('pending_provider_deletions', [])
+            pending = state.get(pending_key, [])
             if not pending:
                 return []
+            active_ids = {item['id'] for item in state[collection]}
             remaining = []
-            for pid in pending:
-                if any(p['id'] == pid for p in state['providers']):
+            for item_id in pending:
+                if item_id in active_ids:
                     continue
                 try:
-                    self._secret_path('provider:' + pid).unlink(missing_ok=True)
+                    self._secret_path(prefix + item_id).unlink(missing_ok=True)
                 except OSError:
-                    remaining.append(pid)
+                    remaining.append(item_id)
             if remaining != pending:
                 def record(s):
                     if remaining:
-                        s['pending_provider_deletions'] = remaining
+                        s[pending_key] = remaining
                     else:
-                        s.pop('pending_provider_deletions', None)
+                        s.pop(pending_key, None)
                 self.update(record)
             return remaining
+
+    def finish_provider_deletions(self):
+        """Finish unlinking keys after their provider rows have been removed atomically."""
+        return self._finish_secret_deletions('pending_provider_deletions', 'providers', 'provider:')
+
+    def finish_site_deletions(self):
+        """Finish unlinking site credentials after their site rows have been removed atomically."""
+        return self._finish_secret_deletions('pending_site_deletions', 'sites', 'site:')
 
     def backup(self, kind, payload):
         bid = uuid.uuid4().hex

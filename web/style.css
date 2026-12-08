@@ -283,7 +283,7 @@ body.is-desktop{--radius:10px;min-width:900px;overflow:hidden;font-size:13px}
 .site-facts dt { color: #707888; }
 .site-facts dd { margin: 0; overflow-wrap: anywhere; }
 .site-details .card-actions { justify-content: flex-start; margin: 10px 0 0; padding: 0; border: 0; }
-.site-details .card-actions .button { border-color: var(--line); }
+.site-details .card-actions .button:not(.danger) { border-color: var(--line); }
 #checkin-history { margin: 0; }
 .checkin-records { table-layout: fixed; white-space: normal; }
 .checkin-records th, .checkin-records td { overflow-wrap: anywhere; }

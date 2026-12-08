@@ -768,6 +768,16 @@
     return ({ github: "GitHub", linuxdo: "Linux DO" })[site.login_provider] || "第三方账号";
   }
 
+  function siteMethodLabel(site) {
+    return ({ newapi: "NewAPI 签到接口", anyrouter: "AnyRouter 每日签到", agentrouter: "AgentRouter 官网登录签到", chatflows: "ChatFlowsAI 每日签到", wududu: "wududu 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
+  }
+
+  function siteAuthLabel(site) {
+    return site.adapter === "agentrouter"
+      ? `${siteLoginProvider(site)} 登录`
+      : ({ cookie: "Cookie 会话", bearer: "访问令牌", password: "账号密码", chrome: chatflowsChromeLabel, script: "沿用原脚本凭据" })[site.auth_mode] || site.auth_mode;
+  }
+
   function balanceAccount(site) {
     return JSON.stringify([site.adapter, site.base_url, site.auth_mode, site.user_id, site.login_provider, site.oauth_session_verified_at, site.updated_at]);
   }
@@ -890,8 +900,8 @@
       const card = el("article", "site-card");
       card.dataset.siteId = site.id;
       const title = el("h3", "", site.name);
-      const method = ({ newapi: "NewAPI 签到接口", anyrouter: "AnyRouter 每日签到", agentrouter: "AgentRouter 官网登录签到", chatflows: "ChatFlowsAI 每日签到", wududu: "wududu 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
-      const auth = oauth ? `${siteLoginProvider(site)} 登录` : ({ cookie: "Cookie 会话", bearer: "访问令牌", password: "账号密码", chrome: chatflowsChromeLabel, script: "沿用原脚本凭据" })[site.auth_mode] || site.auth_mode;
+      const method = siteMethodLabel(site);
+      const auth = siteAuthLabel(site);
       const identity = append(el("div", "site-identity"), title, append(el("div", "site-meta"), el("span", "site-url", site.base_url), el("span", "", auth)));
       const result = append(el("div", "site-result"), tag(status[0], status[1]));
       if (known(record?.reward)) result.append(el("span", "site-reward", "上次奖励 " + rewardText(record.reward, record.reward_unit)));
@@ -923,6 +933,8 @@
       const quick = el("div", "site-quick-actions");
       const edit = button("编辑", () => siteDialog(site), "button subtle site-edit");
       edit.disabled = !!login;
+      const del = button("删除", () => deleteSiteDialog(site), "button danger site-delete");
+      del.disabled = !!login || !!state.checkin_running || localCheckinRunning;
       const actions = append(el("div", "card-actions"), edit, button("打开站点 ↗", () => openSite(site), "button subtle site-open"));
       if (oauth && login) {
         quick.append(button(login.source === "chrome" ? "取消连接" : "取消登录", (_, b) => busy(b, () => cancelSiteLogin(login), "取消中"), "button site-login-cancel"));
@@ -933,6 +945,7 @@
         (site.login_provider === "linuxdo" || site.has_credential ? actions : quick).append(start);
         actions.append(separate);
       }
+      actions.append(del);
       append(quick, run, balanceButton, manage);
       append(card, append(el("div", "site-summary"), identity, result, quick));
       append(card, siteBalanceResult(balance));
@@ -3121,6 +3134,27 @@
     updateAuth();
     append(form, grid, accountHelp, footer);
     openModal(site ? "编辑站点账号" : "添加站点账号", "每个账号单独保存，支持同站点多账号。", form);
+  }
+
+  function deleteSiteDialog(site) {
+    const { form, footer } = modalForm("删除站点账号", async () => {
+      const result = await api("/api/sites/delete", { id: site.id });
+      siteBalances.delete(site.id);
+      for (const [id, login] of pendingSiteLogins.entries()) {
+        if (login.site_id === site.id) pendingSiteLogins.delete(id);
+      }
+      closeModal();
+      toast(result.message || "站点账号已删除。");
+      await refresh({ silent: true });
+    });
+    $("button[type=submit]", footer).className = "button delete-confirm";
+    append(
+      form,
+      kv([["站点账号", site.name], ["站点地址", site.base_url], ["适配方式", siteMethodLabel(site)], ["认证方式", siteAuthLabel(site)]]),
+      el("p", "", "将移除该签到账号及其本机加密保存的登录凭据，后续不再对其执行自动或一键签到。已有的签到记录会保留。"),
+      footer,
+    );
+    openModal("删除签到站点账号", "确认要移除这个签到账号吗？", form);
   }
 
   function openSite(site) {

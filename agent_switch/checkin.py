@@ -1,6 +1,7 @@
 """Site-specific, verifiable daily check-in with encrypted credentials."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone, timedelta
 import hashlib
 import json
@@ -189,6 +190,51 @@ class CheckinManager:
             self.store.put_secret('site:' + sid, secret)
         self.store.update(lambda s: s.__setitem__('sites', [v for v in s['sites'] if v['id'] != sid] + [item]))
         return {'site': item}
+
+    def delete_site(self, site_id, *, browser_sessions=None):
+        if not self.lock.acquire(blocking=False):
+            raise ValueError('已有签到任务运行中，请等待完成后再删除。')
+        try:
+            bridge_lock = browser_sessions.lock if browser_sessions is not None else nullcontext()
+            with self.agentrouter.lock, bridge_lock, self.store.lock:
+                site = find_item(self.store, 'sites', site_id)
+                sid = site['id']
+                busy_login = any(
+                    item['site']['id'] == sid and (not item.get('completed') or item.get('finishing'))
+                    for item in self.agentrouter.logins.values()
+                )
+                busy_bridge = browser_sessions is not None and sid in browser_sessions.starting
+                if sid in self.agentrouter.running or busy_login or busy_bridge:
+                    raise ValueError('此账号已有登录或签到正在运行，请先完成或取消。')
+                if browser_sessions is not None:
+                    for pair_id, entry in list(browser_sessions.pairs.items()):
+                        if entry['site']['id'] == sid:
+                            del browser_sessions.pairs[pair_id]
+                for login_id, entry in list(self.agentrouter.logins.items()):
+                    if entry['site']['id'] == sid:
+                        del self.agentrouter.logins[login_id]
+                for login_id, entry in list(self.agentrouter.finished_logins.items()):
+                    if (entry.get('completion', {}).get('site') or {}).get('id') == sid:
+                        del self.agentrouter.finished_logins[login_id]
+                had_secret = self.store._secret_path('site:' + sid).exists()
+
+                def remove(s):
+                    s['sites'] = [v for v in s['sites'] if v['id'] != sid]
+                    pending = s.setdefault('pending_site_deletions', [])
+                    if sid not in pending:
+                        pending.append(sid)
+
+                self.store.update(remove)
+                pending = self.store.finish_site_deletions()
+                if sid in pending:
+                    message = '已移除站点账号。凭据文件正被占用，程序下次启动时会重试清理。'
+                elif had_secret:
+                    message = '站点账号及本机保存的登录凭据已删除。'
+                else:
+                    message = '站点账号已删除。'
+                return {'deleted': True, 'message': message}
+        finally:
+            self.lock.release()
 
     @staticmethod
     def _result(status, message, reward=None, **extra):

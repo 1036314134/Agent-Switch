@@ -400,6 +400,14 @@ class CheckinDialogTest(unittest.TestCase):
                         return errors;
                     })()""")
                     self.assertEqual(bounds, [], (width, desktop))
+                js(f"document.querySelector('{target_card} .site-delete').click()")
+                self.assertTrue(js("document.querySelector('#modal').open"))
+                self.assertTrue(js("!!document.querySelector('#modal button.delete-confirm')"))
+                js("document.querySelector('#modal form').requestSubmit()")
+                wait_for("!document.querySelector('#modal').open")
+                wait_for(f"!document.querySelector('{target_card}')")
+                self.assertNotIn(target, [s["id"] for s in backend.store.read()["sites"]])
+                self.assertIsNone(backend.store.get_secret("site:" + target))
                 self.assertEqual(js("window.formErrors"), [])
             except BaseException as exc:
                 errors.append(exc)

@@ -39,6 +39,7 @@ class Application:
         self.store = store
         store.migrate_provider_clients()
         store.finish_provider_deletions()
+        store.finish_site_deletions()
         self.origin = origin
         self.token = secrets.token_urlsafe(32)
         self.telemetry = Telemetry(store.root)
@@ -346,6 +347,8 @@ class Application:
             return self.antigravity.launch(**{k: data[k] for k in ('mode', 'account_id', 'provider_id', 'executable', 'surface') if k in data})
         if path == '/api/sites/save':
             return self.checkin.save_site(data)
+        if path == '/api/sites/delete':
+            return self.checkin.delete_site(data.get('id'), browser_sessions=self.browser_sessions)
         if path == '/api/sites/balance':
             return site_balance(self.store, data.get('id'), self.allow_local)
         if path in ('/api/sites/browser-login', '/api/sites/chrome-login'):

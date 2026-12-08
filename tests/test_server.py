@@ -324,6 +324,65 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.store.finish_provider_deletions(), [])
         self.assertFalse(key.exists())
 
+    def test_delete_site_removes_credentials_revokes_pairs_and_preserves_history(self):
+        first = self.app.checkin.save_site({'name': 'Stale site', 'adapter': 'newapi', 'auth_mode': 'cookie',
+                                            'base_url': 'https://stale.example', 'credential': 'stale-cookie'})['site']
+        second = self.app.checkin.save_site({'name': 'Active site', 'adapter': 'agentrouter', 'auth_mode': 'oauth',
+                                             'login_provider': 'github', 'base_url': 'https://agentrouter.org'})['site']
+        third = self.app.checkin.save_site({'name': 'Kept site', 'adapter': 'agentrouter', 'auth_mode': 'oauth',
+                                            'login_provider': 'linuxdo', 'base_url': 'https://agentrouter.org'})['site']
+        self.app.browser_sessions.origin = self.app.origin
+        pair_second = self.app.browser_sessions.start(second['id'])
+        pair_third = self.app.browser_sessions.start(third['id'])
+        self.store.update(lambda s: s['checkins'].append({
+            'id': 'hist-1', 'site_id': first['id'], 'site_name': first['name'],
+            'day': '2026-12-01', 'timestamp': '2026-12-01T00:00:00+00:00', 'status': 'error', 'message': '404'
+        }))
+        self.assertEqual(self.call('/api/sites/delete', {'id': first['id']}, authorized=False)[0], 401)
+        with self.app.checkin.lock:
+            self.assertEqual(self.call('/api/sites/delete', {'id': first['id']})[0], 400)
+        self.app.checkin.agentrouter.logins['active-login'] = {'site': second, 'completed': False}
+        try:
+            self.assertEqual(self.call('/api/sites/delete', {'id': second['id']})[0], 400)
+        finally:
+            self.app.checkin.agentrouter.logins.pop('active-login', None)
+        self.assertIsNotNone(self.store.get_secret('site:' + first['id']))
+
+        code, _, body = self.call('/api/sites/delete', {'id': first['id']})
+        self.assertEqual(code, 200, body)
+        self.assertTrue(json.loads(body)['deleted'])
+        self.assertIsNone(self.store.get_secret('site:' + first['id']))
+        self.assertNotIn('pending_site_deletions', self.store.read())
+        self.assertEqual(len(self.store.read()['checkins']), 1)
+        self.assertEqual(self.call('/api/sites/save', {'id': first['id'], 'name': 'Resurrected'})[0], 400)
+        self.assertEqual(self.call('/api/sites/delete', {'id': first['id']})[0], 400)
+
+        code, _, _ = self.call('/api/sites/delete', {'id': second['id']})
+        self.assertEqual(code, 200)
+        self.assertEqual([p['id'] for p in self.app.browser_sessions.pending_logins()], [pair_third['id']])
+        self.assertNotIn(pair_second['id'], self.app.browser_sessions.pairs)
+        self.assertEqual([s['id'] for s in self.store.read()['sites']], [third['id']])
+
+    def test_interrupted_site_secret_cleanup_is_retried(self):
+        site = self.app.checkin.save_site({'name': 'Pending site', 'adapter': 'newapi', 'auth_mode': 'cookie',
+                                           'base_url': 'https://pending.example', 'credential': 'delete-me'})['site']
+        sid = site['id']
+        secret_file = self.store._secret_path('site:' + sid)
+        unlink = Path.unlink
+        def deny_secret(path, *args, **kwargs):
+            if path == secret_file:
+                raise PermissionError()
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', deny_secret):
+            code, _, body = self.call('/api/sites/delete', {'id': sid})
+            self.assertEqual(code, 200)
+            self.assertIn('占用', json.loads(body)['message'])
+        self.assertEqual(self.store.read()['pending_site_deletions'], [sid])
+        self.assertFalse(self.store.read()['sites'])
+        self.assertEqual(self.store.finish_site_deletions(), [])
+        self.assertNotIn('pending_site_deletions', self.store.read())
+        self.assertFalse(secret_file.exists())
+
     def test_management_requires_secret_and_same_host_origin(self):
         self.assertEqual(self.call("/api/state", authorized=False)[0], 401)
         for _ in range(10):
