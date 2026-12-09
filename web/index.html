@@ -176,9 +176,12 @@
           <div role="tabpanel" id="sa-pool-pane" aria-labelledby="sa-pool-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar">
               <h2>可选公益站与服务商链接 <span id="sa-pool-count"></span></h2>
-              <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
+              <div class="heading-actions">
+                <button class="button" id="sa-domain-policy-button">域名限制策略 <span id="sa-domain-policy-badge"></span></button>
+                <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
+              </div>
             </div>
-            <div class="notice">OpenAI 节点可选择后台运行 <code>codex exec</code>，或打开可见终端运行 <code>codex</code> 并自动带入任务。Gemini 节点使用 <code>gemini</code>。任务进度与隔离结果可在成员监控查看。保存设置或勾选节点不会向公益站发起请求。</div>
+            <div class="notice">OpenAI 节点可选择后台运行 <code>codex exec</code>，或打开可见终端运行 <code>codex</code> 并自动带入任务。Gemini 节点使用 <code>gemini</code>。可按公益站域名配置准入策略，主 Agent 派发任务时会先筛选适合该任务的站点，再按优先级调度。保存设置或勾选节点不会向公益站发起请求。</div>
             <div class="switch-list" id="sa-pool-list"></div>
             <div id="sa-pool-hidden"></div>
           </div>

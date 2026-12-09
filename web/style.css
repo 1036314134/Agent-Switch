@@ -546,6 +546,22 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-dispatch-iso{border:1px solid var(--line);border-radius:9px;padding:8px 12px;background:#fafbfe}
 .sa-dispatch-iso summary{cursor:pointer;font-size:12px;color:#465066;font-weight:500}
 .sa-dispatch-iso .form-grid{margin-top:10px}
+.sa-domain-modal{display:grid;gap:12px}
+.sa-domain-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.sa-domain-toolbar p{margin:0;font-size:11px;color:#60697d;line-height:1.6}
+.sa-domain-list{display:grid;gap:8px;max-height:380px;overflow:auto;padding-right:2px}
+.sa-domain-card{display:grid;gap:6px;padding:10px 12px;border:1px solid #e6eaf2;border-radius:9px;background:#fff}
+.sa-domain-card.is-restricted{border-color:#edd39c;background:#fffdf8}
+.sa-domain-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.sa-domain-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.sa-domain-title code{font-family:ui-monospace,Consolas,monospace;font-size:12px;font-weight:600;color:#273043;overflow-wrap:anywhere}
+.sa-domain-nodes{font-size:11px;color:#667085;line-height:1.5;overflow-wrap:anywhere}
+.sa-domain-rules-preview{font-size:11px;color:#475066;background:#f6f7fb;border-radius:6px;padding:6px 8px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;max-height:76px;overflow:auto}
+.sa-cat-box{display:grid;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:#fafbfe}
+.sa-cat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--ink)}
+.sa-cat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:6px}
+.sa-cat-chip{display:flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid #e2e6f0;border-radius:7px;background:#fff;font-size:12px;color:#30384a;cursor:pointer}
+.sa-cat-chip input{width:15px;height:15px;margin:0;accent-color:var(--purple);cursor:pointer;flex-shrink:0}
 @container switch-page (max-width: 860px){
   .sa-monitor-grid{grid-template-columns:minmax(0,1fr)}
   .sa-detail-facts{grid-template-columns:repeat(2,minmax(0,1fr))}

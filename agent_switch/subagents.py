@@ -49,6 +49,21 @@ PERMISSION_LABELS = {
     "workspace_write": "工作区修改",
     "full_access": "完全访问 (Full Access)",
 }
+TASK_CATEGORIES = ("coding", "research", "writing", "drawing", "general")
+TASK_CATEGORY_LABELS = {
+    "coding": "编程与代码工程",
+    "research": "技术分析与检索",
+    "writing": "写作与翻译润色",
+    "drawing": "画图与图表制作",
+    "general": "其他常规任务",
+}
+TASK_CATEGORY_SHORT_LABELS = {
+    "coding": "编程",
+    "research": "检索分析",
+    "writing": "写作润色",
+    "drawing": "画图",
+    "general": "常规",
+}
 ACTIVE_STATUSES = ("pending", "queued", "running", "waiting", "cancelling")
 TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 MAX_SSE_SUBSCRIBERS = 32
@@ -113,6 +128,135 @@ def _clean_tags(value) -> list[str]:
         if len(result) >= 12:
             break
     return result
+
+
+def extract_node_domain(url_or_domain: str | None) -> str:
+    raw = str(url_or_domain or "").strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlsplit(raw if "://" in raw else "https://" + raw)
+    host = (parsed.hostname or "").strip().lower().strip(".")
+    return host
+
+
+def _clean_domain_list(value) -> list[str]:
+    if isinstance(value, str):
+        parts = [p.strip() for p in re.split(r"[,，;；\s]+", value) if p.strip()]
+    elif isinstance(value, list):
+        parts = [str(p).strip() for p in value if str(p).strip()]
+    else:
+        return []
+    out: list[str] = []
+    for item in parts:
+        dom = extract_node_domain(item)
+        if not dom or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.:-]{0,251}[a-z0-9])?", dom):
+            continue
+        if dom not in out:
+            out.append(dom)
+        if len(out) >= 32:
+            break
+    return out
+
+
+def _domain_matches(node_domain: str, target_domain: str) -> bool:
+    nd = (node_domain or "").strip().lower()
+    td = (target_domain or "").strip().lower()
+    return bool(nd and td and (nd == td or nd.endswith("." + td)))
+
+
+def _clean_keywords(value) -> list[str]:
+    if isinstance(value, str):
+        parts = [p.strip() for p in re.split(r"[\r\n,，;；]+", value) if p.strip()]
+    elif isinstance(value, list):
+        parts = [str(p).strip() for p in value if str(p).strip()]
+    else:
+        return []
+    out: list[str] = []
+    seen_lower: set[str] = set()
+    for item in parts:
+        cleaned = item[:64]
+        low = cleaned.lower()
+        if cleaned and low not in seen_lower:
+            seen_lower.add(low)
+            out.append(cleaned)
+        if len(out) >= 32:
+            break
+    return out
+
+
+def _domain_policy_summary(allowed_categories: list[str], require_workspace: bool,
+                           blocked_keywords: list[str], rules_text: str) -> str:
+    parts: list[str] = []
+    if len(allowed_categories) < len(TASK_CATEGORIES):
+        if len(allowed_categories) <= 2:
+            parts.append("仅限：" + " / ".join(TASK_CATEGORY_SHORT_LABELS.get(c, c) for c in allowed_categories))
+        else:
+            denied = [c for c in TASK_CATEGORIES if c not in allowed_categories]
+            parts.append("禁止：" + " / ".join(TASK_CATEGORY_SHORT_LABELS.get(c, c) for c in denied))
+    if require_workspace:
+        parts.append("需工作区")
+    if blocked_keywords:
+        parts.append(f"禁词 {len(blocked_keywords)} 项")
+    if rules_text:
+        parts.append("含站规说明" if parts else "已设站规说明")
+    return " · ".join(parts) if parts else "无特殊限制"
+
+
+def _normalize_domain_policy(domain: str, raw: dict | None) -> dict:
+    cfg = raw if isinstance(raw, dict) else {}
+    if isinstance(cfg.get("allowed_categories"), list):
+        wanted = {str(x).strip().lower() for x in cfg["allowed_categories"] if str(x).strip()}
+        cats = [c for c in TASK_CATEGORIES if c in wanted] or list(TASK_CATEGORIES)
+    else:
+        cats = list(TASK_CATEGORIES)
+    req_ws = bool(cfg.get("require_workspace", False))
+    keywords = _clean_keywords(cfg.get("blocked_keywords", []))
+    rules_text = str(cfg.get("rules_text") or "").strip()[:2000]
+    restricted = bool(len(cats) < len(TASK_CATEGORIES) or req_ws or keywords or rules_text)
+    return {
+        "domain": domain,
+        "allowed_categories": cats,
+        "require_workspace": req_ws,
+        "blocked_keywords": keywords,
+        "rules_text": rules_text,
+        "restricted": restricted,
+        "summary": _domain_policy_summary(cats, req_ws, keywords, rules_text),
+    }
+
+
+def _check_node_domain_compliance(
+    node: dict,
+    *,
+    task_category: str | None = None,
+    has_workspace: bool = False,
+    title: str = "",
+    prompt: str = "",
+    exclude_domains: list[str] | None = None,
+    allowed_domains: list[str] | None = None,
+) -> str | None:
+    domain = node.get("domain") or extract_node_domain(node.get("base_url", ""))
+    if allowed_domains and not any(_domain_matches(domain, d) for d in allowed_domains):
+        return f"不在指定允许域名（{', '.join(allowed_domains)}）范围内"
+    if exclude_domains and any(_domain_matches(domain, d) for d in exclude_domains):
+        return f"已按站点规则排除域名 {domain}"
+    policy = node.get("domain_policy") or _normalize_domain_policy(domain, None)
+    allowed_cats = policy.get("allowed_categories") or list(TASK_CATEGORIES)
+    if len(allowed_cats) < len(TASK_CATEGORIES):
+        allowed_desc = "、".join(TASK_CATEGORY_LABELS.get(c, c) for c in allowed_cats)
+        if not task_category:
+            return f"域名 {domain} 仅允许「{allowed_desc}」类任务，本次派发未声明 task_category"
+        if task_category not in allowed_cats:
+            cat_label = TASK_CATEGORY_LABELS.get(task_category, task_category)
+            return f"域名 {domain} 不允许「{cat_label}」类任务（仅允许：{allowed_desc}）"
+    if policy.get("require_workspace") and not has_workspace:
+        return f"域名 {domain} 要求必须绑定本地工作区目录（workspace_dir）"
+    keywords = policy.get("blocked_keywords") or []
+    if keywords:
+        haystack = f"{title}\n{prompt}".lower()
+        for kw in keywords:
+            if kw.lower() in haystack:
+                return f"命中域名 {domain} 的限制禁用词「{kw}」"
+    return None
 
 
 def _resolve_ordered_models(source_models: list[str], cfg: dict) -> list[str]:
@@ -343,7 +487,9 @@ class SubagentManager:
                     failover_from TEXT,
                     output_isolation INTEGER NOT NULL DEFAULT 1,
                     format_status TEXT,
-                    isolation_json TEXT
+                    isolation_json TEXT,
+                    task_category TEXT,
+                    routing_json TEXT
                 );
                 CREATE INDEX IF NOT EXISTS runs_created ON runs(created_at DESC);
                 CREATE INDEX IF NOT EXISTS runs_root ON runs(root_id);
@@ -365,6 +511,10 @@ class SubagentManager:
                 db.execute("ALTER TABLE runs ADD COLUMN format_status TEXT")
             if "isolation_json" not in existing_cols:
                 db.execute("ALTER TABLE runs ADD COLUMN isolation_json TEXT")
+            if "task_category" not in existing_cols:
+                db.execute("ALTER TABLE runs ADD COLUMN task_category TEXT")
+            if "routing_json" not in existing_cols:
+                db.execute("ALTER TABLE runs ADD COLUMN routing_json TEXT")
             # Mark orphaned in-flight runs from a previous process exit as interrupted.
             db.execute(
                 """UPDATE runs SET status='failed', current_action='进程已重启，任务中止',
@@ -404,6 +554,10 @@ class SubagentManager:
 
     def _pool_map(self, state: dict) -> dict:
         raw = state.get("settings", {}).get("subagent_pool")
+        return raw if isinstance(raw, dict) else {}
+
+    def _domain_policy_map(self, state: dict) -> dict:
+        raw = state.get("settings", {}).get("subagent_domain_policies")
         return raw if isinstance(raw, dict) else {}
 
     def get_settings(self) -> dict:
@@ -466,6 +620,7 @@ class SubagentManager:
         """Return candidate nodes (existing Codex/Antigravity providers + standalone endpoints)."""
         state = self.store.read()
         rules = self._pool_map(state)
+        domain_rules = self._domain_policy_map(state)
         now = time.monotonic()
         nodes = []
 
@@ -483,6 +638,8 @@ class SubagentManager:
             new_node = node_id not in rules or set(cfg) <= {"cached_models"}
             api_mode = _cli_api_mode(prov["protocol"], cfg.get("api_mode"))
             max_perm = _resolve_node_max_permission(cfg, new_node=new_node)
+            domain = extract_node_domain(prov["base_url"])
+            domain_policy = _normalize_domain_policy(domain, domain_rules.get(domain))
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -494,6 +651,8 @@ class SubagentManager:
                 "provider_id": prov["id"],
                 "name": prov["name"],
                 "base_url": prov["base_url"],
+                "domain": domain,
+                "domain_policy": domain_policy,
                 "protocol": prov["protocol"],
                 "api_mode": api_mode,
                 "model": selected_model,
@@ -525,6 +684,8 @@ class SubagentManager:
             selected_model = models[0]
             api_mode = _cli_api_mode(ep["protocol"], cfg.get("api_mode", ep.get("api_mode")))
             max_perm = _resolve_node_max_permission({**ep, **cfg})
+            domain = extract_node_domain(ep["base_url"])
+            domain_policy = _normalize_domain_policy(domain, domain_rules.get(domain))
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -536,6 +697,8 @@ class SubagentManager:
                 "provider_id": ep["id"],
                 "name": ep["name"],
                 "base_url": ep["base_url"],
+                "domain": domain,
+                "domain_policy": domain_policy,
                 "protocol": ep["protocol"],
                 "api_mode": api_mode,
                 "model": selected_model,
@@ -559,6 +722,143 @@ class SubagentManager:
 
         nodes.sort(key=lambda item: (item["hidden"], not item["enabled"], item["priority"], item["name"].lower()))
         return nodes
+
+    def list_domain_policies(self, *, enabled_only: bool = False) -> list[dict]:
+        """Aggregate domain restriction policies across pool nodes and saved rules."""
+        state = self.store.read()
+        saved_map = self._domain_policy_map(state)
+        all_nodes = self.list_pool(include_hidden=not enabled_only)
+        if enabled_only:
+            all_nodes = [n for n in all_nodes if n["enabled"]]
+        grouped: dict[str, list[dict]] = {}
+        for node in all_nodes:
+            dom = node.get("domain") or extract_node_domain(node.get("base_url", ""))
+            if not dom:
+                continue
+            grouped.setdefault(dom, []).append(node)
+        domains = set(grouped.keys())
+        if not enabled_only:
+            domains.update(k for k in saved_map if isinstance(k, str) and k.strip())
+        out: list[dict] = []
+        for dom in domains:
+            dom_nodes = grouped.get(dom, [])
+            enabled_nodes = [n for n in dom_nodes if n["enabled"]]
+            best_prio = min((n["priority"] for n in (enabled_nodes or dom_nodes)), default=999)
+            norm = _normalize_domain_policy(dom, saved_map.get(dom))
+            out.append({
+                **norm,
+                "node_count": len(dom_nodes),
+                "enabled_node_count": len(enabled_nodes),
+                "node_names": [n["name"] for n in dom_nodes],
+                "best_priority": best_prio,
+                "has_saved_policy": dom in saved_map,
+            })
+        out.sort(key=lambda item: (item["enabled_node_count"] == 0, item["node_count"] == 0, item["best_priority"], item["domain"]))
+        return out
+
+    def save_domain_policy(self, data: dict) -> dict:
+        domain = extract_node_domain(str(data.get("domain") or ""))
+        if not domain or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", domain):
+            raise ValueError("请输入合法的公益站域名（例如 anyrouter.top 或 agentrouter.org）。")
+        raw_cats = data.get("allowed_categories")
+        if raw_cats is None:
+            cats = list(TASK_CATEGORIES)
+        else:
+            if not isinstance(raw_cats, list):
+                raise ValueError("允许的任务分类必须是列表。")
+            wanted = {str(x).strip().lower() for x in raw_cats if str(x).strip()}
+            invalid = wanted - set(TASK_CATEGORIES)
+            if invalid:
+                raise ValueError(f"不支持的任务分类：{', '.join(sorted(invalid))}。")
+            cats = [c for c in TASK_CATEGORIES if c in wanted]
+            if not cats:
+                raise ValueError("请至少勾选一种允许的任务分类；如需彻底停用该站，请在链接池中取消勾选「允许调用」。")
+        req_ws = data.get("require_workspace", False)
+        if not isinstance(req_ws, bool):
+            raise ValueError("工作区要求开关必须是布尔值。")
+        keywords = _clean_keywords(data.get("blocked_keywords", []))
+        rules_text = str(data.get("rules_text") or "").strip()
+        if len(rules_text) > 2000:
+            raise ValueError("站点限制说明请控制在 2000 字符以内。")
+        unrestricted = (
+            len(cats) == len(TASK_CATEGORIES)
+            and not req_ws
+            and not keywords
+            and not rules_text
+        )
+        entry = {
+            "allowed_categories": cats,
+            "require_workspace": req_ws,
+            "blocked_keywords": keywords,
+            "rules_text": rules_text,
+        }
+        with self.store.lock:
+            def mutate(s):
+                policies = s["settings"].setdefault("subagent_domain_policies", {})
+                if unrestricted:
+                    policies.pop(domain, None)
+                else:
+                    policies[domain] = entry
+
+            self.store.update(mutate)
+        self._broadcast("pool_updated", {"domain": domain})
+        norm = _normalize_domain_policy(domain, None if unrestricted else entry)
+        return {
+            "policy": norm,
+            "domain_policies": self.list_domain_policies(),
+            "pool": self.list_pool(),
+            "hidden_pool": self.list_hidden_pool(),
+            "message": f"已保存域名「{domain}」的限制策略（{norm['summary']}）。",
+        }
+
+    def delete_domain_policy(self, domain_raw: str) -> dict:
+        domain = extract_node_domain(str(domain_raw or ""))
+        if not domain:
+            raise ValueError("缺少公益站域名。")
+        with self.store.lock:
+            self.store.update(lambda s: s["settings"].get("subagent_domain_policies", {}).pop(domain, None))
+        self._broadcast("pool_updated", {"domain": domain})
+        return {
+            "domain": domain,
+            "domain_policies": self.list_domain_policies(),
+            "pool": self.list_pool(),
+            "hidden_pool": self.list_hidden_pool(),
+            "message": f"已恢复域名「{domain}」为无特殊限制。",
+        }
+
+    def mcp_domain_policy_prompt(self) -> str:
+        """Build dynamic domain suitability instructions injected into MCP tools/list."""
+        enabled_domains = self.list_domain_policies(enabled_only=True)
+        if not enabled_domains:
+            return (
+                "DOMAIN SUITABILITY: Always set `task_category` (coding | research | writing | drawing | general). "
+                "If any site's domain policy forbids the task, pass `exclude_domains` while leaving `node_id` omitted."
+            )
+        lines = [
+            "DOMAIN RESTRICTION POLICIES (MANDATORY — check task suitability BEFORE dispatching, then let Agent Switch route by site priority):",
+            "1. Always classify the task with `task_category` ('coding', 'research', 'writing', 'drawing', or 'general').",
+            "2. Check each enabled public-site domain below. Agent Switch automatically filters structured `allowed_categories`, `require_workspace`, and `blocked_keywords`. If a domain's custom `Rules` forbid your specific task, pass that domain in `exclude_domains` (keep `node_id` omitted so priority routing still applies among compliant sites):",
+        ]
+        for item in enabled_domains:
+            dom = item["domain"]
+            prio = item["best_priority"]
+            if not item["restricted"]:
+                lines.append(f"- {dom} (best priority {prio}): Unrestricted (all task categories allowed).")
+                continue
+            parts: list[str] = []
+            if len(item["allowed_categories"]) < len(TASK_CATEGORIES):
+                parts.append(f"Allowed categories ONLY: [{', '.join(item['allowed_categories'])}]")
+            else:
+                parts.append("Allowed categories: [all]")
+            if item["require_workspace"]:
+                parts.append("Requires workspace_dir=true")
+            if item["blocked_keywords"]:
+                parts.append(f"Blocked keywords: {', '.join(item['blocked_keywords'][:10])}")
+            if item["rules_text"]:
+                compact_rules = re.sub(r"\s+", " ", item["rules_text"]).strip()
+                parts.append(f"Site rules: {compact_rules}")
+            lines.append(f"- {dom} (best priority {prio}): " + "; ".join(parts))
+        return "\n".join(lines)
 
     def list_hidden_pool(self) -> list[dict]:
         """Return reused providers currently hidden from the Subagent pool."""
@@ -756,7 +1056,13 @@ class SubagentManager:
             msg = f"已将「{node['name']}」恢复到 Subagent 调度池（默认未启用，如需调用请手动勾选）。"
         else:
             msg = "Subagent 节点策略已保存（CLI 直连 + 本地监听）；未发起任何上游请求。"
-        return {"node": updated, "pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": msg}
+        return {
+            "node": updated,
+            "pool": self.list_pool(),
+            "hidden_pool": self.list_hidden_pool(),
+            "domain_policies": self.list_domain_policies(),
+            "message": msg,
+        }
 
     def save_endpoint(self, data: dict) -> dict:
         """Save a standalone Subagent-only endpoint without affecting Codex/Antigravity providers."""
@@ -838,7 +1144,13 @@ class SubagentManager:
             self.store.put_secret("subagent_endpoint:" + eid, secret)
             self.store.update(mutate)
         self._broadcast("pool_updated", {"node_id": node_id})
-        return {"endpoint": item, "pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": "独立公益站节点已保存（CLI 直连 + 本地监听）；未发起任何模型调用。"}
+        return {
+            "endpoint": item,
+            "pool": self.list_pool(),
+            "hidden_pool": self.list_hidden_pool(),
+            "domain_policies": self.list_domain_policies(),
+            "message": "独立公益站节点已保存（CLI 直连 + 本地监听）；未发起任何模型调用。",
+        }
 
     def delete_endpoint(self, eid: str) -> dict:
         eid = str(eid or "").strip()
@@ -858,7 +1170,13 @@ class SubagentManager:
             except OSError:
                 pass
         self._broadcast("pool_updated", {"node_id": node_id})
-        return {"deleted": True, "pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": "独立节点及加密密钥已删除。"}
+        return {
+            "deleted": True,
+            "pool": self.list_pool(),
+            "hidden_pool": self.list_hidden_pool(),
+            "domain_policies": self.list_domain_policies(),
+            "message": "独立节点及加密密钥已删除。",
+        }
 
     def clear_cooldown(self, node_id: str) -> dict:
         with self._sched_cond:
@@ -883,6 +1201,20 @@ class SubagentManager:
             except (ValueError, TypeError):
                 parsed_iso = None
         data["isolation"] = parsed_iso
+        raw_routing = data.pop("routing_json", None)
+        routing_obj = {}
+        if isinstance(raw_routing, str) and raw_routing.strip():
+            try:
+                loaded_r = json.loads(raw_routing)
+                if isinstance(loaded_r, dict):
+                    routing_obj = loaded_r
+            except (ValueError, TypeError):
+                routing_obj = {}
+        cat = data.get("task_category") or None
+        data["task_category"] = cat
+        data["task_category_label"] = TASK_CATEGORY_LABELS.get(cat, cat) if cat else None
+        data["exclude_domains"] = _clean_domain_list(routing_obj.get("exclude_domains", []))
+        data["allowed_domains"] = _clean_domain_list(routing_obj.get("allowed_domains", []))
         return data
 
     def _add_step(self, run_id: str, kind: str, title: str, detail: str = ""):
@@ -976,6 +1308,16 @@ class SubagentManager:
             found = self._find_node(node_id)
             if not found or not found.get("enabled"):
                 node_id = None
+            elif _check_node_domain_compliance(
+                found,
+                task_category=orig.get("task_category"),
+                has_workspace=bool(orig.get("workspace_dir")),
+                title=orig.get("title") or "",
+                prompt=orig.get("prompt") or "",
+                exclude_domains=orig.get("exclude_domains"),
+                allowed_domains=orig.get("allowed_domains"),
+            ):
+                node_id = None
         iso = orig.get("isolation") if isinstance(orig.get("isolation"), dict) else {}
         new_run = self.spawn(
             title=orig["title"],
@@ -984,6 +1326,9 @@ class SubagentManager:
             node_id=node_id,
             model=orig.get("model") if node_id else None,
             effort=orig.get("effort"),
+            task_category=orig.get("task_category"),
+            exclude_domains=orig.get("exclude_domains"),
+            allowed_domains=orig.get("allowed_domains"),
             permission_mode=orig.get("permission_mode") or "none",
             workspace_dir=orig.get("workspace_dir"),
             parent_id=orig.get("parent_id"),
@@ -1062,6 +1407,7 @@ class SubagentManager:
         return {
             "pool": pool,
             "hidden_pool": hidden_pool,
+            "domain_policies": self.list_domain_policies(),
             "runs": runs_data["runs"],
             "settings": self.get_settings(),
             "counts": {**runs_data["counts"], "enabled_nodes": len(enabled_nodes), "idle_nodes": idle_nodes},
@@ -1081,7 +1427,13 @@ class SubagentManager:
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
                      exclude: set[str] | None = None,
                      min_permission: str = "workspace_write",
-                     api_mode: str | None = None) -> dict:
+                     api_mode: str | None = None,
+                     task_category: str | None = None,
+                     has_workspace: bool = False,
+                     title: str = "",
+                     prompt: str = "",
+                     exclude_domains: list[str] | None = None,
+                     allowed_domains: list[str] | None = None) -> dict:
         exclude = exclude or set()
         req_rank = PERMISSION_RANK.get(min_permission, 0)
         pool = self.list_pool()
@@ -1104,6 +1456,17 @@ class SubagentManager:
                     f"节点「{node['name']}」最高允许权限为 {PERMISSION_LABELS.get(node['max_permission_mode'], node['max_permission_mode'])}，"
                     f"不足以执行 {PERMISSION_LABELS.get(min_permission, min_permission)} 任务。请在「公益站链接池 → 策略」中调整权限。"
                 )
+            violation = _check_node_domain_compliance(
+                node,
+                task_category=task_category,
+                has_workspace=has_workspace,
+                title=title,
+                prompt=prompt,
+                exclude_domains=exclude_domains,
+                allowed_domains=allowed_domains,
+            )
+            if violation:
+                raise ValueError(f"节点「{node['name']}」不满足域名限制策略：{violation}。")
             return node
 
         enabled_pool = [n for n in pool if n["enabled"] and n["node_id"] not in exclude]
@@ -1115,6 +1478,28 @@ class SubagentManager:
                 f"没有已启用的节点满足「{PERMISSION_LABELS.get(min_permission, min_permission)}」权限要求。"
                 "请在「Subagent 调度 → 公益站链接池 → 策略」中调高对应节点的最高允许权限。"
             )
+        compliant: list[dict] = []
+        skipped_by_domain: dict[str, str] = {}
+        for cand in candidates:
+            violation = _check_node_domain_compliance(
+                cand,
+                task_category=task_category,
+                has_workspace=has_workspace,
+                title=title,
+                prompt=prompt,
+                exclude_domains=exclude_domains,
+                allowed_domains=allowed_domains,
+            )
+            if violation:
+                dom_key = cand.get("domain") or cand["name"]
+                skipped_by_domain.setdefault(dom_key, violation)
+            else:
+                compliant.append(cand)
+        if not compliant:
+            reasons = "；".join(f"{dom}（{why}）" for dom, why in list(skipped_by_domain.items())[:5])
+            cat_note = f"（任务分类：{TASK_CATEGORY_LABELS.get(task_category, task_category)}）" if task_category else ""
+            raise ValueError(f"没有符合当前任务限制策略的可用公益站{cat_note}。已跳过：{reasons}。")
+        candidates = compliant
         if api_mode:
             mode_matches = [n for n in candidates if n["api_mode"] == api_mode]
             if mode_matches:
@@ -1137,18 +1522,36 @@ class SubagentManager:
         return chosen_pool[0]
 
     def _select_failover_node(self, *, exclude: set[str], tags: list[str] | None,
-                              min_permission: str, api_mode: str) -> dict | None:
-        """Pick the next untried site in priority order, preserving the CLI execution mode."""
+                              min_permission: str, api_mode: str,
+                              compliance_kwargs: dict | None = None) -> tuple[dict | None, list[str]]:
+        """Pick the next untried compliant site in priority order, preserving the CLI execution mode."""
         req_rank = PERMISSION_RANK.get(min_permission, 0)
-        candidates = [
+        raw_candidates = [
             n for n in self.list_pool()
             if n["enabled"]
             and n["node_id"] not in exclude
             and n["api_mode"] == api_mode
             and PERMISSION_RANK.get(n.get("max_permission_mode", "none"), 0) >= req_rank
         ]
+        if not raw_candidates:
+            return None, []
+        skipped_notes: list[str] = []
+        if compliance_kwargs:
+            candidates: list[dict] = []
+            seen_dom: set[str] = set()
+            for cand in raw_candidates:
+                violation = _check_node_domain_compliance(cand, **compliance_kwargs)
+                if violation:
+                    dom_key = cand.get("domain") or cand["name"]
+                    if dom_key not in seen_dom:
+                        seen_dom.add(dom_key)
+                        skipped_notes.append(f"{dom_key}（{violation}）")
+                else:
+                    candidates.append(cand)
+        else:
+            candidates = raw_candidates
         if not candidates:
-            return None
+            return None, skipped_notes
         if tags:
             wanted = {t.lower() for t in tags}
             tagged = [n for n in candidates if wanted & {t.lower() for t in n.get("tags", [])}]
@@ -1156,7 +1559,7 @@ class SubagentManager:
                 candidates = tagged
         healthy = [n for n in candidates if n["healthy"]]
         if not healthy:
-            return None
+            return None, skipped_notes
         healthy.sort(key=lambda n: (
             n["active_runs"] >= n["max_concurrency"],
             n["priority"],
@@ -1164,7 +1567,7 @@ class SubagentManager:
             n["active_runs"] / max(1, n["max_concurrency"]),
             n["name"].lower(),
         ))
-        return healthy[0]
+        return healthy[0], skipped_notes
 
     def _acquire_slot(self, run_id: str, node: dict, permission_mode: str, cancel_event: threading.Event):
         node_id = node["node_id"]
@@ -1216,6 +1619,9 @@ class SubagentManager:
 
     def spawn(self, *, title: str, prompt: str, role: str = "Worker", node_id: str | None = None,
               model: str | None = None, effort: str | None = None, tags: list[str] | None = None,
+              task_category: str | None = None,
+              exclude_domains: list[str] | str | None = None,
+              allowed_domains: list[str] | str | None = None,
               permission_mode: str | None = None, workspace_dir: str | None = None,
               parent_id: str | None = None, client_source: str = "ui",
               max_turns: int | None = None, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
@@ -1237,6 +1643,11 @@ class SubagentManager:
         if not title:
             title = _clip(prompt.splitlines()[0], 60)
         role = _clip(str(role or "Worker").strip() or "Worker", 40)
+        norm_category = str(task_category).strip().lower() if task_category and str(task_category).strip() else None
+        if norm_category and norm_category not in TASK_CATEGORIES:
+            raise ValueError(f"任务分类仅支持 {', '.join(TASK_CATEGORIES)}。")
+        cleaned_exclude_domains = _clean_domain_list(exclude_domains)
+        cleaned_allowed_domains = _clean_domain_list(allowed_domains)
         settings = self.get_settings()
         if not permission_mode or not str(permission_mode).strip():
             permission_mode = settings["default_permission_mode"]
@@ -1269,10 +1680,19 @@ class SubagentManager:
         cleaned_tags = _clean_tags(tags or [])
         requested_model = str(model).strip() if model and str(model).strip() else None
         requested_effort = str(effort).strip() if effort is not None and str(effort).strip() else None
+        compliance_kwargs = {
+            "task_category": norm_category,
+            "has_workspace": bool(resolved_workspace),
+            "title": title,
+            "prompt": prompt,
+            "exclude_domains": cleaned_exclude_domains,
+            "allowed_domains": cleaned_allowed_domains,
+        }
         chosen = self._select_node(
             node_id=str(node_id).strip() if explicit_node else None,
             tags=cleaned_tags,
             min_permission=permission_mode,
+            **compliance_kwargs,
         )
         chosen_model = self._resolve_node_model(chosen, requested_model, explicit_node=explicit_node)
         chosen_effort = requested_effort if requested_effort else chosen.get("effort", "")
@@ -1345,6 +1765,10 @@ class SubagentManager:
             "git_before": git_before,
         }
 
+        routing_payload = {
+            "exclude_domains": cleaned_exclude_domains,
+            "allowed_domains": cleaned_allowed_domains,
+        }
         now = utc_now()
         with self._connect() as db:
             db.execute(
@@ -1352,14 +1776,15 @@ class SubagentManager:
                     id, parent_id, root_id, client_source, role, title, prompt,
                     node_id, provider_id, provider_name, protocol, api_mode, model, effort,
                     permission_mode, workspace_dir, status, current_action, created_at,
-                    output_isolation, format_status, isolation_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    output_isolation, format_status, isolation_json, task_category, routing_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (run_id, parent_id, root_id, client_source, role, title, prompt,
                  chosen["node_id"], chosen["provider_id"], chosen["name"], chosen["protocol"], chosen["api_mode"],
                  chosen_model, chosen_effort, permission_mode, resolved_workspace,
                  "pending", f"准备启动 CLI 直连 · {chosen['name']} ({chosen_model})", now,
                  1 if iso_enabled else 0, None if iso_enabled else "bypassed",
-                 json.dumps(initial_iso, ensure_ascii=False)),
+                 json.dumps(initial_iso, ensure_ascii=False),
+                 norm_category, json.dumps(routing_payload, ensure_ascii=False)),
             )
         cancel_ev = threading.Event()
         done_ev = threading.Event()
@@ -1372,12 +1797,14 @@ class SubagentManager:
         run_obj = self.get_run(run_id, include_steps=False)
         self._broadcast("run_updated", run_obj)
         iso_note = " · 输出隔离已开启" if iso_enabled else " · 输出隔离已关闭"
+        cat_note = f" · 分类：{TASK_CATEGORY_LABELS.get(norm_category, norm_category)}" if norm_category else ""
+        ex_note = f" · 排除域名：{', '.join(cleaned_exclude_domains)}" if cleaned_exclude_domains else ""
         model_note = ""
         if requested_model and requested_model != chosen_model:
             model_note = f"（请求模型 {requested_model} 不在该站点可用列表，已适配为 {chosen_model}）"
         self._add_step(
             run_id, "status", "任务已创建",
-            f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model} · {PERMISSION_LABELS[permission_mode]}{iso_note}）{model_note}",
+            f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model} · {PERMISSION_LABELS[permission_mode]}{cat_note}{ex_note}{iso_note}）{model_note}",
         )
 
         worker = threading.Thread(
@@ -1389,6 +1816,7 @@ class SubagentManager:
                 requested_model=requested_model,
                 requested_effort=requested_effort,
                 requested_tags=cleaned_tags,
+                compliance_kwargs=compliance_kwargs,
             ),
             daemon=True,
             name=f"subagent-{run_id[:8]}",
@@ -1652,7 +2080,8 @@ class SubagentManager:
                      allow_failover: bool = True,
                      requested_model: str | None = None,
                      requested_effort: str | None = None,
-                     requested_tags: list[str] | None = None):
+                     requested_tags: list[str] | None = None,
+                     compliance_kwargs: dict | None = None):
         overall_start = time.monotonic()
         final_status = "failed"
         acc_usage = {
@@ -1756,13 +2185,21 @@ class SubagentManager:
                     assert last_exc is not None
                     if not allow_failover or not last_exc.retryable or cancel_event.is_set() or self._closing:
                         raise last_exc
-                    next_node = self._select_failover_node(
+                    next_node, skipped_domains = self._select_failover_node(
                         exclude=tried_nodes,
                         tags=requested_tags,
                         min_permission=permission_mode,
                         api_mode=current_node["api_mode"],
+                        compliance_kwargs=compliance_kwargs,
                     )
                     if next_node is None:
+                        if skipped_domains:
+                            self._add_step(
+                                run_id,
+                                "status",
+                                "已按域名限制策略阻止跨站切换",
+                                "其余可用站点不符合当前任务限制策略，停止自动切站以防违规调用：\n" + "\n".join(skipped_domains[:6]),
+                            )
                         raise last_exc
                     prev_name = current_node["name"]
                     failover_source = failover_source or origin_node_name

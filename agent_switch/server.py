@@ -470,6 +470,10 @@ class Application:
             raise ValueError('该备份类型暂不支持自动恢复。')
         if path == '/api/subagents/pool/update':
             return self.subagents.update_pool_node(data)
+        if path == '/api/subagents/domains/save':
+            return self.subagents.save_domain_policy(data)
+        if path == '/api/subagents/domains/delete':
+            return self.subagents.delete_domain_policy(str(data.get('domain') or ''))
         if path == '/api/subagents/endpoints/save':
             return self.subagents.save_endpoint(data)
         if path == '/api/subagents/endpoints/delete':
@@ -487,6 +491,9 @@ class Application:
                 model=data.get('model') or None,
                 effort=data.get('effort'),
                 tags=data.get('tags'),
+                task_category=data.get('task_category') or None,
+                exclude_domains=data.get('exclude_domains'),
+                allowed_domains=data.get('allowed_domains'),
                 permission_mode=data.get('permission_mode'),
                 workspace_dir=data.get('workspace_dir') or None,
                 parent_id=data.get('parent_id') or None,

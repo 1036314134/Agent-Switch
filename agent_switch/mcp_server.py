@@ -14,7 +14,7 @@ import tomlkit
 from . import __version__
 from .codex_cli_shim import default_cli_seed_config, sync_shared_codex_assets
 from .storage import atomic_write, decode_snapshot, file_snapshot
-from .subagents import DEFAULT_TIMEOUT_SECONDS
+from .subagents import DEFAULT_TIMEOUT_SECONDS, TASK_CATEGORIES
 
 
 CODEX_MCP_KEY = "agent_switch_subagents"
@@ -22,7 +22,7 @@ ANTIGRAVITY_MCP_KEY = "agent-switch-subagents"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
 
-def _mcp_tools() -> list[dict]:
+def _mcp_tools(subagents=None) -> list[dict]:
     permission = {
         "type": "string",
         "enum": ["workspace_write", "full_access"],
@@ -31,16 +31,47 @@ def _mcp_tools() -> list[dict]:
             "full_access executes commands and accesses files with the current user's permissions without interactive approval."
         ),
     }
+    task_category_prop = {
+        "type": "string",
+        "enum": list(TASK_CATEGORIES),
+        "description": (
+            "Task category used by Agent Switch to filter out public sites whose domain policy forbids this kind of work: "
+            "'coding' (programming, code review, debugging, tests), "
+            "'research' (technical analysis, codebase/literature search), "
+            "'writing' (prose writing, translation, polishing, documentation), "
+            "'drawing' (plotting, diagrams, SVG/PPTX/matplotlib figure generation), "
+            "'general' (other general tasks)."
+        ),
+    }
+    exclude_domains_prop = {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Optional list of public-site domains (e.g. ['api666.xyz', 'agentrouter.org']) that MUST NOT receive this task "
+            "based on their custom domain restriction rules. Leave node_id omitted so Agent Switch still routes by priority "
+            "among remaining compliant sites."
+        ),
+    }
+    allowed_domains_prop = {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Optional allowlist of domains eligible for this task (priority routing still applies within those domains).",
+    }
+    domain_policy_block = (
+        "\n\n" + subagents.mcp_domain_policy_prompt()
+        if subagents is not None and hasattr(subagents, "mcp_domain_policy_prompt")
+        else ""
+    )
     return [
         {
             "name": "subagent_list_pool",
             "description": (
-                "List enabled community/third-party LLM nodes configured in Agent Switch for Subagent delegation, "
+                "List enabled community/third-party LLM nodes and per-domain restriction policies configured in Agent Switch, "
                 "ordered by user-configured site priority (smaller priority number = higher priority). "
                 "OpenAI-compatible nodes support codex_cli (background exec) or codex_terminal (visible Codex terminal). "
                 "Gemini nodes use gemini_cli. "
-                "Routing is SITE-FIRST: do NOT pick a lower-priority node just because of its model name; omit node_id "
-                "and model when calling subagent_spawn unless the user explicitly requested a specific site."
+                "Routing is SUITABILITY-FIRST, THEN PRIORITY: check domain_policies first, pass task_category and "
+                "exclude_domains when needed, and omit node_id/model unless the user explicitly requested a specific site."
             ),
             "inputSchema": {
                 "type": "object",
@@ -58,9 +89,10 @@ def _mcp_tools() -> list[dict]:
                 "Gemini nodes run `gemini -o stream-json` (api_mode='gemini_cli') with an isolated GEMINI_CLI_HOME. "
                 "The CLI connects directly using its native instructions: Codex CLI retries up to 5 times at stream "
                 "or request breakpoints, and if a site still fails continuously, Agent Switch places it in cooldown "
-                "and switches to the next healthy site in priority order. "
-                "Routing is SITE-FIRST: leave node_id and model omitted by default so Agent Switch picks the highest-priority "
-                "healthy site first and uses a model supported by that site. "
+                "and switches ONLY to the next healthy site that also satisfies this task's domain restrictions. "
+                "Routing is SUITABILITY-FIRST, THEN SITE-PRIORITY: evaluate which domains suit this task, set `task_category` "
+                "(and `exclude_domains` if a site's custom rules forbid the task), and leave `node_id` and `model` omitted "
+                "by default so Agent Switch picks the highest-priority compliant site and its prioritized model. "
                 "Supports two permission modes, 'workspace_write' and 'full_access' "
                 "(capped by each node's max_permission_mode). "
                 "Output isolation & audit firewall is ENABLED BY DEFAULT for all subagents: prompts automatically receive "
@@ -70,15 +102,19 @@ def _mcp_tools() -> list[dict]:
                 "for both the task and the node. "
                 "Set wait=false to return run_id immediately. Agent Switch monitors the CLI's output or the visible "
                 "terminal's local session records. Read progress and the isolated result later with subagent_status."
+                + domain_policy_block
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Short task title shown in the Agent Switch monitor tree."},
                     "prompt": {"type": "string", "description": "Complete self-contained task instruction for the subagent."},
+                    "task_category": task_category_prop,
+                    "exclude_domains": exclude_domains_prop,
+                    "allowed_domains": allowed_domains_prop,
                     "role": {"type": "string", "description": "Short role label such as Researcher, Reviewer, Analyst, Builder (default Worker)."},
-                    "node_id": {"type": "string", "description": "LEAVE OMITTED by default so Agent Switch routes by user-configured site priority. Set ONLY when the user explicitly names a target site."},
-                    "model": {"type": "string", "description": "LEAVE OMITTED by default to use the selected site's configured model. Site selection runs by priority first; model is applied only if supported by the chosen site."},
+                    "node_id": {"type": "string", "description": "LEAVE OMITTED by default so Agent Switch routes by user-configured site priority among compliant domains. Set ONLY when the user explicitly names a target site."},
+                    "model": {"type": "string", "description": "LEAVE OMITTED by default to use the selected site's prioritized model. Site selection runs by suitability and priority first."},
                     "effort": {"type": "string", "description": "Optional reasoning/thinking effort (e.g. low, medium, high)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional routing tags when node_id is omitted."},
                     "permission_mode": permission,
@@ -86,7 +122,7 @@ def _mcp_tools() -> list[dict]:
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
                     "wait": {"type": "boolean", "description": "If true, wait for completion and return the quarantined summary (default true). Set false for async fire-and-check."},
                     "timeout_seconds": {"type": "integer", "description": "Per-step execution/wait timeout in seconds (15-3600, default 600)."},
-                    "allow_failover": {"type": "boolean", "description": "Switch to the next healthy site in priority order if the chosen site still fails after native CLI retries (default true for background CLI modes)."},
+                    "allow_failover": {"type": "boolean", "description": "Switch to the next healthy compliant site in priority order if the chosen site still fails after native CLI retries (default true for background CLI modes)."},
                     "output_isolation": {"type": "boolean", "description": "Enable output isolation firewall & audit (defaults to Agent Switch setting, true by default)."},
                     "baseline_assumptions": {"type": "array", "items": {"type": "string"}, "description": "Baseline assumptions/invariants the subagent must preserve or explicitly report in assumption_changes."},
                     "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected paths relative to workspace_dir for the Git change audit."},
@@ -94,29 +130,34 @@ def _mcp_tools() -> list[dict]:
                     "verify_timeout_seconds": {"type": "integer", "description": "Per-command timeout for verification_commands in seconds (5-300, default 120)."},
                     "quarantine_dir": {"type": "string", "description": "Optional destination for raw responses and verification logs. An external directory requires full_access for both the task and the node."},
                 },
-                "required": ["prompt"],
+                "required": ["prompt", "task_category"],
             },
         },
         {
             "name": "subagent_spawn_batch",
             "description": (
-                "Launch multiple independent non-overlapping Subagent tasks in parallel across the enabled CLI-direct pool. "
+                "Launch multiple independent non-overlapping Subagent tasks in parallel across compliant sites in the enabled CLI-direct pool. "
+                "Each task is filtered against domain restriction policies before priority routing and failover. "
                 "Output isolation is enabled by default. Text-only tasks skip Git audits. Local verification commands "
                 "and external quarantine directories require full_access for both the task and its node. "
                 "Set wait=false to dispatch asynchronously without spending main-agent quota while waiting; "
                 "then poll via subagent_status(run_ids=[...])."
+                + domain_policy_block
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tasks": {
                         "type": "array",
-                        "description": "Subtasks to dispatch. Each task specifies its own workspace, permissions, and execution timeout.",
+                        "description": "Subtasks to dispatch. Each task specifies its own task_category, domain exclusions, workspace, permissions, and execution timeout.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "title": {"type": "string"},
                                 "prompt": {"type": "string"},
+                                "task_category": task_category_prop,
+                                "exclude_domains": exclude_domains_prop,
+                                "allowed_domains": allowed_domains_prop,
                                 "role": {"type": "string"},
                                 "node_id": {"type": "string"},
                                 "model": {"type": "string"},
@@ -133,7 +174,7 @@ def _mcp_tools() -> list[dict]:
                                 "verify_timeout_seconds": {"type": "integer"},
                                 "quarantine_dir": {"type": "string"},
                             },
-                            "required": ["prompt"],
+                            "required": ["prompt", "task_category"],
                         },
                     },
                     "parent_run_id": {"type": "string", "description": "Optional shared parent run_id."},
@@ -204,6 +245,7 @@ def _compact_run(run: dict, *, include_result: bool = True, allow_raw: bool = Fa
         "model": run.get("model"),
         "api_mode": run.get("api_mode"),
         "effort": run.get("effort") or None,
+        "task_category": run.get("task_category") or None,
         "permission_mode": run.get("permission_mode"),
         "output_isolation": isolated,
         "latency_ms": run.get("latency_ms"),
@@ -472,6 +514,8 @@ class SubagentMCP:
                     {
                         "node_id": n["node_id"],
                         "name": n["name"],
+                        "domain": n.get("domain") or "",
+                        "domain_policy": n.get("domain_policy"),
                         "priority": n["priority"],
                         "protocol": n["protocol"],
                         "api_mode": n["api_mode"],
@@ -490,7 +534,12 @@ class SubagentMCP:
                     for n in self.subagents.list_pool()
                     if n["enabled"]
                 ]
-                return {"enabled_count": len(nodes), "nodes": nodes, "settings": self.subagents.get_settings()}, False
+                return {
+                    "enabled_count": len(nodes),
+                    "domain_policies": self.subagents.list_domain_policies(enabled_only=True),
+                    "nodes": nodes,
+                    "settings": self.subagents.get_settings(),
+                }, False
 
             if name == "subagent_spawn":
                 wait = args.get("wait", True)
@@ -503,6 +552,9 @@ class SubagentMCP:
                     model=args.get("model"),
                     effort=args.get("effort"),
                     tags=args.get("tags"),
+                    task_category=args.get("task_category"),
+                    exclude_domains=args.get("exclude_domains"),
+                    allowed_domains=args.get("allowed_domains"),
                     permission_mode=args.get("permission_mode"),
                     workspace_dir=args.get("workspace_dir"),
                     parent_id=args.get("parent_run_id"),
@@ -535,6 +587,9 @@ class SubagentMCP:
                         model=item.get("model"),
                         effort=item.get("effort"),
                         tags=item.get("tags"),
+                        task_category=item.get("task_category"),
+                        exclude_domains=item.get("exclude_domains"),
+                        allowed_domains=item.get("allowed_domains"),
                         permission_mode=item.get("permission_mode"),
                         workspace_dir=item.get("workspace_dir"),
                         parent_id=parent_id,
@@ -720,7 +775,7 @@ class SubagentMCP:
             return
 
         if method == "tools/list":
-            send_rpc({"jsonrpc": "2.0", "id": req_id, "result": {"tools": _mcp_tools()}})
+            send_rpc({"jsonrpc": "2.0", "id": req_id, "result": {"tools": _mcp_tools(self.subagents)}})
             return
 
         if method == "tools/call":

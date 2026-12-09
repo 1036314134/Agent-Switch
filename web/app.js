@@ -7,7 +7,7 @@
   const clientLabels = { codex: "Codex", antigravity: "Antigravity" };
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, codex_cli: {}, antigravity: {}, summary: {} };
   const subagentsState = {
-    pool: [], hiddenPool: [], runs: [], counts: {}, settings: null, mcp: null,
+    pool: [], hiddenPool: [], domainPolicies: [], runs: [], counts: {}, settings: null, mcp: null,
     selectedRunId: "", selectedDetail: null, detailLoading: false,
     finishedGroupOpen: false, hiddenPoolOpen: false, listGen: 0, detailReqId: 0, rosterGen: 0,
     deletedIds: new Set(),
@@ -1615,6 +1615,21 @@
     ["workspace_write", "工作区修改（原生 CLI 可在沙箱内执行命令）"],
     ["full_access", "完全访问 Full Access（读写 + 免审批执行命令）"],
   ];
+  const saTaskCategories = ["coding", "research", "writing", "drawing", "general"];
+  const saTaskCategoryLabels = {
+    coding: "编程与代码工程",
+    research: "技术分析与检索",
+    writing: "写作与翻译润色",
+    drawing: "画图与图表制作",
+    general: "其他常规任务",
+  };
+  const saTaskCategoryOptions = [
+    ["coding", "编程与代码工程（开发、代码审查、调试）"],
+    ["research", "技术分析与检索（架构分析、代码与资料检索）"],
+    ["writing", "写作与翻译润色（文档、论文、文本翻译润色）"],
+    ["drawing", "画图与图表制作（统计图、架构图、SVG/PPT 插图）"],
+    ["general", "其他常规任务"],
+  ];
   const saStepLabels = { status: "状态", model_call: "推理", tool_call: "工具", retry: "重试", failover: "切换", isolation: "隔离", verify: "验证", output: "输出", error: "错误" };
   const saFormatLabels = {
     sanitized_ok: ["已隔离摘要", "good"],
@@ -1698,6 +1713,7 @@
     subagentsState.deletedIds.clear();
     subagentsState.pool = arr(data.pool);
     subagentsState.hiddenPool = arr(data.hidden_pool);
+    subagentsState.domainPolicies = arr(data.domain_policies);
     subagentsState.runs = arr(data.runs);
     subagentsState.counts = data.counts || {};
     subagentsState.settings = data.settings || subagentsState.settings;
@@ -1751,6 +1767,7 @@
       subagentsState.deletedIds.clear();
       subagentsState.pool = arr(msg.data.pool);
       subagentsState.hiddenPool = arr(msg.data.hidden_pool);
+      subagentsState.domainPolicies = arr(msg.data.domain_policies);
       subagentsState.runs = arr(msg.data.runs);
       subagentsState.counts = msg.data.counts || {};
       subagentsState.settings = msg.data.settings || subagentsState.settings;
@@ -2045,7 +2062,10 @@
       const iso = run.isolation && typeof run.isolation === "object" ? run.isolation : null;
       const editBtn = button("编辑重跑", () => subagentDispatchDialog({
         title: run.title, prompt: run.prompt, role: run.role, node_id: run.node_id,
-        model: run.model, effort: run.effort, permission_mode: run.permission_mode, workspace_dir: run.workspace_dir,
+        model: run.model, effort: run.effort,
+        task_category: run.task_category || "coding",
+        exclude_domains: arr(run.exclude_domains).join(", "),
+        permission_mode: run.permission_mode, workspace_dir: run.workspace_dir,
         output_isolation: run.output_isolation !== false,
         baseline_assumptions: arr(iso?.baseline_assumptions).join("\n"),
         allowed_paths: arr(iso?.allowed_paths).join("\n"),
@@ -2094,10 +2114,12 @@
     const iso = run.isolation && typeof run.isolation === "object" ? run.isolation : null;
     const isoEnabled = Boolean(run.output_isolation && iso?.enabled);
     const fmtEntry = saFormatLabels[run.format_status] || (isoEnabled ? ["已开启隔离", "purple"] : ["未启用隔离", "neutral"]);
+    const catDisplay = (run.task_category ? (saTaskCategoryLabels[run.task_category] || run.task_category) : "未指定")
+      + (arr(run.exclude_domains).length ? ` · 排除 ${arr(run.exclude_domains).join(", ")}` : "");
     const facts = [
       ["公益站节点", run.provider_name || run.node_id],
       ["协议 / 模型 / 强度", modelAndEffort],
-      ["权限模式", saPermLabels[run.permission_mode] || run.permission_mode || "未记录"],
+      ["任务分类 / 权限", `${catDisplay} · ${saPermLabels[run.permission_mode] || run.permission_mode || "未记录"}`],
       ["耗时 / HTTP", `${known(run.latency_ms) ? number(run.latency_ms) + " ms" : saElapsedText(run)} · HTTP ${display(run.http_status, "—")}`],
       ["Token 用量", tokenText],
       ["输出隔离 / 切换", fmtEntry[0] + (run.failover_from ? ` · 切换自 ${run.failover_from}` : "")],
@@ -2212,6 +2234,9 @@
   function renderSubagentPool() {
     const pool = subagentsState.pool;
     const hidden = subagentsState.hiddenPool;
+    const restrictedCount = arr(subagentsState.domainPolicies).filter((d) => d.restricted).length;
+    const domainBadge = $("#sa-domain-policy-badge");
+    if (domainBadge) domainBadge.textContent = restrictedCount ? `(${restrictedCount})` : "";
     $("#sa-pool-count").textContent = `${pool.filter((n) => n.enabled).length} / ${pool.length} 已启用` + (hidden.length ? ` · 已移出 ${hidden.length} 个` : "");
     if (!pool.length) {
       replace("#sa-pool-list", hidden.length
@@ -2224,13 +2249,14 @@
         const badgeText = node.healthy ? sourceLabel : `冷却中 (${node.cooldown_remaining}s)`;
         const identity = switchIdentity(node.name, node.base_url, badgeText, node.protocol);
         const tagsText = node.tags?.length ? " · 标签：" + node.tags.join(", ") : "";
+        const domainRuleText = node.domain_policy?.restricted ? ` · 域名限制：${node.domain_policy.summary}` : "";
         const permText = node.permission_review_required ? "旧权限已停用，请在策略中重新选择" : saPermLabels[node.max_permission_mode];
         const modelCount = arr(node.available_models).length;
         const modelSummary = modelCount > 1 ? `${node.model}（共 ${modelCount} 个按序候选）` : node.model;
         const meta = append(
           el("div", "switch-row-meta"),
           el("strong", "", `${modelSummary} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
-          el("span", "", `并发 ${node.active_runs}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority} · 上限：${permText}${tagsText}`),
+          el("span", "", `并发 ${node.active_runs}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority} · 上限：${permText}${domainRuleText}${tagsText}`),
         );
 
         const toggleLabel = el("label", "sa-pool-toggle" + (node.enabled ? " enabled" : ""));
@@ -2245,6 +2271,7 @@
             const res = await api("/api/subagents/pool/update", { node_id: node.node_id, enabled: checkbox.checked });
             subagentsState.pool = arr(res.pool);
             if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
+            if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
             renderSubagents();
             toast(checkbox.checked ? `已启用「${node.name}」加入 Subagent 池。` : `已停用「${node.name}」。`);
           } catch (error) {
@@ -2278,6 +2305,7 @@
             const res = await api("/api/subagents/pool/update", { node_id: node.node_id, hidden: true });
             subagentsState.pool = arr(res.pool);
             subagentsState.hiddenPool = arr(res.hidden_pool);
+            if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
             renderSubagents();
             toast(res.message);
           }, "移出中"), "button subtle");
@@ -2315,6 +2343,7 @@
         const res = await api("/api/subagents/pool/update", { node_id: node.node_id, hidden: false });
         subagentsState.pool = arr(res.pool);
         subagentsState.hiddenPool = arr(res.hidden_pool);
+        if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
         renderSubagents();
         toast(res.message);
       }, "恢复中"), "button");
@@ -2375,7 +2404,7 @@
     const toolTags = ["subagent_list_pool", "subagent_spawn", "subagent_spawn_batch", "subagent_status", "subagent_wait", "subagent_cancel"];
     guide.replaceChildren(
       el("h3", "", "在 Antigravity / Codex 中如何调度公益站"),
-      el("p", "", "接入 MCP 并勾选至少一个公益站后，主 Agent 会自动读取可用节点及其最高权限，将调研、代码审查、工作区修改或命令执行子任务免审批派发给公益站执行："),
+      el("p", "", "接入 MCP 并勾选至少一个公益站后，已启用域名的「限制策略」会自动同步进 MCP 工具定义。主 Agent 派单前会先判断任务分类（编程 / 检索 / 写作 / 画图 / 常规）并对照各站规则排除不适用的域名，再由 Agent Switch 在合规站点中按优先级与并发槽位调度（跨站切站同样遵守限制策略）："),
       append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, "purple"))),
       el("p", "", "默认向主 Agent 返回交付摘要，原始回复保存在本机。有工作区读取权限时可核对 Git 变更。使用 wait=false 可在派发后继续其他工作，通过 subagent_status 查询结果。"),
     );
@@ -2419,6 +2448,7 @@
       });
       subagentsState.pool = arr(res.pool);
       if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
+      if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
       closeModal();
       renderSubagents();
       toast(res.message);
@@ -2491,10 +2521,33 @@
     );
     priorityBox.append(priorityHead, priorityList, syncNote);
 
+    const dp = node.domain_policy || { domain: node.domain || "", restricted: false, summary: "无特殊限制", rules_text: "" };
+    const domainBox = el("div", "sa-priority-box full-width");
+    const domainHead = append(
+      el("div", "sa-priority-head"),
+      append(
+        el("div", "sa-domain-title"),
+        el("strong", "", "所属域名限制策略"),
+        node.domain ? el("code", "", node.domain) : null,
+        tag(dp.summary || "无特殊限制", dp.restricted ? "warn" : "good"),
+      ),
+      button("配置该域名限制 ↗", () => {
+        closeModal();
+        const existing = arr(subagentsState.domainPolicies).find((d) => d.domain === node.domain) || dp;
+        subagentEditDomainPolicyDialog(existing, false);
+      }, "button subtle compact"),
+    );
+    domainBox.append(domainHead);
+    if (dp.rules_text) {
+      domainBox.append(el("div", "sa-domain-rules-preview", dp.rules_text));
+    }
+    domainBox.append(el("small", "field-help", "同一域名下的所有账号共享一套限制策略。主 Agent 派发前会先过滤不适用域名，再按站点优先级调度。"));
+
     const grid = append(
       el("div", "form-grid"),
       enabledRow,
       priorityBox,
+      domainBox,
       field(node.protocol === "openai" ? "OpenAI 接口模式" : "接口模式", "api_mode", { value: node.api_mode || apiOptions[0][0], options: apiOptions, full: true, help: node.protocol === "openai" ? "Exec 在后台运行。可见终端自动带入任务，两种模式均可在成员监控查看进度和结果。" : undefined }),
       field("最高允许权限（免审批直通）", "max_permission_mode", { value: node.permission_review_required ? "" : node.max_permission_mode, options: saPermOptions, required: true, full: true, help: node.permission_review_required ? "旧权限已停用。请选择新的权限，并勾选允许调用以重新启用节点。" : "该权限是此节点可接受的任务权限上限。" }),
       field("思考强度（可选）", "effort", { value: node.effort, placeholder: "例如 low / medium / high", help: "留空则继承服务商配置；若服务商也留空则不发送推理强度参数。" }),
@@ -2549,6 +2602,151 @@
     openModal("Subagent 全局调度设置", "控制默认免审批权限、输出隔离防火墙、历史记录自动清理与完成桌面通知。", form);
   }
 
+  function subagentDomainPoliciesDialog() {
+    const policies = arr(subagentsState.domainPolicies);
+    const wrap = el("div", "sa-domain-modal");
+    const toolbar = append(
+      el("div", "sa-domain-toolbar"),
+      el("p", "", "按域名统一设置任务准入限制（同域名多账号自动继承）。主 Agent 派发前会先匹配适合该任务的站点，再按站点优先级派发；自动切站同样遵守此限制。"),
+      button("＋ 按域名添加策略", () => subagentEditDomainPolicyDialog(null, true), "button compact"),
+    );
+    const list = el("div", "sa-domain-list");
+    if (!policies.length) {
+      list.append(empty("暂无可配置的公益站域名", "请先添加服务商或独立公益站节点，或点击右上角手动输入域名配置策略。", () => subagentEditDomainPolicyDialog(null, true), "手动添加域名策略"));
+    } else {
+      for (const item of policies) {
+        const card = el("div", "sa-domain-card" + (item.restricted ? " is-restricted" : ""));
+        const actions = el("div", "sa-model-actions");
+        actions.append(button("编辑限制", () => subagentEditDomainPolicyDialog(item, true), "button compact"));
+        if (item.restricted || item.has_saved_policy) {
+          actions.append(button("恢复无限制", (_, b) => busy(b, async () => {
+            const res = await api("/api/subagents/domains/delete", { domain: item.domain });
+            subagentsState.domainPolicies = arr(res.domain_policies);
+            subagentsState.pool = arr(res.pool);
+            subagentsState.hiddenPool = arr(res.hidden_pool);
+            renderSubagents();
+            toast(res.message);
+            subagentDomainPoliciesDialog();
+          }, "重置中"), "button subtle compact"));
+        }
+        const head = append(
+          el("div", "sa-domain-head"),
+          append(
+            el("div", "sa-domain-title"),
+            el("code", "", item.domain),
+            tag(item.summary || "无特殊限制", item.restricted ? "warn" : "good"),
+          ),
+          actions,
+        );
+        const nodeText = item.node_count
+          ? `关联 ${item.node_count} 个节点（已启用 ${item.enabled_node_count}）：${arr(item.node_names).join("、")}`
+          : "当前调度池暂无该域名节点（策略已保留，后续添加同域名节点将自动生效）";
+        card.append(head, el("div", "sa-domain-nodes", nodeText));
+        if (item.rules_text) {
+          card.append(el("div", "sa-domain-rules-preview", item.rules_text));
+        }
+        list.append(card);
+      }
+    }
+    const footer = append(el("div", "form-footer"), button("关闭", closeModal, "button primary"));
+    append(wrap, toolbar, list, footer);
+    openModal("公益站域名限制策略", "防止主 Agent 或自动切站将不适用的任务误发给有特定规则的公益站。", wrap);
+  }
+
+  function subagentEditDomainPolicyDialog(policyItem = null, returnToList = true) {
+    const existingCats = new Set(arr(policyItem?.allowed_categories).length ? arr(policyItem.allowed_categories) : saTaskCategories);
+    const { form, footer } = modalForm("保存域名策略", async (formNode) => {
+      const v = formObject(formNode);
+      const selectedCats = saTaskCategories.filter((cat) => formNode.querySelector(`input[data-cat="${cat}"]`)?.checked);
+      if (!selectedCats.length) {
+        throw new Error("请至少勾选一种允许的任务分类；若需完全停用某站点，请在链接池取消勾选「允许调用」。");
+      }
+      const res = await api("/api/subagents/domains/save", {
+        domain: (policyItem?.domain || v.domain || "").trim(),
+        allowed_categories: selectedCats,
+        require_workspace: formNode.elements.require_workspace.checked,
+        rules_text: (v.rules_text || "").trim(),
+        blocked_keywords: v.blocked_keywords || "",
+      });
+      subagentsState.domainPolicies = arr(res.domain_policies);
+      subagentsState.pool = arr(res.pool);
+      subagentsState.hiddenPool = arr(res.hidden_pool);
+      renderSubagents();
+      toast(res.message);
+      if (returnToList) subagentDomainPoliciesDialog();
+      else closeModal();
+    });
+    if (returnToList) {
+      const cancelBtn = $("button", footer);
+      if (cancelBtn) {
+        cancelBtn.replaceWith(button("返回列表", () => subagentDomainPoliciesDialog(), "button"));
+      }
+    }
+
+    const domainField = field("公益站域名", "domain", {
+      value: policyItem?.domain || "",
+      placeholder: "例如 agentrouter.org 或 api666.xyz（支持粘贴完整 URL 自动提取域名）",
+      required: true,
+      full: true,
+      help: policyItem?.node_count ? `将同步应用于该域名下的 ${policyItem.node_count} 个节点：${arr(policyItem.node_names).join("、")}` : undefined,
+    });
+    if (policyItem?.domain) {
+      const domInput = $("input", domainField);
+      domInput.readOnly = true;
+    }
+
+    const catChecks = new Map();
+    const catGrid = el("div", "sa-cat-grid");
+    for (const cat of saTaskCategories) {
+      const cb = Object.assign(el("input"), { type: "checkbox", checked: existingCats.has(cat) });
+      cb.dataset.cat = cat;
+      catChecks.set(cat, cb);
+      catGrid.append(append(el("label", "sa-cat-chip"), cb, el("span", "", saTaskCategoryLabels[cat])));
+    }
+    const presetBtns = append(
+      el("div", "sa-priority-actions"),
+      button("全选（无限制）", () => { for (const cb of catChecks.values()) cb.checked = true; }, "button subtle compact"),
+      button("仅允许编程", () => { for (const [k, cb] of catChecks.entries()) cb.checked = (k === "coding"); }, "button subtle compact"),
+    );
+    const catBox = append(
+      el("div", "sa-cat-box full-width"),
+      append(el("div", "sa-cat-head"), el("strong", "", "允许接收的任务分类（本地硬拦截）"), presetBtns),
+      catGrid,
+      el("small", "field-help", "未勾选的任务分类在自动选站、手动点名及故障跨站切换（Failover）时均会自动跳过该域名。"),
+    );
+
+    const reqWsRow = append(
+      el("label", "field-inline full-width"),
+      Object.assign(el("input"), { type: "checkbox", name: "require_workspace", checked: Boolean(policyItem?.require_workspace) }),
+      el("span", "", "要求必须绑定本地工作区目录（workspace_dir）— 拦截无项目上下文的纯聊天问答调用"),
+    );
+
+    const grid = append(
+      el("div", "form-grid"),
+      domainField,
+      catBox,
+      reqWsRow,
+      field("站点详细限制说明（同步给主 Agent 派单前审阅，可选）", "rules_text", {
+        type: "textarea",
+        value: policyItem?.rules_text || "",
+        placeholder: "例如：\n- AgentRouter：不喜欢非编程用户和非支持 Agent 的调用；\n- api666：粘贴该站列出的具体禁用场景说明。\n主 Agent 调取 MCP 工具时会直接看到这段规则，若当前任务触发禁忌会自动将此域名加入 exclude_domains。",
+        full: true,
+        help: "支持自由填写最多 2000 字。修改保存后对后续 MCP 调用立即生效。",
+      }),
+      field("本地禁用关键词硬拦截（可选，逗号或换行分隔）", "blocked_keywords", {
+        value: arr(policyItem?.blocked_keywords).join(", "),
+        placeholder: "可选，例如：翻译全文, 角色扮演（任务标题或 Prompt 命中时直接跳过该域名）",
+        full: true,
+      }),
+    );
+    append(form, grid, footer);
+    openModal(
+      policyItem?.domain ? `编辑域名限制策略 · ${policyItem.domain}` : "新增公益站域名限制策略",
+      "先由主 Agent 结合站规筛选适合该任务的站点，再由 Agent Switch 在合规站点内按优先级调度。",
+      form,
+    );
+  }
+
   function subagentEndpointDialog(node = null) {
     const modelsEditor = providerModelEditor({
       model: node?.model || "",
@@ -2580,6 +2778,7 @@
       const res = await api("/api/subagents/endpoints/save", payload);
       subagentsState.pool = arr(res.pool);
       if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
+      if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
       closeModal();
       renderSubagents();
       toast(res.message);
@@ -2623,6 +2822,7 @@
       const res = await api("/api/subagents/endpoints/delete", { id: node.provider_id });
       subagentsState.pool = arr(res.pool);
       if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
+      if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
       closeModal();
       renderSubagents();
       toast(res.message);
@@ -2647,6 +2847,8 @@
         node_id: v.node_id || null,
         model: v.model.trim() || null,
         effort: v.effort.trim() || null,
+        task_category: v.task_category || "coding",
+        exclude_domains: v.exclude_domains || "",
         permission_mode: v.permission_mode,
         workspace_dir: v.workspace_dir.trim() || null,
         prompt: v.prompt,
@@ -2663,20 +2865,46 @@
     });
     const requestedPerm = prefill.permission_mode || subagentsState.settings?.default_permission_mode || "workspace_write";
     const defaultPerm = saPermRank[requestedPerm] ? requestedPerm : "";
+    const defaultCategory = saTaskCategoryLabels[prefill.task_category] ? prefill.task_category : "coding";
     const stalePrefillNode = Boolean(prefill.node_id && !enabled.some((n) => n.node_id === prefill.node_id));
     const nodeOptions = [
       ...(stalePrefillNode ? [["__invalid__", "原节点已停用或移除（请重新选择）"]] : []),
-      ["", "自动路由（按站点优先级选择空闲健康节点）"],
-      ...enabled.map((n) => [n.node_id, `${n.name} · ${n.model} (${saPermLabels[n.max_permission_mode] || n.max_permission_mode})`]),
+      ["", "自动路由（先筛符合限制策略的站点，再按优先级选择）"],
+      ...enabled.map((n) => [n.node_id, `${n.name} · ${n.model} (${saPermLabels[n.max_permission_mode] || n.max_permission_mode}${n.domain_policy?.restricted ? " · " + n.domain_policy.summary : ""})`]),
     ];
+    const categoryField = field("任务分类", "task_category", { value: defaultCategory, options: saTaskCategoryOptions, required: true, full: true, help: "用于自动跳过不允许该类任务的公益站域名。" });
     const nodeField = field("目标公益站节点", "node_id", { value: stalePrefillNode ? "__invalid__" : (prefill.node_id || ""), options: nodeOptions, full: true });
+    const excludeDomainsField = field("排除公益站域名（可选，逗号分隔）", "exclude_domains", { value: prefill.exclude_domains || "", placeholder: "例如 api666.xyz", full: true });
     const permField = field("工具权限（免审批直通）", "permission_mode", { value: defaultPerm, options: saPermOptions, required: true, full: true });
     const wsField = field("工作目录（工作区修改必填，完全访问可选）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 D:\\projects\\demo", full: true });
     const compatHint = el("div", "full-width");
     const submitBtn = $("button[type=submit]", footer);
+    const checkNodeClientCompat = (n, mode, cat, hasWs, exDomains) => {
+      if ((saPermRank[n.max_permission_mode] ?? 0) < (saPermRank[mode] ?? 0)) {
+        return `最高允许权限为「${saPermLabels[n.max_permission_mode] || n.max_permission_mode}」，无法执行「${saPermLabels[mode] || mode}」任务`;
+      }
+      const dom = String(n.domain || "").toLowerCase();
+      if (dom && exDomains.some((d) => dom === d || dom.endsWith("." + d))) {
+        return `域名 ${dom} 已被列入排除列表`;
+      }
+      const dp = n.domain_policy;
+      if (dp) {
+        const allowedCats = arr(dp.allowed_categories);
+        if (allowedCats.length && allowedCats.length < saTaskCategories.length && !allowedCats.includes(cat)) {
+          return `域名 ${dom} 不允许「${saTaskCategoryLabels[cat] || cat}」任务（${dp.summary}）`;
+        }
+        if (dp.require_workspace && !hasWs) {
+          return `域名 ${dom} 要求提供工作目录（workspace_dir）`;
+        }
+      }
+      return "";
+    };
     const syncPermAndNode = () => {
       const mode = $("select", permField).value;
       const chosenId = $("select", nodeField).value;
+      const cat = $("select", categoryField).value || "coding";
+      const hasWs = Boolean($("input", wsField).value.trim()) || mode === "workspace_write";
+      const exDomains = $("input", excludeDomainsField).value.split(/[,，;；\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
       $("input", wsField).required = mode === "workspace_write";
       let blockReason = "";
       if (!mode) {
@@ -2685,13 +2913,19 @@
         blockReason = "原任务使用的节点已停用或移除，请重新选择一个已启用节点或切换为「自动路由」。";
       } else if (chosenId) {
         const targetNode = enabled.find((n) => n.node_id === chosenId);
-        if (targetNode && (saPermRank[targetNode.max_permission_mode] ?? 0) < (saPermRank[mode] ?? 0)) {
-          blockReason = `节点「${targetNode.name}」的最高允许权限为「${saPermLabels[targetNode.max_permission_mode] || targetNode.max_permission_mode}」，无法执行「${saPermLabels[mode] || mode}」任务。请降低任务权限或在链接池策略中调高节点权限。`;
+        if (targetNode) {
+          const reason = checkNodeClientCompat(targetNode, mode, cat, hasWs, exDomains);
+          if (reason) blockReason = `节点「${targetNode.name}」不满足限制条件：${reason}。`;
         }
       } else {
-        const anyCompatible = enabled.some((n) => (saPermRank[n.max_permission_mode] ?? 0) >= (saPermRank[mode] ?? 0));
-        if (!anyCompatible) {
+        const anyPerm = enabled.some((n) => (saPermRank[n.max_permission_mode] ?? 0) >= (saPermRank[mode] ?? 0));
+        if (!anyPerm) {
           blockReason = `当前已启用的公益站节点均未开放「${saPermLabels[mode] || mode}」权限，请先在「公益站链接池 → 策略」中调高至少一个节点的最高允许权限。`;
+        } else {
+          const anyCompliant = enabled.some((n) => !checkNodeClientCompat(n, mode, cat, hasWs, exDomains));
+          if (!anyCompliant) {
+            blockReason = `当前没有已启用的公益站同时满足「${saTaskCategoryLabels[cat] || cat}」任务分类与域名限制策略，请调整任务分类或域名限制策略。`;
+          }
         }
       }
       compatHint.replaceChildren(blockReason ? notice(blockReason, "warning") : "");
@@ -2699,6 +2933,9 @@
     };
     $("select", permField).addEventListener("change", syncPermAndNode);
     $("select", nodeField).addEventListener("change", syncPermAndNode);
+    $("select", categoryField).addEventListener("change", syncPermAndNode);
+    $("input", wsField).addEventListener("input", syncPermAndNode);
+    $("input", excludeDomainsField).addEventListener("input", syncPermAndNode);
     syncPermAndNode();
     const isoDefault = prefill.output_isolation !== undefined ? Boolean(prefill.output_isolation) : (subagentsState.settings?.output_isolation !== false);
     const isoDetails = el("details", "sa-dispatch-iso full-width");
@@ -2721,7 +2958,9 @@
       el("div", "form-grid"),
       field("任务标题", "title", { value: prefill.title || "", placeholder: "例如 审查 proxy.py 异常处理" }),
       field("成员角色", "role", { value: prefill.role || "Researcher", placeholder: "Researcher / Reviewer / Analyst" }),
+      categoryField,
       nodeField,
+      excludeDomainsField,
       field("模型覆盖（可选）", "model", { value: prefill.model || "", placeholder: "留空使用节点默认模型" }),
       field("思考强度（可选）", "effort", { value: prefill.effort || "", placeholder: "留空使用节点默认" }),
       permField,
@@ -3504,6 +3743,7 @@
   $("#sa-settings-button").addEventListener("click", () => subagentSettingsDialog());
   $("#sa-dispatch-button").addEventListener("click", () => subagentDispatchDialog());
   $("#sa-endpoint-add-button").addEventListener("click", () => subagentEndpointDialog());
+  $("#sa-domain-policy-button").addEventListener("click", () => subagentDomainPoliciesDialog());
   $("#sa-pool-add-button").addEventListener("click", () => subagentEndpointDialog());
   $("#sa-clear-finished-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
     const res = await api("/api/subagents/clear-finished", {});

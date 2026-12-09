@@ -955,6 +955,164 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(seen_attempts, [(any_nid, "gpt-6.1-sol"), (any_nid, "gpt-6-astra")])
         self.assertEqual(done_fb["model"], "gpt-6-astra")
 
+    def test_domain_restriction_policies_suitability_routing_mcp_injection_and_failover_guard(self):
+        from agent_switch.subagents import UpstreamCallError
+
+        p_agent1 = self.app.save_provider({
+            "client": "codex", "name": "AgentRouter-GitHub", "protocol": "openai",
+            "base_url": "https://agentrouter.org/v1", "model": "gpt-6.2-sol", "api_key": "sk-ar-1",
+        })["provider"]
+        p_agent2 = self.app.save_provider({
+            "client": "codex", "name": "AgentRouter-LinuxDo", "protocol": "openai",
+            "base_url": "https://agentrouter.org/v1", "model": "gpt-6.2-sol", "api_key": "sk-ar-2",
+        })["provider"]
+        p_api666 = self.app.save_provider({
+            "client": "codex", "name": "Api666-Main", "protocol": "openai",
+            "base_url": "https://api666.example/v1", "model": "gpt-6.1-sol", "api_key": "sk-666",
+        })["provider"]
+        p_any = self.app.save_provider({
+            "client": "codex", "name": "AnyRouter-Main", "protocol": "openai",
+            "base_url": "https://anyrouter.top/v1", "model": "gpt-6.1-sol", "api_key": "sk-any",
+        })["provider"]
+
+        ar1_nid = "provider:" + p_agent1["id"]
+        ar2_nid = "provider:" + p_agent2["id"]
+        s666_nid = "provider:" + p_api666["id"]
+        any_nid = "provider:" + p_any["id"]
+
+        # Intentionally set AgentRouter priority=10, Api666 priority=20, AnyRouter priority=30
+        # to prove suitability filtering runs BEFORE site priority routing.
+        self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).update({
+            ar1_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.2-sol", "priority": 10, "max_permission_mode": "full_access"},
+            ar2_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.2-sol", "priority": 12, "max_permission_mode": "full_access"},
+            s666_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.1-sol", "priority": 20, "max_permission_mode": "full_access"},
+            any_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.1-sol", "priority": 30, "max_permission_mode": "full_access"},
+        }))
+
+        # Configure per-domain policies via HTTP API: both AgentRouter accounts inherit the single domain rule.
+        status_ar, saved_ar = self._api("/api/subagents/domains/save", {
+            "domain": "https://AgentRouter.org/v1",
+            "allowed_categories": ["coding"],
+            "require_workspace": True,
+            "rules_text": "仅限编程与支持 Agent 的代码工程任务，禁止日常问答与文本写作。",
+        })
+        self.assertEqual(status_ar, 200)
+        self.assertEqual(saved_ar["policy"]["domain"], "agentrouter.org")
+        self.assertTrue(saved_ar["policy"]["restricted"])
+
+        status_666, _ = self._api("/api/subagents/domains/save", {
+            "domain": "api666.example",
+            "allowed_categories": ["coding", "research"],
+            "blocked_keywords": ["敏感词X", "批量爬虫"],
+            "rules_text": "禁止非代码总结、禁止PPT插图生成与敏感内容。",
+        })
+        self.assertEqual(status_666, 200)
+
+        # Verify both AgentRouter accounts share the domain policy automatically.
+        pool_by_id = {n["node_id"]: n for n in self.app.subagents.list_pool()}
+        self.assertEqual(pool_by_id[ar1_nid]["domain"], "agentrouter.org")
+        self.assertEqual(pool_by_id[ar2_nid]["domain_policy"]["allowed_categories"], ["coding"])
+        self.assertFalse(pool_by_id[any_nid]["domain_policy"]["restricted"])
+
+        # Verify MCP tools/list dynamically injects domain restriction policies & drawing category.
+        _, tools_res = self._mcp("tools/list", {})
+        spawn_tool = next(t for t in tools_res["result"]["tools"] if t["name"] == "subagent_spawn")
+        self.assertIn("drawing", spawn_tool["inputSchema"]["properties"]["task_category"]["enum"])
+        self.assertIn("task_category", spawn_tool["inputSchema"]["required"])
+        self.assertIn("agentrouter.org", spawn_tool["description"])
+        self.assertIn("Allowed categories ONLY: [coding]", spawn_tool["description"])
+        self.assertIn("禁止PPT插图生成", spawn_tool["description"])
+        self.assertIn("anyrouter.top (best priority 30): Unrestricted", spawn_tool["description"])
+
+        def fake_ok_run(run_id, node, model, *args, **kwargs):
+            return {"http_status": 200, "text": f"<DELIVERY_SUMMARY_JSON>{json.dumps({'summary': 'ok:' + node['domain'], 'changed_files': [], 'self_check': 'ok', 'assumption_changes': []})}</DELIVERY_SUMMARY_JSON>"}
+
+        with unittest.mock.patch.object(self.app.subagents, "_run_on_node", side_effect=fake_ok_run):
+            # 1) Coding task WITH workspace -> AgentRouter-GitHub (priority 10) is compliant and wins.
+            r_code = self.app.subagents.spawn(
+                title="Fix bug", prompt="Fix parser edge case", task_category="coding",
+                permission_mode="full_access", workspace_dir=str(self.workspace),
+            )
+            d_code = self.app.subagents.wait([r_code["id"]], timeout_seconds=5)[0]
+            self.assertEqual(d_code["status"], "completed")
+            self.assertEqual(d_code["node_id"], ar1_nid)
+
+            # 2) Coding task WITHOUT workspace -> skips AgentRouter (require_workspace=True), hits Api666 (priority 20).
+            r_nows = self.app.subagents.spawn(
+                title="Algorithm Complexity", prompt="Analyze quicksort snippet", task_category="coding",
+                permission_mode="full_access",
+            )
+            d_nows = self.app.subagents.wait([r_nows["id"]], timeout_seconds=5)[0]
+            self.assertEqual(d_nows["status"], "completed")
+            self.assertEqual(d_nows["node_id"], s666_nid)
+
+            # 3) Drawing task -> skips AgentRouter (coding only) AND Api666 (coding/research only), routes to AnyRouter (priority 30).
+            r_draw = self.app.subagents.spawn(
+                title="Plot architecture diagram", prompt="Generate vector figure", task_category="drawing",
+                permission_mode="full_access", workspace_dir=str(self.workspace),
+            )
+            d_draw = self.app.subagents.wait([r_draw["id"]], timeout_seconds=5)[0]
+            self.assertEqual(d_draw["status"], "completed")
+            self.assertEqual(d_draw["node_id"], any_nid)
+            self.assertEqual(d_draw["task_category"], "drawing")
+
+            # 4) Research task via MCP where main agent passes exclude_domains=["api666.example"] -> skips AgentRouter & Api666 -> AnyRouter.
+            _, mcp_res = self._mcp("tools/call", {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "title": "Research with domain exclusion",
+                    "prompt": "Summarize findings",
+                    "task_category": "research",
+                    "exclude_domains": ["api666.example"],
+                    "permission_mode": "full_access",
+                    "workspace_dir": str(self.workspace),
+                    "wait": True,
+                },
+            })
+            mcp_reply = json.loads(mcp_res["result"]["content"][0]["text"])
+            self.assertEqual(mcp_reply["status"], "completed")
+            self.assertEqual(mcp_reply["provider_name"], "AnyRouter-Main")
+            self.assertEqual(mcp_reply["task_category"], "research")
+
+            # 5) Blocked keyword on Api666 automatically skips Api666 even without exclude_domains.
+            r_kw = self.app.subagents.spawn(
+                title="Check crawler", prompt="请编写批量爬虫脚本", task_category="research",
+                permission_mode="full_access",
+            )
+            d_kw = self.app.subagents.wait([r_kw["id"]], timeout_seconds=5)[0]
+            self.assertEqual(d_kw["node_id"], any_nid)
+
+            # 6) Explicit node_id cannot bypass domain restrictions.
+            with self.assertRaisesRegex(ValueError, "不满足域名限制策略"):
+                self.app.subagents.spawn(
+                    title="Force wrong site", prompt="Polish essay", task_category="writing",
+                    node_id=ar1_nid, permission_mode="full_access", workspace_dir=str(self.workspace),
+                )
+
+        # 7) Failover guard: if AnyRouter fails with HTTP 502 on a 'drawing' task, scheduler MUST NOT failover to AgentRouter or Api666.
+        failover_calls = []
+
+        def failing_anyrouter(run_id, node, model, *args, **kwargs):
+            failover_calls.append(node["node_id"])
+            raise UpstreamCallError("HTTP 502 Bad Gateway", http_status=502, retryable=True)
+
+        with unittest.mock.patch.object(self.app.subagents, "_run_on_node", side_effect=failing_anyrouter):
+            r_fail = self.app.subagents.spawn(
+                title="Drawing failover guard", prompt="Draw figure", task_category="drawing",
+                permission_mode="full_access", workspace_dir=str(self.workspace),
+            )
+            d_fail = self.app.subagents.wait([r_fail["id"]], timeout_seconds=5)[0]
+        self.assertEqual(d_fail["status"], "failed")
+        self.assertEqual(failover_calls, [any_nid])
+        full_fail = self.app.subagents.get_run(r_fail["id"], include_steps=True)
+        self.assertTrue(any("已按域名限制策略阻止跨站切换" in s["title"] for s in full_fail["steps"]))
+
+        # 8) Resetting domain policy restores unrestricted status.
+        status_del, del_res = self._api("/api/subagents/domains/delete", {"domain": "agentrouter.org"})
+        self.assertEqual(status_del, 200)
+        restored = next(d for d in del_res["domain_policies"] if d["domain"] == "agentrouter.org")
+        self.assertFalse(restored["restricted"])
+
 
 if __name__ == "__main__":
     unittest.main()
