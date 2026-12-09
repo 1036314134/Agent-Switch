@@ -54,9 +54,18 @@ TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 MAX_SSE_SUBSCRIBERS = 32
 RETRYABLE_HTTP_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
 COOLDOWN_HTTP_CODES = frozenset({401, 403, 404, 408, 409, 429, 500, 502, 503, 504})
+MODEL_FALLBACK_HTTP_CODES = frozenset({400, 404, 422, 429, 503})
 _SITE_FAILURE_RE = re.compile(
     r"(?:stream disconnected|error sending request|rate limit|exceeded retry limit|timed? out"
     r"|执行超时|连接|中断|没有收到完成事件|没有返回最终回答|未记录最终回答|未收到最终回答)",
+    re.I,
+)
+_TRANSPORT_FAILURE_RE = re.compile(
+    r"(?:stream disconnected|error sending request|timed? out|执行超时|连接|中断)",
+    re.I,
+)
+_MODEL_FALLBACK_RE = re.compile(
+    r"(?:rate limit|model\b.*(?:not found|not supported|unavailable|invalid|does not exist)|no available channel|暂无可用渠道)",
     re.I,
 )
 MAX_RESULT_TEXT = 128 * 1024
@@ -104,6 +113,36 @@ def _clean_tags(value) -> list[str]:
         if len(result) >= 12:
             break
     return result
+
+
+def _resolve_ordered_models(source_models: list[str], cfg: dict) -> list[str]:
+    """Order synced provider/endpoint models according to saved model_priority, dropping removed models and appending new ones."""
+    raw_prio = cfg.get("model_priority")
+    candidates: list[str] = []
+    if isinstance(raw_prio, list):
+        candidates.extend(str(m).strip() for m in raw_prio if isinstance(m, str) and str(m).strip())
+    legacy_model = cfg.get("model")
+    if isinstance(legacy_model, str) and legacy_model.strip():
+        candidates.append(legacy_model.strip())
+    source_set = set(source_models)
+    ordered: list[str] = []
+    for mid in candidates:
+        if mid in source_set and mid not in ordered:
+            ordered.append(mid)
+    for mid in source_models:
+        if mid not in ordered:
+            ordered.append(mid)
+    return ordered
+
+
+def _can_try_next_model_on_site(http_status: int | None, err_text: str) -> bool:
+    if http_status in (401, 403):
+        return False
+    if http_status in MODEL_FALLBACK_HTTP_CODES:
+        return True
+    if _TRANSPORT_FAILURE_RE.search(err_text or ""):
+        return False
+    return bool(_MODEL_FALLBACK_RE.search(err_text or ""))
 
 
 def _cli_api_mode(protocol: str, mode, *, validate: bool = False) -> str:
@@ -438,15 +477,10 @@ class SubagentManager:
             hidden = bool(cfg.get("hidden", False))
             if hidden and not include_hidden:
                 continue
-            cached = [m for m in (cfg.get("cached_models") or []) if isinstance(m, str) and MODEL_ID.fullmatch(m)]
-            raw_cfg_model = cfg.get("model") if isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"]) else None
-            if cached:
-                selected_model = raw_cfg_model or (prov["model"] if prov["model"] in cached else cached[0])
-                models = model_list(selected_model, cached)
-            else:
-                selected_model = raw_cfg_model or prov["model"]
-                models = model_list(selected_model, [prov["model"], *prov.get("extra_models", [])])
-            new_node = node_id not in rules or set(cfg) == {"cached_models"}
+            source_models = model_list(prov["model"], prov.get("extra_models", []))
+            models = _resolve_ordered_models(source_models, cfg)
+            selected_model = models[0]
+            new_node = node_id not in rules or set(cfg) <= {"cached_models"}
             api_mode = _cli_api_mode(prov["protocol"], cfg.get("api_mode"))
             max_perm = _resolve_node_max_permission(cfg, new_node=new_node)
             with self._lock:
@@ -464,7 +498,7 @@ class SubagentManager:
                 "api_mode": api_mode,
                 "model": selected_model,
                 "available_models": models,
-                "has_cached_models": bool(cached),
+                "model_priority": models,
                 "effort": cfg.get("effort", prov.get("effort", "")),
                 "enabled": not hidden and max_perm in PERMISSION_MODES and bool(cfg.get("enabled", False)),
                 "hidden": hidden,
@@ -486,14 +520,9 @@ class SubagentManager:
                 continue
             node_id = "endpoint:" + ep["id"]
             cfg = rules.get(node_id) if isinstance(rules.get(node_id), dict) else {}
-            cached = [m for m in (cfg.get("cached_models") or []) if isinstance(m, str) and MODEL_ID.fullmatch(m)]
-            raw_cfg_model = cfg.get("model") if isinstance(cfg.get("model"), str) and MODEL_ID.fullmatch(cfg["model"]) else None
-            if cached:
-                selected_model = raw_cfg_model or (ep["model"] if ep["model"] in cached else cached[0])
-                models = model_list(selected_model, cached)
-            else:
-                selected_model = raw_cfg_model or ep["model"]
-                models = model_list(selected_model, [ep["model"], *ep.get("extra_models", [])])
+            source_models = model_list(ep["model"], ep.get("extra_models", []))
+            models = _resolve_ordered_models(source_models, cfg)
+            selected_model = models[0]
             api_mode = _cli_api_mode(ep["protocol"], cfg.get("api_mode", ep.get("api_mode")))
             max_perm = _resolve_node_max_permission({**ep, **cfg})
             with self._lock:
@@ -511,7 +540,7 @@ class SubagentManager:
                 "api_mode": api_mode,
                 "model": selected_model,
                 "available_models": models,
-                "has_cached_models": bool(cached),
+                "model_priority": models,
                 "effort": cfg.get("effort", ep.get("effort", "")),
                 "enabled": max_perm in PERMISSION_MODES and bool(cfg.get("enabled", True)),
                 "hidden": False,
@@ -617,15 +646,6 @@ class SubagentManager:
             url = endpoint + "?" + urllib.parse.urlencode({"pageToken": next_token})
 
         models = sorted(discovered)
-        if models:
-            with self.store.lock:
-                def cache_models(s):
-                    pool_cfg = s["settings"].setdefault("subagent_pool", {})
-                    cur = dict(pool_cfg.get(node_id) or {})
-                    cur["cached_models"] = models[:200]
-                    pool_cfg[node_id] = cur
-                self.store.update(cache_models)
-            self._broadcast("pool_updated", {"node_id": node_id})
         return {
             "node_id": node_id,
             "name": node["name"],
@@ -667,15 +687,36 @@ class SubagentManager:
                 if not isinstance(enabled, bool):
                     raise ValueError("启用开关必须是布尔值。")
             api_mode = _cli_api_mode(node["protocol"], data.get("api_mode", node["api_mode"]), validate=True)
-            model = str(data.get("model", node["model"])).strip()
-            if not model or not MODEL_ID.fullmatch(model):
-                raise ValueError("模型 ID 格式无效。")
-            if node["protocol"] == "gemini" and not re.fullmatch(r"[A-Za-z0-9_.-]+", model):
-                raise ValueError("Gemini 模型 ID 仅支持字母、数字、点、横线和下划线。")
+            allowed_models = list(node["available_models"])
+            if "model_priority" in data:
+                raw_prio = data["model_priority"]
+                if not isinstance(raw_prio, list) or not raw_prio:
+                    raise ValueError("模型优先顺序必须是非空列表。")
+                cleaned_prio: list[str] = []
+                for item_m in raw_prio:
+                    mid = str(item_m or "").strip()
+                    if not mid or not MODEL_ID.fullmatch(mid):
+                        raise ValueError("模型 ID 格式无效。")
+                    if mid not in allowed_models:
+                        raise ValueError(f"模型「{mid}」不在该节点已同步的模型列表中，请先在服务商处添加。")
+                    if mid not in cleaned_prio:
+                        cleaned_prio.append(mid)
+                ordered_models = cleaned_prio + [m for m in allowed_models if m not in cleaned_prio]
+            elif "model" in data:
+                req_model = str(data["model"] or "").strip()
+                if not req_model or not MODEL_ID.fullmatch(req_model):
+                    raise ValueError("模型 ID 格式无效。")
+                if node["protocol"] == "gemini" and not re.fullmatch(r"[A-Za-z0-9_.-]+", req_model):
+                    raise ValueError("Gemini 模型 ID 仅支持字母、数字、点、横线和下划线。")
+                if req_model not in allowed_models:
+                    raise ValueError(f"模型「{req_model}」不在该节点已同步的模型列表中，请先在服务商处添加。")
+                ordered_models = [req_model, *[m for m in allowed_models if m != req_model]]
+            else:
+                ordered_models = allowed_models
+            model = ordered_models[0]
             effort = str(data.get("effort", node["effort"])).strip()
             if effort and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", effort):
                 raise ValueError("思考强度格式无效。")
-            old_rule = self._pool_map(self.store.read()).get(node_id) or {}
             try:
                 max_conc = int(data.get("max_concurrency", node["max_concurrency"]))
                 priority = int(data.get("priority", node["priority"]))
@@ -691,11 +732,11 @@ class SubagentManager:
             max_perm = _requested_node_permission(data, node["max_permission_mode"])
             enabled = _node_enabled(data, enabled, max_perm)
             tags = _clean_tags(data.get("tags", node["tags"]))
-            old_cached = old_rule.get("cached_models")
             entry = {
                 "enabled": enabled,
                 "api_mode": api_mode,
                 "model": model,
+                "model_priority": ordered_models,
                 "effort": effort,
                 "tags": tags,
                 "max_concurrency": max_conc,
@@ -706,8 +747,6 @@ class SubagentManager:
             }
             if hidden:
                 entry["hidden"] = True
-            if isinstance(old_cached, list) and old_cached:
-                entry["cached_models"] = old_cached[:200]
             self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).__setitem__(node_id, entry))
         updated = self._find_node(node_id, include_hidden=True)
         self._broadcast("pool_updated", {"node_id": node_id})
@@ -777,10 +816,12 @@ class SubagentManager:
                 "effort": effort,
                 "has_key": True,
             }
+            pool_models = _resolve_ordered_models(model_list(model, extra_models), old_rule)
             pool_entry = {
                 "enabled": enabled,
                 "api_mode": api_mode,
-                "model": model,
+                "model": pool_models[0],
+                "model_priority": pool_models,
                 "effort": effort,
                 "tags": _clean_tags(data.get("tags", old_rule.get("tags", []))),
                 "max_concurrency": max(1, min(16, int(max_concurrency))),
@@ -1030,16 +1071,12 @@ class SubagentManager:
 
     @staticmethod
     def _resolve_node_model(node: dict, requested_model: str | None, *, explicit_node: bool = False) -> str:
-        """Select model after the site is chosen: use requested_model only if supported on this site."""
+        """Select model after the site is chosen: use requested_model if synced on this site, else #1 priority model."""
         req = str(requested_model or "").strip()
-        if not req or not MODEL_ID.fullmatch(req):
-            return node["model"]
         available = node.get("available_models") or [node["model"]]
-        if req in available:
+        if req and MODEL_ID.fullmatch(req) and req in available:
             return req
-        if explicit_node and not node.get("has_cached_models"):
-            return req
-        return node["model"]
+        return available[0]
 
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
                      exclude: set[str] | None = None,
@@ -1555,10 +1592,6 @@ class SubagentManager:
                 "upstream_http_error" if http_status else f"{mode}_failed",
                 usage_source=usage_src if usage_obj else None,
             )
-            if http_status in COOLDOWN_HTTP_CODES or bool(_SITE_FAILURE_RE.search(err_text)):
-                with self._sched_cond:
-                    self._cooldowns[node["node_id"]] = time.monotonic() + node["cooldown_seconds"]
-                self._broadcast("pool_updated", {"node_id": node["node_id"]})
             raise UpstreamCallError(
                 err_text,
                 http_status=http_status,
@@ -1649,6 +1682,16 @@ class SubagentManager:
                 "reasoning_tokens": acc_usage["reasoning_tokens"],
             }
 
+        def mark_node_cooldown(target_node: dict, exc: UpstreamCallError):
+            if exc.http_status in COOLDOWN_HTTP_CODES or bool(_SITE_FAILURE_RE.search(str(exc))):
+                with self._sched_cond:
+                    self._cooldowns[target_node["node_id"]] = time.monotonic() + target_node["cooldown_seconds"]
+                self._broadcast("pool_updated", {"node_id": target_node["node_id"]})
+
+        def site_candidate_models(target_node: dict, start_model: str) -> list[str]:
+            avail = list(target_node.get("available_models") or [start_model])
+            return [start_model, *[m for m in avail if m != start_model]]
+
         exec_state = {"side_effect": False}
         current_node = node
         current_model = model
@@ -1658,29 +1701,61 @@ class SubagentManager:
         tried_nodes: set[str] = {node["node_id"]}
         try:
             while True:
-                reset_attempt_usage()
-                attempt_prompt = prompt
-                if failover_source and exec_state["side_effect"]:
-                    attempt_prompt = (
-                        "[System Note: A previous attempt on another upstream node was interrupted by an upstream "
-                        "connection/service failure. Inspect existing workspace files before repeating completed work.]\n\n"
-                        + prompt
-                    )
                 acquired_node_id = current_node["node_id"]
                 self._acquire_slot(run_id, current_node, permission_mode, cancel_event)
                 try:
-                    self._update_run(
-                        run_id, only_if_active=True, status="running", started_at=utc_now(),
-                        current_action=f"启动 CLI 直连 · {current_node['name']} ({current_model})",
-                    )
-                    result = self._run_on_node(
-                        run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
-                        workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
-                    )
-                    break
-                except UpstreamCallError as exc:
-                    if not allow_failover or not exc.retryable or cancel_event.is_set() or self._closing:
-                        raise
+                    models_to_try = site_candidate_models(current_node, current_model)
+                    last_exc: UpstreamCallError | None = None
+                    result = None
+                    for model_idx, candidate_model in enumerate(models_to_try):
+                        current_model = candidate_model
+                        reset_attempt_usage()
+                        attempt_prompt = prompt
+                        if (failover_source or model_idx > 0) and exec_state["side_effect"]:
+                            attempt_prompt = (
+                                "[System Note: A previous attempt on another upstream node/model was interrupted by an upstream "
+                                "connection/service failure. Inspect existing workspace files before repeating completed work.]\n\n"
+                                + prompt
+                            )
+                        self._update_run(
+                            run_id, only_if_active=True, status="running", started_at=utc_now(),
+                            model=current_model,
+                            current_action=f"启动 CLI 直连 · {current_node['name']} ({current_model})",
+                        )
+                        try:
+                            result = self._run_on_node(
+                                run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
+                                workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
+                            )
+                            last_exc = None
+                            break
+                        except UpstreamCallError as exc:
+                            last_exc = exc
+                            has_next_model = model_idx + 1 < len(models_to_try)
+                            if (
+                                has_next_model
+                                and allow_failover
+                                and exc.retryable
+                                and not cancel_event.is_set()
+                                and not self._closing
+                                and _can_try_next_model_on_site(exc.http_status, str(exc))
+                            ):
+                                next_site_model = models_to_try[model_idx + 1]
+                                self._add_step(
+                                    run_id,
+                                    "retry",
+                                    f"切换同站备选模型：{current_model} → {next_site_model}",
+                                    f"站点：{current_node['name']}\n原因：{exc}",
+                                )
+                                continue
+                            mark_node_cooldown(current_node, exc)
+                            break
+
+                    if last_exc is None and result is not None:
+                        break
+                    assert last_exc is not None
+                    if not allow_failover or not last_exc.retryable or cancel_event.is_set() or self._closing:
+                        raise last_exc
                     next_node = self._select_failover_node(
                         exclude=tried_nodes,
                         tags=requested_tags,
@@ -1688,7 +1763,7 @@ class SubagentManager:
                         api_mode=current_node["api_mode"],
                     )
                     if next_node is None:
-                        raise
+                        raise last_exc
                     prev_name = current_node["name"]
                     failover_source = failover_source or origin_node_name
                     tried_nodes.add(next_node["node_id"])
@@ -1698,7 +1773,7 @@ class SubagentManager:
                         run_id,
                         "failover",
                         f"切换公益站：{prev_name} → {next_node['name']}",
-                        f"原因：{exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
+                        f"原因：{last_exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
                     )
                     self._update_run(
                         run_id,

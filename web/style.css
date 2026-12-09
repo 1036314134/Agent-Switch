@@ -519,6 +519,14 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-model-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .sa-inline-picker{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .sa-inline-picker select{flex:1;min-width:180px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;font-size:12px;background:#fff;color:var(--ink)}
+.sa-priority-box{display:grid;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:#fafbfe}
+.sa-priority-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--ink)}
+.sa-priority-list{display:grid;gap:6px;max-height:240px;overflow:auto}
+.sa-priority-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid #eceef5;border-radius:8px;background:#fff;font-size:12px}
+.sa-priority-item.is-first{border-color:#c4bef6;background:#f5f3ff}
+.sa-priority-left{display:flex;align-items:center;gap:8px;min-width:0}
+.sa-priority-left code{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#2e364a;overflow-wrap:anywhere}
+.sa-priority-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}
 .sa-hidden-pool{margin-top:16px;border:1px dashed var(--switch-edge);border-radius:10px;background:#fafbfe;padding:10px 14px}
 .sa-hidden-pool summary{cursor:pointer;font-size:12px;color:#5c6578;font-weight:500;list-style:none;display:flex;align-items:center;gap:6px}
 .sa-hidden-pool summary::before{content:"▸";font-size:10px;transition:transform .12s}

@@ -588,8 +588,14 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(oai_models["models"], ["gpt-6.1-sol", "gpt-6.2-sol"])
         _, gem_models = self._api("/api/subagents/pool/models", {"node_id": "endpoint:" + ep_gem["id"]})
         self.assertEqual(gem_models["models"], ["gemini-4-carbon", "gemini-4-neon"])
+        # Endpoint candidate models only change when saved explicitly on the endpoint
+        self.app.subagents.save_endpoint({
+            "id": ep_oai["id"], "name": "ModelSiteOAI", "protocol": "openai", "api_mode": "codex_cli",
+            "base_url": self.upstream.origin, "model": "gpt-6.1-sol", "extra_models": ["gpt-6.2-sol"],
+            "priority": 10, "max_permission_mode": "workspace_write", "enabled": True,
+        })
         pool_map = {n["node_id"]: n for n in self.app.subagents.list_pool()}
-        self.assertIn("gpt-6.2-sol", pool_map["endpoint:" + ep_oai["id"]]["available_models"])
+        self.assertEqual(pool_map["endpoint:" + ep_oai["id"]]["available_models"], ["gpt-6.1-sol", "gpt-6.2-sol"])
 
         old_url = self.app.mcp.endpoint_url()
         self._api("/api/subagents/mcp/rotate-key", {})
@@ -864,7 +870,7 @@ class SubagentTests(unittest.TestCase):
         self.assertIn("VERIFY_RUNTIME_STDOUT_999", Path(vr["quarantined_log_path"]).read_text(encoding="utf-8"))
         self.assertTrue(Path(reply["quarantine"]["dir"]).is_relative_to(external_q))
 
-    def test_site_first_priority_routing_and_cached_model_hygiene(self):
+    def test_provider_model_sync_priority_order_and_intrasite_fallback(self):
         p_any = self.app.save_provider({
             "client": "codex", "name": "AnyrouterSite", "protocol": "openai",
             "base_url": self.upstream.origin, "model": "gpt-6.1-sol",
@@ -872,8 +878,8 @@ class SubagentTests(unittest.TestCase):
         })["provider"]
         p_chat = self.app.save_provider({
             "client": "codex", "name": "ChatflowsSite", "protocol": "openai",
-            "base_url": self.upstream.origin, "model": "gpt-6.2-sol",
-            "extra_models": ["gpt-6.2-astra"], "api_key": "sk-chat",
+            "base_url": self.upstream.origin, "model": "gpt-6.1-sol",
+            "extra_models": ["gpt-6-astra"], "api_key": "sk-chat",
         })["provider"]
         p_agent = self.app.save_provider({
             "client": "codex", "name": "AgentrouterSite", "protocol": "openai",
@@ -884,10 +890,11 @@ class SubagentTests(unittest.TestCase):
         chat_nid = "provider:" + p_chat["id"]
         agent_nid = "provider:" + p_agent["id"]
 
+        # Stale cached_models on a reused provider must be ignored in favor of the provider's own synced model list.
         self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).update({
             any_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.1-sol", "priority": 10, "max_permission_mode": "full_access"},
             chat_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.1-sol", "priority": 40, "max_permission_mode": "full_access",
-                       "cached_models": ["gpt-6-astra", "gpt-6.1-sol"]},
+                       "cached_models": ["stale-cached-only"]},
             agent_nid: {"enabled": True, "api_mode": "codex_cli", "model": "gpt-6.2-sol", "priority": 50, "max_permission_mode": "full_access"},
         }))
 
@@ -896,9 +903,28 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual([n["priority"] for n in mcp_nodes], [10, 40, 50])
         chat_entry = next(n for n in mcp_nodes if n["node_id"] == chat_nid)
         self.assertEqual(chat_entry["available_models"], ["gpt-6.1-sol", "gpt-6-astra"])
-        self.assertNotIn("gpt-6.2-sol", chat_entry["available_models"])
+        self.assertNotIn("stale-cached-only", chat_entry["available_models"])
 
-        # Site-first: even if caller passes model="gpt-6.2-sol", priority-10 AnyrouterSite wins first and adapts to gpt-6.1-sol
+        # Reorder model_priority on ChatflowsSite via policy update; unknown models must be rejected.
+        with self.assertRaisesRegex(ValueError, "不在该节点已同步的模型列表"):
+            self.app.subagents.update_pool_node({"node_id": chat_nid, "model_priority": ["not-on-provider"]})
+        updated_chat = self.app.subagents.update_pool_node({
+            "node_id": chat_nid, "model_priority": ["gpt-6-astra", "gpt-6.1-sol"],
+        })["node"]
+        self.assertEqual(updated_chat["model"], "gpt-6-astra")
+        self.assertEqual(updated_chat["available_models"], ["gpt-6-astra", "gpt-6.1-sol"])
+
+        # Editing the provider in Codex (adding gpt-6.3-pro and removing gpt-6-astra) syncs live to the Subagent pool.
+        self.app.save_provider({
+            "id": p_chat["id"], "client": "codex", "name": "ChatflowsSite", "protocol": "openai",
+            "base_url": self.upstream.origin, "model": "gpt-6.1-sol",
+            "extra_models": ["gpt-6.3-pro"],
+        })
+        synced_chat = next(n for n in self.app.subagents.list_pool() if n["node_id"] == chat_nid)
+        self.assertEqual(synced_chat["model"], "gpt-6.1-sol")
+        self.assertEqual(synced_chat["available_models"], ["gpt-6.1-sol", "gpt-6.3-pro"])
+
+        # Site-first: even if caller passes model="gpt-6.2-sol", priority-10 AnyrouterSite wins first and adapts to #1 model.
         r_prio = self.app.subagents.spawn(
             title="Priority first", prompt="check", model="gpt-6.2-sol",
             permission_mode="full_access", workspace_dir=str(self.workspace),
@@ -908,23 +934,26 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(done_prio["node_id"], any_nid)
         self.assertEqual(done_prio["model"], "gpt-6.1-sol")
 
-        # If the chosen priority-10 site DOES support the requested model, keep it
-        r_supported = self.app.subagents.spawn(
-            title="Supported model on priority site", prompt="check", model="gpt-6-astra",
-            permission_mode="full_access", workspace_dir=str(self.workspace),
-        )
-        done_sup = self.app.subagents.wait([r_supported["id"]], timeout_seconds=10)[0]
-        self.assertEqual(done_sup["node_id"], any_nid)
-        self.assertEqual(done_sup["model"], "gpt-6-astra")
+        # Intra-site model priority fallback: if #1 model hits HTTP 429 on AnyrouterSite, #2 model (gpt-6-astra) runs on the same site.
+        real_run_node = self.app.subagents._run_on_node
+        seen_attempts = []
 
-        # Pinned node with verified cached_models rejects unsupported gpt-6.2-sol and adapts to gpt-6.1-sol instead of 404
-        r_chat = self.app.subagents.spawn(
-            title="Pinned chatflows", prompt="check", node_id=chat_nid, model="gpt-6.2-sol",
-            permission_mode="full_access", workspace_dir=str(self.workspace),
-        )
-        done_chat = self.app.subagents.wait([r_chat["id"]], timeout_seconds=10)[0]
-        self.assertEqual(done_chat["node_id"], chat_nid)
-        self.assertEqual(done_chat["model"], "gpt-6.1-sol")
+        def tracked_run(run_id, node, model, *args, **kwargs):
+            seen_attempts.append((node["node_id"], model))
+            if model == "gpt-6.1-sol":
+                from agent_switch.subagents import UpstreamCallError
+                raise UpstreamCallError("HTTP 429 exceeded token rate limit", http_status=429, retryable=True)
+            return real_run_node(run_id, node, model, *args, **kwargs)
+
+        with unittest.mock.patch.object(self.app.subagents, "_run_on_node", side_effect=tracked_run):
+            r_fb = self.app.subagents.spawn(
+                title="Intrasite fallback", prompt="check",
+                permission_mode="full_access", workspace_dir=str(self.workspace),
+            )
+            done_fb = self.app.subagents.wait([r_fb["id"]], timeout_seconds=10)[0]
+        self.assertEqual(done_fb["status"], "completed")
+        self.assertEqual(seen_attempts, [(any_nid, "gpt-6.1-sol"), (any_nid, "gpt-6-astra")])
+        self.assertEqual(done_fb["model"], "gpt-6-astra")
 
 
 if __name__ == "__main__":

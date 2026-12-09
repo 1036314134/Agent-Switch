@@ -2225,9 +2225,11 @@
         const identity = switchIdentity(node.name, node.base_url, badgeText, node.protocol);
         const tagsText = node.tags?.length ? " · 标签：" + node.tags.join(", ") : "";
         const permText = node.permission_review_required ? "旧权限已停用，请在策略中重新选择" : saPermLabels[node.max_permission_mode];
+        const modelCount = arr(node.available_models).length;
+        const modelSummary = modelCount > 1 ? `${node.model}（共 ${modelCount} 个按序候选）` : node.model;
         const meta = append(
           el("div", "switch-row-meta"),
-          el("strong", "", `${node.model} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
+          el("strong", "", `${modelSummary} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
           el("span", "", `并发 ${node.active_runs}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority} · 上限：${permText}${tagsText}`),
         );
 
@@ -2257,13 +2259,6 @@
         const actions = append(
           el("div", "card-actions"),
           toggleLabel,
-          button("获取模型", (_, b) => busy(b, async () => {
-            const res = await api("/api/subagents/pool/models", { node_id: node.node_id }, 30000);
-            if (res.pool) subagentsState.pool = arr(res.pool);
-            if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
-            renderSubagents();
-            subagentModelsDialog(node, res);
-          }, "获取中"), "button"),
           button("策略", () => subagentPolicyDialog(node), "button"),
         );
         if (!node.healthy) {
@@ -2395,51 +2390,12 @@
     updateSubagentStreamPill();
   }
 
-  function subagentModelsDialog(node, data) {
-    const models = arr(data?.models);
-    const wrap = el("div", "sa-models-modal");
-    const search = el("input", "sa-models-search");
-    search.type = "search";
-    search.placeholder = `搜索模型 ID（共 ${models.length} 个）…`;
-    search.autocomplete = "off";
-    const list = el("div", "sa-models-list");
-
-    const renderList = () => {
-      const q = search.value.trim().toLowerCase();
-      const filtered = q ? models.filter((m) => m.toLowerCase().includes(q)) : models;
-      if (!filtered.length) {
-        list.replaceChildren(el("p", "muted", models.length ? "没有匹配的模型 ID。" : "该公益站返回了空列表，可在「策略」中手动填写模型 ID。"));
-        return;
-      }
-      list.replaceChildren(...filtered.map((mid) => {
-        const isCurrent = mid === node.model;
-        const row = el("div", "sa-model-item" + (isCurrent ? " is-current" : ""));
-        row.append(
-          el("code", "", mid),
-          isCurrent
-            ? tag("当前模型", "good")
-            : button("设为当前模型", (_, b) => busy(b, async () => {
-              const res = await api("/api/subagents/pool/update", { node_id: node.node_id, model: mid });
-              subagentsState.pool = arr(res.pool);
-              if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
-              node.model = mid;
-              renderSubagents();
-              renderList();
-              toast(`已将「${node.name}」的 Subagent 模型切换为 ${mid}。`);
-            }, "保存中"), "button compact"),
-        );
-        return row;
-      }));
-    };
-
-    search.addEventListener("input", renderList);
-    renderList();
-    const footer = append(el("div", "form-footer"), button("关闭", closeModal, "button primary"));
-    append(wrap, notice(`已从「${node.name}」拉取到 ${models.length} 个可用模型并缓存到本地候选列表（仅本次手动触发，不会自动请求）。`), search, list, footer);
-    openModal("可用模型列表 · " + node.name, `${node.protocol === "gemini" ? "Gemini /v1beta/models" : "OpenAI /v1/models"} 实时查询结果`, wrap);
-  }
-
   function subagentPolicyDialog(node) {
+    const initialModels = arr(node.model_priority).length
+      ? [...arr(node.model_priority)]
+      : (arr(node.available_models).length ? [...arr(node.available_models)] : [node.model]);
+    let modelOrder = [...initialModels];
+
     const { form, footer } = modalForm("保存策略", async (formNode) => {
       const v = formObject(formNode);
       const maxConc = Number(v.max_concurrency);
@@ -2451,7 +2407,8 @@
       const res = await api("/api/subagents/pool/update", {
         node_id: node.node_id,
         enabled: formNode.elements.enabled.checked,
-        model: v.model.trim(),
+        model: modelOrder[0],
+        model_priority: modelOrder,
         api_mode: v.api_mode,
         effort: v.effort.trim(),
         tags: v.tags,
@@ -2468,32 +2425,77 @@
     });
     const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node.enabled }), el("span", "", "允许将此链接作为 Subagent 调用"));
     const apiOptions = saApiModeOptions(node.protocol);
-    const modelField = field("模型 ID", "model", { value: node.model, required: true, help: node.available_models?.length > 1 ? `已登记/缓存 ${node.available_models.length} 个模型，也可点击下方按钮实时获取。` : "填写该站支持的模型 ID，或点击下方按钮获取。" });
-    const modelPicker = el("div", "sa-inline-picker full-width");
-    const populateSelect = (models) => {
-      if (!models.length) return;
-      const sel = el("select");
-      sel.append(new Option(`快速选择模型（共 ${models.length} 个）…`, ""));
-      models.forEach((m) => sel.append(new Option(m, m)));
-      sel.addEventListener("change", () => { if (sel.value) $("input", modelField).value = sel.value; });
-      const oldSel = $("select", modelPicker);
-      if (oldSel) oldSel.replaceWith(sel); else modelPicker.append(sel);
+
+    const priorityBox = el("div", "sa-priority-box full-width");
+    const priorityHead = el("div", "sa-priority-head");
+    priorityHead.append(el("strong", "", `模型优先顺序（共 ${modelOrder.length} 个）`));
+    if (node.source_kind === "provider") {
+      const srcProvider = state.providers.find((p) => p.id === node.provider_id);
+      if (srcProvider) {
+        priorityHead.append(button("去服务商添加/管理模型 ↗", () => {
+          closeModal();
+          providerDialog(srcProvider.client, srcProvider);
+        }, "button subtle compact"));
+      }
+    } else {
+      priorityHead.append(button("编辑节点模型 ↗", () => {
+        closeModal();
+        subagentEndpointDialog(node);
+      }, "button subtle compact"));
+    }
+    const priorityList = el("div", "sa-priority-list");
+    const renderModelOrder = () => {
+      priorityList.replaceChildren(...modelOrder.map((mid, idx) => {
+        const item = el("div", "sa-priority-item" + (idx === 0 ? " is-first" : ""));
+        const left = append(
+          el("div", "sa-priority-left"),
+          tag(idx === 0 ? "#1 首选" : `#${idx + 1}`, idx === 0 ? "good" : "neutral"),
+          el("code", "", mid),
+        );
+        item.append(left);
+        if (modelOrder.length > 1) {
+          const btns = el("div", "sa-priority-actions");
+          if (idx > 0) {
+            btns.append(button("置顶", () => {
+              modelOrder = [mid, ...modelOrder.filter((_, i) => i !== idx)];
+              renderModelOrder();
+            }, "button subtle compact"));
+          }
+          const upBtn = button("↑", () => {
+            if (idx <= 0) return;
+            [modelOrder[idx - 1], modelOrder[idx]] = [modelOrder[idx], modelOrder[idx - 1]];
+            renderModelOrder();
+          }, "button subtle compact");
+          upBtn.disabled = idx === 0;
+          upBtn.title = "上移优先级";
+          const downBtn = button("↓", () => {
+            if (idx >= modelOrder.length - 1) return;
+            [modelOrder[idx], modelOrder[idx + 1]] = [modelOrder[idx + 1], modelOrder[idx]];
+            renderModelOrder();
+          }, "button subtle compact");
+          downBtn.disabled = idx === modelOrder.length - 1;
+          downBtn.title = "下移优先级";
+          btns.append(upBtn, downBtn);
+          item.append(btns);
+        }
+        return item;
+      }));
     };
-    const fetchBtn = button("从该站获取模型列表", (_, b) => busy(b, async () => {
-      const res = await api("/api/subagents/pool/models", { node_id: node.node_id }, 30000);
-      if (res.pool) subagentsState.pool = arr(res.pool);
-      populateSelect(arr(res.models));
-      toast(res.message);
-    }, "获取中"), "button subtle compact");
-    modelPicker.append(fetchBtn);
-    if (node.available_models?.length > 1) populateSelect(node.available_models);
+    renderModelOrder();
+    const syncNote = el(
+      "small",
+      "field-help",
+      node.source_kind === "provider"
+        ? "候选模型与所属 Codex / Antigravity 服务商实时同步（新增或移除模型请在服务商处操作）。调度时优先使用 #1 模型，遇限流或渠道不可用时按此顺序依次回退。"
+        : "调度时优先使用 #1 模型，遇限流或渠道不可用时按此顺序依次回退。如需增删模型请在节点「编辑」中操作。",
+    );
+    priorityBox.append(priorityHead, priorityList, syncNote);
 
     const grid = append(
       el("div", "form-grid"),
       enabledRow,
-      modelField,
-      field(node.protocol === "openai" ? "OpenAI 接口模式" : "接口模式", "api_mode", { value: node.api_mode || apiOptions[0][0], options: apiOptions, help: node.protocol === "openai" ? "Exec 在后台运行。可见终端自动带入任务，两种模式均可在成员监控查看进度和结果。" : undefined }),
-      modelPicker,
+      priorityBox,
+      field(node.protocol === "openai" ? "OpenAI 接口模式" : "接口模式", "api_mode", { value: node.api_mode || apiOptions[0][0], options: apiOptions, full: true, help: node.protocol === "openai" ? "Exec 在后台运行。可见终端自动带入任务，两种模式均可在成员监控查看进度和结果。" : undefined }),
       field("最高允许权限（免审批直通）", "max_permission_mode", { value: node.permission_review_required ? "" : node.max_permission_mode, options: saPermOptions, required: true, full: true, help: node.permission_review_required ? "旧权限已停用。请选择新的权限，并勾选允许调用以重新启用节点。" : "该权限是此节点可接受的任务权限上限。" }),
       field("思考强度（可选）", "effort", { value: node.effort, placeholder: "例如 low / medium / high", help: "留空则继承服务商配置；若服务商也留空则不发送推理强度参数。" }),
       field("用途标签（逗号分隔）", "tags", { value: arr(node.tags).join(", "), placeholder: "例如 coding, review, fast" }),
@@ -2502,7 +2504,7 @@
       field("429/5xx 熔断冷却（秒）", "cooldown_seconds", { type: "number", min: 5, max: 600, step: 1, value: node.cooldown_seconds, required: true, help: "遇限流或上游故障时暂停自动分配的时长（5-600）。" }),
     );
     append(form, grid, footer);
-    openModal("配置 Subagent 策略 · " + node.name, "保存策略不会发起上游测试；仅手动点击「从该站获取模型列表」时才会查询模型目录。", form);
+    openModal("配置 Subagent 策略 · " + node.name, "设置该节点的模型优先顺序、并发与权限上限；保存策略不会发起任何上游请求。", form);
   }
 
   function subagentSettingsDialog() {
@@ -2548,18 +2550,24 @@
   }
 
   function subagentEndpointDialog(node = null) {
+    const modelsEditor = providerModelEditor({
+      model: node?.model || "",
+      extra_models: arr(node?.available_models).filter((m) => m !== node?.model),
+    });
     const { form, footer } = modalForm(node ? "保存修改" : "添加公益站节点", async (formNode) => {
       const v = formObject(formNode);
       const maxConc = Number(v.max_concurrency);
       const priority = Number(v.priority);
       if (!Number.isInteger(maxConc) || maxConc < 1 || maxConc > 16) throw new Error("并发上限必须是 1 至 16 的整数。");
       if (!Number.isInteger(priority) || priority < 1 || priority > 999) throw new Error("优先级必须是 1 至 999 的整数。");
+      const modelValues = modelsEditor.values();
       const payload = {
         name: v.name.trim(),
         protocol: v.protocol,
         api_mode: v.api_mode,
         base_url: v.base_url.trim(),
-        model: v.model.trim(),
+        model: modelValues.model,
+        extra_models: modelValues.extra_models,
         effort: v.effort.trim(),
         tags: v.tags,
         max_concurrency: maxConc,
@@ -2598,7 +2606,7 @@
       modeField,
       field("API 地址", "base_url", { value: node?.base_url || "", placeholder: "https://example.com/v1", required: true, full: true }),
       field("API 密钥", "api_key", { type: "password", placeholder: node ? "留空保持已保存密钥不变" : "sk-... 或 AIza...", required: !node, full: true }),
-      field("默认模型 ID", "model", { value: node?.model || "", placeholder: "例如 gpt-4.1-mini / gemini-2.5-pro", required: true }),
+      modelsEditor.section,
       field("思考强度（可选）", "effort", { value: node?.effort || "", placeholder: "留空默认" }),
       field("最高允许权限（免审批直通）", "max_permission_mode", { value: node?.permission_review_required ? "" : (node?.max_permission_mode || "workspace_write"), options: saPermOptions, required: true, full: true }),
       field("用途标签（可选）", "tags", { value: arr(node?.tags).join(", "), placeholder: "fast, review, research" }),
