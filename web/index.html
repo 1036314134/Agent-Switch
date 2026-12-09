@@ -23,7 +23,13 @@
           </svg><span>总览</span>
         </button>
         <!-- ChatGPT artwork: https://chatgpt.com/cdn/assets/favicon-180x180.9e0103ce69.png (OpenAI). -->
-        <button class="nav-item" data-page="codex" aria-label="Codex" title="Codex"><img class="nav-icon product-icon" src="/codex.png" alt=""><span>Codex</span></button>
+        <div class="nav-group">
+          <button class="nav-item" id="codex-menu" aria-label="Codex" title="Codex" aria-controls="codex-submenu" aria-expanded="false"><img class="nav-icon product-icon" src="/codex.png" alt=""><span>Codex</span></button>
+          <div class="nav-submenu" id="codex-submenu" role="group" aria-label="Codex" hidden>
+            <button class="nav-subitem" data-page="codex">Codex App</button>
+            <button class="nav-subitem" data-page="codex-cli">Codex CLI</button>
+          </div>
+        </div>
         <!-- Antigravity artwork: https://antigravity.google/press (Icon - Full Color). -->
         <button class="nav-item" data-page="antigravity" aria-label="Antigravity" title="Antigravity"><img class="nav-icon product-icon" src="/antigravity.svg" alt=""><span>Antigravity</span></button>
         <button class="nav-item" data-page="subagents" aria-label="Subagent 调度" title="Subagent 调度">
@@ -64,8 +70,8 @@
           <div class="two-columns lower-overview"><div class="panel"><div class="panel-heading"><div><h2>最近签到</h2><p>以各站配置的时区判断签到日。</p></div><button class="button subtle" data-go="checkin">管理站点 ↗</button></div><div id="overview-checkins"></div></div><div class="panel info-panel"><span class="info-icon" aria-hidden="true">◎</span><h2>看见调用的依据</h2><p>请求模型来自本地请求，返回模型来自服务端响应。思考强度展示实际请求参数和服务端回传值；缺少证据的字段显示“未知”。</p><p class="muted">返回的模型名称由服务商声明，无法单凭名称独立验证底层模型。Token 与费用也会注明数据来源。</p><button class="button subtle" data-go="usage">查看调用明细 ↗</button></div></div>
         </section>
         <section id="page-codex" class="page switch-page" aria-labelledby="title-codex" hidden>
-          <header class="switch-heading"><div class="switch-product"><img src="/codex.png" alt=""><h1 id="title-codex">Codex</h1></div><button class="button switch-add" data-action="provider-add" data-client="codex">＋ 添加服务商</button></header>
-          <div class="switch-bar"><div class="switch-tabs" role="tablist" aria-label="Codex 管理视图">
+          <header class="switch-heading"><div class="switch-product"><img src="/codex.png" alt=""><h1 id="title-codex">Codex App</h1></div><button class="button switch-add" data-action="provider-add" data-client="codex">＋ 添加服务商</button></header>
+          <div class="switch-bar"><div class="switch-tabs" role="tablist" aria-label="Codex App 管理视图">
             <button role="tab" id="codex-providers-tab" aria-controls="codex-providers-pane" aria-selected="true">服务商</button>
             <button role="tab" id="codex-accounts-tab" aria-controls="codex-accounts-pane" aria-selected="false" tabindex="-1">官方账号</button>
             <button role="tab" id="codex-group-tab" aria-controls="codex-group-pane" aria-selected="false" tabindex="-1">模型聚合</button>
@@ -74,7 +80,7 @@
           <div role="tabpanel" id="codex-providers-pane" aria-labelledby="codex-providers-tab" tabindex="0">
             <div class="switch-pane-toolbar"><h2>API 服务商 <span id="codex-providers-count"></span></h2><label class="switch-route">启用方式<select id="codex-route"><option value="direct">直连服务商</option><option value="proxy">通过本地代理</option></select></label></div>
             <div class="switch-list" id="codex-providers"></div>
-            <p class="switch-hint">直连服务商不写入自定义模型目录（保留 Codex 原生提示词）；通过本地代理会写入模型目录并记录调用。启用时会备份当前配置，切换后请重启 Codex。</p>
+            <p class="switch-hint">作用于默认 <code>~/.codex</code> 配置目录（Codex 桌面应用），不影响独立 Codex CLI 的供应商设置。直连服务商不写入自定义模型目录；通过本地代理会写入模型目录并记录调用。</p>
           </div>
           <div role="tabpanel" id="codex-accounts-pane" aria-labelledby="codex-accounts-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar"><h2>官方账号 <span id="codex-accounts-count"></span></h2><div class="switch-actions"><button class="button" id="codex-login-button">登录新账号</button><button class="button" id="codex-save-button">保存当前账号</button></div></div>
@@ -83,6 +89,29 @@
           <div role="tabpanel" id="codex-group-pane" aria-labelledby="codex-group-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar"><h2>模型聚合</h2><button class="button" id="codex-aggregation-config">配置聚合</button></div>
             <div id="codex-aggregation-status"></div>
+          </div>
+        </section>
+        <section id="page-codex-cli" class="page switch-page" aria-labelledby="title-codex-cli" hidden>
+          <header class="switch-heading"><div class="switch-product"><img src="/codex.png" alt=""><h1 id="title-codex-cli">Codex CLI</h1></div><div class="heading-actions"><button class="button" id="codex-cli-terminal-button" title="打开绑定独立目录的 PowerShell 终端">打开 CLI 终端 ↗</button><button class="button switch-add" data-action="provider-add" data-client="codex">＋ 添加服务商</button></div></header>
+          <div class="switch-bar"><div class="switch-tabs" role="tablist" aria-label="Codex CLI 管理视图">
+            <button role="tab" id="codex-cli-providers-tab" aria-controls="codex-cli-providers-pane" aria-selected="true">服务商</button>
+            <button role="tab" id="codex-cli-accounts-tab" aria-controls="codex-cli-accounts-pane" aria-selected="false" tabindex="-1">官方账号</button>
+            <button role="tab" id="codex-cli-group-tab" aria-controls="codex-cli-group-pane" aria-selected="false" tabindex="-1">模型聚合</button>
+          </div><div class="switch-connection" id="codex-cli-status"></div></div>
+          <div class="codex-cli-shim-bar" id="codex-cli-shim-bar"></div>
+          <div id="codex-cli-warnings"></div><div id="codex-cli-logins"></div>
+          <div role="tabpanel" id="codex-cli-providers-pane" aria-labelledby="codex-cli-providers-tab" tabindex="0">
+            <div class="switch-pane-toolbar"><h2>API 服务商 <span id="codex-cli-providers-count"></span></h2><label class="switch-route">启用方式<select id="codex-cli-route"><option value="direct">直连服务商</option><option value="proxy">通过本地代理</option></select></label></div>
+            <div class="switch-list" id="codex-cli-providers"></div>
+            <p class="switch-hint">与 Codex App 共享同一服务商与官方账号池，但仅读写独立的 <code>~/.codex-cli</code> 目录（自动共享 Skills、AGENTS.md 与沙盒），保持桌面 App 供应商不变。</p>
+          </div>
+          <div role="tabpanel" id="codex-cli-accounts-pane" aria-labelledby="codex-cli-accounts-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar"><h2>官方账号 <span id="codex-cli-accounts-count"></span></h2><div class="switch-actions"><button class="button" id="codex-cli-login-button">登录新账号</button><button class="button" id="codex-cli-save-button">保存当前 CLI 账号</button></div></div>
+            <div class="switch-list" id="codex-cli-accounts"></div>
+          </div>
+          <div role="tabpanel" id="codex-cli-group-pane" aria-labelledby="codex-cli-group-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar"><h2>模型聚合</h2><button class="button" id="codex-cli-aggregation-config">配置聚合</button></div>
+            <div id="codex-cli-aggregation-status"></div>
           </div>
         </section>
         <section id="page-antigravity" class="page switch-page" aria-labelledby="title-antigravity" hidden>

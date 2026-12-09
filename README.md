@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本：1.4.2。
+当前版本：1.5.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.4.2\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 1.5.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.4.2" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 1.5.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -38,6 +38,7 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | 功能 | 当前实现 |
 |---|---|
 | Codex 官方多账号 | 保存文件登录态；通过官方 CLI 在独立目录登录新账号；加密快照和切换 |
+| Codex App / CLI 独立目录 | 折叠子菜单分别管理桌面 App（`~/.codex`）与终端 CLI（`~/.codex-cli`），共享服务商与官方账号池，终端直接输入 `codex` 自动走独立 CLI 配置 |
 | Codex 第三方 API | 一键切换 Responses 兼容服务商，支持直连或通过本地代理。写入前加密备份，失败时恢复 |
 | Codex 模型聚合 | 将多家 Responses 服务商加入同一模型选择器。服务商即使使用相同模型 ID，也能分别选择和计量 |
 | 公益站签到 | 支持 NewAPI、wududu、AnyRouter、AgentRouter 和 ChatFlowsAI。可按账号查看余额、单独签到，或对所有启用的账号一键签到 |

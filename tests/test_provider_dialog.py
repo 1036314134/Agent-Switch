@@ -24,7 +24,7 @@ class ProviderDialogTest(unittest.TestCase):
         post = backend.app.post
 
         def handle(path, body):
-            if path in ("/api/antigravity/launch", "/api/antigravity/last-request", "/api/codex/switch"):
+            if path in ("/api/antigravity/launch", "/api/antigravity/last-request", "/api/codex/switch", "/api/codex-cli/switch"):
                 operations.append((path, body))
                 return {"event": None}
             return post(path, body)
@@ -69,7 +69,10 @@ class ProviderDialogTest(unittest.TestCase):
                     wait(f"""(() => {{
                         const card = [...document.querySelectorAll('#overview-clients article')]
                             .find(item => item.querySelector('h2').textContent === '{label}');
-                        const icons = [card?.querySelector('img'), document.querySelector('nav [data-page="{client}"] img'),
+                        const navIcon = '{client}' === 'codex'
+                            ? document.querySelector('#codex-menu img')
+                            : document.querySelector('nav [data-page="{client}"] img');
+                        const icons = [card?.querySelector('img'), navIcon,
                             document.querySelector('#page-{client} .switch-product img')];
                         return icons.every(icon => icon?.naturalWidth > 0 && icon.currentSrc === icons[0].currentSrc);
                     }})()""")
@@ -115,6 +118,13 @@ class ProviderDialogTest(unittest.TestCase):
                 wait_count("#modal .aggregation-choice", 1)
                 self.assertEqual(js("document.querySelector('#modal [name=default_id]').value"), ids["codex"])
                 click("#modal-close")
+
+                click('nav [data-page="codex-cli"]')
+                wait("!document.querySelector('#page-codex-cli').hidden")
+                wait_count("#codex-cli-providers .provider-card", 1)
+                click("#codex-cli-providers .switch-enable")
+                wait("!document.querySelector('#codex-cli-providers .switch-enable').disabled")
+                self.assertEqual(operations[-1], ("/api/codex-cli/switch", {"kind": "provider", "id": ids["codex"]}))
 
                 click('nav [data-page="antigravity"]')
                 click("#page-antigravity [data-action=provider-add]")

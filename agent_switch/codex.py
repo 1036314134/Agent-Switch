@@ -15,6 +15,7 @@ import tomllib
 import uuid
 
 from .aggregation import build_group, model_catalog, provider_routes
+from .codex_cli_shim import default_cli_seed_config, sync_shared_codex_assets
 from .codex_config import MODEL_FIELDS, official_defaults, patch_config, route_config
 from .storage import atomic_write, decode_snapshot, file_snapshot, find_item, now_iso
 
@@ -56,9 +57,15 @@ def _digest(snapshot):
 
 
 class CodexManager:
-    def __init__(self, store, proxy_origin, home=None):
+    def __init__(self, store, proxy_origin, home=None, *, slot='codex', label='Codex', shared_home=None):
         self.store = store
         self.proxy_origin = proxy_origin.rstrip('/')
+        self.slot = slot
+        self.label = label
+        self.proxy_setting_key = 'codex_proxy_enabled' if slot == 'codex' else 'codex_cli_proxy_enabled'
+        self.aggregation_setting_key = 'codex_aggregation' if slot == 'codex' else 'codex_cli_aggregation'
+        self.backup_kind = 'codex' if slot == 'codex' else 'codex-cli'
+        self.shared_home = Path(shared_home).expanduser().resolve() if shared_home else None
         self.home = Path(home or os.environ.get('CODEX_HOME', Path.home() / '.codex')).expanduser().resolve()
         self.config = self.home / 'config.toml'
         self.auth = self.home / 'auth.json'
@@ -88,7 +95,7 @@ class CodexManager:
             token = auth.get('OPENAI_API_KEY')
         if not isinstance(token, str) or not token or not url:
             return None
-        active = state['active'].get('codex') or {}
+        active = state['active'].get(self.slot) or {}
         if (active.get('kind') == 'aggregation'
                 and url == f'{self.proxy_origin}/aggregate/{active["id"]}/v1'):
             saved = self.store.get_secret('aggregate:' + active['id']) or {}
@@ -106,7 +113,7 @@ class CodexManager:
             if isinstance(key, str) and hmac.compare_digest(key.encode(), token.encode()):
                 matches.append(row['id'])
         if matches:
-            previous = (state['active'].get('codex') or {}).get('id')
+            previous = (state['active'].get(self.slot) or {}).get('id')
             return {'kind': 'provider', 'id': previous if previous in matches else matches[0]}
         return None
 
@@ -197,14 +204,16 @@ class CodexManager:
             return result
 
     def _settings_for_switch(self, state):
-        return {'proxy': state['settings'].get('codex_proxy_enabled') is True,
+        return {'proxy': state['settings'].get(self.proxy_setting_key) is True,
                 'preserve': self._preserve_login()}
 
     def plan(self, kind, item_id, selection=None):
         with self.store.lock:
             snapshot = self._snapshot()
             raw_config = decode_snapshot(snapshot['config']) if snapshot['config'] else b''
-            text = raw_config.decode('utf-8-sig')
+            text = (raw_config.decode('utf-8-sig')
+                    if snapshot['config'] or self.slot == 'codex'
+                    else default_cli_seed_config(self.shared_home))
             config = tomllib.loads(text)
             live_auth = json.loads(decode_snapshot(snapshot['auth']).decode('utf-8-sig')) if snapshot['auth'] else None
             if live_auth is not None and not isinstance(live_auth, dict):
@@ -306,7 +315,7 @@ class CodexManager:
             if auth_action == 'remove':
                 warnings.append('将清除 auth.json 中的旧登录文件，原文件包含在加密备份内。')
             fields = ('model_provider', 'model', 'model_reasoning_effort')
-            return {'plan_id': plan_id, 'summary': '启用 Codex 模型聚合' if group else f'切换 Codex 到 {item["name"]}', 'proxy_enabled': proxied,
+            return {'plan_id': plan_id, 'summary': f'启用 {self.label} 模型聚合' if group else f'切换 {self.label} 到 {item["name"]}', 'proxy_enabled': proxied,
                     'models': list(group['routes'].values()) if group else [],
                     'changes': [{'key': k, 'before': config.get(k), 'after': values[k]} for k in fields],
                     'files': [str(self.config)] + ([str(catalog_path)] if catalog else []) + ([str(self.auth)] if auth_action != 'keep' else []),
@@ -341,7 +350,7 @@ class CodexManager:
                     or self._settings_for_switch(state) != plan['settings']):
                 raise ValueError('目标账号、服务商或代理设置已改变，请重新预览。')
             snapshot = plan['snapshot']
-            backup = self.store.backup('codex', {'home': str(self.home), **snapshot, 'active': state['active'].get('codex')})
+            backup = self.store.backup(self.backup_kind, {'home': str(self.home), 'slot': self.slot, **snapshot, 'active': state['active'].get(self.slot)})
             if snapshot['auth']:
                 outgoing = json.loads(decode_snapshot(snapshot['auth']).decode('utf-8-sig'))
                 if _official(outgoing):
@@ -356,6 +365,10 @@ class CodexManager:
             if _digest(self._snapshot()) != plan['expected']:
                 raise ValueError('Codex 文件在备份期间发生了变化，请重新预览。')
             try:
+                if self.shared_home is not None:
+                    sync_shared_codex_assets(self.shared_home, self.home)
+                else:
+                    self.home.mkdir(parents=True, exist_ok=True)
                 if plan.get('catalog'):
                     # Catalogs are immutable so a backup restores its exact model list.
                     atomic_write(plan['catalog_path'], json.dumps(plan['catalog'], ensure_ascii=False).encode())
@@ -367,15 +380,15 @@ class CodexManager:
                     self.auth.unlink(missing_ok=True)
                 atomic_write(self.config, plan['config'].encode('utf-8'))
                 def save_active(s):
-                    s['active']['codex'] = group or {'kind': plan['kind'], 'id': plan['id']}
+                    s['active'][self.slot] = group or {'kind': plan['kind'], 'id': plan['id']}
                     if group:
-                        s['settings']['codex_aggregation'] = {k: group[k] for k in ('members', 'default_id')}
+                        s['settings'][self.aggregation_setting_key] = {k: group[k] for k in ('members', 'default_id')}
                 self.store.update(save_active)
             except Exception:
                 self._restore_files(snapshot, restore_auth=plan['auth_action'] != 'keep')
                 raise
             self.plans.pop(plan_id, None)
-            message = '模型聚合已启用。请彻底重启 Codex 以加载模型列表。' if group else '切换完成。请重启目标客户端或新建会话。'
+            message = f'模型聚合已启用。请彻底重启 {self.label} 以加载模型列表。' if group else f'{self.label} 切换完成。请重启目标客户端或新建会话。'
             return {'backup_id': backup, 'restart_required': True, 'message': message}
 
     def restore_backup(self, payload):
@@ -391,10 +404,10 @@ class CodexManager:
                 if isinstance(table, dict):
                     self.store.check_backup_relay(table.get('base_url'), payload.get('active'), client='codex')
             current = self._snapshot()
-            backup = self.store.backup('codex', {'home': str(self.home), **current, 'active': self.store.read()['active'].get('codex')})
+            backup = self.store.backup(self.backup_kind, {'home': str(self.home), 'slot': self.slot, **current, 'active': self.store.read()['active'].get(self.slot)})
             try:
                 self._restore_files(payload)
-                self.store.update(lambda s: s['active'].__setitem__('codex', payload.get('active')))
+                self.store.update(lambda s: s['active'].__setitem__(self.slot, payload.get('active')))
             except Exception:
                 self._restore_files(current)
                 raise

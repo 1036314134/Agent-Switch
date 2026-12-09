@@ -541,6 +541,15 @@ def gemini_stream_chunks(chunks, observed):
             yield _gemini_stream_failure(observed, code)
 
 
+def _active_codex_group(state, group_id):
+    active_map = state.get("active", {})
+    for slot in ("codex", "codex_cli"):
+        candidate = active_map.get(slot) or {}
+        if candidate.get("kind") == "aggregation" and candidate.get("id") == group_id:
+            return candidate
+    return None
+
+
 class Proxy:
     def __init__(self, store, telemetry, allow_local_upstream=False):
         self.store = store
@@ -576,8 +585,8 @@ class Proxy:
             state = self.store.read()
             group_id = provider_id
             if aggregate:
-                group = state.get('active', {}).get('codex') or {}
-                if group.get('kind') != 'aggregation' or group.get('id') != group_id:
+                group = _active_codex_group(state, group_id)
+                if not group:
                     self._error(handler, 404, "该聚合配置已停用，请重新加载 Codex。")
                     return
                 secret = self.store.get_secret('aggregate:' + group_id)
@@ -679,7 +688,7 @@ class Proxy:
                 return
             with self.store.lock:
                 state = self.store.read()
-                active = state.get('active', {}).get('codex') or {}
+                active = _active_codex_group(state, group_id) or {}
                 provider = next((p for p in state['providers'] if p['id'] == provider_id), None)
                 if (active.get('id') != group_id or not provider or provider.get('client') != 'codex' or provider['protocol'] != 'openai'
                         or provider['base_url'] != group['endpoints'][provider_id]):

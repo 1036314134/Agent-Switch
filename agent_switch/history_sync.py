@@ -10,9 +10,19 @@ from .telemetry import utc_now
 
 
 class HistorySync:
-    def __init__(self, telemetry, codex_home, gemini_home, stop, interval=30):
+    def __init__(self, telemetry, codex_home, gemini_home, stop, interval=30, *, extra_codex_homes=()):
         self.telemetry = telemetry
         self.codex_home = Path(codex_home)
+        homes = []
+        seen_homes = set()
+        for raw in (codex_home, *extra_codex_homes):
+            if not raw:
+                continue
+            resolved = Path(raw).expanduser().resolve()
+            if resolved not in seen_homes:
+                seen_homes.add(resolved)
+                homes.append(Path(raw))
+        self.codex_homes = homes or [Path(codex_home)]
         self.gemini_home = Path(gemini_home)
         self.stop = stop
         self.interval = interval
@@ -70,7 +80,13 @@ class HistorySync:
 
     def _scan(self):
         self._update(phase="scanning", files=0, processed=0, errors=0, malformed=0)
-        codex_files = codex_session_files(self.codex_home)
+        codex_files = []
+        seen_paths = set()
+        for home in self.codex_homes:
+            for file in codex_session_files(home):
+                if file not in seen_paths:
+                    seen_paths.add(file)
+                    codex_files.append(file)
         agy_files = [file for client in ("antigravity", "antigravity-cli")
                      for file in (self.gemini_home / client / "brain").glob("*/.system_generated/logs/transcript_full.jsonl")]
         files = [("antigravity", p) for p in agy_files] + [("codex", p) for p in codex_files]
@@ -84,14 +100,18 @@ class HistorySync:
             self._update(processed=index)
             if time.monotonic() >= next_live_check:
                 since = time.time() - self.interval * 2
-                for active in (self.codex_home / "sessions").rglob("*.jsonl"):
-                    if self.stop.is_set():
-                        return
-                    try:
-                        if active.stat().st_mtime >= since:
-                            self._scan_file("codex", active)
-                    except OSError:
+                for home in self.codex_homes:
+                    sessions_dir = home / "sessions"
+                    if not sessions_dir.is_dir():
                         continue
+                    for active in sessions_dir.rglob("*.jsonl"):
+                        if self.stop.is_set():
+                            return
+                        try:
+                            if active.stat().st_mtime >= since:
+                                self._scan_file("codex", active)
+                        except OSError:
+                            continue
                 next_live_check = time.monotonic() + self.interval
         self._update(phase="idle", last_completed=utc_now())
 

@@ -3,8 +3,9 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const pageNames = { overview: "总览", codex: "Codex", antigravity: "Antigravity", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
-  const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, antigravity: {}, summary: {} };
+  const pageNames = { overview: "总览", codex: "Codex / Codex App", "codex-cli": "Codex / Codex CLI", antigravity: "Antigravity", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
+  const clientLabels = { codex: "Codex", antigravity: "Antigravity" };
+  const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, codex_cli: {}, antigravity: {}, summary: {} };
   const subagentsState = {
     pool: [], hiddenPool: [], runs: [], counts: {}, settings: null, mcp: null,
     selectedRunId: "", selectedDetail: null, detailLoading: false,
@@ -30,6 +31,7 @@
   let lastError = "";
   let localCheckinRunning = false;
   let codexRouteSave = null;
+  let codexCliRouteSave = null;
   let codexSwitching = false;
   let desktopReady = false;
   let desktopInfo = null;
@@ -241,6 +243,11 @@
     } finally { refreshing = false; }
   }
 
+  function expandCodexMenu(expanded) {
+    $("#codex-menu").setAttribute("aria-expanded", String(expanded));
+    $("#codex-submenu").hidden = !expanded;
+  }
+
   function expandCheckinMenu(expanded) {
     $("#checkin-menu").setAttribute("aria-expanded", String(expanded));
     $("#checkin-submenu").hidden = !expanded;
@@ -254,6 +261,9 @@
       nav.classList.toggle("active", nav.dataset.page === page);
       if (nav.dataset.page === page) nav.setAttribute("aria-current", "page"); else nav.removeAttribute("aria-current");
     });
+    const inCodex = page === "codex" || page === "codex-cli";
+    $("#codex-menu").classList.toggle("in-section", inCodex);
+    expandCodexMenu(inCodex);
     const inCheckin = page === "checkin" || page === "checkin-auto";
     $("#checkin-menu").classList.toggle("in-section", inCheckin);
     expandCheckinMenu(inCheckin);
@@ -315,7 +325,11 @@
   }
 
   function activeId(client) {
-    const active = client === "codex" && Object.hasOwn(state.codex, "active") ? state.codex.active : state.active?.[client];
+    const active = client === "codex" && Object.hasOwn(state.codex, "active")
+      ? state.codex.active
+      : client === "codex_cli" && Object.hasOwn(state.codex_cli || {}, "active")
+        ? state.codex_cli.active
+        : state.active?.[client];
     return typeof active === "string" ? active : active?.id || active?.account_id || active?.provider_id || "";
   }
 
@@ -367,12 +381,16 @@
   function renderOverview() {
     renderOverviewUsage();
     const codex = state.codex;
+    const codexCli = state.codex_cli || {};
     const agy = state.antigravity;
     const gateway = agy.desktop?.gateway || {};
     const agyProvider = gateway.mode === "provider" ? providersFor("antigravity").find((provider) => provider.id === gateway.provider_id) : null;
     const agyConnection = agyDesktopConnection(gateway);
+    const cliSummary = codexCli.shim?.enabled
+      ? `${codexConnection(codexCli)}${codexCli.model ? " · " + codexCli.model : ""}`
+      : "跟随默认目录";
     const clientCards = [
-      { title: "Codex", subtitle: "OpenAI · 账号与 API", logo: "/codex.png", ready: ["official", "api"].includes(codex.auth_mode), status: codex.auth_mode === "official" ? "已识别官方登录" : codex.auth_mode === "api" ? "已检测服务商配置" : "未识别登录方式", left: ["默认模型（配置）", codex.model], right: ["当前模式", codexConnection(codex)], count: `${state.codex_accounts.length} 个账号 · ${providersFor("codex").length} 个服务商`, page: "codex" },
+      { title: "Codex", subtitle: "OpenAI · App 与独立 CLI", logo: "/codex.png", ready: ["official", "api"].includes(codex.auth_mode) || ["official", "api"].includes(codexCli.auth_mode), status: codex.auth_mode === "official" ? "App 官方登录" : codex.auth_mode === "api" ? "App 服务商模式" : "未识别登录方式", left: ["App 模式", `${codexConnection(codex)}${codex.model ? " · " + codex.model : ""}`], right: ["CLI 终端模式", cliSummary], count: `${state.codex_accounts.length} 个账号 · ${providersFor("codex").length} 个服务商`, page: "codex" },
       { title: "Antigravity", subtitle: "Google · 账号与 API", logo: "/antigravity.svg", ready: gateway.mode === "provider" && gateway.configured || !!agy.credential?.compatible, status: gateway.mode === "provider" && gateway.configured ? "已配置桌面 API" : agy.credential?.compatible ? "已识别官方账号" : agy.cli?.installed || agy.desktop?.installed ? "已检测客户端" : "未检测客户端", left: agyProvider ? ["桌面模型（配置）", agyProvider.model] : ["官方账号", agy.credential?.email || (agy.credential?.available ? "凭据格式待适配" : "未读取")], right: ["桌面连接", agyConnection], count: `${state.antigravity_accounts.length} 个账号 · ${providersFor("antigravity").length} 个服务商`, page: "antigravity" },
     ];
     replace("#overview-clients", clientCards.map((item) => {
@@ -395,22 +413,29 @@
     }) : empty("尚无签到记录", "添加站点账号后，可以手动签到或启用每日检查。", () => navigate("checkin"), "添加站点"));
   }
 
-  function renderCodex() {
-    const status = state.codex;
+  function renderCodexSurface(slot) {
+    const isCli = slot === "codex_cli";
+    const prefix = isCli ? "codex-cli" : "codex";
+    const status = (isCli ? state.codex_cli : state.codex) || {};
+    const proxyEnabled = isCli ? state.settings.codex_cli_proxy_enabled : state.settings.codex_proxy_enabled;
     const providers = providersFor("codex");
-    const selected = [...providers, ...state.codex_accounts].find((row) => row.id === activeId("codex"));
+    const selected = [...providers, ...state.codex_accounts].find((row) => row.id === activeId(slot));
     const mode = codexConnection(status);
-    replace("#codex-status", switchConnection(selected ? mode + " · " + selected.name : mode, [
+    const detailFacts = [
       ["当前模式", mode], ["模型", status.model], ["思考强度", status.effort], ["配置目录", status.home],
-    ], !!status.active, arr(status.warnings)));
-    replace("#codex-warnings", status.error && notice(status.error, "danger"));
-    $("#codex-accounts-count").textContent = state.codex_accounts.length;
-    $("#codex-providers-count").textContent = providers.length;
-    replace("#codex-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, "codex")) : empty("尚未保存官方账号", "保存当前登录账号，或通过 Codex 官方流程登录新账号。", () => nameDialog("codex-save"), "保存当前账号"));
-    const route = $("#codex-route");
-    if (!route.disabled) route.value = state.settings.codex_proxy_enabled ? "proxy" : "direct";
-    replace("#codex-providers", providers.length ? providers.map(providerCard) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog("codex"), "添加服务商"));
-    const group = status.connection === "aggregation" ? state.active.codex : null;
+    ];
+    if (isCli && status.shim) {
+      detailFacts.push(["终端 codex 接管", status.shim.enabled ? "已启用（指向独立 CLI 目录）" : "未启用（跟随默认 ~/.codex）"]);
+    }
+    replace("#" + prefix + "-status", switchConnection(selected ? mode + " · " + selected.name : mode, detailFacts, !!status.active, arr(status.warnings)));
+    replace("#" + prefix + "-warnings", status.error && notice(status.error, "danger"));
+    $("#" + prefix + "-accounts-count").textContent = state.codex_accounts.length;
+    $("#" + prefix + "-providers-count").textContent = providers.length;
+    replace("#" + prefix + "-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, slot)) : empty("尚未保存官方账号", "官方账号池在 Codex App 与 Codex CLI 间共用，保存一次即可分别选用。", () => nameDialog(isCli ? "codex-cli-save" : "codex-save"), isCli ? "保存当前 CLI 账号" : "保存当前账号"));
+    const route = $("#" + prefix + "-route");
+    if (!route.disabled) route.value = proxyEnabled ? "proxy" : "direct";
+    replace("#" + prefix + "-providers", providers.length ? providers.map((p) => providerCard(p, slot)) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog("codex"), "添加服务商"));
+    const group = status.connection === "aggregation" ? state.active?.[slot] : null;
     if (group) {
       const list = el("div", "switch-list");
       const members = new Set(providers.map((provider) => provider.id));
@@ -423,22 +448,50 @@
           el("span", "switch-secondary", routes.length + " 个模型"));
         list.append(row);
       }
-      replace("#codex-aggregation-status", list.childElementCount ? [list, el("p", "switch-hint", "重启 Codex 后，可在模型选择器中切换以上模型。")] : empty("聚合中没有可用的 Codex 服务商", "请重新配置聚合成员。"));
+      const hintText = isCli ? "新打开终端输入 codex 后，可在模型选择器中切换以上模型。" : "重启 Codex App 后，可在模型选择器中切换以上模型。";
+      replace("#" + prefix + "-aggregation-status", list.childElementCount ? [list, el("p", "switch-hint", hintText)] : empty("聚合中没有可用的 Codex 服务商", "请重新配置聚合成员。"));
     } else {
-      replace("#codex-aggregation-status", empty("尚未启用聚合", "选择多家 Responses 服务商，将它们的模型加入同一个 Codex 模型选择器。"));
+      replace("#" + prefix + "-aggregation-status", empty("尚未启用聚合", "选择多家 Responses 服务商，将它们的模型加入同一个模型选择器。"));
     }
-    $("#codex-aggregation-config").disabled = !providers.some((provider) => provider.has_key);
+    $("#" + prefix + "-aggregation-config").disabled = !providers.some((provider) => provider.has_key);
+    if (isCli) {
+      const shim = status.shim || {};
+      const enabled = !!shim.enabled;
+      const copy = append(
+        el("div", "codex-cli-shim-copy"),
+        tag(enabled ? "终端 codex · 独立目录已接管" : "终端 codex · 默认目录", enabled ? "good" : "neutral"),
+        el("span", "", enabled
+          ? `终端直接输入 codex 自动使用 ${display(shim.cli_home || status.home, "~/.codex-cli")}，Codex App 继续保持 ~/.codex 不变。`
+          : "当前终端输入 codex 仍读取默认 ~/.codex；启用服务商时会自动开启接管，也可手动切换。"),
+      );
+      const toggle = button(enabled ? "恢复默认目录" : "启用终端接管", (_, b) => busy(b, async () => {
+        const res = await api("/api/codex-cli/shim", { enable: !enabled });
+        toast(res.message);
+        await refresh({ silent: true });
+      }, "切换中"), enabled ? "button subtle compact" : "button primary compact");
+      replace("#codex-cli-shim-bar", copy, toggle);
+    }
+  }
+
+  function renderCodex() {
+    renderCodexSurface("codex");
+    renderCodexSurface("codex_cli");
     renderLogins();
   }
 
-  function aggregationDialog() {
+  function aggregationDialog(slot = "codex") {
+    const isCli = slot === "codex_cli";
+    const status = (isCli ? state.codex_cli : state.codex) || {};
+    const aggKey = isCli ? "codex_cli_aggregation" : "codex_aggregation";
+    const routePrefix = isCli ? "/api/codex-cli" : "/api/codex";
+    const targetName = isCli ? "Codex CLI" : "Codex App";
     const providers = providersFor("codex").filter((p) => p.has_key);
-    const saved = state.codex.connection === "aggregation" ? state.active.codex : state.settings.codex_aggregation || {};
+    const saved = status.connection === "aggregation" ? state.active?.[slot] || {} : state.settings[aggKey] || {};
     const { form, footer } = modalForm("预览聚合", async () => {
       const members = choices.filter((x) => x.input.checked).map((x) => x.provider.id);
-      const plan = await api("/api/codex/plan", { kind: "aggregation", selection: { members, default_id: select.value } });
+      const plan = await api(routePrefix + "/plan", { kind: "aggregation", selection: { members, default_id: select.value } });
       const confirm = modalForm("启用聚合", async () => {
-        const result = await api("/api/codex/activate", { plan_id: plan.plan_id });
+        const result = await api(routePrefix + "/activate", { plan_id: plan.plan_id });
         closeModal();
         toast(result.message);
         await refresh({ silent: true });
@@ -446,7 +499,7 @@
       const list = el("ul", "aggregation-preview");
       plan.models.forEach((m) => list.append(el("li", "", m.model + " · " + m.name)));
       append(confirm.form, list, ...plan.warnings.map((w) => notice(w)), confirm.footer);
-      openModal("确认启用模型聚合", "下列模型将出现在 Codex 模型选择器中。", confirm.form);
+      openModal("确认启用 " + targetName + " 模型聚合", "下列模型将出现在 " + targetName + " 模型选择器中。", confirm.form);
     });
     const defaultField = field("默认服务商", "default_id", { options: [], required: true });
     const select = $("select", defaultField);
@@ -468,7 +521,7 @@
     }
     updateDefault();
     append(form, ...choices.map((x) => x.row), defaultField, notice("未带聚合前缀的请求由默认服务商处理。启用后需保持 Agent Switch 运行。切换到单个服务商或官方账号即可退出聚合。"), footer);
-    openModal("配置模型聚合", "勾选要使用的服务商。各家的额外模型可在服务商编辑页添加。", form);
+    openModal("配置 " + targetName + " 模型聚合", "勾选要使用的服务商。各家的额外模型可在服务商编辑页添加。", form);
   }
 
   function switchConnection(label, entries, active, notes = []) {
@@ -487,13 +540,17 @@
   }
 
   function accountCard(account, client) {
-    const active = client === "codex" ? activeId(client) === account.id : state.antigravity.desktop?.gateway?.mode === "official" && !!account.email && account.email === state.antigravity.credential?.email;
+    const isCodex = client === "codex" || client === "codex_cli";
+    const active = isCodex ? activeId(client) === account.id : state.antigravity.desktop?.gateway?.mode === "official" && !!account.email && account.email === state.antigravity.credential?.email;
+    const otherSlot = client === "codex" ? "codex_cli" : client === "codex_cli" ? "codex" : "";
+    const otherActive = otherSlot && activeId(otherSlot) === account.id;
+    const badge = active ? "使用中" : otherActive ? (otherSlot === "codex_cli" ? "CLI 使用中" : "App 使用中") : "";
     const card = el("article", "account-card switch-row" + (active ? " is-active" : ""));
     card.dataset.rowId = account.id;
-    const identity = switchIdentity(account.name || "未命名账号", account.email || account.account_id || "已保存的本地登录态", active ? "使用中" : "", client);
+    const identity = switchIdentity(account.name || "未命名账号", account.email || account.account_id || "已保存的本地登录态", badge, isCodex ? "codex" : client);
     const saved = account.saved_at || account.created_at || account.updated_at;
     const meta = el("span", "switch-secondary", saved ? "保存于 " + date(saved) : "本机加密保存");
-    const activate = button("切换账号", (_, b) => client === "codex" ? busy(b, () => switchCodex("official", account.id), "切换中") : confirmAgySwitch(account), "button switch-enable");
+    const activate = button("切换账号", (_, b) => isCodex ? busy(b, () => switchCodex("official", account.id, client), "切换中") : confirmAgySwitch(account), "button switch-enable");
     return append(card, append(el("div", "switch-row-line"), identity, meta, append(el("div", "card-actions"), activate)));
   }
 
@@ -505,14 +562,18 @@
     return ({ official: "官方 Google 登录", external: "外部网关配置", unknown: "配置待检查" })[gateway.mode] || "等待读取";
   }
 
-  function providerCard(provider) {
+  function providerCard(provider, codexSlot = "codex") {
     const client = provider.client;
+    const slot = client === "codex" ? codexSlot : client;
+    const codexStatus = (slot === "codex_cli" ? state.codex_cli : state.codex) || {};
     const gateway = state.antigravity.desktop?.gateway || {};
-    const active = client === "codex" ? activeId(client) === provider.id : gateway.mode === "provider" && gateway.configured && gateway.provider_id === provider.id;
+    const active = client === "codex" ? activeId(slot) === provider.id : gateway.mode === "provider" && gateway.configured && gateway.provider_id === provider.id;
+    const otherSlot = client === "codex" ? (slot === "codex_cli" ? "codex" : "codex_cli") : "";
+    const otherActive = otherSlot && activeId(otherSlot) === provider.id;
     const protocolLabel = provider.protocol === "gemini" ? "Gemini API" : client === "antigravity" ? "Chat Completions" : "Responses API";
-    const group = client === "codex" && state.codex.connection === "aggregation" ? state.active.codex : null;
+    const group = client === "codex" && codexStatus.connection === "aggregation" ? state.active?.[slot] : null;
     const member = group?.members?.includes(provider.id);
-    const badge = active ? (client === "antigravity" && gateway.stale ? "配置待更新" : "使用中") : member ? (group.default_id === provider.id ? "聚合默认" : "聚合成员") : "";
+    const badge = active ? (client === "antigravity" && gateway.stale ? "配置待更新" : "使用中") : member ? (group.default_id === provider.id ? "聚合默认" : "聚合成员") : otherActive ? (otherSlot === "codex_cli" ? "CLI 使用中" : "App 使用中") : "";
     const card = el("article", "provider-card switch-row" + (active ? " is-active" : ""));
     card.dataset.rowId = provider.id;
     const identity = switchIdentity(provider.name, provider.base_url, badge, provider.protocol);
@@ -522,7 +583,7 @@
     if (provider.protocol === "gemini" && provider.antigravity_model) facts.push(["CLI 模型显示名", provider.antigravity_model]);
     const prices = provider.prices || {};
     if ([prices.input, prices.cached_input, prices.output].some(known)) facts.push(["单价 / 百万 Token", `输入 ${money(prices.input, "未设置")} · 缓存 ${money(prices.cached_input, "未设置")} · 输出 ${money(prices.output, "未设置")}`]);
-    const key = client + "-" + provider.id;
+    const key = slot + "-" + provider.id;
     const details = append(el("div", "switch-row-details"), kv(facts, "site-facts"));
     details.id = "provider-details-" + key;
     details.hidden = !expandedProviders.has(key);
@@ -536,7 +597,7 @@
     more.setAttribute("aria-label", provider.name + " 的更多操作");
     const actions = el("div", "card-actions");
     const extra = el("div", "switch-actions");
-    if (client === "codex") actions.append(button(member ? "单独启用" : active ? "重新启用" : "启用", (_, b) => busy(b, () => switchCodex("provider", provider.id), "切换中"), "button switch-enable"));
+    if (client === "codex") actions.append(button(member ? "单独启用" : active ? "重新启用" : "启用", (_, b) => busy(b, () => switchCodex("provider", provider.id, slot), "切换中"), "button switch-enable"));
     else {
       const configure = button(active ? "重新启用" : "启用", () => configureAgyDialog(provider), "button switch-enable");
       configure.dataset.agyConfigure = "provider";
@@ -567,7 +628,7 @@
   function providerModelsDialog(provider, models) {
     let currentModel = provider.model || "";
     let extraModels = [...arr(provider.extra_models)];
-    const clientName = pageNames[provider.client] || provider.client;
+    const clientName = clientLabels[provider.client] || pageNames[provider.client] || provider.client;
     const wrap = el("div", "sa-models-modal");
     const search = el("input", "sa-models-search");
     search.type = "search";
@@ -1447,7 +1508,7 @@
   }
 
   function renderSettings() {
-    replace("#local-info", kv([["程序版本", desktopInfo?.version || state.version], ["运行方式", desktopReady ? "独立桌面窗口" : "本地网页界面"], ["本地转发地址", state.proxy_origin], ["数据目录", state.data_dir || state.root], ["Codex 配置目录", state.codex.home], ["凭据存储", state.secret_storage || "Windows DPAPI（当前用户）"], ["元数据采集", "记录模型、强度、Token 和状态，不保存请求与回复正文。"]]));
+    replace("#local-info", kv([["程序版本", desktopInfo?.version || state.version], ["运行方式", desktopReady ? "独立桌面窗口" : "本地网页界面"], ["本地转发地址", state.proxy_origin], ["数据目录", state.data_dir || state.root], ["Codex App 配置目录", state.codex.home], ["Codex CLI 配置目录", state.codex_cli?.home], ["凭据存储", state.secret_storage || "Windows DPAPI（当前用户）"], ["元数据采集", "记录模型、强度、Token 和状态，不保存请求与回复正文。"]]));
     const prices = state.settings.model_prices || {};
     const official = state.official_prices || {};
     const catalog = official.models || {};
@@ -2272,7 +2333,8 @@
   function renderSubagentMCP() {
     const mcp = subagentsState.mcp || state.subagent_mcp || {};
     const clients = [
-      { key: "codex", title: "Codex", subtitle: "写入 ~/.codex/config.toml", logo: "/codex.png", info: mcp.codex || {} },
+      { key: "codex", title: "Codex App", subtitle: "写入 ~/.codex/config.toml", logo: "/codex.png", info: mcp.codex || {} },
+      { key: "codex_cli", title: "Codex CLI", subtitle: "写入 ~/.codex-cli/config.toml", logo: "/codex.png", info: mcp.codex_cli || {} },
       { key: "antigravity", title: "Antigravity", subtitle: "写入 ~/.gemini/config/mcp_config.json", logo: "/antigravity.svg", info: mcp.antigravity || {} },
     ];
     replace("#sa-mcp-clients", clients.map((item) => {
@@ -2817,7 +2879,7 @@
   function providerDialog(client, provider = null) {
     const data = provider || { protocol: "openai", prices: {} };
     const agy = client === "antigravity";
-    const clientName = pageNames[client];
+    const clientName = clientLabels[client] || pageNames[client];
     const modelsEditor = providerModelEditor(data);
     const { form, footer } = modalForm("保存服务商", async (formNode) => {
       const values = formObject(formNode);
@@ -2894,7 +2956,7 @@
   }
 
   function deleteProviderDialog(provider) {
-    const clientName = pageNames[provider.client];
+    const clientName = clientLabels[provider.client] || pageNames[provider.client];
     const { form, footer } = modalForm("删除服务商", async () => {
       const result = await api("/api/providers/delete", { client: provider.client, id: provider.id });
       closeModal();
@@ -2903,28 +2965,32 @@
     });
     const confirm = $("button[type=submit]", footer);
     confirm.className = "button delete-confirm";
+    const scopeText = provider.client === "codex" ? "Codex（App 与 CLI 共用列表）" : clientName;
     append(form, kv([["服务商", provider.name], ["地址", provider.base_url], ["默认模型", provider.model]]),
-      el("p", "", "将从 " + clientName + " 移除这项配置及其保存的 API 密钥。历史用量和已有的客户端配置备份会保留。"), footer);
+      el("p", "", "将从 " + scopeText + " 移除这项配置及其保存的 API 密钥。历史用量和已有的客户端配置备份会保留。"), footer);
     openModal("删除 " + clientName + " 服务商", "确认要移除这个服务商吗？", form);
   }
 
   function nameDialog(action) {
     const modes = {
-      "codex-save": { title: "保存当前 Codex 账号", description: "读取当前官方登录态并保存为一个本地加密账号。", route: "/api/codex/save", submit: "保存账号" },
-      "codex-login": { title: "登录新的 Codex 账号", description: "启动 Codex 官方授权流程。完成浏览器登录后返回工作台保存。", route: "/api/codex/login", submit: "开始登录" },
+      "codex-save": { title: "保存当前 Codex App 账号", description: "读取默认 ~/.codex 当前官方登录态并加入共享官方账号池。", route: "/api/codex/save", submit: "保存账号" },
+      "codex-cli-save": { title: "保存当前 Codex CLI 账号", description: "读取独立 ~/.codex-cli 当前官方登录态并加入共享官方账号池。", route: "/api/codex-cli/save", submit: "保存账号" },
+      "codex-login": { title: "登录新的 Codex 账号", description: "启动 Codex 官方授权流程。保存后在 Codex App 与 Codex CLI 中均可切换使用。", route: "/api/codex/login", submit: "开始登录", page: "codex" },
+      "codex-cli-login": { title: "登录新的 Codex 账号", description: "启动 Codex 官方授权流程。保存后在 Codex App 与 Codex CLI 中均可切换使用。", route: "/api/codex-cli/login", submit: "开始登录", page: "codex-cli" },
       "agy-save": { title: "保存当前 Antigravity 账号", description: "保存受支持的 Google 官方登录凭据，供后续切换。", route: "/api/antigravity/save", submit: "保存账号" },
     };
     const mode = modes[action];
     const { form, footer } = modalForm(mode.submit, async (formNode) => {
       const values = formObject(formNode);
       const result = await api(mode.route, values);
-      if (action === "codex-login") {
+      if (action === "codex-login" || action === "codex-cli-login") {
         const id = result.id || result.login_id;
-        if (id) pendingLogins.set(id, { ...result, name: values.name });
+        const target = action === "codex-cli-login" ? "codex_cli" : "codex";
+        if (id) pendingLogins.set(id, { ...result, name: values.name, target });
         closeModal();
         toast(result.message || "已启动官方登录，请在打开的窗口中完成授权。", "warning");
         renderLogins();
-        navigate("codex");
+        navigate(mode.page);
       } else {
         closeModal();
         toast(result.message || "账号已加密保存。");
@@ -2936,23 +3002,28 @@
   }
 
   function renderLogins() {
-    replace("#codex-logins", [...pendingLogins.entries()].map(([id, login]) => append(el("div", "login-row"), append(el("div"), el("strong", "", "正在登录：" + login.name), el("p", "", login.message || "在官方授权窗口完成后，点击右侧按钮读取并保存登录态。")), button("我已完成登录", (_, b) => busy(b, async () => {
-      const result = await api("/api/codex/login-finish", { id });
+    const buildRows = () => [...pendingLogins.entries()].map(([id, login]) => append(el("div", "login-row"), append(el("div"), el("strong", "", "正在登录：" + login.name), el("p", "", login.message || "在官方授权窗口完成后，点击右侧按钮读取并保存登录态。")), button("我已完成登录", (_, b) => busy(b, async () => {
+      const finishRoute = login.target === "codex_cli" ? "/api/codex-cli/login-finish" : "/api/codex/login-finish";
+      const result = await api(finishRoute, { id });
       if (result.pending || result.status === "pending") { toast(result.message || "登录尚未完成，请继续在官方窗口授权。", "warning"); return; }
       pendingLogins.delete(id);
       toast(result.message || "新账号已保存，可以进行切换。");
       await refresh({ silent: true });
       renderLogins();
-    }, "读取登录"), "button"))));
+    }, "读取登录"), "button")));
+    replace("#codex-logins", buildRows());
+    replace("#codex-cli-logins", buildRows());
   }
 
-  async function switchCodex(kind, id) {
+  async function switchCodex(kind, id, slot = "codex") {
     if (codexSwitching) return;
     codexSwitching = true;
+    const isCli = slot === "codex_cli";
     try {
-      if (codexRouteSave) await codexRouteSave;
-      const result = await api("/api/codex/switch", { kind, id });
-      toast(result.message || "已切换。请重新启动 Codex 读取新配置。");
+      if (isCli && codexCliRouteSave) await codexCliRouteSave;
+      if (!isCli && codexRouteSave) await codexRouteSave;
+      const result = await api(isCli ? "/api/codex-cli/switch" : "/api/codex/switch", { kind, id });
+      toast(result.message || (isCli ? "Codex CLI 已切换，新终端会话生效。" : "Codex App 已切换，请重启客户端读取新配置。"));
       await refresh({ silent: true });
     } finally {
       codexSwitching = false;
@@ -3281,11 +3352,22 @@
     toast(`已导出本页 ${events.length} 条记录。`);
   }
 
+  const backupKindLabels = {
+    codex: "Codex App 配置备份",
+    "codex-cli": "Codex CLI 配置备份",
+    "codex-cli-shim": "终端 codex 接管环境备份",
+    "codex-mcp": "Codex App MCP 备份",
+    "codex-cli-mcp": "Codex CLI MCP 备份",
+    "antigravity-credential": "Antigravity 官方账号凭据备份",
+    "antigravity-desktop-config": "Antigravity 桌面连接备份",
+    "antigravity-mcp": "Antigravity MCP 备份",
+  };
+
   async function loadBackups() {
     if (!token) return;
     const result = await api("/api/backups");
     const backups = arr(result.backups || result.items || result);
-    replace("#backup-list", backups.length ? backups.map((backup) => append(el("div", "backup-row"), append(el("div"), el("h3", "", backup.kind || backup.name || "配置备份"), el("p", "", `${date(backup.timestamp || backup.created_at)} · ${backup.id}`)), button("恢复…", () => restoreDialog(backup), "button"))) : empty("尚无配置备份", "执行账号切换时会自动创建备份。"));
+    replace("#backup-list", backups.length ? backups.map((backup) => append(el("div", "backup-row"), append(el("div"), el("h3", "", backupKindLabels[backup.kind] || backup.kind || backup.name || "配置备份"), el("p", "", `${date(backup.timestamp || backup.created_at)} · ${backup.id}`)), button("恢复…", () => restoreDialog(backup), "button"))) : empty("尚无配置备份", "执行账号切换时会自动创建备份。"));
   }
 
   function restoreDialog(backup) {
@@ -3301,6 +3383,10 @@
   }
 
   $$("[data-page]").forEach((node) => node.addEventListener("click", () => navigate(node.dataset.page)));
+  $("#codex-menu").addEventListener("click", () => {
+    if ($("#codex-submenu").hidden && currentPage !== "codex-cli") navigate("codex");
+    else expandCodexMenu($("#codex-submenu").hidden);
+  });
   $("#checkin-menu").addEventListener("click", () => {
     if ($("#checkin-submenu").hidden && currentPage !== "checkin-auto") navigate("checkin");
     else expandCheckinMenu($("#checkin-submenu").hidden);
@@ -3328,10 +3414,17 @@
   $$("[data-go]").forEach((node) => node.addEventListener("click", () => navigate(node.dataset.go)));
   $(".brand").addEventListener("click", (event) => { event.preventDefault(); navigate("overview"); });
   $$("[data-action=provider-add]").forEach((node) => node.addEventListener("click", () => providerDialog(node.dataset.client)));
-  $("#codex-aggregation-config").addEventListener("click", aggregationDialog);
+  $("#codex-aggregation-config").addEventListener("click", () => aggregationDialog("codex"));
+  $("#codex-cli-aggregation-config").addEventListener("click", () => aggregationDialog("codex_cli"));
   $("#refresh-button").addEventListener("click", (event) => busy(event.currentTarget, () => refresh(), "刷新中").catch(showError));
   $("#codex-save-button").addEventListener("click", () => nameDialog("codex-save"));
   $("#codex-login-button").addEventListener("click", () => nameDialog("codex-login"));
+  $("#codex-cli-save-button").addEventListener("click", () => nameDialog("codex-cli-save"));
+  $("#codex-cli-login-button").addEventListener("click", () => nameDialog("codex-cli-login"));
+  $("#codex-cli-terminal-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
+    const res = await api("/api/codex-cli/open-terminal", {});
+    toast(res.message);
+  }, "启动中").catch(showError));
   $("#codex-route").addEventListener("change", async (event) => {
     const select = event.currentTarget;
     select.disabled = true;
@@ -3345,6 +3438,22 @@
       showError(error);
     } finally {
       codexRouteSave = null;
+      select.disabled = false;
+    }
+  });
+  $("#codex-cli-route").addEventListener("change", async (event) => {
+    const select = event.currentTarget;
+    select.disabled = true;
+    try {
+      codexCliRouteSave = api("/api/settings/save", { codex_cli_proxy_enabled: select.value === "proxy" });
+      const saved = await codexCliRouteSave;
+      state.settings = saved.settings;
+      toast(saved.message);
+    } catch (error) {
+      select.value = state.settings.codex_cli_proxy_enabled ? "proxy" : "direct";
+      showError(error);
+    } finally {
+      codexCliRouteSave = null;
       select.disabled = false;
     }
   });

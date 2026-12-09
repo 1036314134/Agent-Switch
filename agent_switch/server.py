@@ -21,6 +21,7 @@ from .antigravity import AntigravityManager
 from .checkin import CheckinManager
 from .browser_session import BridgeManager, EXTENSION_ORIGIN
 from .codex import CodexManager
+from .codex_cli_shim import CodexCliShimManager
 from .history_sync import HistorySync
 from .mcp_server import SubagentMCP
 from .network import json_request, validate_url
@@ -35,7 +36,8 @@ from .pricing import ANYROUTER, ANYROUTER_DEFAULT, CATALOG, VERIFIED
 
 
 class Application:
-    def __init__(self, store, origin, *, codex_home=None, gemini_home=None, allow_local_upstream=False):
+    def __init__(self, store, origin, *, codex_home=None, codex_cli_home=None,
+                 gemini_home=None, allow_local_upstream=False, cli_shim=None):
         self.store = store
         store.migrate_provider_clients()
         store.finish_provider_deletions()
@@ -43,7 +45,17 @@ class Application:
         self.origin = origin
         self.token = secrets.token_urlsafe(32)
         self.telemetry = Telemetry(store.root)
-        self.codex = CodexManager(store, origin, codex_home)
+        self.codex = CodexManager(store, origin, codex_home, slot='codex', label='Codex App')
+        resolved_cli_home = codex_cli_home or (
+            self.codex.home.parent / '.codex-cli' if codex_home is not None else Path.home() / '.codex-cli'
+        )
+        self.codex_cli = CodexManager(
+            store, origin, resolved_cli_home, slot='codex_cli', label='Codex CLI', shared_home=self.codex.home
+        )
+        self.codex_cli_shim = cli_shim or CodexCliShimManager(
+            store, self.codex_cli.home, app_home=self.codex.home,
+            isolated=codex_home is not None or codex_cli_home is not None,
+        )
         self.antigravity = AntigravityManager(store, origin)
         self.checkin = CheckinManager(store, allow_local_upstream)
         self.browser_sessions = BridgeManager(store, self.checkin.agentrouter, origin)
@@ -56,12 +68,16 @@ class Application:
             codex_home=self.codex.home,
         )
         self.mcp = SubagentMCP(store, self.subagents, origin, codex_home=self.codex.home,
+                               codex_cli_home=self.codex_cli.home,
                                gemini_home=gemini_home or Path.home() / '.gemini')
         self.allow_local = allow_local_upstream
         self.stop = threading.Event()
         self.network_monitor = NetworkMonitor()
         self.network_settings_error = None
-        self.history = HistorySync(self.telemetry, self.codex.home, gemini_home or Path.home() / '.gemini', self.stop)
+        self.history = HistorySync(
+            self.telemetry, self.codex.home, gemini_home or Path.home() / '.gemini', self.stop,
+            extra_codex_homes=(self.codex_cli.home,),
+        )
         self.scheduler_thread = None
         for provider in store.read()['providers']:
             self.telemetry.set_prices(provider['id'], {'model': provider.get('model'), **provider.get('prices', {})})
@@ -70,8 +86,16 @@ class Application:
 
     def state(self):
         s = self.store.read()
+        pending_logins = [
+            {'id': key, 'name': value['name'], 'target': slot,
+             'message': '完成官方浏览器授权后，点击完成登录。'}
+            for slot, mgr in (('codex', self.codex), ('codex_cli', self.codex_cli))
+            for key, value in list(mgr.logins.items())
+        ]
         return {'version': __version__, **{k: s[k] for k in ('providers', 'codex_accounts', 'antigravity_accounts', 'sites', 'active', 'settings')},
-                'codex': self.codex.status(), 'antigravity': self.antigravity.status(),
+                'codex': self.codex.status(),
+                'codex_cli': {**self.codex_cli.status(), 'shim': self.codex_cli_shim.status()},
+                'antigravity': self.antigravity.status(),
                 'subagent_mcp': self.mcp.integration_status(),
                 'summary': self.telemetry.summary(), 'events': self.telemetry.list_events(5),
                 'usage_sync': self.history.snapshot(), 'official_prices': {'verified': VERIFIED, 'models': CATALOG,
@@ -79,8 +103,7 @@ class Application:
                 'checkins': list(reversed(s['checkins'][-100:])), 'proxy_origin': self.origin,
                 'data_dir': str(self.store.root), 'checkin_running': self.checkin.lock.locked(),
                 'pending_site_logins': self.checkin.agentrouter.pending_logins() + self.browser_sessions.pending_logins(),
-                'pending_logins': [{'id': key, 'name': value['name'],
-                                    'message': '完成官方浏览器授权后，点击完成登录。'} for key, value in list(self.codex.logins.items())]}
+                'pending_logins': pending_logins}
 
     def save_provider(self, data):
         with self.store.lock:
@@ -166,13 +189,15 @@ class Application:
             find_provider(state, pid, client)
             active = state['active'].get(client) or {}
             if client == 'codex':
-                if active.get('kind') == 'aggregation' and pid in active.get('members', []):
-                    raise ValueError('这家服务商正在 Codex 聚合中使用。请先调整成员并重新启用聚合，或恢复启用前的配置备份。')
-                status = self.codex.status()
-                current = status.get('active') or {}
-                if ((current.get('kind') == 'provider' and current.get('id') == pid)
-                        or (active.get('id') == pid and not current and status.get('connection') in ('unknown', 'direct'))):
-                    raise ValueError('Codex 当前使用这家服务商。请先切换到其他服务商、官方账号或恢复启用前的配置。')
+                for slot, mgr, label in (('codex', self.codex, 'Codex App'), ('codex_cli', self.codex_cli, 'Codex CLI')):
+                    slot_active = state['active'].get(slot) or {}
+                    if slot_active.get('kind') == 'aggregation' and pid in slot_active.get('members', []):
+                        raise ValueError(f'这家服务商正在 {label} 聚合中使用。请先调整成员并重新启用聚合，或恢复启用前的配置备份。')
+                    status = mgr.status()
+                    current = status.get('active') or {}
+                    if ((current.get('kind') == 'provider' and current.get('id') == pid)
+                            or (slot_active.get('id') == pid and not current and status.get('connection') in ('unknown', 'direct'))):
+                        raise ValueError(f'{label} 当前使用这家服务商。请先切换到其他服务商、官方账号或恢复启用前的配置。')
             else:
                 gateway = self.antigravity.status().get('desktop', {}).get('gateway', {})
                 hidden_gateway = gateway.get('mode') == 'unknown' or gateway.get('environment_override') or gateway.get('admin_override')
@@ -188,15 +213,18 @@ class Application:
                 s.setdefault('pending_provider_deletions', []).append(pid)
                 s['settings'].get('subagent_pool', {}).pop('provider:' + pid, None)
                 if client == 'codex':
-                    selection = s['settings'].get('codex_aggregation', {})
-                    if pid in selection.get('members', []):
-                        selection['members'].remove(pid)
-                        if not selection['members']:
-                            s['settings'].pop('codex_aggregation')
-                        elif selection.get('default_id') == pid:
-                            selection['default_id'] = selection['members'][0]
-                    if active.get('kind') == 'provider' and active.get('id') == pid:
-                        s['active'].pop(client, None)
+                    for agg_key in ('codex_aggregation', 'codex_cli_aggregation'):
+                        selection = s['settings'].get(agg_key, {})
+                        if pid in selection.get('members', []):
+                            selection['members'].remove(pid)
+                            if not selection['members']:
+                                s['settings'].pop(agg_key, None)
+                            elif selection.get('default_id') == pid:
+                                selection['default_id'] = selection['members'][0]
+                    for slot in ('codex', 'codex_cli'):
+                        slot_active = s['active'].get(slot) or {}
+                        if slot_active.get('kind') == 'provider' and slot_active.get('id') == pid:
+                            s['active'].pop(slot, None)
                 elif active.get('provider_id') == pid:
                     s['active'].pop(client, None)
             self.store.update(remove)
@@ -210,8 +238,12 @@ class Application:
         changes = {}
         if 'codex_proxy_enabled' in data:
             if not isinstance(data['codex_proxy_enabled'], bool):
-                raise ValueError('请选择有效的 Codex 服务商连接方式。')
+                raise ValueError('请选择有效的 Codex App 服务商连接方式。')
             changes['codex_proxy_enabled'] = data['codex_proxy_enabled']
+        if 'codex_cli_proxy_enabled' in data:
+            if not isinstance(data['codex_cli_proxy_enabled'], bool):
+                raise ValueError('请选择有效的 Codex CLI 服务商连接方式。')
+            changes['codex_cli_proxy_enabled'] = data['codex_cli_proxy_enabled']
         if 'antigravity_proxy_enabled' in data:
             if not isinstance(data['antigravity_proxy_enabled'], bool):
                 raise ValueError('请选择有效的 Antigravity 服务商连接方式。')
@@ -228,7 +260,9 @@ class Application:
         if changes.keys() == {'antigravity_proxy_enabled'}:
             return {'settings': settings, 'message': '连接方式已保存，下次应用或启动 Antigravity 桌面服务商时生效。'}
         if changes.keys() == {'codex_proxy_enabled'}:
-            return {'settings': settings, 'message': '连接方式已保存，下次启用 Codex 服务商时生效。'}
+            return {'settings': settings, 'message': '连接方式已保存，下次启用 Codex App 服务商时生效。'}
+        if changes.keys() == {'codex_cli_proxy_enabled'}:
+            return {'settings': settings, 'message': '连接方式已保存，下次启用 Codex CLI 服务商时生效。'}
         return {'settings': settings, 'message': '设置已保存。定时签到仅在本软件运行期间执行。'}
 
     def network_status(self):
@@ -255,6 +289,14 @@ class Application:
             self.network_monitor.configure(**settings)
             self.network_settings_error = None
         return self.network_status()
+
+    def _codex_target(self, data, *, force_cli=False):
+        target = 'codex_cli' if force_cli else (data.get('target') or 'codex')
+        if target == 'codex':
+            return self.codex, False
+        if target == 'codex_cli':
+            return self.codex_cli, True
+        raise ValueError('未知的 Codex 目标客户端。')
 
     def post(self, path, data):
         if path == '/api/network-monitor/settings':
@@ -319,20 +361,43 @@ class Application:
                 tokens.add(token)
                 url = endpoint + '?' + urlencode({'pageToken': token})
             return {'models': sorted(models)}
-        if path == '/api/codex/save':
-            return self.codex.save_account(data.get('name', ''))
-        if path == '/api/codex/plan':
-            return self.codex.plan(data.get('kind'), data.get('id'), data.get('selection'))
-        if path == '/api/codex/activate':
-            return self.codex.activate(data.get('plan_id'))
-        if path == '/api/codex/switch':
+        if path in ('/api/codex/save', '/api/codex-cli/save'):
+            mgr, _ = self._codex_target(data, force_cli=path.startswith('/api/codex-cli/'))
+            return mgr.save_account(data.get('name', ''))
+        if path in ('/api/codex/plan', '/api/codex-cli/plan'):
+            mgr, _ = self._codex_target(data, force_cli=path.startswith('/api/codex-cli/'))
+            return mgr.plan(data.get('kind'), data.get('id'), data.get('selection'))
+        if path in ('/api/codex/activate', '/api/codex-cli/activate'):
+            mgr, is_cli = self._codex_target(data, force_cli=path.startswith('/api/codex-cli/'))
+            result = mgr.activate(data.get('plan_id'))
+            if is_cli and data.get('enable_shim', True) is not False and not self.codex_cli_shim.status()['enabled']:
+                shim_res = self.codex_cli_shim.configure(True)
+                result = {**result, 'shim': shim_res['shim'], 'message': result['message'] + ' 已同步启用终端 codex 独立目录接管。'}
+            return result
+        if path in ('/api/codex/switch', '/api/codex-cli/switch'):
+            mgr, is_cli = self._codex_target(data, force_cli=path.startswith('/api/codex-cli/'))
             with self.store.lock:
-                plan = self.codex.plan(data.get('kind'), data.get('id'))
-                return self.codex.activate(plan['plan_id'])
-        if path == '/api/codex/login':
-            return self.codex.login(data.get('name', ''))
-        if path == '/api/codex/login-finish':
-            return self.codex.finish_login(data.get('id'))
+                plan = mgr.plan(data.get('kind'), data.get('id'))
+                result = mgr.activate(plan['plan_id'])
+                if is_cli and data.get('enable_shim', True) is not False and not self.codex_cli_shim.status()['enabled']:
+                    shim_res = self.codex_cli_shim.configure(True)
+                    result = {**result, 'shim': shim_res['shim'], 'message': result['message'] + ' 已同步启用终端 codex 独立目录接管。'}
+                return result
+        if path in ('/api/codex/login', '/api/codex-cli/login'):
+            mgr, _ = self._codex_target(data, force_cli=path.startswith('/api/codex-cli/'))
+            return mgr.login(data.get('name', ''))
+        if path in ('/api/codex/login-finish', '/api/codex-cli/login-finish'):
+            login_id = data.get('id')
+            if login_id in self.codex_cli.logins and login_id not in self.codex.logins:
+                return self.codex_cli.finish_login(login_id)
+            mgr, _ = self._codex_target(data, force_cli=path.startswith('/api/codex-cli/'))
+            return mgr.finish_login(login_id)
+        if path == '/api/codex-cli/shim':
+            if not isinstance(data.get('enable'), bool):
+                raise ValueError('终端 codex 接管开关必须是布尔值。')
+            return self.codex_cli_shim.configure(data['enable'])
+        if path == '/api/codex-cli/open-terminal':
+            return self.codex_cli_shim.launch_terminal(data.get('cwd') or None)
         if path == '/api/antigravity/save':
             return self.antigravity.save_account(data.get('name', ''))
         if path == '/api/antigravity/last-request':
@@ -392,11 +457,15 @@ class Application:
             payload = self.store.load_backup(bid)
             if item['kind'] == 'codex':
                 return self.codex.restore_backup(payload)
+            if item['kind'] == 'codex-cli':
+                return self.codex_cli.restore_backup(payload)
+            if item['kind'] == 'codex-cli-shim':
+                return self.codex_cli_shim.restore_backup(payload)
             if item['kind'] == 'antigravity-credential':
                 return self.antigravity.restore_backup(payload)
             if item['kind'] == 'antigravity-desktop-config':
                 return self.antigravity.restore_desktop_backup(payload)
-            if item['kind'] in ('codex-mcp', 'antigravity-mcp'):
+            if item['kind'] in ('codex-mcp', 'codex-cli-mcp', 'antigravity-mcp'):
                 return self.mcp.restore_backup(item['kind'], payload)
             raise ValueError('该备份类型暂不支持自动恢复。')
         if path == '/api/subagents/pool/update':
@@ -446,11 +515,11 @@ class Application:
         if path == '/api/subagents/mcp/configure':
             client = str(data.get('client') or '').strip()
             enable = bool(data.get('enable', True))
-            if client == 'codex':
-                return self.mcp.configure_codex(enable)
+            if client in ('codex', 'codex_cli'):
+                return self.mcp.configure_codex(enable, target=client)
             if client == 'antigravity':
                 return self.mcp.configure_antigravity(enable)
-            raise ValueError('请选择 Codex 或 Antigravity 客户端。')
+            raise ValueError('请选择 Codex App、Codex CLI 或 Antigravity 客户端。')
         if path == '/api/subagents/mcp/rotate-key':
             return self.mcp.rotate_key()
         raise ValueError('未知操作。')

@@ -12,6 +12,7 @@ import uuid
 import tomlkit
 
 from . import __version__
+from .codex_cli_shim import default_cli_seed_config, sync_shared_codex_assets
 from .storage import atomic_write, decode_snapshot, file_snapshot
 from .subagents import DEFAULT_TIMEOUT_SECONDS
 
@@ -268,11 +269,13 @@ def _isolation_spawn_kwargs(args: dict) -> dict:
 class SubagentMCP:
     """Handles MCP JSON-RPC requests and client configuration for Codex & Antigravity."""
 
-    def __init__(self, store, subagents, origin: str, *, codex_home: Path | None = None, gemini_home: Path | None = None):
+    def __init__(self, store, subagents, origin: str, *, codex_home: Path | None = None,
+                 codex_cli_home: Path | None = None, gemini_home: Path | None = None):
         self.store = store
         self.subagents = subagents
         self.origin = origin
         self.codex_home = Path(codex_home) if codex_home else Path.home() / ".codex"
+        self.codex_cli_home = Path(codex_cli_home) if codex_cli_home else Path.home() / ".codex-cli"
         self.gemini_home = Path(gemini_home) if gemini_home else Path.home() / ".gemini"
 
     def _mcp_key(self, *, rotate: bool = False) -> str:
@@ -293,19 +296,20 @@ class SubagentMCP:
             "message": "已重置本地 MCP 密钥。如已接入 Codex 或 Antigravity，请重新点击对应客户端的「启用」更新配置。",
         }
 
-    def _codex_config_path(self) -> Path:
-        return self.codex_home / "config.toml"
+    def _codex_config_path(self, target: str = "codex") -> Path:
+        home = self.codex_cli_home if target == "codex_cli" else self.codex_home
+        return home / "config.toml"
 
     def _antigravity_mcp_path(self) -> Path:
         return self.gemini_home / "config" / "mcp_config.json"
 
-    def _read_codex_state(self) -> dict:
-        path = self._codex_config_path()
+    def _read_codex_state(self, target: str = "codex") -> dict:
+        path = self._codex_config_path(target)
         expected = self.endpoint_url()
         if not path.exists():
             return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
         try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
         except (ValueError, OSError, UnicodeError):
             return {"configured": False, "matches_origin": False, "path": str(path), "state": "unreadable"}
         entry = (data.get("mcp_servers") or {}).get(CODEX_MCP_KEY)
@@ -344,25 +348,36 @@ class SubagentMCP:
         masked = f"{self.origin}/mcp/<local-key>"
         return {
             "masked_url": masked,
-            "codex": self._read_codex_state(),
+            "codex": self._read_codex_state("codex"),
+            "codex_cli": self._read_codex_state("codex_cli"),
             "antigravity": self._read_antigravity_state(),
         }
 
-    def configure_codex(self, enable: bool) -> dict:
-        path = self._codex_config_path()
+    def configure_codex(self, enable: bool, *, target: str = "codex") -> dict:
+        if target not in ("codex", "codex_cli"):
+            raise ValueError("未知的 Codex 目标客户端。")
+        path = self._codex_config_path(target)
+        backup_kind = "codex-cli-mcp" if target == "codex_cli" else "codex-mcp"
+        label = "Codex CLI" if target == "codex_cli" else "Codex App"
         with self.store.lock:
-            original = path.read_text(encoding="utf-8") if path.exists() else ""
+            if target == "codex_cli" and enable:
+                sync_shared_codex_assets(self.codex_home, self.codex_cli_home)
+            original = (
+                path.read_text(encoding="utf-8-sig")
+                if path.exists()
+                else (default_cli_seed_config(self.codex_home) if target == "codex_cli" and enable else "")
+            )
             try:
                 doc = tomlkit.parse(original)
             except Exception:
-                raise ValueError("Codex config.toml 无法解析，已停止修改。") from None
-            self.store.backup("codex-mcp", {"path": str(path), "config_toml": file_snapshot(path)})
+                raise ValueError(f"{label} config.toml 无法解析，已停止修改。") from None
+            self.store.backup(backup_kind, {"path": str(path), "config_toml": file_snapshot(path)})
             if enable:
                 if "mcp_servers" not in doc:
                     doc["mcp_servers"] = tomlkit.table(is_super_table=True)
                 servers = doc["mcp_servers"]
                 if not hasattr(servers, "__setitem__"):
-                    raise ValueError("Codex config.toml 中的 mcp_servers 必须是 TOML 表。")
+                    raise ValueError(f"{label} config.toml 中的 mcp_servers 必须是 TOML 表。")
                 table = tomlkit.table()
                 table["url"] = self.endpoint_url()
                 servers[CODEX_MCP_KEY] = table
@@ -378,8 +393,8 @@ class SubagentMCP:
             atomic_write(path, rendered.encode("utf-8"))
         return {
             "status": self.integration_status(),
-            "message": ("已将 Agent Switch Subagent MCP 写入 Codex 配置（已自动备份）。重启或重开会话后生效。"
-                        if enable else "已从 Codex 配置移除 Subagent MCP（已自动备份）。"),
+            "message": (f"已将 Agent Switch Subagent MCP 写入 {label} 配置（已自动备份）。重启或重开会话后生效。"
+                        if enable else f"已从 {label} 配置移除 Subagent MCP（已自动备份）。"),
         }
 
     def configure_antigravity(self, enable: bool) -> dict:
@@ -418,9 +433,10 @@ class SubagentMCP:
 
     def restore_backup(self, kind: str, payload: dict) -> dict:
         with self.store.lock:
-            if kind == "codex-mcp":
-                path = self._codex_config_path()
-                self.store.backup("codex-mcp", {"path": str(path), "config_toml": file_snapshot(path)})
+            if kind in ("codex-mcp", "codex-cli-mcp"):
+                target = "codex_cli" if kind == "codex-cli-mcp" else "codex"
+                path = self._codex_config_path(target)
+                self.store.backup(kind, {"path": str(path), "config_toml": file_snapshot(path)})
                 data = decode_snapshot(payload.get("config_toml"))
                 if data is None:
                     path.unlink(missing_ok=True)

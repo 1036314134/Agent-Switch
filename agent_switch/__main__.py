@@ -15,6 +15,7 @@ def main(argv=None):
     parser.add_argument('--port', type=int, default=19876)
     parser.add_argument('--data-dir', type=Path, default=Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'AgentSwitch')
     parser.add_argument('--codex-home', type=Path, help='Override the Codex directory (useful for isolated verification)')
+    parser.add_argument('--codex-cli-home', type=Path, help='Override the isolated Codex CLI directory')
     parser.add_argument('--headless', '--no-browser', action='store_true', dest='headless', help='Run backend only (development)')
     args = parser.parse_args(argv)
     if not 1024 <= args.port <= 65535:
@@ -48,7 +49,7 @@ def main(argv=None):
     app = server = server_thread = None
     try:
         origin = f'http://127.0.0.1:{args.port}'
-        app = Application(store, origin, codex_home=args.codex_home)
+        app = Application(store, origin, codex_home=args.codex_home, codex_cli_home=args.codex_cli_home)
         try:
             server = make_server(app, args.port)
         except OSError:

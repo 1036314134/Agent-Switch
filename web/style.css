@@ -146,18 +146,21 @@ body.is-desktop{--radius:10px;min-width:900px;overflow:hidden;font-size:13px}
 
 .nav-icon.product-icon{width:26px;height:26px;margin:-3px;flex:none;object-fit:contain}
 .nav-icon.menu-icon{display:block;flex:none;height:auto;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-#checkin-menu::after{content:"";width:6px;height:6px;margin-left:auto;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
-#checkin-menu[aria-expanded=true]::after{transform:rotate(45deg)}
-#checkin-menu.in-section{color:white;background:#282a3c}
+#codex-menu::after,#checkin-menu::after{content:"";width:6px;height:6px;margin-left:auto;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+#codex-menu[aria-expanded=true]::after,#checkin-menu[aria-expanded=true]::after{transform:rotate(45deg)}
+#codex-menu.in-section,#checkin-menu.in-section{color:white;background:#282a3c}
 .nav-submenu{display:grid;gap:2px;border-left:1px solid #43465d;margin:3px 0 0 26px;padding-left:9px}
 .nav-subitem{border:0;border-radius:6px;background:transparent;color:#a5a9bc;text-align:left;font-size:12px;line-height:20px;padding:7px 12px}
 .nav-subitem:hover{background:#252838;color:#fff}
 .nav-subitem.active{background:#353348;color:#e2dfff}
 @media(max-width:900px){
-  #checkin-menu::after{display:none}
+  #codex-menu::after,#checkin-menu::after{display:none}
   .nav-submenu{margin:3px 0 0;padding:0;border:0}
   .nav-subitem{font-size:10px;padding:7px 0;text-align:center}
 }
+.codex-cli-shim-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px;margin:0 0 14px;padding:10px 14px;border:1px solid var(--switch-edge, #dadfe7);border-radius:9px;background:#f8f9fc;font-size:12px;color:#4a5368}
+.codex-cli-shim-copy{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;min-width:0}
+.codex-cli-shim-copy span{overflow-wrap:anywhere}
 .usage-pagination{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
 #page-usage .table-toolbar{flex-wrap:wrap}
 #page-usage .search-field{flex:1 1 220px;min-width:0;max-width:none}
