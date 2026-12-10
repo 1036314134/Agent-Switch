@@ -43,6 +43,157 @@ _CLI_ENV = frozenset("""
 CODEX_CLI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 _HTTP_STATUS_RE = re.compile(r"\b(400|401|403|404|405|408|409|413|422|429|500|502|503|504)\b")
 _RETRY_NOTICE_RE = re.compile(r"(?:reconnecting|retrying\s+sampling\s+request|\b[1-9]\d*/[1-9]\d*\b)", re.I)
+_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+BLOCKED_SUBAGENT_SKILLS = frozenset({
+    "chatgpt-app-delegate",
+    "agent-switch-subagents",
+    "devin-cli",
+    "upload-secrets",
+    "hi-i-m-devin",
+    "declarative-repo-setup",
+})
+
+
+def _parse_skill_frontmatter(skill_md: Path) -> tuple[str, str]:
+    try:
+        raw = skill_md.read_text(encoding="utf-8-sig", errors="replace")[:16384]
+    except OSError:
+        return "", ""
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return "", ""
+    end_idx = next((i for i in range(1, min(len(lines), 80)) if lines[i].strip() == "---"), None)
+    if end_idx is None:
+        return "", ""
+    name_val = ""
+    desc_parts: list[str] = []
+    in_desc = False
+    for line in lines[1:end_idx]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if in_desc:
+            if line[:1] in (" ", "\t"):
+                desc_parts.append(stripped)
+                continue
+            in_desc = False
+        if ":" not in line or line[:1] in (" ", "\t"):
+            continue
+        key, _, rest = line.partition(":")
+        key = key.strip().lower()
+        val = rest.strip().strip('"').strip("'")
+        if key == "name":
+            name_val = val
+        elif key == "description":
+            if val in ("|", ">", "|-", ">-"):
+                in_desc = True
+            else:
+                desc_parts.append(val)
+                in_desc = True
+    return name_val, re.sub(r"\s+", " ", " ".join(desc_parts)).strip()
+
+
+def discover_host_skills(*skill_roots: Path | None) -> list[dict]:
+    """Discover non-delegation host skills from official CLI skill directories."""
+    seen: set[str] = set()
+    items: list[dict] = []
+    for root in skill_roots:
+        if root is None:
+            continue
+        try:
+            resolved_root = Path(root).expanduser().resolve()
+        except OSError:
+            continue
+        if not resolved_root.is_dir():
+            continue
+        try:
+            children = sorted(resolved_root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in children:
+            folder_name = entry.name
+            if folder_name.startswith(".") or not _SKILL_NAME_RE.fullmatch(folder_name):
+                continue
+            low = folder_name.lower()
+            if low in BLOCKED_SUBAGENT_SKILLS or low in seen:
+                continue
+            skill_md = entry / "SKILL.md"
+            if not entry.is_dir() or not skill_md.is_file():
+                continue
+            fm_name, fm_desc = _parse_skill_frontmatter(skill_md)
+            seen.add(low)
+            items.append({
+                "name": folder_name,
+                "title": fm_name or folder_name,
+                "description": _clip(fm_desc, 220),
+                "path": str(entry),
+            })
+    return items
+
+
+def stage_native_skills(skill_dirs: list[Path] | None, target_skills_root: Path) -> list[str]:
+    """Mount selected host skills into an isolated CLI home's native skills/ folder without copying large assets."""
+    if not skill_dirs:
+        return []
+    target_skills_root.mkdir(parents=True, exist_ok=True)
+    staged: list[str] = []
+    for raw_src in skill_dirs:
+        src = Path(raw_src)
+        name = src.name
+        if (
+            name.startswith(".")
+            or not _SKILL_NAME_RE.fullmatch(name)
+            or name.lower() in BLOCKED_SUBAGENT_SKILLS
+            or not src.is_dir()
+            or not (src / "SKILL.md").is_file()
+        ):
+            continue
+        dst = target_skills_root / name
+        if dst.exists() or dst.is_symlink():
+            continue
+        mounted = False
+        if os.name == "nt":
+            try:
+                import _winapi
+                _winapi.CreateJunction(str(src.resolve()), str(dst))
+                mounted = True
+            except OSError:
+                mounted = False
+        else:
+            try:
+                dst.symlink_to(src.resolve(), target_is_directory=True)
+                mounted = True
+            except OSError:
+                mounted = False
+        if not mounted:
+            shutil.copytree(
+                src,
+                dst,
+                symlinks=False,
+                ignore_dangling_symlinks=True,
+                ignore=shutil.ignore_patterns("__pycache__", ".git", "node_modules", ".venv", ".pytest_cache"),
+            )
+        staged.append(name)
+    return staged
+
+
+def unlink_staged_skills(target_skills_root: Path):
+    """Safely detach junction/symlink skill mounts before temporary directory cleanup."""
+    if not target_skills_root.exists() and not target_skills_root.is_symlink():
+        return
+    try:
+        entries = list(target_skills_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(entry)):
+                if os.name == "nt" and not entry.is_symlink():
+                    os.rmdir(entry)
+                else:
+                    entry.unlink()
+        except OSError:
+            pass
 
 
 def normalize_codex_cli_effort(effort: str | None) -> str:
@@ -394,6 +545,7 @@ def run_codex_cli_direct(
     runtime_root: Path | None = None,
     codex_command: list[str] | str | None = None,
     host_codex_home: Path | None = None,
+    skill_dirs: list[Path] | None = None,
     on_action=None,
     on_step=None,
     on_usage=None,
@@ -436,9 +588,11 @@ def run_codex_cli_direct(
     else:
         tmp_root = Path(tempfile.mkdtemp(prefix="agent-switch-codex-cli-"))
     codex_home = tmp_root / "codex_home"
+    skills_root = codex_home / "skills"
     config_path = codex_home / "config.toml"
     try:
         codex_home.mkdir(parents=True, exist_ok=True)
+        staged_skills = stage_native_skills(skill_dirs, skills_root)
         if not workspace_dir:
             work_cwd = tmp_root / "empty_workspace"
             work_cwd.mkdir(parents=True, exist_ok=True)
@@ -486,10 +640,11 @@ def run_codex_cli_direct(
         effort_note = ""
         if norm_effort:
             effort_note = f" · 强度：{norm_effort}" + (f"（由 {effort} 兼容映射）" if effort and effort.strip().lower() != norm_effort else "")
+        skills_note = f" · 原生挂载 Skill：{', '.join(staged_skills)}" if staged_skills else ""
         _emit_step(
             "model_call",
             "启动 Codex CLI 直连",
-            f"节点：{node_name} · 模型：{model}{effort_note} · 原生重试上限：{CODEX_NATIVE_MAX_RETRIES} 次 · 独立 CODEX_HOME（禁用插件克隆与嵌套子代理，无自定义提示词覆盖）",
+            f"节点：{node_name} · 模型：{model}{effort_note}{skills_note} · 原生重试上限：{CODEX_NATIVE_MAX_RETRIES} 次 · 独立 CODEX_HOME（禁用插件克隆与嵌套子代理，无自定义提示词覆盖）",
         )
 
         step_budget = max(15, int(timeout_seconds))
@@ -780,6 +935,14 @@ def run_codex_cli_direct(
             "cli_stderr_path": cli_stderr_path,
         }
     finally:
+        unlink_staged_skills(skills_root)
+        for rel in (".sandbox-bin", ".sandbox-secrets"):
+            link = codex_home / rel
+            try:
+                if link.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(link)):
+                    os.rmdir(link)
+            except OSError:
+                pass
         for attempt in range(2):
             try:
                 shutil.rmtree(tmp_root, ignore_errors=(attempt == 1))

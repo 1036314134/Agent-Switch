@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import http.client
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -17,7 +18,7 @@ import urllib.request
 import uuid
 
 from .aggregation import MODEL_ID, model_list
-from .codex_cli_runner import run_codex_cli_direct
+from .codex_cli_runner import BLOCKED_SUBAGENT_SKILLS, discover_host_skills, run_codex_cli_direct
 from .codex_terminal_runner import run_codex_terminal_direct
 from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
@@ -86,12 +87,15 @@ _MODEL_FALLBACK_RE = re.compile(
 MAX_RESULT_TEXT = 128 * 1024
 MAX_PROMPT_TEXT = 128 * 1024
 DEFAULT_TIMEOUT_SECONDS = 600
+DEFAULT_WAIT_TIMEOUT_SECONDS = 1800
+OUTPUT_ISOLATION_MODES = ("all", "coding_only", "off")
 DEFAULT_SUBAGENT_SETTINGS = {
     "retention_max_runs": 100,
     "retention_days": 7,
     "notify_on_complete": True,
     "default_permission_mode": "workspace_write",
     "output_isolation": True,
+    "output_isolation_mode": "all",
 }
 
 
@@ -184,8 +188,15 @@ def _clean_keywords(value) -> list[str]:
     return out
 
 
-def _domain_policy_summary(allowed_categories: list[str], require_workspace: bool,
-                           blocked_keywords: list[str], rules_text: str) -> str:
+def _domain_policy_summary(
+    allowed_categories: list[str],
+    require_workspace: bool,
+    blocked_keywords: list[str],
+    rules_text: str,
+    *,
+    disable_output_contract: bool = False,
+    disallow_skills: bool = False,
+) -> str:
     parts: list[str] = []
     if len(allowed_categories) < len(TASK_CATEGORIES):
         if len(allowed_categories) <= 2:
@@ -195,6 +206,10 @@ def _domain_policy_summary(allowed_categories: list[str], require_workspace: boo
             parts.append("禁止：" + " / ".join(TASK_CATEGORY_SHORT_LABELS.get(c, c) for c in denied))
     if require_workspace:
         parts.append("需工作区")
+    if disallow_skills:
+        parts.append("禁挂Skill")
+    if disable_output_contract:
+        parts.append("原生直通")
     if blocked_keywords:
         parts.append(f"禁词 {len(blocked_keywords)} 项")
     if rules_text:
@@ -210,17 +225,35 @@ def _normalize_domain_policy(domain: str, raw: dict | None) -> dict:
     else:
         cats = list(TASK_CATEGORIES)
     req_ws = bool(cfg.get("require_workspace", False))
+    disable_contract = bool(cfg.get("disable_output_contract", False))
+    disallow_skills = bool(cfg.get("disallow_skills", False))
     keywords = _clean_keywords(cfg.get("blocked_keywords", []))
     rules_text = str(cfg.get("rules_text") or "").strip()[:2000]
-    restricted = bool(len(cats) < len(TASK_CATEGORIES) or req_ws or keywords or rules_text)
+    restricted = bool(
+        len(cats) < len(TASK_CATEGORIES)
+        or req_ws
+        or disable_contract
+        or disallow_skills
+        or keywords
+        or rules_text
+    )
     return {
         "domain": domain,
         "allowed_categories": cats,
         "require_workspace": req_ws,
+        "disable_output_contract": disable_contract,
+        "disallow_skills": disallow_skills,
         "blocked_keywords": keywords,
         "rules_text": rules_text,
         "restricted": restricted,
-        "summary": _domain_policy_summary(cats, req_ws, keywords, rules_text),
+        "summary": _domain_policy_summary(
+            cats,
+            req_ws,
+            keywords,
+            rules_text,
+            disable_output_contract=disable_contract,
+            disallow_skills=disallow_skills,
+        ),
     }
 
 
@@ -233,6 +266,7 @@ def _check_node_domain_compliance(
     prompt: str = "",
     exclude_domains: list[str] | None = None,
     allowed_domains: list[str] | None = None,
+    requested_skills: list[str] | None = None,
 ) -> str | None:
     domain = node.get("domain") or extract_node_domain(node.get("base_url", ""))
     if allowed_domains and not any(_domain_matches(domain, d) for d in allowed_domains):
@@ -250,6 +284,8 @@ def _check_node_domain_compliance(
             return f"域名 {domain} 不允许「{cat_label}」类任务（仅允许：{allowed_desc}）"
     if policy.get("require_workspace") and not has_workspace:
         return f"域名 {domain} 要求必须绑定本地工作区目录（workspace_dir）"
+    if policy.get("disallow_skills") and requested_skills:
+        return f"域名 {domain} 禁止挂载外部 Skill（本次请求挂载：{', '.join(requested_skills[:4])}）"
     keywords = policy.get("blocked_keywords") or []
     if keywords:
         haystack = f"{title}\n{prompt}".lower()
@@ -257,6 +293,26 @@ def _check_node_domain_compliance(
             if kw.lower() in haystack:
                 return f"命中域名 {domain} 的限制禁用词「{kw}」"
     return None
+
+
+def _clean_skill_names(value) -> list[str]:
+    if isinstance(value, str):
+        parts = [p.strip() for p in re.split(r"[,，;；\s]+", value) if p.strip()]
+    elif isinstance(value, list):
+        parts = [str(p).strip() for p in value if str(p).strip()]
+    else:
+        return []
+    out: list[str] = []
+    seen_low: set[str] = set()
+    for item in parts:
+        cleaned = item[:64]
+        low = cleaned.lower()
+        if cleaned and low not in seen_low:
+            seen_low.add(low)
+            out.append(cleaned)
+        if len(out) >= 8:
+            break
+    return out
 
 
 def _resolve_ordered_models(source_models: list[str], cfg: dict) -> list[str]:
@@ -412,7 +468,8 @@ class SubagentManager:
     """Manages Subagent pool rules, concurrency scheduling, CLI-direct runs, and SSE updates."""
 
     def __init__(self, store, telemetry, origin: str, *, allow_local_upstream: bool = False,
-                 on_notify=None, codex_command=None, gemini_command=None, codex_home: Path | None = None):
+                 on_notify=None, codex_command=None, gemini_command=None,
+                 codex_home: Path | None = None, gemini_home: Path | None = None):
         self.store = store
         self.telemetry = telemetry
         self.origin = origin
@@ -421,6 +478,7 @@ class SubagentManager:
         self.codex_command = codex_command
         self.gemini_command = gemini_command
         self.codex_home = Path(codex_home) if codex_home is not None else None
+        self.gemini_home = Path(gemini_home) if gemini_home is not None else None
         self.db_path = Path(store.root) / "subagents.sqlite3"
         self.quarantine_root = Path(store.root) / "subagent_quarantine"
         self.opener = urllib.request.build_opener(NoRedirect())
@@ -428,6 +486,7 @@ class SubagentManager:
         self._sched_cond = threading.Condition(self._lock)
         self._active_slots: dict[str, int] = {}
         self._queued_counts: dict[str, int] = {}
+        self._workspace_locks: dict[str, str] = {}
         self._cooldowns: dict[str, float] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._done_events: dict[str, threading.Event] = {}
@@ -574,12 +633,20 @@ class SubagentManager:
         default_perm = cfg.get("default_permission_mode", DEFAULT_SUBAGENT_SETTINGS["default_permission_mode"])
         if default_perm not in PERMISSION_MODES:
             default_perm = DEFAULT_SUBAGENT_SETTINGS["default_permission_mode"]
+        raw_iso_mode = cfg.get("output_isolation_mode")
+        if raw_iso_mode in OUTPUT_ISOLATION_MODES:
+            iso_mode = raw_iso_mode
+            iso_bool = iso_mode != "off"
+        else:
+            iso_bool = bool(cfg.get("output_isolation", DEFAULT_SUBAGENT_SETTINGS["output_isolation"]))
+            iso_mode = "all" if iso_bool else "off"
         return {
             "retention_max_runs": max_runs,
             "retention_days": days,
             "notify_on_complete": bool(cfg.get("notify_on_complete", DEFAULT_SUBAGENT_SETTINGS["notify_on_complete"])),
             "default_permission_mode": default_perm,
-            "output_isolation": bool(cfg.get("output_isolation", DEFAULT_SUBAGENT_SETTINGS["output_isolation"])),
+            "output_isolation": iso_bool,
+            "output_isolation_mode": iso_mode,
         }
 
     def save_settings(self, data: dict) -> dict:
@@ -599,15 +666,26 @@ class SubagentManager:
         default_perm = str(data.get("default_permission_mode", current["default_permission_mode"])).strip()
         if default_perm not in PERMISSION_MODES:
             raise ValueError("默认权限模式无效。")
-        output_isolation = data.get("output_isolation", current["output_isolation"])
-        if not isinstance(output_isolation, bool):
-            raise ValueError("默认输出隔离设置必须是布尔值。")
+        if "output_isolation_mode" in data and data["output_isolation_mode"] is not None:
+            iso_mode = str(data["output_isolation_mode"]).strip()
+            if iso_mode not in OUTPUT_ISOLATION_MODES:
+                raise ValueError("输出隔离模式仅支持 all、coding_only 或 off。")
+            output_isolation = iso_mode != "off"
+        elif "output_isolation" in data:
+            output_isolation = data["output_isolation"]
+            if not isinstance(output_isolation, bool):
+                raise ValueError("默认输出隔离设置必须是布尔值。")
+            iso_mode = "all" if output_isolation else "off"
+        else:
+            iso_mode = current["output_isolation_mode"]
+            output_isolation = current["output_isolation"]
         updated = {
             "retention_max_runs": max_runs,
             "retention_days": days,
             "notify_on_complete": notify,
             "default_permission_mode": default_perm,
             "output_isolation": output_isolation,
+            "output_isolation_mode": iso_mode,
         }
         with self.store.lock:
             self.store.update(lambda s: s["settings"].__setitem__("subagent_settings", updated))
@@ -776,6 +854,12 @@ class SubagentManager:
         req_ws = data.get("require_workspace", False)
         if not isinstance(req_ws, bool):
             raise ValueError("工作区要求开关必须是布尔值。")
+        disable_contract = data.get("disable_output_contract", False)
+        if not isinstance(disable_contract, bool):
+            raise ValueError("纯原生直通开关必须是布尔值。")
+        disallow_skills = data.get("disallow_skills", False)
+        if not isinstance(disallow_skills, bool):
+            raise ValueError("禁止挂载外部 Skill 开关必须是布尔值。")
         keywords = _clean_keywords(data.get("blocked_keywords", []))
         rules_text = str(data.get("rules_text") or "").strip()
         if len(rules_text) > 2000:
@@ -783,12 +867,16 @@ class SubagentManager:
         unrestricted = (
             len(cats) == len(TASK_CATEGORIES)
             and not req_ws
+            and not disable_contract
+            and not disallow_skills
             and not keywords
             and not rules_text
         )
         entry = {
             "allowed_categories": cats,
             "require_workspace": req_ws,
+            "disable_output_contract": disable_contract,
+            "disallow_skills": disallow_skills,
             "blocked_keywords": keywords,
             "rules_text": rules_text,
         }
@@ -852,6 +940,10 @@ class SubagentManager:
                 parts.append("Allowed categories: [all]")
             if item["require_workspace"]:
                 parts.append("Requires workspace_dir=true")
+            if item.get("disallow_skills"):
+                parts.append("Disallows external skills (skills=[])")
+            if item.get("disable_output_contract"):
+                parts.append("Native prompt pass-through (no <DELIVERY_SUMMARY_JSON> wrapper injected)")
             if item["blocked_keywords"]:
                 parts.append(f"Blocked keywords: {', '.join(item['blocked_keywords'][:10])}")
             if item["rules_text"]:
@@ -859,6 +951,37 @@ class SubagentManager:
                 parts.append(f"Site rules: {compact_rules}")
             lines.append(f"- {dom} (best priority {prio}): " + "; ".join(parts))
         return "\n".join(lines)
+
+    def list_available_skills(self) -> list[dict]:
+        """List non-delegation host skills available for selective native mounting into isolated CLI homes."""
+        roots: list[Path | None] = []
+        if self.codex_home is not None:
+            roots.append(self.codex_home / "skills")
+        else:
+            roots.append(Path.home() / ".codex" / "skills")
+        if self.gemini_home is not None:
+            roots.extend([self.gemini_home / "skills", self.gemini_home / "config" / "skills"])
+        return discover_host_skills(*roots)
+
+    def _resolve_requested_skills(self, raw_skills) -> tuple[list[str], list[Path]]:
+        names = _clean_skill_names(raw_skills)
+        if not names:
+            return [], []
+        available = self.list_available_skills()
+        by_lower = {item["name"].lower(): item for item in available}
+        resolved_names: list[str] = []
+        resolved_paths: list[Path] = []
+        for req in names:
+            low = req.lower()
+            if low in BLOCKED_SUBAGENT_SKILLS:
+                raise ValueError(f"技能「{req}」属于主代理管理或系统内部工具，禁止挂载到子代理。")
+            matched = by_lower.get(low)
+            if not matched:
+                avail_names = ", ".join(item["name"] for item in available) or "无"
+                raise ValueError(f"未找到本机可用 Skill「{req}」（当前可挂载：{avail_names}）。")
+            resolved_names.append(matched["name"])
+            resolved_paths.append(Path(matched["path"]))
+        return resolved_names, resolved_paths
 
     def list_hidden_pool(self) -> list[dict]:
         """Return reused providers currently hidden from the Subagent pool."""
@@ -1215,6 +1338,7 @@ class SubagentManager:
         data["task_category_label"] = TASK_CATEGORY_LABELS.get(cat, cat) if cat else None
         data["exclude_domains"] = _clean_domain_list(routing_obj.get("exclude_domains", []))
         data["allowed_domains"] = _clean_domain_list(routing_obj.get("allowed_domains", []))
+        data["skills"] = _clean_skill_names(routing_obj.get("skills", []))
         return data
 
     def _add_step(self, run_id: str, kind: str, title: str, detail: str = ""):
@@ -1316,6 +1440,7 @@ class SubagentManager:
                 prompt=orig.get("prompt") or "",
                 exclude_domains=orig.get("exclude_domains"),
                 allowed_domains=orig.get("allowed_domains"),
+                requested_skills=orig.get("skills"),
             ):
                 node_id = None
         iso = orig.get("isolation") if isinstance(orig.get("isolation"), dict) else {}
@@ -1329,6 +1454,7 @@ class SubagentManager:
             task_category=orig.get("task_category"),
             exclude_domains=orig.get("exclude_domains"),
             allowed_domains=orig.get("allowed_domains"),
+            skills=orig.get("skills"),
             permission_mode=orig.get("permission_mode") or "none",
             workspace_dir=orig.get("workspace_dir"),
             parent_id=orig.get("parent_id"),
@@ -1408,6 +1534,7 @@ class SubagentManager:
             "pool": pool,
             "hidden_pool": hidden_pool,
             "domain_policies": self.list_domain_policies(),
+            "available_skills": self.list_available_skills(),
             "runs": runs_data["runs"],
             "settings": self.get_settings(),
             "counts": {**runs_data["counts"], "enabled_nodes": len(enabled_nodes), "idle_nodes": idle_nodes},
@@ -1433,7 +1560,8 @@ class SubagentManager:
                      title: str = "",
                      prompt: str = "",
                      exclude_domains: list[str] | None = None,
-                     allowed_domains: list[str] | None = None) -> dict:
+                     allowed_domains: list[str] | None = None,
+                     requested_skills: list[str] | None = None) -> dict:
         exclude = exclude or set()
         req_rank = PERMISSION_RANK.get(min_permission, 0)
         pool = self.list_pool()
@@ -1464,6 +1592,7 @@ class SubagentManager:
                 prompt=prompt,
                 exclude_domains=exclude_domains,
                 allowed_domains=allowed_domains,
+                requested_skills=requested_skills,
             )
             if violation:
                 raise ValueError(f"节点「{node['name']}」不满足域名限制策略：{violation}。")
@@ -1489,6 +1618,7 @@ class SubagentManager:
                 prompt=prompt,
                 exclude_domains=exclude_domains,
                 allowed_domains=allowed_domains,
+                requested_skills=requested_skills,
             )
             if violation:
                 dom_key = cand.get("domain") or cand["name"]
@@ -1569,7 +1699,24 @@ class SubagentManager:
         ))
         return healthy[0], skipped_notes
 
-    def _acquire_slot(self, run_id: str, node: dict, permission_mode: str, cancel_event: threading.Event):
+    @staticmethod
+    def _workspace_lock_key(workspace_dir: str | None, task_category: str | None) -> str | None:
+        """Serialize potentially mutating tasks targeting the same workspace directory while allowing parallel research reads."""
+        if not workspace_dir or task_category == "research":
+            return None
+        if task_category in ("coding", "drawing", "writing", "general"):
+            return os.path.normcase(str(Path(workspace_dir).resolve()))
+        return None
+
+    def _acquire_slot(
+        self,
+        run_id: str,
+        node: dict,
+        permission_mode: str,
+        cancel_event: threading.Event,
+        *,
+        ws_key: str | None = None,
+    ):
         node_id = node["node_id"]
         queue_reason = None
         try:
@@ -1581,11 +1728,20 @@ class SubagentManager:
                 with self._sched_cond:
                     cooldown = self._cooldowns.get(node_id, 0.0) - time.monotonic()
                     active = self._active_slots.get(node_id, 0)
-                    if cooldown <= 0 and active < live["max_concurrency"]:
+                    ws_holder = self._workspace_locks.get(ws_key) if ws_key else None
+                    ws_busy = ws_holder is not None and ws_holder != run_id
+                    if cooldown <= 0 and active < live["max_concurrency"] and not ws_busy:
                         self._active_slots[node_id] = active + 1
+                        if ws_key:
+                            self._workspace_locks[ws_key] = run_id
                         self._broadcast("pool_updated", {"node_id": node_id})
                         return
-                    reason = "cooldown" if cooldown > 0 else "capacity"
+                    if cooldown > 0:
+                        reason = "cooldown"
+                    elif active >= live["max_concurrency"]:
+                        reason = "capacity"
+                    else:
+                        reason = "workspace"
                     if reason == queue_reason:
                         self._sched_cond.wait(timeout=min(0.5, cooldown) if cooldown > 0 else 0.5)
                         continue
@@ -1596,10 +1752,14 @@ class SubagentManager:
                     action = f"节点熔断冷却中 · 等待 {node['name']} 恢复"
                     title = "等待冷却恢复"
                     detail = f"节点 {node['name']} 冷却剩余约 {max(1, int(cooldown))}s"
-                else:
+                elif reason == "capacity":
                     action = f"并发队列 · 等待 {node['name']} 空闲槽位"
                     title = "进入并发队列"
                     detail = f"节点 {node['name']} 已达并发上限 ({live['max_concurrency']})"
+                else:
+                    action = "同目录写保护排队 · 等待同一工作区前序子任务完成"
+                    title = "进入并发队列（同工作区写保护）"
+                    detail = "同一工作区已有修改类子任务正在运行，自动串行化执行以防并行覆写文件与污染 Git 审计。"
                 self._update_run(run_id, only_if_active=True, status="queued", current_action=action)
                 self._add_step(run_id, "status", title, detail)
                 self._broadcast("pool_updated", {"node_id": node_id})
@@ -1609,9 +1769,11 @@ class SubagentManager:
                     self._queued_counts[node_id] -= 1
                 self._broadcast("pool_updated", {"node_id": node_id})
 
-    def _release_slot(self, node_id: str):
+    def _release_slot(self, node_id: str, *, run_id: str | None = None, ws_key: str | None = None):
         with self._sched_cond:
             self._active_slots[node_id] = max(0, self._active_slots.get(node_id, 0) - 1)
+            if ws_key and (run_id is None or self._workspace_locks.get(ws_key) == run_id):
+                self._workspace_locks.pop(ws_key, None)
             self._sched_cond.notify_all()
         self._broadcast("pool_updated", {"node_id": node_id})
 
@@ -1622,6 +1784,7 @@ class SubagentManager:
               task_category: str | None = None,
               exclude_domains: list[str] | str | None = None,
               allowed_domains: list[str] | str | None = None,
+              skills: list[str] | str | None = None,
               permission_mode: str | None = None, workspace_dir: str | None = None,
               parent_id: str | None = None, client_source: str = "ui",
               max_turns: int | None = None, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
@@ -1648,6 +1811,7 @@ class SubagentManager:
             raise ValueError(f"任务分类仅支持 {', '.join(TASK_CATEGORIES)}。")
         cleaned_exclude_domains = _clean_domain_list(exclude_domains)
         cleaned_allowed_domains = _clean_domain_list(allowed_domains)
+        resolved_skill_names, resolved_skill_paths = self._resolve_requested_skills(skills)
         settings = self.get_settings()
         if not permission_mode or not str(permission_mode).strip():
             permission_mode = settings["default_permission_mode"]
@@ -1672,7 +1836,16 @@ class SubagentManager:
         except (TypeError, ValueError):
             raise ValueError("超时时间和验证超时必须是整数。") from None
 
-        iso_enabled = settings["output_isolation"] if output_isolation is None else bool(output_isolation)
+        if output_isolation is not None:
+            iso_enabled = bool(output_isolation)
+        else:
+            iso_mode = settings.get("output_isolation_mode", "all")
+            if iso_mode == "off":
+                iso_enabled = False
+            elif iso_mode == "coding_only":
+                iso_enabled = norm_category in (None, "coding")
+            else:
+                iso_enabled = True
         assumptions = to_string_list(baseline_assumptions)[:32]
         paths = to_string_list(allowed_paths)[:64]
 
@@ -1687,6 +1860,7 @@ class SubagentManager:
             "prompt": prompt,
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
+            "requested_skills": resolved_skill_names,
         }
         chosen = self._select_node(
             node_id=str(node_id).strip() if explicit_node else None,
@@ -1716,12 +1890,13 @@ class SubagentManager:
         else:
             resolved_q_dir = self.quarantine_root / run_token
 
-        compiled_prompt, contract_injected = compile_prompt_with_contract(
+        initial_domain_passthrough = bool((chosen.get("domain_policy") or {}).get("disable_output_contract", False))
+        initial_compiled_prompt, contract_injected = compile_prompt_with_contract(
             prompt,
             baseline_assumptions=assumptions,
             allowed_paths=paths,
             verification_commands=verify_cmds,
-            enabled=iso_enabled,
+            enabled=bool(iso_enabled and not initial_domain_passthrough),
         )
         git_before = capture_git_snapshot(resolved_workspace) if iso_enabled and resolved_workspace else None
         if iso_enabled:
@@ -1738,7 +1913,7 @@ class SubagentManager:
                     "contract_injected": contract_injected,
                     "git_baseline_captured_at": git_before["captured_at"] if git_before else None,
                 })
-                write_quarantine_file(resolved_q_dir, "compiled_prompt.md", compiled_prompt)
+                write_quarantine_file(resolved_q_dir, "compiled_prompt.md", initial_compiled_prompt)
             except OSError:
                 pass
 
@@ -1768,6 +1943,7 @@ class SubagentManager:
         routing_payload = {
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
+            "skills": resolved_skill_names,
         }
         now = utc_now()
         with self._connect() as db:
@@ -1796,20 +1972,26 @@ class SubagentManager:
 
         run_obj = self.get_run(run_id, include_steps=False)
         self._broadcast("run_updated", run_obj)
-        iso_note = " · 输出隔离已开启" if iso_enabled else " · 输出隔离已关闭"
+        if not iso_enabled:
+            iso_note = " · 输出隔离已关闭"
+        elif initial_domain_passthrough:
+            iso_note = " · 纯原生 Prompt 直通（本地归档防污染）"
+        else:
+            iso_note = " · 输出隔离已开启"
         cat_note = f" · 分类：{TASK_CATEGORY_LABELS.get(norm_category, norm_category)}" if norm_category else ""
         ex_note = f" · 排除域名：{', '.join(cleaned_exclude_domains)}" if cleaned_exclude_domains else ""
+        sk_note = f" · 原生 Skill：{', '.join(resolved_skill_names)}" if resolved_skill_names else ""
         model_note = ""
         if requested_model and requested_model != chosen_model:
             model_note = f"（请求模型 {requested_model} 不在该站点可用列表，已适配为 {chosen_model}）"
         self._add_step(
             run_id, "status", "任务已创建",
-            f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model} · {PERMISSION_LABELS[permission_mode]}{cat_note}{ex_note}{iso_note}）{model_note}",
+            f"目标节点：{chosen['name']}（{chosen['api_mode']} · {chosen_model} · {PERMISSION_LABELS[permission_mode]}{cat_note}{ex_note}{sk_note}{iso_note}）{model_note}",
         )
 
         worker = threading.Thread(
             target=self._execute_run,
-            args=(run_id, title, chosen, chosen_model, chosen_effort, compiled_prompt, permission_mode,
+            args=(run_id, title, chosen, chosen_model, chosen_effort, prompt, permission_mode,
                   resolved_workspace, timeout_seconds, isolation_cfg, cancel_ev, done_ev),
             kwargs=dict(
                 allow_failover=effective_failover,
@@ -1817,12 +1999,67 @@ class SubagentManager:
                 requested_effort=requested_effort,
                 requested_tags=cleaned_tags,
                 compliance_kwargs=compliance_kwargs,
+                skill_dirs=resolved_skill_paths,
+                task_category=norm_category,
             ),
             daemon=True,
             name=f"subagent-{run_id[:8]}",
         )
         worker.start()
         return run_obj
+
+    def active_run_ids(self, *, client_source: str | None = None) -> list[str]:
+        with self._lock:
+            active_ids = list(self._active_workers)
+        if not active_ids:
+            return []
+        placeholders = ",".join("?" for _ in active_ids)
+        with self._connect() as db:
+            rows = db.execute(
+                f"SELECT id, client_source, status FROM runs WHERE id IN ({placeholders}) ORDER BY created_at ASC",
+                active_ids,
+            ).fetchall()
+        alive = [r for r in rows if r["status"] in ACTIVE_STATUSES]
+        if client_source:
+            scoped = [r["id"] for r in alive if r["client_source"] == client_source]
+            if scoped:
+                return scoped
+        return [r["id"] for r in alive]
+
+    def wait_all_active(
+        self,
+        *,
+        client_source: str | None = None,
+        timeout_seconds: int = DEFAULT_WAIT_TIMEOUT_SECONDS,
+        parent_run_id: str | None = None,
+    ) -> list[dict]:
+        """Barrier wait: silently block until all active subagent runs finish, then return all results at once."""
+        deadline = time.monotonic() + max(1, min(3600, int(timeout_seconds or DEFAULT_WAIT_TIMEOUT_SECONDS)))
+        seen_order: list[str] = []
+        seen_set: set[str] = set()
+        while True:
+            current_active = self.active_run_ids(client_source=client_source)
+            new_ids = [rid for rid in current_active if rid not in seen_set]
+            for rid in new_ids:
+                seen_set.add(rid)
+                seen_order.append(rid)
+            if not current_active:
+                break
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0:
+                break
+            self.wait(current_active, timeout_seconds=max(1, int(remaining + 0.999)), parent_run_id=parent_run_id)
+            if time.monotonic() >= deadline:
+                break
+        if not seen_order:
+            return []
+        out: list[dict] = []
+        for rid in seen_order:
+            try:
+                out.append(self.get_run(rid, include_steps=False))
+            except ValueError:
+                continue
+        return out
 
     def wait(self, run_ids: list[str], *, timeout_seconds: int = 300, parent_run_id: str | None = None) -> list[dict]:
         deadline = time.monotonic() + max(1, min(3600, int(timeout_seconds or 300)))
@@ -1930,7 +2167,8 @@ class SubagentManager:
     def _run_on_node(self, run_id: str, node: dict, model: str, effort: str, prompt: str,
                      permission_mode: str, workspace_dir: str | None,
                      timeout_seconds: int, cancel_event: threading.Event,
-                     acc_usage: dict, exec_state: dict, isolation_cfg: dict) -> dict:
+                     acc_usage: dict, exec_state: dict, isolation_cfg: dict, *,
+                     skill_dirs: list[Path] | None = None) -> dict:
         with self.store.lock:
             node = self._require_execution_node(node, permission_mode)
             api_key = self._node_api_key(node)
@@ -1992,6 +2230,7 @@ class SubagentManager:
             node_name=node["name"],
             quarantine_dir=isolation_cfg["quarantine_dir"] if isolation_cfg.get("enabled") else None,
             runtime_root=Path(self.store.root) / f"{mode}_runs",
+            skill_dirs=skill_dirs,
             on_action=on_action,
             on_step=on_step,
             on_usage=on_usage,
@@ -2074,14 +2313,16 @@ class SubagentManager:
                 pass
 
     def _execute_run(self, run_id: str, title: str, node: dict, model: str, effort: str,
-                     prompt: str, permission_mode: str, workspace_dir: str | None,
+                     raw_prompt: str, permission_mode: str, workspace_dir: str | None,
                      timeout_seconds: int, isolation_cfg: dict,
                      cancel_event: threading.Event, done_event: threading.Event, *,
                      allow_failover: bool = True,
                      requested_model: str | None = None,
                      requested_effort: str | None = None,
                      requested_tags: list[str] | None = None,
-                     compliance_kwargs: dict | None = None):
+                     compliance_kwargs: dict | None = None,
+                     skill_dirs: list[Path] | None = None,
+                     task_category: str | None = None):
         overall_start = time.monotonic()
         final_status = "failed"
         acc_usage = {
@@ -2117,10 +2358,6 @@ class SubagentManager:
                     self._cooldowns[target_node["node_id"]] = time.monotonic() + target_node["cooldown_seconds"]
                 self._broadcast("pool_updated", {"node_id": target_node["node_id"]})
 
-        def site_candidate_models(target_node: dict, start_model: str) -> list[str]:
-            avail = list(target_node.get("available_models") or [start_model])
-            return [start_model, *[m for m in avail if m != start_model]]
-
         exec_state = {"side_effect": False}
         current_node = node
         current_model = model
@@ -2128,115 +2365,103 @@ class SubagentManager:
         origin_node_name = node["name"]
         failover_source: str | None = None
         tried_nodes: set[str] = {node["node_id"]}
+        ws_key = self._workspace_lock_key(workspace_dir, task_category)
+        iso_enabled = bool(isolation_cfg.get("enabled"))
+        node_contract_injected = bool(isolation_cfg.get("contract_injected"))
         try:
             while True:
                 acquired_node_id = current_node["node_id"]
-                self._acquire_slot(run_id, current_node, permission_mode, cancel_event)
+                self._acquire_slot(run_id, current_node, permission_mode, cancel_event, ws_key=ws_key)
                 try:
-                    models_to_try = site_candidate_models(current_node, current_model)
-                    last_exc: UpstreamCallError | None = None
-                    result = None
-                    for model_idx, candidate_model in enumerate(models_to_try):
-                        current_model = candidate_model
-                        reset_attempt_usage()
-                        attempt_prompt = prompt
-                        if (failover_source or model_idx > 0) and exec_state["side_effect"]:
-                            attempt_prompt = (
-                                "[System Note: A previous attempt on another upstream node/model was interrupted by an upstream "
-                                "connection/service failure. Inspect existing workspace files before repeating completed work.]\n\n"
-                                + prompt
-                            )
-                        self._update_run(
-                            run_id, only_if_active=True, status="running", started_at=utc_now(),
-                            model=current_model,
-                            current_action=f"启动 CLI 直连 · {current_node['name']} ({current_model})",
-                        )
+                    reset_attempt_usage()
+                    domain_no_contract = bool((current_node.get("domain_policy") or {}).get("disable_output_contract", False))
+                    attempt_prompt, node_contract_injected = compile_prompt_with_contract(
+                        raw_prompt,
+                        baseline_assumptions=isolation_cfg.get("baseline_assumptions"),
+                        allowed_paths=isolation_cfg.get("allowed_paths"),
+                        verification_commands=isolation_cfg.get("verification_commands"),
+                        enabled=bool(iso_enabled and not domain_no_contract),
+                    )
+                    isolation_cfg["contract_injected"] = node_contract_injected
+                    if iso_enabled:
                         try:
-                            result = self._run_on_node(
-                                run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
-                                workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
-                            )
-                            last_exc = None
-                            break
-                        except UpstreamCallError as exc:
-                            last_exc = exc
-                            has_next_model = model_idx + 1 < len(models_to_try)
-                            if (
-                                has_next_model
-                                and allow_failover
-                                and exc.retryable
-                                and not cancel_event.is_set()
-                                and not self._closing
-                                and _can_try_next_model_on_site(exc.http_status, str(exc))
-                            ):
-                                next_site_model = models_to_try[model_idx + 1]
+                            write_quarantine_file(isolation_cfg["quarantine_dir"], "compiled_prompt.md", attempt_prompt)
+                        except OSError:
+                            pass
+                    if failover_source and exec_state["side_effect"]:
+                        attempt_prompt = (
+                            "[System Note: A previous attempt on another upstream node was interrupted by an upstream "
+                            "connection/service failure. Inspect existing workspace files before repeating completed work.]\n\n"
+                            + attempt_prompt
+                        )
+                    self._update_run(
+                        run_id, only_if_active=True, status="running", started_at=utc_now(),
+                        model=current_model,
+                        current_action=f"启动 CLI 直连 · {current_node['name']} ({current_model})",
+                    )
+                    try:
+                        result = self._run_on_node(
+                            run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
+                            workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
+                            skill_dirs=skill_dirs,
+                        )
+                        break
+                    except UpstreamCallError as exc:
+                        # Single-model stop per site: do NOT retry alternate models on the same site.
+                        mark_node_cooldown(current_node, exc)
+                        if not allow_failover or not exc.retryable or cancel_event.is_set() or self._closing:
+                            raise
+                        next_node, skipped_domains = self._select_failover_node(
+                            exclude=tried_nodes,
+                            tags=requested_tags,
+                            min_permission=permission_mode,
+                            api_mode=current_node["api_mode"],
+                            compliance_kwargs=compliance_kwargs,
+                        )
+                        if next_node is None:
+                            if skipped_domains:
                                 self._add_step(
                                     run_id,
-                                    "retry",
-                                    f"切换同站备选模型：{current_model} → {next_site_model}",
-                                    f"站点：{current_node['name']}\n原因：{exc}",
+                                    "status",
+                                    "已按域名限制策略阻止跨站切换",
+                                    "其余可用站点不符合当前任务限制策略，停止自动切站以防违规调用：\n" + "\n".join(skipped_domains[:6]),
                                 )
-                                continue
-                            mark_node_cooldown(current_node, exc)
-                            break
-
-                    if last_exc is None and result is not None:
-                        break
-                    assert last_exc is not None
-                    if not allow_failover or not last_exc.retryable or cancel_event.is_set() or self._closing:
-                        raise last_exc
-                    next_node, skipped_domains = self._select_failover_node(
-                        exclude=tried_nodes,
-                        tags=requested_tags,
-                        min_permission=permission_mode,
-                        api_mode=current_node["api_mode"],
-                        compliance_kwargs=compliance_kwargs,
-                    )
-                    if next_node is None:
-                        if skipped_domains:
-                            self._add_step(
-                                run_id,
-                                "status",
-                                "已按域名限制策略阻止跨站切换",
-                                "其余可用站点不符合当前任务限制策略，停止自动切站以防违规调用：\n" + "\n".join(skipped_domains[:6]),
-                            )
-                        raise last_exc
-                    prev_name = current_node["name"]
-                    failover_source = failover_source or origin_node_name
-                    tried_nodes.add(next_node["node_id"])
-                    next_model = self._resolve_node_model(next_node, requested_model, explicit_node=False)
-                    next_effort = requested_effort if requested_effort else next_node.get("effort", "")
-                    self._add_step(
-                        run_id,
-                        "failover",
-                        f"切换公益站：{prev_name} → {next_node['name']}",
-                        f"原因：{last_exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
-                    )
-                    self._update_run(
-                        run_id,
-                        only_if_active=True,
-                        status="running",
-                        node_id=next_node["node_id"],
-                        provider_id=next_node["provider_id"],
-                        provider_name=next_node["name"],
-                        protocol=next_node["protocol"],
-                        api_mode=next_node["api_mode"],
-                        model=next_model,
-                        effort=next_effort,
-                        failover_from=failover_source,
-                        current_action=f"节点 {prev_name} 持续失败，切换至 {next_node['name']} ({next_model})",
-                    )
-                    current_node = next_node
-                    current_model = next_model
-                    current_effort = next_effort
+                            raise
+                        prev_name = current_node["name"]
+                        failover_source = failover_source or origin_node_name
+                        tried_nodes.add(next_node["node_id"])
+                        next_model = self._resolve_node_model(next_node, requested_model, explicit_node=False)
+                        next_effort = requested_effort if requested_effort else next_node.get("effort", "")
+                        self._add_step(
+                            run_id,
+                            "failover",
+                            f"切换公益站：{prev_name} → {next_node['name']}",
+                            f"原因：{exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
+                        )
+                        self._update_run(
+                            run_id,
+                            only_if_active=True,
+                            status="running",
+                            node_id=next_node["node_id"],
+                            provider_id=next_node["provider_id"],
+                            provider_name=next_node["name"],
+                            protocol=next_node["protocol"],
+                            api_mode=next_node["api_mode"],
+                            model=next_model,
+                            effort=next_effort,
+                            failover_from=failover_source,
+                            current_action=f"节点 {prev_name} 失败，切换至 {next_node['name']} ({next_model})",
+                        )
+                        current_node = next_node
+                        current_model = next_model
+                        current_effort = next_effort
                 finally:
-                    self._release_slot(acquired_node_id)
+                    self._release_slot(acquired_node_id, run_id=run_id, ws_key=ws_key)
 
             if cancel_event.is_set() or self._closing:
                 raise RunCancelled()
 
             self._require_execution_node(current_node, permission_mode)
-            iso_enabled = bool(isolation_cfg.get("enabled"))
             format_status = result.get("format_status") or ("sanitized_ok" if iso_enabled else "bypassed")
             isolation_payload = None
             step_output_preview = _clip(result["text"], 1200)
@@ -2252,6 +2477,10 @@ class SubagentManager:
                 extraction = result.get("extraction") or extract_and_sanitize_message(result["text"])
                 delivery_summary = extraction.get("delivery_summary")
                 derivation_text = extraction.get("derivation_text") or ""
+                native_excerpt = None
+                if not extraction.get("parsed_ok") and not node_contract_injected:
+                    format_status = "native_passthrough"
+                    native_excerpt = _clip(result["text"], 2000)
                 full_msg_path = None
                 derivation_path = None
                 try:
@@ -2306,12 +2535,14 @@ class SubagentManager:
                     "derivation_chars": len(derivation_text),
                     "policy": QUARANTINE_POLICY_NOTICE,
                 }
+                unstructured_msg = None if (extraction.get("parsed_ok") or not node_contract_injected) else UNSTRUCTURED_NOTICE
                 isolation_payload = {
                     "enabled": True,
-                    "contract_injected": bool(isolation_cfg.get("contract_injected")),
+                    "contract_injected": bool(node_contract_injected),
                     "format_status": format_status,
                     "delivery_summary": delivery_summary,
-                    "unstructured_notice": None if extraction.get("parsed_ok") else UNSTRUCTURED_NOTICE,
+                    "native_excerpt": native_excerpt,
+                    "unstructured_notice": unstructured_msg,
                     "scope_audit": scope_audit,
                     "verification_report": verification_report,
                     "quarantine": quarantine_info,
@@ -2324,7 +2555,9 @@ class SubagentManager:
                 try:
                     save_quarantine_contract(q_dir, {
                         "format_status": format_status,
+                        "contract_injected": bool(node_contract_injected),
                         "delivery_summary": delivery_summary,
+                        "native_excerpt": native_excerpt,
                         "scope_audit": scope_audit,
                         "verification_report": verification_report,
                     })
@@ -2333,6 +2566,8 @@ class SubagentManager:
 
                 if delivery_summary and delivery_summary.get("summary"):
                     step_output_preview = delivery_summary["summary"]
+                elif native_excerpt:
+                    step_output_preview = _clip(native_excerpt, 400)
                 else:
                     step_output_preview = "原始输出未包含 <DELIVERY_SUMMARY_JSON>，已完整隔离存盘。"
             else:

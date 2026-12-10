@@ -426,6 +426,7 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .sa-vendor-badge{position:absolute;top:-4px;left:-4px;width:16px;height:16px;border-radius:5px;background:#141311;border:1px solid #3c3932;display:grid;place-items:center;font-size:9px;font-weight:700;color:#e5e2db}
 .sa-vendor-badge.openai{color:#9ad8c6}
 .sa-vendor-badge.gemini{color:#8eb8ff}
+.sa-vendor-badge.devin{color:#7ee6dc}
 .sa-status-dot{position:absolute;right:-2px;bottom:-2px;width:10px;height:10px;border-radius:50%;border:2px solid #181715;background:#747066}
 .sa-status-dot.running{background:#47d17c;box-shadow:0 0 0 2px #47d17c33}
 .sa-status-dot.waiting{background:#e59d3a}

@@ -38,7 +38,7 @@ version_info = VSVersionInfo(
 )
 datas = [
     (str(project / 'web' / name), 'web')
-    for name in ('index.html', 'app.js', 'style.css', 'browser-connect.html', 'browser-connect.js', 'codex.png', 'antigravity.svg')
+    for name in ('index.html', 'app.js', 'style.css', 'browser-connect.html', 'browser-connect.js', 'codex.png', 'antigravity.svg', 'devin.svg')
 ]
 datas.append((str(project / 'agent_switch' / 'anyrouter_login.cjs'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'anyrouter_checkin.cjs'), 'agent_switch'))

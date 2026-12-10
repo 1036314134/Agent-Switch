@@ -37,7 +37,7 @@ from .pricing import ANYROUTER, ANYROUTER_DEFAULT, CATALOG, VERIFIED
 
 class Application:
     def __init__(self, store, origin, *, codex_home=None, codex_cli_home=None,
-                 gemini_home=None, allow_local_upstream=False, cli_shim=None):
+                 gemini_home=None, devin_home=None, allow_local_upstream=False, cli_shim=None):
         self.store = store
         store.migrate_provider_clients()
         store.finish_provider_deletions()
@@ -61,15 +61,18 @@ class Application:
         self.browser_sessions = BridgeManager(store, self.checkin.agentrouter, origin)
         self.proxy = Proxy(store, self.telemetry, allow_local_upstream)
         self.desktop_notify = None
+        resolved_gemini_home = gemini_home or Path.home() / '.gemini'
         self.subagents = SubagentManager(
             store, self.telemetry, origin,
             allow_local_upstream=allow_local_upstream,
             on_notify=self._notify_desktop,
             codex_home=self.codex.home,
+            gemini_home=resolved_gemini_home,
         )
         self.mcp = SubagentMCP(store, self.subagents, origin, codex_home=self.codex.home,
                                codex_cli_home=self.codex_cli.home,
-                               gemini_home=gemini_home or Path.home() / '.gemini')
+                               gemini_home=resolved_gemini_home,
+                               devin_home=devin_home)
         self.allow_local = allow_local_upstream
         self.stop = threading.Event()
         self.network_monitor = NetworkMonitor()
@@ -465,7 +468,7 @@ class Application:
                 return self.antigravity.restore_backup(payload)
             if item['kind'] == 'antigravity-desktop-config':
                 return self.antigravity.restore_desktop_backup(payload)
-            if item['kind'] in ('codex-mcp', 'codex-cli-mcp', 'antigravity-mcp'):
+            if item['kind'] in ('codex-mcp', 'codex-cli-mcp', 'antigravity-mcp', 'devin-mcp'):
                 return self.mcp.restore_backup(item['kind'], payload)
             raise ValueError('该备份类型暂不支持自动恢复。')
         if path == '/api/subagents/pool/update':
@@ -494,6 +497,7 @@ class Application:
                 task_category=data.get('task_category') or None,
                 exclude_domains=data.get('exclude_domains'),
                 allowed_domains=data.get('allowed_domains'),
+                skills=data.get('skills'),
                 permission_mode=data.get('permission_mode'),
                 workspace_dir=data.get('workspace_dir') or None,
                 parent_id=data.get('parent_id') or None,
@@ -526,7 +530,9 @@ class Application:
                 return self.mcp.configure_codex(enable, target=client)
             if client == 'antigravity':
                 return self.mcp.configure_antigravity(enable)
-            raise ValueError('请选择 Codex App、Codex CLI 或 Antigravity 客户端。')
+            if client == 'devin':
+                return self.mcp.configure_devin(enable)
+            raise ValueError('请选择 Codex App、Codex CLI、Antigravity 或 Devin 客户端。')
         if path == '/api/subagents/mcp/rotate-key':
             return self.mcp.rotate_key()
         raise ValueError('未知操作。')
@@ -657,7 +663,14 @@ def handler_class(app):
             if path == '/api/sites/browser-import' and self.command == 'POST':
                 self._browser_import()
                 return
-            if not self._host_ok() or not self._origin_ok():
+            if not self._host_ok():
+                self.json(403, {'error': '仅允许本机同源访问。'})
+                return
+            mcp_match = re.fullmatch(r'/mcp/([A-Za-z0-9_-]{16,128})/?', path)
+            if mcp_match:
+                app.mcp.handle_http(self, mcp_match.group(1))
+                return
+            if not self._origin_ok():
                 self.json(403, {'error': '仅允许本机同源访问。'})
                 return
             path = urlsplit(self.path).path
@@ -665,10 +678,6 @@ def handler_class(app):
             if match:
                 suffix = match.group(3) + ('?' + urlsplit(self.path).query if urlsplit(self.path).query else '')
                 app.proxy.handle(self, match.group(2), suffix, aggregate=match.group(1) == 'aggregate')
-                return
-            mcp_match = re.fullmatch(r'/mcp/([A-Za-z0-9_-]{16,128})/?', path)
-            if mcp_match:
-                app.mcp.handle_http(self, mcp_match.group(1))
                 return
             if path.startswith('/api/'):
                 if not self._authorized():
@@ -715,7 +724,7 @@ def handler_class(app):
                         raise ValueError('请求必须是 JSON 对象。')
                     self.json(200, app.post(path, data))
                     return
-            if self.command == 'GET' and path in ('/', '/index.html', '/app.js', '/style.css', '/codex.png', '/antigravity.svg', '/browser-connect', '/browser-connect.js'):
+            if self.command == 'GET' and path in ('/', '/index.html', '/app.js', '/style.css', '/codex.png', '/antigravity.svg', '/devin.svg', '/browser-connect', '/browser-connect.js'):
                 filename = 'index.html' if path == '/' else 'browser-connect.html' if path == '/browser-connect' else path[1:]
                 file = Path(__file__).parent.parent / 'web' / filename
                 content = file.read_bytes()

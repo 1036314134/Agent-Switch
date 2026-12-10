@@ -107,6 +107,11 @@ if delay > 0:
 codex_home = Path(os.environ["CODEX_HOME"])
 cfg = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
 model = cfg.get("model", "")
+staged_skills = sorted(
+    p.name for p in (codex_home / "skills").iterdir()
+    if (p.is_dir() or p.is_symlink()) and (p / "SKILL.md").is_file()
+) if (codex_home / "skills").exists() else []
+(fixture / "last_skills.json").write_text(json.dumps(staged_skills, ensure_ascii=False), encoding="utf-8")
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -151,6 +156,7 @@ class SubagentTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.codex_home = self.root / "codex_home"
         self.gemini_home = self.root / "gemini_home"
+        self.devin_home = self.root / "devin_home"
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
         (self.workspace / "hello.txt").write_text("line1\nneedle_value\nline3\n", encoding="utf-8")
@@ -175,6 +181,7 @@ class SubagentTests(unittest.TestCase):
             "http://127.0.0.1:0",
             codex_home=self.codex_home,
             gemini_home=self.gemini_home,
+            devin_home=self.devin_home,
             allow_local_upstream=True,
         )
         self.app.subagents.codex_command = [sys.executable, str(self.fake_codex)]
@@ -511,26 +518,71 @@ class SubagentTests(unittest.TestCase):
         (self.codex_home / "config.toml").write_text('model = "gpt-6.2-astra"\n\n[mcp_servers.other]\ncommand = "echo"\n', encoding="utf-8")
         (self.gemini_home / "config").mkdir(parents=True, exist_ok=True)
         (self.gemini_home / "config" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"context7": {"command": "npx"}}}), encoding="utf-8")
+        self.devin_home.mkdir(parents=True, exist_ok=True)
+        (self.devin_home / "mcp_config.json").write_text(json.dumps({"mcpServers": {"context7": {"url": "https://mcp.context7.com/mcp"}}}), encoding="utf-8")
+        (self.devin_home / "config.json").write_text(json.dumps({"permissions": {"allow": ["Read(**)"]}}), encoding="utf-8")
 
         self._api("/api/subagents/mcp/configure", {"client": "codex", "enable": True})
         self._api("/api/subagents/mcp/configure", {"client": "antigravity", "enable": True})
+        self._api("/api/subagents/mcp/configure", {"client": "devin", "enable": True})
         status = self.app.mcp.integration_status()
         self.assertEqual(status["codex"]["state"], "connected")
         self.assertEqual(status["antigravity"]["state"], "connected")
+        self.assertEqual(status["devin"]["state"], "connected")
+        self.assertTrue(status["devin"]["auto_approved"])
 
         codex_toml = tomllib.loads((self.codex_home / "config.toml").read_text(encoding="utf-8"))
         self.assertIn("other", codex_toml["mcp_servers"])
         self.assertEqual(codex_toml["mcp_servers"]["agent_switch_subagents"]["url"], self.app.mcp.endpoint_url())
+        self.assertEqual(codex_toml["mcp_servers"]["agent_switch_subagents"]["tool_timeout_sec"], 3600)
+        self.assertEqual(codex_toml["mcp_servers"]["agent_switch_subagents"]["startup_timeout_sec"], 30)
+        self.assertTrue(status["codex"]["timeout_ready"])
 
         agy_json = json.loads((self.gemini_home / "config" / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertIn("context7", agy_json["mcpServers"])
         self.assertEqual(agy_json["mcpServers"]["agent-switch-subagents"]["url"], self.app.mcp.endpoint_url())
 
+        devin_mcp = json.loads((self.devin_home / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertIn("context7", devin_mcp["mcpServers"])
+        self.assertEqual(devin_mcp["mcpServers"]["agent-switch-subagents"]["url"], self.app.mcp.endpoint_url())
+        self.assertEqual(devin_mcp["mcpServers"]["agent-switch-subagents"]["transport"], "http")
+        self.assertEqual(devin_mcp["mcpServers"]["agent-switch-subagents"]["headers"]["X-Agent-Switch-Client"], "devin")
+        devin_cfg = json.loads((self.devin_home / "config.json").read_text(encoding="utf-8"))
+        self.assertIn("Read(**)", devin_cfg["permissions"]["allow"])
+        self.assertIn("mcp__agent-switch-subagents__*", devin_cfg["permissions"]["allow"])
+
+        # Verify Devin MCP requests are recognized as client_source='devin' even when Electron sends a custom Origin header.
+        devin_req = urllib.request.Request(
+            self.app.mcp.endpoint_url(),
+            data=json.dumps({
+                "jsonrpc": "2.0", "id": 77, "method": "tools/call",
+                "params": {
+                    "name": "subagent_spawn",
+                    "arguments": {"title": "From Devin", "prompt": "hi", "task_category": "coding", "workspace_dir": str(self.workspace), "wait": True},
+                },
+            }).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "vscode-file://vscode-app",
+                "X-Agent-Switch-Client": "devin",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(devin_req, timeout=15) as d_resp:
+            d_rpc = json.loads(d_resp.read().decode("utf-8"))
+        d_run_id = json.loads(d_rpc["result"]["content"][0]["text"])["run_id"]
+        self.assertEqual(self.app.subagents.get_run(d_run_id, include_steps=False)["client_source"], "devin")
+
         self._api("/api/subagents/mcp/configure", {"client": "codex", "enable": False})
         self._api("/api/subagents/mcp/configure", {"client": "antigravity", "enable": False})
+        self._api("/api/subagents/mcp/configure", {"client": "devin", "enable": False})
         status_after = self.app.mcp.integration_status()
         self.assertEqual(status_after["codex"]["state"], "not_configured")
         self.assertEqual(status_after["antigravity"]["state"], "not_configured")
+        self.assertEqual(status_after["devin"]["state"], "not_configured")
+        devin_cfg_after = json.loads((self.devin_home / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("mcp__agent-switch-subagents__*", devin_cfg_after["permissions"]["allow"])
+        self.assertIn("Read(**)", devin_cfg_after["permissions"]["allow"])
 
         _, polled = self._mcp("tools/call", {
             "name": "subagent_status",
@@ -934,26 +986,29 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(done_prio["node_id"], any_nid)
         self.assertEqual(done_prio["model"], "gpt-6.1-sol")
 
-        # Intra-site model priority fallback: if #1 model hits HTTP 429 on AnyrouterSite, #2 model (gpt-6-astra) runs on the same site.
+        # Single-model stop per site: if #1 model hits HTTP 429 on AnyrouterSite, do NOT retry #2 model on AnyrouterSite;
+        # put AnyrouterSite in cooldown immediately and fail over to the next compliant priority site (ChatflowsSite).
         real_run_node = self.app.subagents._run_on_node
         seen_attempts = []
 
         def tracked_run(run_id, node, model, *args, **kwargs):
             seen_attempts.append((node["node_id"], model))
-            if model == "gpt-6.1-sol":
+            if node["node_id"] == any_nid:
                 from agent_switch.subagents import UpstreamCallError
                 raise UpstreamCallError("HTTP 429 exceeded token rate limit", http_status=429, retryable=True)
             return real_run_node(run_id, node, model, *args, **kwargs)
 
         with unittest.mock.patch.object(self.app.subagents, "_run_on_node", side_effect=tracked_run):
             r_fb = self.app.subagents.spawn(
-                title="Intrasite fallback", prompt="check",
+                title="Single model stop then cross-site failover", prompt="check",
                 permission_mode="full_access", workspace_dir=str(self.workspace),
             )
             done_fb = self.app.subagents.wait([r_fb["id"]], timeout_seconds=10)[0]
         self.assertEqual(done_fb["status"], "completed")
-        self.assertEqual(seen_attempts, [(any_nid, "gpt-6.1-sol"), (any_nid, "gpt-6-astra")])
-        self.assertEqual(done_fb["model"], "gpt-6-astra")
+        self.assertEqual(seen_attempts, [(any_nid, "gpt-6.1-sol"), (chat_nid, "gpt-6.1-sol")])
+        self.assertEqual(done_fb["node_id"], chat_nid)
+        self.assertEqual(done_fb["failover_from"], "AnyrouterSite")
+        self.assertFalse(self.app.subagents._find_node(any_nid)["healthy"])
 
     def test_domain_restriction_policies_suitability_routing_mcp_injection_and_failover_guard(self):
         from agent_switch.subagents import UpstreamCallError
@@ -1112,6 +1167,184 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(status_del, 200)
         restored = next(d for d in del_res["domain_policies"] if d["domain"] == "agentrouter.org")
         self.assertFalse(restored["restricted"])
+
+    def test_v170_sse_barrier_wait_native_skills_passthrough_and_workspace_lock(self):
+        import agent_switch.mcp_server as mcp_mod
+
+        # Create host skills in codex_home/skills (including a blocked delegation skill and .system internal skill).
+        skills_dir = self.codex_home / "skills"
+        for name, desc in (
+            ("scientific-visualization", "Publication-ready matplotlib & seaborn figures"),
+            ("humanizer", "Remove AI writing tells"),
+            ("chatgpt-app-delegate", "Blocked recursive delegation skill"),
+            (".system", "Internal system folder"),
+        ):
+            d = skills_dir / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n# {name}\n", encoding="utf-8")
+
+        avail = self.app.subagents.list_available_skills()
+        self.assertEqual([s["name"] for s in avail], ["humanizer", "scientific-visualization"])
+        with self.assertRaisesRegex(ValueError, "禁止挂载"):
+            self.app.subagents.spawn(
+                title="Blocked skill", prompt="hi", task_category="coding",
+                skills=["chatgpt-app-delegate"], permission_mode="full_access",
+            )
+
+        # Configure two sites: strict site (disallow_skills + disable_output_contract) at prio 10, unrestricted site at prio 20.
+        ep_strict = self.app.subagents.save_endpoint({
+            "name": "Strict666", "protocol": "openai", "api_mode": "codex_cli",
+            "base_url": "https://api666.example/v1", "model": "gpt-6.2-sol", "api_key": "sk-s",
+            "priority": 10, "max_concurrency": 2, "max_permission_mode": "full_access", "enabled": True,
+        })["endpoint"]
+        ep_open = self.app.subagents.save_endpoint({
+            "name": "OpenAny", "protocol": "openai", "api_mode": "codex_cli",
+            "base_url": "https://anyrouter.top/v1", "model": "gpt-6.2-sol", "api_key": "sk-o",
+            "priority": 20, "max_concurrency": 2, "max_permission_mode": "full_access", "enabled": True,
+        })["endpoint"]
+        self._api("/api/subagents/domains/save", {
+            "domain": "api666.example",
+            "allowed_categories": ["coding", "research"],
+            "disable_output_contract": True,
+            "disallow_skills": True,
+            "rules_text": "严禁多Agent编排模板与外部Skill。",
+        })
+
+        # Verify domain policy is injected ONLY ONCE in subagent_spawn (not duplicated in subagent_spawn_batch).
+        _, tools_res = self._mcp("tools/list", {})
+        tools_by_name = {t["name"]: t for t in tools_res["result"]["tools"]}
+        self.assertIn("严禁多Agent编排模板与外部Skill。", tools_by_name["subagent_spawn"]["description"])
+        self.assertNotIn("严禁多Agent编排模板与外部Skill。", tools_by_name["subagent_spawn_batch"]["description"])
+
+        # A) Coding task WITHOUT skills routes to Strict666 (prio 10) with PURE NATIVE PROMPT (no <DELIVERY_SUMMARY_JSON> injected!).
+        self._set_codex_behavior(reply="Direct plain-text answer from strict site without summary tags.")
+        _, sp_strict = self._mcp("tools/call", {
+            "name": "subagent_spawn",
+            "arguments": {
+                "title": "Native pass-through check",
+                "prompt": "Fix null pointer in handler.",
+                "task_category": "coding",
+                "permission_mode": "full_access",
+                "workspace_dir": str(self.workspace),
+                "wait": True,
+            },
+        })
+        strict_reply = json.loads(sp_strict["result"]["content"][0]["text"])
+        self.assertEqual(strict_reply["provider_name"], "Strict666")
+        self.assertEqual(strict_reply["format_status"], "native_passthrough")
+        self.assertIn("Direct plain-text answer", strict_reply["result_excerpt"])
+        self.assertNotIn("unstructured_notice", strict_reply)
+        sent_strict = self.codex_last_prompt.read_text(encoding="utf-8")
+        self.assertEqual(sent_strict, "Fix null pointer in handler.")
+        self.assertNotIn("<DELIVERY_SUMMARY_JSON>", sent_strict)
+        self.assertEqual(json.loads((self.cli_dir / "last_skills.json").read_text(encoding="utf-8")), [])
+
+        # B) Task WITH skills=["scientific-visualization"] skips Strict666 (disallow_skills=True) -> OpenAny,
+        # and mounts ONLY scientific-visualization natively into $CODEX_HOME/skills/ without touching host skill files!
+        self._set_codex_behavior(reply=None)
+        _, sp_skill = self._mcp("tools/call", {
+            "name": "subagent_spawn",
+            "arguments": {
+                "title": "Plot benchmark figure",
+                "prompt": "Create publication boxplot.",
+                "task_category": "drawing",
+                "skills": ["scientific-visualization"],
+                "permission_mode": "full_access",
+                "workspace_dir": str(self.workspace),
+                "wait": True,
+            },
+        })
+        skill_reply = json.loads(sp_skill["result"]["content"][0]["text"])
+        self.assertEqual(skill_reply["provider_name"], "OpenAny")
+        self.assertEqual(skill_reply["skills"], ["scientific-visualization"])
+        self.assertEqual(
+            json.loads((self.cli_dir / "last_skills.json").read_text(encoding="utf-8")),
+            ["scientific-visualization"],
+        )
+        # Host skill directory must remain completely intact after temporary CODEX_HOME cleanup!
+        self.assertTrue((skills_dir / "scientific-visualization" / "SKILL.md").is_file())
+
+        # C) Global output_isolation_mode="coding_only": research task bypasses contract automatically, coding keeps it.
+        self._api("/api/subagents/settings/save", {"output_isolation_mode": "coding_only"})
+        self._set_codex_behavior(reply="Full research findings returned directly.")
+        r_res = self.app.subagents.spawn(
+            title="Research prose", prompt="Analyze module", task_category="research",
+            node_id="endpoint:" + ep_open["id"], permission_mode="full_access",
+        )
+        d_res = self.app.subagents.wait([r_res["id"]], timeout_seconds=5)[0]
+        self.assertFalse(d_res["output_isolation"])
+        self.assertEqual(d_res["format_status"], "bypassed")
+
+        # D) Async multi-subagent dispatch (wait=False) + single SSE Streamable HTTP `subagent_wait` barrier
+        # + same-workspace write serialization across two different sites!
+        self._set_codex_behavior(delay=0.25, reply="Done.")
+        old_hb = mcp_mod.MCP_SSE_HEARTBEAT_SEC
+        mcp_mod.MCP_SSE_HEARTBEAT_SEC = 0.08
+        try:
+            _, a1 = self._mcp("tools/call", {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "title": "Async Coding 1", "prompt": "edit part 1", "task_category": "coding",
+                    "node_id": "endpoint:" + ep_strict["id"], "permission_mode": "workspace_write",
+                    "workspace_dir": str(self.workspace), "wait": False,
+                },
+            })
+            _, a2 = self._mcp("tools/call", {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "title": "Async Coding 2", "prompt": "edit part 2", "task_category": "coding",
+                    "node_id": "endpoint:" + ep_open["id"], "permission_mode": "workspace_write",
+                    "workspace_dir": str(self.workspace), "wait": False,
+                },
+            })
+            id1 = json.loads(a1["result"]["content"][0]["text"])["run_id"]
+            id2 = json.loads(a2["result"]["content"][0]["text"])["run_id"]
+
+            # Call subagent_wait with Accept: text/event-stream and progressToken (omitting run_ids -> wait_all_active=True)
+            sse_req = urllib.request.Request(
+                self.app.mcp.endpoint_url(),
+                data=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subagent_wait",
+                        "arguments": {"wait_all_active": True, "timeout_seconds": 30},
+                        "_meta": {"progressToken": "tok-barrier-1"},
+                    },
+                }).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "User-Agent": "codex-cli/1.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(sse_req, timeout=20) as resp:
+                self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                raw_sse = resp.read().decode("utf-8")
+
+            self.assertIn(": keepalive", raw_sse)
+            self.assertIn("notifications/progress", raw_sse)
+            data_frames = [
+                json.loads(line[5:].strip())
+                for line in raw_sse.splitlines()
+                if line.startswith("data:")
+            ]
+            final_rpc = next(f for f in data_frames if f.get("id") == 99)
+            wait_payload = json.loads(final_rpc["result"]["content"][0]["text"])
+            self.assertTrue(wait_payload["all_done"])
+            waited_ids = {r["run_id"] for r in wait_payload["runs"]}
+            self.assertIn(id1, waited_ids)
+            self.assertIn(id2, waited_ids)
+
+            # Verify one of the two concurrent coding runs on the same workspace_dir queued on the workspace write lock!
+            steps_1 = self.app.subagents.get_run(id1, include_steps=True)["steps"]
+            steps_2 = self.app.subagents.get_run(id2, include_steps=True)["steps"]
+            combined_titles = [s["title"] for s in [*steps_1, *steps_2]]
+            self.assertTrue(any("同工作区写保护" in t for t in combined_titles))
+        finally:
+            mcp_mod.MCP_SSE_HEARTBEAT_SEC = old_hb
 
 
 if __name__ == "__main__":

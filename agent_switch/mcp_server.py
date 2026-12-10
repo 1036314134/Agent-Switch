@@ -4,8 +4,10 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import json
+import os
 from pathlib import Path
 import secrets
+import threading
 import tomllib
 import uuid
 
@@ -14,12 +16,25 @@ import tomlkit
 from . import __version__
 from .codex_cli_shim import default_cli_seed_config, sync_shared_codex_assets
 from .storage import atomic_write, decode_snapshot, file_snapshot
-from .subagents import DEFAULT_TIMEOUT_SECONDS, TASK_CATEGORIES
+from .subagents import DEFAULT_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, TASK_CATEGORIES
 
 
 CODEX_MCP_KEY = "agent_switch_subagents"
 ANTIGRAVITY_MCP_KEY = "agent-switch-subagents"
+DEVIN_MCP_KEY = "agent-switch-subagents"
+DEVIN_MCP_ALLOW_RULE = "mcp__agent-switch-subagents__*"
 MCP_PROTOCOL_VERSION = "2025-03-26"
+CODEX_MCP_TOOL_TIMEOUT_SEC = 3600
+CODEX_MCP_STARTUP_TIMEOUT_SEC = 30
+MCP_SSE_HEARTBEAT_SEC = 10.0
+
+
+def _default_devin_home() -> Path:
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        return (Path(appdata) if appdata else Path.home() / "AppData" / "Roaming") / "devin"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(xdg) if xdg else Path.home() / ".config") / "devin"
 
 
 def _mcp_tools(subagents=None) -> list[dict]:
@@ -57,6 +72,25 @@ def _mcp_tools(subagents=None) -> list[dict]:
         "items": {"type": "string"},
         "description": "Optional allowlist of domains eligible for this task (priority routing still applies within those domains).",
     }
+    avail_skill_names = (
+        [s["name"] for s in subagents.list_available_skills()]
+        if subagents is not None and hasattr(subagents, "list_available_skills")
+        else []
+    )
+    skill_hint = (
+        f" Available host skills: [{', '.join(avail_skill_names)}]."
+        if avail_skill_names
+        else ""
+    )
+    skills_prop = {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Optional list of host skill names to mount natively into the isolated CLI home (`$CODEX_HOME/skills/<name>` or "
+            "`$GEMINI_CLI_HOME/.gemini/skills/<name>`) with zero prompt wrapper. Leave omitted (`[]`) by default unless the "
+            "subtask genuinely requires a specific skill." + skill_hint
+        ),
+    }
     domain_policy_block = (
         "\n\n" + subagents.mcp_domain_policy_prompt()
         if subagents is not None and hasattr(subagents, "mcp_domain_policy_prompt")
@@ -66,10 +100,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "subagent_list_pool",
             "description": (
-                "List enabled community/third-party LLM nodes and per-domain restriction policies configured in Agent Switch, "
-                "ordered by user-configured site priority (smaller priority number = higher priority). "
-                "OpenAI-compatible nodes support codex_cli (background exec) or codex_terminal (visible Codex terminal). "
-                "Gemini nodes use gemini_cli. "
+                "List enabled community/third-party LLM nodes, per-domain restriction policies, and mountable native host skills "
+                "configured in Agent Switch, ordered by user-configured site priority (smaller priority number = higher priority). "
                 "Routing is SUITABILITY-FIRST, THEN PRIORITY: check domain_policies first, pass task_category and "
                 "exclude_domains when needed, and omit node_id/model unless the user explicitly requested a specific site."
             ),
@@ -83,25 +115,19 @@ def _mcp_tools(subagents=None) -> list[dict]:
             "name": "subagent_spawn",
             "description": (
                 "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
-                "All nodes execute via native local CLI with local monitoring. "
-                "OpenAI nodes run `codex exec` (codex_cli) or launch a visible `codex` terminal with the task "
-                "already supplied (codex_terminal). Both use an isolated CODEX_HOME. "
-                "Gemini nodes run `gemini -o stream-json` (api_mode='gemini_cli') with an isolated GEMINI_CLI_HOME. "
-                "The CLI connects directly using its native instructions: Codex CLI retries up to 5 times at stream "
-                "or request breakpoints, and if a site still fails continuously, Agent Switch places it in cooldown "
-                "and switches ONLY to the next healthy site that also satisfies this task's domain restrictions. "
+                "All nodes execute via native local CLI (`codex exec`, visible `codex` terminal, or `gemini -o stream-json`) "
+                "using isolated home directories and native CLI instructions. If the selected site's #1 prioritized model fails, "
+                "Agent Switch immediately stops retrying models on that site, places it in cooldown, and fails over to the next "
+                "healthy compliant site. "
                 "Routing is SUITABILITY-FIRST, THEN SITE-PRIORITY: evaluate which domains suit this task, set `task_category` "
                 "(and `exclude_domains` if a site's custom rules forbid the task), and leave `node_id` and `model` omitted "
-                "by default so Agent Switch picks the highest-priority compliant site and its prioritized model. "
-                "Supports two permission modes, 'workspace_write' and 'full_access' "
-                "(capped by each node's max_permission_mode). "
-                "Output isolation & audit firewall is ENABLED BY DEFAULT for all subagents: prompts automatically receive "
-                "the two-zone <DERIVATION_LOG> + <DELIVERY_SUMMARY_JSON> contract, raw prose is quarantined to disk and "
-                "excluded from default MCP responses. Tasks with workspace read access can audit Git changes against "
-                "allowed_paths. Local verification commands and external quarantine directories require full_access "
-                "for both the task and the node. "
-                "Set wait=false to return run_id immediately. Agent Switch monitors the CLI's output or the visible "
-                "terminal's local session records. Read progress and the isolated result later with subagent_status."
+                "by default. Mount `skills` ONLY when needed (uses official CLI skill directory discovery). "
+                "ZERO-TOKEN SILENT WAIT & AUTO-RESUME: NEVER poll `subagent_status` in a loop. Keep `wait=true` (blocks silently "
+                "with 0 main-agent token cost and SSE keepalive until finished, then resumes your turn immediately), OR dispatch "
+                "multiple tasks with `wait=false` and call `subagent_wait(wait_all_active=true)` ONCE to block until ALL subagents complete. "
+                "Output isolation is configurable: set `output_isolation=false` when you want full prose/analysis returned directly "
+                "rather than a 240-char code-change summary (domains configured for native pass-through automatically omit the "
+                "`<DELIVERY_SUMMARY_JSON>` prompt suffix while still archiving raw output locally)."
                 + domain_policy_block
             ),
             "inputSchema": {
@@ -112,18 +138,19 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "task_category": task_category_prop,
                     "exclude_domains": exclude_domains_prop,
                     "allowed_domains": allowed_domains_prop,
+                    "skills": skills_prop,
                     "role": {"type": "string", "description": "Short role label such as Researcher, Reviewer, Analyst, Builder (default Worker)."},
                     "node_id": {"type": "string", "description": "LEAVE OMITTED by default so Agent Switch routes by user-configured site priority among compliant domains. Set ONLY when the user explicitly names a target site."},
-                    "model": {"type": "string", "description": "LEAVE OMITTED by default to use the selected site's prioritized model. Site selection runs by suitability and priority first."},
+                    "model": {"type": "string", "description": "LEAVE OMITTED by default to use the selected site's #1 prioritized model."},
                     "effort": {"type": "string", "description": "Optional reasoning/thinking effort (e.g. low, medium, high)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional routing tags when node_id is omitted."},
                     "permission_mode": permission,
                     "workspace_dir": {"type": "string", "description": "Absolute path to the workspace. Required for workspace_write and optional for full_access."},
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
-                    "wait": {"type": "boolean", "description": "If true, wait for completion and return the quarantined summary (default true). Set false for async fire-and-check."},
-                    "timeout_seconds": {"type": "integer", "description": "Per-step execution/wait timeout in seconds (15-3600, default 600)."},
-                    "allow_failover": {"type": "boolean", "description": "Switch to the next healthy compliant site in priority order if the chosen site still fails after native CLI retries (default true for background CLI modes)."},
-                    "output_isolation": {"type": "boolean", "description": "Enable output isolation firewall & audit (defaults to Agent Switch setting, true by default)."},
+                    "wait": {"type": "boolean", "description": "If true (default), silently wait at 0 token cost until completion and return result immediately. Set false ONLY when dispatching multiple tasks before a single subagent_wait barrier."},
+                    "timeout_seconds": {"type": "integer", "description": "Per-step execution timeout in seconds (15-3600, default 600)."},
+                    "allow_failover": {"type": "boolean", "description": "Switch to the next healthy compliant site if the chosen site's model fails (default true for background CLI modes)."},
+                    "output_isolation": {"type": "boolean", "description": "Enable output summary contract & local quarantine (set false when full text response is needed directly)."},
                     "baseline_assumptions": {"type": "array", "items": {"type": "string"}, "description": "Baseline assumptions/invariants the subagent must preserve or explicitly report in assumption_changes."},
                     "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected paths relative to workspace_dir for the Git change audit."},
                     "verification_commands": {"type": "array", "items": {"type": "string"}, "description": "Local commands to run after completion, with output saved on disk. Both permission_mode and the node's max_permission_mode must be full_access."},
@@ -136,20 +163,20 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "subagent_spawn_batch",
             "description": (
-                "Launch multiple independent non-overlapping Subagent tasks in parallel across compliant sites in the enabled CLI-direct pool. "
-                "Each task is filtered against domain restriction policies before priority routing and failover. "
-                "Output isolation is enabled by default. Text-only tasks skip Git audits. Local verification commands "
-                "and external quarantine directories require full_access for both the task and its node. "
-                "Set wait=false to dispatch asynchronously without spending main-agent quota while waiting; "
-                "then poll via subagent_status(run_ids=[...])."
-                + domain_policy_block
+                "Launch multiple Subagent tasks across compliant sites in the enabled CLI-direct pool. "
+                "Domain suitability & skill rules: strictly follow the DOMAIN RESTRICTION POLICIES listed in `subagent_spawn` "
+                "(do NOT duplicate-dispatch to sites that forbid concurrency). "
+                "Parallel execution is best for `research` (read-only analysis) or disjoint `workspace_dir`s; mutating tasks "
+                "targeting the same `workspace_dir` automatically serialize to protect Git working tree integrity. "
+                "Keep `wait=true` (default) to silently wait at 0 main-agent token cost until ALL tasks in the batch finish, "
+                "then resume your turn automatically with all results."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tasks": {
                         "type": "array",
-                        "description": "Subtasks to dispatch. Each task specifies its own task_category, domain exclusions, workspace, permissions, and execution timeout.",
+                        "description": "Subtasks to dispatch. Each task specifies its own task_category, domain exclusions, optional skills, workspace, and permissions.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -158,6 +185,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                                 "task_category": task_category_prop,
                                 "exclude_domains": exclude_domains_prop,
                                 "allowed_domains": allowed_domains_prop,
+                                "skills": skills_prop,
                                 "role": {"type": "string"},
                                 "node_id": {"type": "string"},
                                 "model": {"type": "string"},
@@ -178,8 +206,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
                         },
                     },
                     "parent_run_id": {"type": "string", "description": "Optional shared parent run_id."},
-                    "wait": {"type": "boolean", "description": "Wait for all tasks in the batch to finish (default true). Set false for async dispatch."},
-                    "timeout_seconds": {"type": "integer", "description": "Wait timeout in seconds (default 300)."},
+                    "wait": {"type": "boolean", "description": "Wait silently until ALL tasks in the batch finish (default true)."},
+                    "timeout_seconds": {"type": "integer", "description": "Barrier wait timeout in seconds (default 1800, max 3600)."},
                 },
                 "required": ["tasks"],
             },
@@ -187,33 +215,38 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "subagent_status",
             "description": (
-                "Check live status and quarantined completion summary of one run (run_id), a batch (run_ids), or a task tree (root_id). "
-                "Defaults to compact summary (omitting verbose step logs and stripping raw prose for isolated runs) so scheduled async polling "
-                "consumes minimal tokens and prevents context pollution; returns all_done=true once every queried run finishes."
+                "Inspect one-shot status/summary of one run (run_id), a list (run_ids), or a task tree (root_id). "
+                "DO NOT call this tool repeatedly in a polling loop to wait for running tasks — use `subagent_wait` instead "
+                "so the main agent waits silently at 0 token cost until all subagents complete."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "run_id": {"type": "string", "description": "Specific run ID to inspect."},
-                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "List of run IDs for lightweight batch status polling."},
+                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "List of run IDs."},
                     "root_id": {"type": "string", "description": "Optional root_id to inspect an entire task tree."},
                     "include_steps": {"type": "boolean", "description": "Include full step timeline (default false to save tokens)."},
                     "include_results": {"type": "boolean", "description": "Include sanitized delivery_summary / audit results for completed runs (default true)."},
-                    "allow_raw": {"type": "boolean", "description": "Include quarantined raw response text (default false). Use ONLY inside an isolated research subagent when verification failed or the user explicitly asks for derivation details."},
+                    "allow_raw": {"type": "boolean", "description": "Include quarantined raw response text (default false)."},
                 },
                 "required": [],
             },
         },
         {
             "name": "subagent_wait",
-            "description": "Wait for one or more running/queued Subagent runs to finish and return their results.",
+            "description": (
+                "Zero-token all-done barrier: silently suspend until ALL specified `run_ids` (or ALL currently active subagents "
+                "when `wait_all_active=true` / `run_ids` omitted) finish executing, then return all results at once so the main "
+                "agent immediately resumes downstream work."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "List of run IDs to wait for."},
-                    "timeout_seconds": {"type": "integer", "description": "Maximum seconds to wait (default 300)."},
+                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of run IDs to wait for. Omit to wait for all active subagents."},
+                    "wait_all_active": {"type": "boolean", "description": "Wait until every currently active/queued subagent finishes (default true when run_ids is omitted)."},
+                    "timeout_seconds": {"type": "integer", "description": "Maximum seconds to wait for all subagents (default 1800, max 3600)."},
                 },
-                "required": ["run_ids"],
+                "required": [],
             },
         },
         {
@@ -256,6 +289,8 @@ def _compact_run(run: dict, *, include_result: bool = True, allow_raw: bool = Fa
             "reasoning_tokens": run.get("reasoning_tokens"),
         },
     }
+    if run.get("skills"):
+        out["skills"] = run["skills"]
     if run.get("failover_from"):
         out["failover_from"] = run["failover_from"]
     if run.get("error_message"):
@@ -265,7 +300,12 @@ def _compact_run(run: dict, *, include_result: bool = True, allow_raw: bool = Fa
         if run.get("format_status"):
             out["format_status"] = run["format_status"]
         if include_result and run.get("status") == "completed":
-            out["delivery_summary"] = iso.get("delivery_summary")
+            if iso.get("delivery_summary") is not None:
+                out["delivery_summary"] = iso.get("delivery_summary")
+            elif iso.get("native_excerpt"):
+                out["result_excerpt"] = iso["native_excerpt"]
+            else:
+                out["delivery_summary"] = None
             if iso.get("unstructured_notice"):
                 out["unstructured_notice"] = iso["unstructured_notice"]
             if iso.get("scope_audit") is not None:
@@ -309,16 +349,18 @@ def _isolation_spawn_kwargs(args: dict) -> dict:
 
 
 class SubagentMCP:
-    """Handles MCP JSON-RPC requests and client configuration for Codex & Antigravity."""
+    """Handles MCP JSON-RPC requests and client configuration for Codex, Antigravity & Devin."""
 
     def __init__(self, store, subagents, origin: str, *, codex_home: Path | None = None,
-                 codex_cli_home: Path | None = None, gemini_home: Path | None = None):
+                 codex_cli_home: Path | None = None, gemini_home: Path | None = None,
+                 devin_home: Path | None = None):
         self.store = store
         self.subagents = subagents
         self.origin = origin
         self.codex_home = Path(codex_home) if codex_home else Path.home() / ".codex"
         self.codex_cli_home = Path(codex_cli_home) if codex_cli_home else Path.home() / ".codex-cli"
         self.gemini_home = Path(gemini_home) if gemini_home else Path.home() / ".gemini"
+        self.devin_home = Path(devin_home) if devin_home else _default_devin_home()
 
     def _mcp_key(self, *, rotate: bool = False) -> str:
         with self.store.lock:
@@ -345,6 +387,12 @@ class SubagentMCP:
     def _antigravity_mcp_path(self) -> Path:
         return self.gemini_home / "config" / "mcp_config.json"
 
+    def _devin_mcp_path(self) -> Path:
+        return self.devin_home / "mcp_config.json"
+
+    def _devin_config_path(self) -> Path:
+        return self.devin_home / "config.json"
+
     def _read_codex_state(self, target: str = "codex") -> dict:
         path = self._codex_config_path(target)
         expected = self.endpoint_url()
@@ -358,9 +406,13 @@ class SubagentMCP:
         if not isinstance(entry, dict) or not entry.get("url"):
             return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
         matches = entry.get("url") == expected
+        raw_timeout = entry.get("tool_timeout_sec")
+        tool_timeout = int(raw_timeout) if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) else None
         return {
             "configured": True,
             "matches_origin": matches,
+            "tool_timeout_sec": tool_timeout,
+            "timeout_ready": bool(tool_timeout and tool_timeout >= 600),
             "path": str(path),
             "state": "connected" if matches else "needs_update",
         }
@@ -385,6 +437,39 @@ class SubagentMCP:
             "state": "connected" if matches else "needs_update",
         }
 
+    def _read_devin_state(self) -> dict:
+        path = self._devin_mcp_path()
+        cfg_path = self._devin_config_path()
+        expected = self.endpoint_url()
+        if not path.exists():
+            return {"configured": False, "matches_origin": False, "auto_approved": False, "path": str(path), "state": "not_configured"}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (ValueError, OSError, UnicodeError):
+            return {"configured": False, "matches_origin": False, "auto_approved": False, "path": str(path), "state": "unreadable"}
+        if not isinstance(data, dict):
+            return {"configured": False, "matches_origin": False, "auto_approved": False, "path": str(path), "state": "unreadable"}
+        entry = (data.get("mcpServers") or {}).get(DEVIN_MCP_KEY)
+        if not isinstance(entry, dict) or not entry.get("url") or entry.get("disabled") is True:
+            return {"configured": False, "matches_origin": False, "auto_approved": False, "path": str(path), "state": "not_configured"}
+        matches = entry.get("url") == expected
+        auto_approved = False
+        if cfg_path.exists():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                allow_list = ((cfg_data.get("permissions") or {}).get("allow")) if isinstance(cfg_data, dict) else None
+                if isinstance(allow_list, list) and (DEVIN_MCP_ALLOW_RULE in allow_list or "mcp__*" in allow_list):
+                    auto_approved = True
+            except (ValueError, OSError, UnicodeError):
+                pass
+        return {
+            "configured": True,
+            "matches_origin": matches,
+            "auto_approved": auto_approved,
+            "path": str(path),
+            "state": "connected" if matches else "needs_update",
+        }
+
     def integration_status(self) -> dict:
         # Never expose raw MCP secret in ordinary status; return masked display URL for UI preview.
         masked = f"{self.origin}/mcp/<local-key>"
@@ -393,6 +478,7 @@ class SubagentMCP:
             "codex": self._read_codex_state("codex"),
             "codex_cli": self._read_codex_state("codex_cli"),
             "antigravity": self._read_antigravity_state(),
+            "devin": self._read_devin_state(),
         }
 
     def configure_codex(self, enable: bool, *, target: str = "codex") -> dict:
@@ -422,6 +508,8 @@ class SubagentMCP:
                     raise ValueError(f"{label} config.toml 中的 mcp_servers 必须是 TOML 表。")
                 table = tomlkit.table()
                 table["url"] = self.endpoint_url()
+                table["tool_timeout_sec"] = CODEX_MCP_TOOL_TIMEOUT_SEC
+                table["startup_timeout_sec"] = CODEX_MCP_STARTUP_TIMEOUT_SEC
                 servers[CODEX_MCP_KEY] = table
             else:
                 servers = doc.get("mcp_servers")
@@ -473,6 +561,94 @@ class SubagentMCP:
                         if enable else "已从 Antigravity 配置移除 Subagent MCP（已自动备份）。"),
         }
 
+    def configure_devin(self, enable: bool) -> dict:
+        mcp_path = self._devin_mcp_path()
+        cfg_path = self._devin_config_path()
+        with self.store.lock:
+            raw_mcp = mcp_path.read_bytes() if mcp_path.exists() else None
+            if raw_mcp is not None:
+                try:
+                    mcp_data = json.loads(raw_mcp.decode("utf-8-sig"))
+                    if not isinstance(mcp_data, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeError):
+                    raise ValueError("Devin mcp_config.json 无法解析，已停止修改。") from None
+            else:
+                mcp_data = {}
+
+            raw_cfg = cfg_path.read_bytes() if cfg_path.exists() else None
+            if raw_cfg is not None:
+                try:
+                    cfg_data = json.loads(raw_cfg.decode("utf-8-sig"))
+                    if not isinstance(cfg_data, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeError):
+                    raise ValueError("Devin config.json 无法解析，已停止修改。") from None
+            else:
+                cfg_data = None
+
+            self.store.backup(
+                "devin-mcp",
+                {
+                    "path": str(mcp_path),
+                    "config_path": str(cfg_path),
+                    "mcp_config_json": file_snapshot(mcp_path),
+                    "config_json": file_snapshot(cfg_path),
+                },
+            )
+
+            servers = mcp_data.get("mcpServers")
+            if servers is None:
+                servers = {}
+                mcp_data["mcpServers"] = servers
+            if not isinstance(servers, dict):
+                raise ValueError("Devin mcp_config.json 中的 mcpServers 必须是 JSON 对象。")
+
+            if enable:
+                servers[DEVIN_MCP_KEY] = {
+                    "url": self.endpoint_url(),
+                    "transport": "http",
+                    "headers": {"X-Agent-Switch-Client": "devin"},
+                }
+                if cfg_data is None:
+                    cfg_data = {}
+                perms = cfg_data.get("permissions")
+                if perms is None:
+                    perms = {}
+                    cfg_data["permissions"] = perms
+                if isinstance(perms, dict):
+                    allow = perms.get("allow")
+                    if allow is None:
+                        allow = []
+                        perms["allow"] = allow
+                    if isinstance(allow, list) and DEVIN_MCP_ALLOW_RULE not in allow and "mcp__*" not in allow:
+                        allow.append(DEVIN_MCP_ALLOW_RULE)
+            else:
+                servers.pop(DEVIN_MCP_KEY, None)
+                if isinstance(cfg_data, dict) and isinstance(cfg_data.get("permissions"), dict):
+                    allow = cfg_data["permissions"].get("allow")
+                    if isinstance(allow, list):
+                        cfg_data["permissions"]["allow"] = [item for item in allow if item != DEVIN_MCP_ALLOW_RULE]
+
+            mcp_text = json.dumps(mcp_data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+            if raw_mcp and b"\r\n" in raw_mcp:
+                mcp_text = mcp_text.replace("\n", "\r\n")
+            atomic_write(mcp_path, mcp_text.encode("utf-8"))
+
+            if cfg_data is not None:
+                cfg_text = json.dumps(cfg_data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+                if raw_cfg and b"\r\n" in raw_cfg:
+                    cfg_text = cfg_text.replace("\n", "\r\n")
+                atomic_write(cfg_path, cfg_text.encode("utf-8"))
+
+        return {
+            "status": self.integration_status(),
+            "message": (
+                "已将 Agent Switch Subagent MCP 及免审批权限写入 Devin 全局配置（已自动备份）。新开会话或重载后生效。"
+                if enable else "已从 Devin 配置移除 Subagent MCP（已自动备份）。"
+            ),
+        }
+
     def restore_backup(self, kind: str, payload: dict) -> dict:
         with self.store.lock:
             if kind in ("codex-mcp", "codex-cli-mcp"):
@@ -494,12 +670,41 @@ class SubagentMCP:
                 else:
                     atomic_write(path, data)
                 return {"status": self.integration_status(), "message": "已恢复 Antigravity MCP 备份。"}
+            if kind == "devin-mcp":
+                mcp_path = self._devin_mcp_path()
+                cfg_path = self._devin_config_path()
+                self.store.backup(
+                    "devin-mcp",
+                    {
+                        "path": str(mcp_path),
+                        "config_path": str(cfg_path),
+                        "mcp_config_json": file_snapshot(mcp_path),
+                        "config_json": file_snapshot(cfg_path),
+                    },
+                )
+                mcp_data = decode_snapshot(payload.get("mcp_config_json"))
+                if mcp_data is None:
+                    mcp_path.unlink(missing_ok=True)
+                else:
+                    atomic_write(mcp_path, mcp_data)
+                if "config_json" in payload:
+                    cfg_data = decode_snapshot(payload.get("config_json"))
+                    if cfg_data is None:
+                        cfg_path.unlink(missing_ok=True)
+                    else:
+                        atomic_write(cfg_path, cfg_data)
+                return {"status": self.integration_status(), "message": "已恢复 Devin MCP 备份。"}
             raise ValueError("不支持的 MCP 备份类型。")
 
     # --- MCP Streamable HTTP Transport ---
 
     def _detect_client(self, handler) -> str:
+        explicit = (handler.headers.get("X-Agent-Switch-Client") or "").strip().lower()
+        if explicit in ("devin", "codex", "antigravity"):
+            return explicit
         ua = (handler.headers.get("User-Agent") or "").lower()
+        if "devin" in ua or "windsurf" in ua:
+            return "devin"
         if "codex" in ua:
             return "codex"
         if "antigravity" in ua or "gemini" in ua:
@@ -537,6 +742,7 @@ class SubagentMCP:
                 return {
                     "enabled_count": len(nodes),
                     "domain_policies": self.subagents.list_domain_policies(enabled_only=True),
+                    "available_skills": self.subagents.list_available_skills(),
                     "nodes": nodes,
                     "settings": self.subagents.get_settings(),
                 }, False
@@ -555,6 +761,7 @@ class SubagentMCP:
                     task_category=args.get("task_category"),
                     exclude_domains=args.get("exclude_domains"),
                     allowed_domains=args.get("allowed_domains"),
+                    skills=args.get("skills"),
                     permission_mode=args.get("permission_mode"),
                     workspace_dir=args.get("workspace_dir"),
                     parent_id=args.get("parent_run_id"),
@@ -565,7 +772,8 @@ class SubagentMCP:
                     **_isolation_spawn_kwargs(args),
                 )
                 if wait:
-                    final = self.subagents.wait([run["id"]], timeout_seconds=timeout_val)[0]
+                    wait_sec = min(3600, max(int(timeout_val), DEFAULT_WAIT_TIMEOUT_SECONDS))
+                    final = self.subagents.wait([run["id"]], timeout_seconds=wait_sec)[0]
                     return _compact_run(final, include_result=True), final["status"] == "failed"
                 return _compact_run(run, include_result=False), False
 
@@ -590,6 +798,7 @@ class SubagentMCP:
                         task_category=item.get("task_category"),
                         exclude_domains=item.get("exclude_domains"),
                         allowed_domains=item.get("allowed_domains"),
+                        skills=item.get("skills"),
                         permission_mode=item.get("permission_mode"),
                         workspace_dir=item.get("workspace_dir"),
                         parent_id=parent_id,
@@ -603,10 +812,14 @@ class SubagentMCP:
                 if wait:
                     results = self.subagents.wait(
                         [r["id"] for r in spawned],
-                        timeout_seconds=args.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS,
+                        timeout_seconds=args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS,
                         parent_run_id=parent_id,
                     )
-                    return {"runs": [_compact_run(r, include_result=True) for r in results]}, False
+                    all_done = all(r["status"] in ("completed", "failed", "cancelled") for r in results)
+                    return {
+                        "all_done": all_done,
+                        "runs": [_compact_run(r, include_result=True) for r in results],
+                    }, False
                 return {
                     "run_ids": [r["id"] for r in spawned],
                     "runs": [_compact_run(r, include_result=False) for r in spawned],
@@ -658,10 +871,25 @@ class SubagentMCP:
 
             if name == "subagent_wait":
                 run_ids = args.get("run_ids")
-                if not isinstance(run_ids, list) or not run_ids:
-                    raise ValueError("请提供至少一个 run_id。")
-                results = self.subagents.wait([str(rid) for rid in run_ids[:16]], timeout_seconds=args.get("timeout_seconds") or 300)
-                return {"runs": [_compact_run(r, include_result=True) for r in results]}, False
+                wait_timeout = args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS
+                if isinstance(run_ids, list) and run_ids:
+                    results = self.subagents.wait(
+                        [str(rid) for rid in run_ids[:32]],
+                        timeout_seconds=wait_timeout,
+                    )
+                elif args.get("wait_all_active", True):
+                    results = self.subagents.wait_all_active(
+                        client_source=client_source,
+                        timeout_seconds=wait_timeout,
+                    )
+                else:
+                    raise ValueError("请提供 run_ids，或启用 wait_all_active 等待全部运行中的子代理。")
+                all_done = all(r["status"] in ("completed", "failed", "cancelled") for r in results)
+                return {
+                    "all_done": all_done,
+                    "count": len(results),
+                    "runs": [_compact_run(r, include_result=True) for r in results],
+                }, False
 
             if name == "subagent_cancel":
                 run = self.subagents.cancel(str(args.get("run_id") or ""))
@@ -781,9 +1009,76 @@ class SubagentMCP:
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            # Allow long waits on subagent_spawn / subagent_wait without tripping the default 30s socket timeout.
-            handler.connection.settimeout(660)
-            data, is_error = self._dispatch_tool(tool_name, tool_args, self._detect_client(handler))
+            accept_hdr = (handler.headers.get("Accept") or "").lower()
+            is_blocking_wait = (
+                tool_name == "subagent_wait"
+                or (tool_name in ("subagent_spawn", "subagent_spawn_batch") and tool_args.get("wait", True))
+            )
+            client_source = self._detect_client(handler)
+            if is_blocking_wait and "text/event-stream" in accept_hdr:
+                meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                progress_token = meta.get("progressToken")
+                result_box: list[tuple[dict, bool]] = []
+                done_ev = threading.Event()
+
+                def _run_tool():
+                    try:
+                        result_box.append(self._dispatch_tool(tool_name, tool_args, client_source))
+                    finally:
+                        done_ev.set()
+
+                worker = threading.Thread(target=_run_tool, daemon=True, name="mcp-wait")
+                worker.start()
+                handler.connection.settimeout(30)
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("X-Content-Type-Options", "nosniff")
+                handler.send_header("Mcp-Session-Id", session_id)
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                handler.close_connection = True
+                try:
+                    handler.wfile.write(b": keepalive\n\n")
+                    handler.wfile.flush()
+                    tick = 0
+                    while not done_ev.wait(timeout=MCP_SSE_HEARTBEAT_SEC):
+                        tick += 1
+                        if progress_token is not None:
+                            active_n = len(self.subagents.active_run_ids(client_source=client_source))
+                            notif = {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": progress_token,
+                                    "progress": tick,
+                                    "message": f"Waiting silently for {active_n} active subagent(s)…",
+                                },
+                            }
+                            frame = json.dumps(notif, ensure_ascii=False).encode("utf-8")
+                            handler.wfile.write(b"event: message\ndata: " + frame + b"\n\n")
+                        else:
+                            handler.wfile.write(b": keepalive\n\n")
+                        handler.wfile.flush()
+                    data, is_error = result_box[0] if result_box else ({"error": "Tool execution interrupted."}, True)
+                    rpc_reply = {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+                            "isError": is_error,
+                        },
+                    }
+                    encoded_reply = json.dumps(rpc_reply, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    handler.wfile.write(b"event: message\ndata: " + encoded_reply + b"\n\n")
+                    handler.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    pass
+                return
+
+            # Plain JSON response path with extended timeout matching tool_timeout_sec (3600s).
+            handler.connection.settimeout(CODEX_MCP_TOOL_TIMEOUT_SEC + 60)
+            data, is_error = self._dispatch_tool(tool_name, tool_args, client_source)
             send_rpc({
                 "jsonrpc": "2.0",
                 "id": req_id,

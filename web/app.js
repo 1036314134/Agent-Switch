@@ -7,7 +7,7 @@
   const clientLabels = { codex: "Codex", antigravity: "Antigravity" };
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, codex_cli: {}, antigravity: {}, summary: {} };
   const subagentsState = {
-    pool: [], hiddenPool: [], domainPolicies: [], runs: [], counts: {}, settings: null, mcp: null,
+    pool: [], hiddenPool: [], domainPolicies: [], availableSkills: [], runs: [], counts: {}, settings: null, mcp: null,
     selectedRunId: "", selectedDetail: null, detailLoading: false,
     finishedGroupOpen: false, hiddenPoolOpen: false, listGen: 0, detailReqId: 0, rosterGen: 0,
     deletedIds: new Set(),
@@ -1633,6 +1633,7 @@
   const saStepLabels = { status: "状态", model_call: "推理", tool_call: "工具", retry: "重试", failover: "切换", isolation: "隔离", verify: "验证", output: "输出", error: "错误" };
   const saFormatLabels = {
     sanitized_ok: ["已隔离摘要", "good"],
+    native_passthrough: ["纯原生直通 · 原文已归档", "good"],
     repaired_via_subagent: ["自动补修摘要", "good"],
     quarantined_unstructured: ["未按格式输出 · 原文已隔离", "warn"],
     bypassed: ["未启用隔离", "neutral"],
@@ -1714,6 +1715,7 @@
     subagentsState.pool = arr(data.pool);
     subagentsState.hiddenPool = arr(data.hidden_pool);
     subagentsState.domainPolicies = arr(data.domain_policies);
+    subagentsState.availableSkills = arr(data.available_skills);
     subagentsState.runs = arr(data.runs);
     subagentsState.counts = data.counts || {};
     subagentsState.settings = data.settings || subagentsState.settings;
@@ -1768,6 +1770,7 @@
       subagentsState.pool = arr(msg.data.pool);
       subagentsState.hiddenPool = arr(msg.data.hidden_pool);
       subagentsState.domainPolicies = arr(msg.data.domain_policies);
+      if (msg.data.available_skills) subagentsState.availableSkills = arr(msg.data.available_skills);
       subagentsState.runs = arr(msg.data.runs);
       subagentsState.counts = msg.data.counts || {};
       subagentsState.settings = msg.data.settings || subagentsState.settings;
@@ -1940,9 +1943,12 @@
     const mcp = subagentsState.mcp || state.subagent_mcp || {};
     const agyCount = subagentsState.runs.filter((r) => r.client_source === "antigravity" && saActiveStatuses.has(r.status)).length;
     const codexCount = subagentsState.runs.filter((r) => r.client_source === "codex" && saActiveStatuses.has(r.status)).length;
+    const devinCount = subagentsState.runs.filter((r) => r.client_source === "devin" && saActiveStatuses.has(r.status)).length;
+    const codexConnected = mcp.codex?.state === "connected" || mcp.codex_cli?.state === "connected";
     const orchRows = [
+      { name: "Codex", logo: "/codex.png", vendor: "openai", glyph: "◎", active: codexCount, connected: codexConnected, sub: codexCount ? `正在调度 ${codexCount} 个子任务` : (codexConnected ? "已接入 MCP · 空闲" : "未接入 MCP") },
+      { name: "Devin", logo: "/devin.svg", vendor: "devin", glyph: "⬡", active: devinCount, connected: mcp.devin?.state === "connected", sub: devinCount ? `正在调度 ${devinCount} 个子任务` : (mcp.devin?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
       { name: "Antigravity", logo: "/antigravity.svg", vendor: "gemini", glyph: "✦", active: agyCount, connected: mcp.antigravity?.state === "connected", sub: agyCount ? `正在调度 ${agyCount} 个子任务` : (mcp.antigravity?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
-      { name: "Codex", logo: "/codex.png", vendor: "openai", glyph: "◎", active: codexCount, connected: mcp.codex?.state === "connected", sub: codexCount ? `正在调度 ${codexCount} 个子任务` : (mcp.codex?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
     ];
     replace("#sa-roster-orchestrators", orchRows.map((o) => {
       const avWrap = el("div", "sa-avatar-wrap");
@@ -2065,6 +2071,7 @@
         model: run.model, effort: run.effort,
         task_category: run.task_category || "coding",
         exclude_domains: arr(run.exclude_domains).join(", "),
+        skills: arr(run.skills),
         permission_mode: run.permission_mode, workspace_dir: run.workspace_dir,
         output_isolation: run.output_isolation !== false,
         baseline_assumptions: arr(iso?.baseline_assumptions).join("\n"),
@@ -2100,7 +2107,7 @@
         append(
           el("div", "sa-detail-sub"),
           tag(saStatusLabels[run.status] || run.status, statusKind),
-          el("span", "", `来源：${({ antigravity: "Antigravity MCP", codex: "Codex MCP", ui: "手动派发", mcp: "MCP 客户端" })[run.client_source] || run.client_source}`),
+          el("span", "", `来源：${({ antigravity: "Antigravity MCP", codex: "Codex MCP", devin: "Devin MCP", ui: "手动派发", mcp: "MCP 客户端" })[run.client_source] || run.client_source}`),
           el("span", "", `创建于 ${date(run.created_at)}`),
         ),
       ),
@@ -2115,6 +2122,7 @@
     const isoEnabled = Boolean(run.output_isolation && iso?.enabled);
     const fmtEntry = saFormatLabels[run.format_status] || (isoEnabled ? ["已开启隔离", "purple"] : ["未启用隔离", "neutral"]);
     const catDisplay = (run.task_category ? (saTaskCategoryLabels[run.task_category] || run.task_category) : "未指定")
+      + (arr(run.skills).length ? ` · Skill: ${arr(run.skills).join(", ")}` : "")
       + (arr(run.exclude_domains).length ? ` · 排除 ${arr(run.exclude_domains).join(", ")}` : "");
     const facts = [
       ["公益站节点", run.provider_name || run.node_id],
@@ -2132,7 +2140,7 @@
     const parts = [head, factsGrid];
     if (run.error_message) parts.push(notice(run.error_message, "danger"));
 
-    if (isoEnabled && (iso.delivery_summary || iso.unstructured_notice || iso.scope_audit || iso.verification_report)) {
+    if (isoEnabled && (iso.delivery_summary || iso.native_excerpt || iso.unstructured_notice || iso.scope_audit || iso.verification_report)) {
       const card = el("div", "sa-iso-card");
       card.append(append(
         el("div", "sa-iso-head"),
@@ -2151,6 +2159,9 @@
         if (risks.length) {
           card.append(el("div", "sa-iso-meta", "遗留风险：" + risks.join("；")));
         }
+      } else if (iso.native_excerpt) {
+        card.append(el("div", "sa-iso-meta", "纯原生 Prompt 直通（未注入协议标签），已向主 Agent 返回精简摘录并归档原文："));
+        card.append(el("p", "sa-iso-summary", iso.native_excerpt));
       } else if (iso.unstructured_notice) {
         card.append(notice("模型未输出 <DELIVERY_SUMMARY_JSON>，原始回复已隔离存盘，未透传给主 Agent。", "warning"));
       }
@@ -2252,7 +2263,7 @@
         const domainRuleText = node.domain_policy?.restricted ? ` · 域名限制：${node.domain_policy.summary}` : "";
         const permText = node.permission_review_required ? "旧权限已停用，请在策略中重新选择" : saPermLabels[node.max_permission_mode];
         const modelCount = arr(node.available_models).length;
-        const modelSummary = modelCount > 1 ? `${node.model}（共 ${modelCount} 个按序候选）` : node.model;
+        const modelSummary = modelCount > 1 ? `${node.model}（已同步 ${modelCount} 个模型，#1 出战）` : node.model;
         const meta = append(
           el("div", "switch-row-meta"),
           el("strong", "", `${modelSummary} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
@@ -2359,6 +2370,7 @@
     const clients = [
       { key: "codex", title: "Codex App", subtitle: "写入 ~/.codex/config.toml", logo: "/codex.png", info: mcp.codex || {} },
       { key: "codex_cli", title: "Codex CLI", subtitle: "写入 ~/.codex-cli/config.toml", logo: "/codex.png", info: mcp.codex_cli || {} },
+      { key: "devin", title: "Devin", subtitle: "写入 %APPDATA%\\devin\\mcp_config.json", logo: "/devin.svg", info: mcp.devin || {} },
       { key: "antigravity", title: "Antigravity", subtitle: "写入 ~/.gemini/config/mcp_config.json", logo: "/antigravity.svg", info: mcp.antigravity || {} },
     ];
     replace("#sa-mcp-clients", clients.map((item) => {
@@ -2368,7 +2380,11 @@
         unreadable: ["配置文件格式异常", "bad"],
         not_configured: ["未接入", "neutral"],
       };
-      const [label, kind] = stateMap[item.info.state] || ["未接入", "neutral"];
+      const isCodex = item.key === "codex" || item.key === "codex_cli";
+      const needsLongTimeout = item.info.state === "connected" && isCodex && !item.info.timeout_ready;
+      const [label, kind] = needsLongTimeout
+        ? ["已接入 · 建议更新超时", "warn"]
+        : (stateMap[item.info.state] || ["未接入", "neutral"]);
       const card = el("article", "client-card");
       const logo = el("img", "client-logo");
       logo.src = item.logo;
@@ -2379,6 +2395,18 @@
         append(el("div"), el("small", "", "配置文件路径"), el("strong", "", display(item.info.path, "默认目录"))),
         append(el("div"), el("small", "", "本地 MCP 地址"), el("strong", "", display(mcp.masked_url, "本地 127.0.0.1"))),
       );
+      if (isCodex && item.info.configured) {
+        const timeoutText = item.info.timeout_ready
+          ? `${item.info.tool_timeout_sec} 秒（零 Token 静默等待已就绪）`
+          : `${item.info.tool_timeout_sec ? item.info.tool_timeout_sec + " 秒" : "默认 60 秒"}（易提前断连，请点「重新写入」升级至 3600 秒）`;
+        info.append(append(el("div"), el("small", "", "工具静默等待上限"), el("strong", "", timeoutText)));
+      }
+      if (item.key === "devin" && item.info.configured) {
+        const permText = item.info.auto_approved
+          ? "已自动放行 mcp__agent-switch-subagents__*（免审批直通，底层走原生 Codex/Gemini CLI）"
+          : "点击「重新写入」可同步写入免审批权限规则";
+        info.append(append(el("div"), el("small", "", "权限与反风控链路"), el("strong", "", permText)));
+      }
       const actions = el("div", "heading-actions");
       actions.append(button(item.info.state === "connected" ? "重新写入" : "一键接入 " + item.title, (_, b) => busy(b, async () => {
         const res = await api("/api/subagents/mcp/configure", { client: item.key, enable: true });
@@ -2403,10 +2431,10 @@
     const guide = $("#sa-mcp-guide");
     const toolTags = ["subagent_list_pool", "subagent_spawn", "subagent_spawn_batch", "subagent_status", "subagent_wait", "subagent_cancel"];
     guide.replaceChildren(
-      el("h3", "", "在 Antigravity / Codex 中如何调度公益站"),
-      el("p", "", "接入 MCP 并勾选至少一个公益站后，已启用域名的「限制策略」会自动同步进 MCP 工具定义。主 Agent 派单前会先判断任务分类（编程 / 检索 / 写作 / 画图 / 常规）并对照各站规则排除不适用的域名，再由 Agent Switch 在合规站点中按优先级与并发槽位调度（跨站切站同样遵守限制策略）："),
+      el("h3", "", "在 Codex / Devin / Antigravity 中如何调度公益站"),
+      el("p", "", "接入 MCP 并勾选至少一个公益站后，已启用域名的「限制策略」与可挂载的原生 Skill 清单会自动同步给主 Agent（支持 Codex、Devin、Antigravity 一键接入，底层均通过本机官方原生 Codex / Gemini CLI 发包，不暴露主 Agent 客户端身份）。若当前站点的 #1 模型失败，立即停止该站并切往下一合规公益站："),
       append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, "purple"))),
-      el("p", "", "默认向主 Agent 返回交付摘要，原始回复保存在本机。有工作区读取权限时可核对 Git 变更。使用 wait=false 可在派发后继续其他工作，通过 subagent_status 查询结果。"),
+      el("p", "", "零 Token 静默等待与全员完成自动续跑：Codex 接入已自动配置 3600 秒工具超时与本地 SSE 保活心跳。主 Agent 派发单个或批量子任务后将静默挂起（等待期间 0 Token 消耗，不轮询），待全部子代理执行完毕后一次性汇总唤醒主 Agent 继续后续任务。"),
     );
   }
 
@@ -2516,8 +2544,8 @@
       "small",
       "field-help",
       node.source_kind === "provider"
-        ? "候选模型与所属 Codex / Antigravity 服务商实时同步（新增或移除模型请在服务商处操作）。调度时优先使用 #1 模型，遇限流或渠道不可用时按此顺序依次回退。"
-        : "调度时优先使用 #1 模型，遇限流或渠道不可用时按此顺序依次回退。如需增删模型请在节点「编辑」中操作。",
+        ? "候选模型与所属 Codex / Antigravity 服务商实时同步（新增或移除模型请在服务商处操作）。调度时仅使用排在 #1 的首选模型；若该模型失败则立即停止本站并切往下一合规公益站（不在同站切换其他模型重试）。可通过「置顶」随时更换当前主力模型。"
+        : "调度时仅使用排在 #1 的首选模型；若该模型失败则立即停止本站并切往下一合规公益站。可通过「置顶」随时更换主力模型，增删模型请在节点「编辑」中操作。",
     );
     priorityBox.append(priorityHead, priorityList, syncNote);
 
@@ -2561,7 +2589,13 @@
   }
 
   function subagentSettingsDialog() {
-    const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "workspace_write", output_isolation: true };
+    const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "workspace_write", output_isolation: true, output_isolation_mode: "all" };
+    const currentIsoMode = cfg.output_isolation_mode || (cfg.output_isolation === false ? "off" : "all");
+    const isoModeOptions = [
+      ["all", "全部任务默认启用摘要隔离（勾选「原生直通」的域名自动免除协议尾缀）"],
+      ["coding_only", "仅「编程与代码工程」启用摘要契约（检索/写作/画图直接返回结论正文）"],
+      ["off", "默认关闭输出隔离契约（直接返回子代理原文）"],
+    ];
     const { form, footer } = modalForm("保存全局设置", async (formNode) => {
       const v = formObject(formNode);
       const maxRuns = Number(v.retention_max_runs);
@@ -2570,36 +2604,31 @@
       if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error("自动清理过期天数必须是 0 至 365 的整数。");
       const res = await api("/api/subagents/settings/save", {
         default_permission_mode: v.default_permission_mode,
+        output_isolation_mode: v.output_isolation_mode || "all",
         retention_max_runs: maxRuns,
         retention_days: days,
         notify_on_complete: formNode.elements.notify_on_complete.checked,
-        output_isolation: formNode.elements.output_isolation.checked,
       });
       subagentsState.settings = res.settings;
       closeModal();
       await loadSubagents();
       toast(res.message);
     });
-    const isoRow = append(
-      el("label", "field-inline full-width"),
-      Object.assign(el("input"), { type: "checkbox", name: "output_isolation", checked: cfg.output_isolation !== false }),
-      el("span", "", "默认向主 Agent 返回交付摘要，并在本机保存原始回复"),
-    );
     const notifyRow = append(
       el("label", "field-inline full-width"),
       Object.assign(el("input"), { type: "checkbox", name: "notify_on_complete", checked: cfg.notify_on_complete !== false }),
-      el("span", "", "子任务全部完成后弹出 Windows 桌面通知（托盘运行期间生效）"),
+      el("span", "", "整批子任务全部完成后弹出 Windows 桌面通知（托盘运行期间生效）"),
     );
     const grid = append(
       el("div", "form-grid"),
       field("默认派发权限", "default_permission_mode", { value: cfg.default_permission_mode || "workspace_write", options: saPermOptions, full: true, help: "当调用方未指定 permission_mode 时的默认值（仍受所选节点最高权限约束）。" }),
+      field("默认输出隔离策略", "output_isolation_mode", { value: currentIsoMode, options: isoModeOptions, full: true, help: "防止子代理长篇输出污染主 Agent 上下文；严苛巡检站点可在「域名限制策略」中单独开启纯原生 Prompt 直通。" }),
       field("自动保留最近条数", "retention_max_runs", { type: "number", min: 0, max: 2000, step: 1, value: cfg.retention_max_runs ?? 100, required: true, help: "仅针对已结束任务；0 表示不限制条数（0-2000）。" }),
       field("自动清理过期天数", "retention_days", { type: "number", min: 0, max: 365, step: 1, value: cfg.retention_days ?? 7, required: true, help: "超过该天数的已结束记录自动清理；0 表示不按天清理（0-365）。" }),
-      isoRow,
       notifyRow,
     );
     append(form, grid, footer);
-    openModal("Subagent 全局调度设置", "控制默认免审批权限、输出隔离防火墙、历史记录自动清理与完成桌面通知。", form);
+    openModal("Subagent 全局调度设置", "控制默认免审批权限、灵活输出隔离策略、历史记录自动清理与完成通知。", form);
   }
 
   function subagentDomainPoliciesDialog() {
@@ -2665,6 +2694,8 @@
         domain: (policyItem?.domain || v.domain || "").trim(),
         allowed_categories: selectedCats,
         require_workspace: formNode.elements.require_workspace.checked,
+        disable_output_contract: formNode.elements.disable_output_contract.checked,
+        disallow_skills: formNode.elements.disallow_skills.checked,
         rules_text: (v.rules_text || "").trim(),
         blocked_keywords: v.blocked_keywords || "",
       });
@@ -2720,12 +2751,24 @@
       Object.assign(el("input"), { type: "checkbox", name: "require_workspace", checked: Boolean(policyItem?.require_workspace) }),
       el("span", "", "要求必须绑定本地工作区目录（workspace_dir）— 拦截无项目上下文的纯聊天问答调用"),
     );
+    const noContractRow = append(
+      el("label", "field-inline full-width"),
+      Object.assign(el("input"), { type: "checkbox", name: "disable_output_contract", checked: Boolean(policyItem?.disable_output_contract) }),
+      el("span", "", "禁用输出隔离协议注入（纯原生 Prompt 直通）— 不向该站发送 <DELIVERY_SUMMARY_JSON> 尾缀防巡检识别，本地仍归档原文并回传精简摘录"),
+    );
+    const noSkillsRow = append(
+      el("label", "field-inline full-width"),
+      Object.assign(el("input"), { type: "checkbox", name: "disallow_skills", checked: Boolean(policyItem?.disallow_skills) }),
+      el("span", "", "禁止向该域名挂载外部 Skill — 携带 skills 的任务自动跳过该域名，仅路由至不限制的站点"),
+    );
 
     const grid = append(
       el("div", "form-grid"),
       domainField,
       catBox,
       reqWsRow,
+      noContractRow,
+      noSkillsRow,
       field("站点详细限制说明（同步给主 Agent 派单前审阅，可选）", "rules_text", {
         type: "textarea",
         value: policyItem?.rules_text || "",
@@ -2839,8 +2882,12 @@
       selectContentTab($("#sa-pool-tab"));
       return;
     }
+    const availSkills = arr(subagentsState.availableSkills);
+    const prefillSkills = new Set(arr(prefill.skills));
+    const skillChecks = new Map();
     const { form, footer } = modalForm("立即派发", async (formNode) => {
       const v = formObject(formNode);
+      const chosenSkills = [...skillChecks.entries()].filter(([, cb]) => cb.checked).map(([name]) => name);
       const res = await api("/api/subagents/spawn", {
         title: v.title.trim(),
         role: v.role.trim() || "Worker",
@@ -2849,6 +2896,7 @@
         effort: v.effort.trim() || null,
         task_category: v.task_category || "coding",
         exclude_domains: v.exclude_domains || "",
+        skills: chosenSkills,
         permission_mode: v.permission_mode,
         workspace_dir: v.workspace_dir.trim() || null,
         prompt: v.prompt,
@@ -2875,11 +2923,28 @@
     const categoryField = field("任务分类", "task_category", { value: defaultCategory, options: saTaskCategoryOptions, required: true, full: true, help: "用于自动跳过不允许该类任务的公益站域名。" });
     const nodeField = field("目标公益站节点", "node_id", { value: stalePrefillNode ? "__invalid__" : (prefill.node_id || ""), options: nodeOptions, full: true });
     const excludeDomainsField = field("排除公益站域名（可选，逗号分隔）", "exclude_domains", { value: prefill.exclude_domains || "", placeholder: "例如 api666.xyz", full: true });
+    let skillsBox = null;
+    if (availSkills.length) {
+      const skGrid = el("div", "sa-cat-grid");
+      for (const sk of availSkills) {
+        const cb = Object.assign(el("input"), { type: "checkbox", checked: prefillSkills.has(sk.name) });
+        skillChecks.set(sk.name, cb);
+        const chip = append(el("label", "sa-cat-chip"), cb, el("span", "", sk.name));
+        if (sk.description) chip.title = sk.description;
+        skGrid.append(chip);
+      }
+      skillsBox = append(
+        el("div", "sa-cat-box full-width"),
+        append(el("div", "sa-cat-head"), el("strong", "", "按需挂载本机原生 Skill（可选，默认不挂最省 Token）")),
+        skGrid,
+        el("small", "field-help", "以官方 CLI 原生 skills/ 目录方式挂载进独立隔离目录，不拼接任何自定义系统提示词。"),
+      );
+    }
     const permField = field("工具权限（免审批直通）", "permission_mode", { value: defaultPerm, options: saPermOptions, required: true, full: true });
     const wsField = field("工作目录（工作区修改必填，完全访问可选）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 D:\\projects\\demo", full: true });
     const compatHint = el("div", "full-width");
     const submitBtn = $("button[type=submit]", footer);
-    const checkNodeClientCompat = (n, mode, cat, hasWs, exDomains) => {
+    const checkNodeClientCompat = (n, mode, cat, hasWs, exDomains, hasSkills) => {
       if ((saPermRank[n.max_permission_mode] ?? 0) < (saPermRank[mode] ?? 0)) {
         return `最高允许权限为「${saPermLabels[n.max_permission_mode] || n.max_permission_mode}」，无法执行「${saPermLabels[mode] || mode}」任务`;
       }
@@ -2896,6 +2961,9 @@
         if (dp.require_workspace && !hasWs) {
           return `域名 ${dom} 要求提供工作目录（workspace_dir）`;
         }
+        if (dp.disallow_skills && hasSkills) {
+          return `域名 ${dom} 禁止挂载外部 Skill`;
+        }
       }
       return "";
     };
@@ -2905,6 +2973,7 @@
       const cat = $("select", categoryField).value || "coding";
       const hasWs = Boolean($("input", wsField).value.trim()) || mode === "workspace_write";
       const exDomains = $("input", excludeDomainsField).value.split(/[,，;；\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+      const hasSkills = [...skillChecks.values()].some((cb) => cb.checked);
       $("input", wsField).required = mode === "workspace_write";
       let blockReason = "";
       if (!mode) {
@@ -2914,7 +2983,7 @@
       } else if (chosenId) {
         const targetNode = enabled.find((n) => n.node_id === chosenId);
         if (targetNode) {
-          const reason = checkNodeClientCompat(targetNode, mode, cat, hasWs, exDomains);
+          const reason = checkNodeClientCompat(targetNode, mode, cat, hasWs, exDomains, hasSkills);
           if (reason) blockReason = `节点「${targetNode.name}」不满足限制条件：${reason}。`;
         }
       } else {
@@ -2922,9 +2991,9 @@
         if (!anyPerm) {
           blockReason = `当前已启用的公益站节点均未开放「${saPermLabels[mode] || mode}」权限，请先在「公益站链接池 → 策略」中调高至少一个节点的最高允许权限。`;
         } else {
-          const anyCompliant = enabled.some((n) => !checkNodeClientCompat(n, mode, cat, hasWs, exDomains));
+          const anyCompliant = enabled.some((n) => !checkNodeClientCompat(n, mode, cat, hasWs, exDomains, hasSkills));
           if (!anyCompliant) {
-            blockReason = `当前没有已启用的公益站同时满足「${saTaskCategoryLabels[cat] || cat}」任务分类与域名限制策略，请调整任务分类或域名限制策略。`;
+            blockReason = `当前没有已启用的公益站同时满足「${saTaskCategoryLabels[cat] || cat}」任务分类与域名限制策略，请调整任务分类、挂载 Skill 或域名限制策略。`;
           }
         }
       }
@@ -2936,6 +3005,7 @@
     $("select", categoryField).addEventListener("change", syncPermAndNode);
     $("input", wsField).addEventListener("input", syncPermAndNode);
     $("input", excludeDomainsField).addEventListener("input", syncPermAndNode);
+    for (const cb of skillChecks.values()) cb.addEventListener("change", syncPermAndNode);
     syncPermAndNode();
     const isoDefault = prefill.output_isolation !== undefined ? Boolean(prefill.output_isolation) : (subagentsState.settings?.output_isolation !== false);
     const isoDetails = el("details", "sa-dispatch-iso full-width");
@@ -2961,6 +3031,7 @@
       categoryField,
       nodeField,
       excludeDomainsField,
+      skillsBox,
       field("模型覆盖（可选）", "model", { value: prefill.model || "", placeholder: "留空使用节点默认模型" }),
       field("思考强度（可选）", "effort", { value: prefill.effort || "", placeholder: "留空使用节点默认" }),
       permField,
@@ -3608,6 +3679,7 @@
     "antigravity-credential": "Antigravity 官方账号凭据备份",
     "antigravity-desktop-config": "Antigravity 桌面连接备份",
     "antigravity-mcp": "Antigravity MCP 备份",
+    "devin-mcp": "Devin MCP 备份",
   };
 
   async function loadBackups() {

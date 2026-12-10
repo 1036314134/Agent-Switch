@@ -12,7 +12,7 @@ import time
 from .codex_cli_runner import (
     _clip, _kill_process_tree, _redact_secret, build_cli_env,
     build_direct_codex_config, find_codex_command, prepare_windows_elevated_sandbox,
-    PROVIDER_KEY_ENV,
+    PROVIDER_KEY_ENV, stage_native_skills, unlink_staged_skills,
 )
 from .codex_rollout_monitor import CodexRolloutMonitor
 from .terminal_readback import finish_visible_console
@@ -102,6 +102,7 @@ def run_codex_terminal_direct(
     cancel_event: threading.Event, closing_check, node_name: str,
     quarantine_dir: Path | None = None, runtime_root: Path | None = None,
     codex_command: list[str] | str | None = None, host_codex_home: Path | None = None,
+    skill_dirs: list[Path] | None = None,
     on_action=None, on_step=None, on_usage=None, on_side_effect=None,
 ) -> dict:
     """Run an interactive CLI in a fresh Windows console, without shell or stdio redirection."""
@@ -126,6 +127,9 @@ def run_codex_terminal_direct(
         task_dir = Path(run).resolve()
         home = task_dir / "codex_home"
         home.mkdir()
+        skills_root = home / "skills"
+        cleanup.callback(unlink_staged_skills, skills_root)
+        staged_skills = stage_native_skills(skill_dirs, skills_root)
         workspace = Path(workspace_dir).resolve() if workspace_dir else task_dir / "empty_workspace"
         if not workspace_dir:
             workspace.mkdir()
@@ -161,8 +165,9 @@ def run_codex_terminal_direct(
             if on_action:
                 on_action("终端已启动，等待 Codex 会话；如有启动确认，请在终端中处理")
             if on_step:
+                skills_note = f" · Skill：{', '.join(staged_skills)}" if staged_skills else ""
                 on_step("model_call", "启动 Codex 可见终端",
-                        f"节点：{node_name} · 模型：{model} · {Path(prefix[0]).name} · 独立会话")
+                        f"节点：{node_name} · 模型：{model} · {Path(prefix[0]).name} · 独立会话{skills_note}")
             last_usage = None
             while True:
                 if cancel_event.is_set() or closing_check():

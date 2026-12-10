@@ -1,0 +1,6 @@
+<svg width="180" height="180" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="10" y="10" width="160" height="160" rx="40" fill="#FFFFFF"/>
+  <path fill="#111111" fill-rule="evenodd" clip-rule="evenodd" d="
+    M64 26 L92 42 L92 60 Q92 72 104 66 L122 56 L150 72 L150 108 L122 124 L104 114 Q92 108 92 120 L92 138 L64 154 L36 138 L36 106 L64 90 L79 98 Q95 106 95 90 Q95 74 79 82 L64 90 L36 74 L36 42 Z
+  "/>
+</svg>

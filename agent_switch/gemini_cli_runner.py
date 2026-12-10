@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from .codex_cli_runner import build_cli_env
+from .codex_cli_runner import build_cli_env, stage_native_skills, unlink_staged_skills
 from .telemetry import count
 
 
@@ -234,6 +234,7 @@ def run_gemini_cli_direct(
     quarantine_dir: Path | None = None,
     runtime_root: Path | None = None,
     gemini_command: list[str] | str | None = None,
+    skill_dirs: list[Path] | None = None,
     on_action=None,
     on_step=None,
     on_usage=None,
@@ -277,9 +278,11 @@ def run_gemini_cli_direct(
         tmp_root = Path(tempfile.mkdtemp(prefix="agent-switch-gemini-cli-"))
     gemini_home = tmp_root / "gemini_home"
     gemini_dot_dir = gemini_home / ".gemini"
+    skills_root = gemini_dot_dir / "skills"
     system_settings_path = tmp_root / "system_settings.json"
     try:
         gemini_dot_dir.mkdir(parents=True, exist_ok=True)
+        staged_skills = stage_native_skills(skill_dirs, skills_root)
         if not workspace_dir:
             work_cwd = tmp_root / "empty_workspace"
             work_cwd.mkdir(parents=True, exist_ok=True)
@@ -316,10 +319,11 @@ def run_gemini_cli_direct(
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         _emit_action(f"启动 Gemini CLI 直连 · {node_name} ({model})")
         effort_note = f" · 备注强度：{effort}" if effort else ""
+        skills_note = f" · 原生挂载 Skill：{', '.join(staged_skills)}" if staged_skills else ""
         _emit_step(
             "model_call",
             "启动 Gemini CLI 直连",
-            f"节点：{node_name} · 模型：{model}{effort_note} · 独立 GEMINI_CLI_HOME（关闭自动重试与钩子，无自定义提示词覆盖）",
+            f"节点：{node_name} · 模型：{model}{effort_note}{skills_note} · 独立 GEMINI_CLI_HOME（关闭自动重试与钩子，无自定义提示词覆盖）",
         )
 
         deadline = time.monotonic() + max(15, int(timeout_seconds))
@@ -575,6 +579,7 @@ def run_gemini_cli_direct(
             "cli_stderr_path": cli_stderr_path,
         }
     finally:
+        unlink_staged_skills(skills_root)
         for attempt in range(2):
             try:
                 shutil.rmtree(tmp_root, ignore_errors=(attempt == 1))
