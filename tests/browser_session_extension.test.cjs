@@ -13,6 +13,8 @@ const { createContentRunner, clearPairToken } = require('../browser-extension/ag
 const ID = 'a'.repeat(32);
 const TOKEN = 'b'.repeat(43);
 const NOW = 1800000000;
+const VERIFY_PATH = '/api/sites/browser-verify';
+const IMPORT_PATH = '/api/sites/browser-import';
 const url = (provider = 'github', port = 19876, token = TOKEN) =>
   'http://127.0.0.1:' + port + '/browser-connect?id=' + ID + '&provider=' + provider + '#' + token;
 const message = (provider = 'github', token = TOKEN) => ({ type: protocol.MESSAGE_TYPE, id: ID, provider, token });
@@ -26,15 +28,28 @@ const cookie = (domain = '.github.com', name = 'user_session', extra = {}) => ({
 });
 const response = (value = { success: true }, ok = true) => ({ ok, text: async () => JSON.stringify(value) });
 
-function fixture({ provider = 'github', port = 19876, values, fetchImpl } = {}) {
-  const reads = [], requests = [];
+function pairingDigest({ provider, state, nonce }, direction, token = TOKEN) {
+  return crypto.createHmac('sha256', token).update(`browser-verify:${direction}:${provider}:${state}:${nonce}`).digest('hex');
+}
+
+function verificationReply(options) {
+  const data = JSON.parse(options.body);
+  return response({ proof: pairingDigest(data, 'server') });
+}
+
+function fixture({ provider = 'github', port = 19876, values, fetchImpl, verifyImpl = verificationReply } = {}) {
+  const reads = [], requests = [], phases = [];
   const selected = values ?? [cookie(provider === 'github' ? '.github.com' : '.linux.do')];
   const browser = {
     runtime: { id: protocol.EXTENSION_ID },
     storage: { local: { get: async () => ({ servicePort: port }) } },
     cookies: {
-      getAllCookieStores: async () => [{ id: 'other-profile', tabIds: [7] }, { id: 'current', tabIds: [42] }],
+      getAllCookieStores: async () => {
+        phases.push('store');
+        return [{ id: 'other-profile', tabIds: [7] }, { id: 'current', tabIds: [42] }];
+      },
       getAll: async options => {
+        phases.push('cookies');
         reads.push(options);
         return selected.filter(value => {
           const host = value.domain.replace(/^\./, '').toLowerCase();
@@ -45,9 +60,14 @@ function fixture({ provider = 'github', port = 19876, values, fetchImpl } = {}) 
   };
   const fetch = async (destination, options) => {
     requests.push({ destination, options });
+    if (destination.endsWith(VERIFY_PATH)) {
+      phases.push('verify');
+      return verifyImpl(options);
+    }
+    phases.push('import');
     return fetchImpl ? fetchImpl(destination, options) : response();
   };
-  return { browser, reads, requests, handle: createMessageHandler(browser, fetch, { now: () => NOW }) };
+  return { browser, reads, requests, phases, fetch, handle: createMessageHandler(browser, fetch, { now: () => NOW }) };
 }
 
 function contentFixture({ href = url(), port = 19876, reply = protocol.safeResponse('accepted'), present = true } = {}) {
@@ -191,30 +211,71 @@ test('cookie count and UTF-8 size limits cover the complete local import body', 
   assert.equal(protocol.byteLength('汉'), 3);
 });
 
-test('valid import captures the sending tab cookie store and posts once only to the configured local endpoint', async () => {
+test('import verifies the configured port before reading the sending tab cookie store', async () => {
   const state = fixture({ port: 21345 });
   const result = await state.handle(message(), sender('github', 21345));
   assert.deepEqual(result, protocol.safeResponse('accepted'));
   assert.deepEqual(state.reads, [{ domain: 'github.com', storeId: 'current' }, { domain: 'agentrouter.org', storeId: 'current' }]);
-  assert.equal(state.requests.length, 1);
-  const { destination, options } = state.requests[0];
-  assert.equal(destination, 'http://127.0.0.1:21345/api/sites/browser-import');
-  assert.equal(options.method, 'POST');
-  assert.equal(options.mode, 'cors');
-  assert.equal(options.credentials, 'omit');
-  assert.equal(options.redirect, 'error');
-  assert.equal(options.cache, 'no-store');
-  assert.equal(options.referrerPolicy, 'no-referrer');
-  assert.deepEqual(options.headers, { 'Content-Type': 'application/json' });
+  assert.deepEqual(state.phases, ['verify', 'store', 'cookies', 'cookies', 'import']);
+  assert.deepEqual(state.requests.map(request => request.destination), [VERIFY_PATH, IMPORT_PATH]
+    .map(pathname => 'http://127.0.0.1:21345' + pathname));
+  for (const { options } of state.requests) {
+    assert.equal(options.method, 'POST');
+    assert.equal(options.mode, 'cors');
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.cache, 'no-store');
+    assert.equal(options.referrerPolicy, 'no-referrer');
+    assert.deepEqual(options.headers, { 'Content-Type': 'application/json' });
+  }
+  const request = state.requests[0].options.body;
+  const challenge = JSON.parse(request);
+  assert.deepEqual(Object.keys(challenge).sort(), ['code', 'nonce', 'provider', 'state']);
+  assert.equal(challenge.provider, 'github');
+  assert.equal(challenge.state, ID);
+  assert.match(challenge.nonce, /^[a-f0-9]{64}$/);
+  assert.equal(challenge.code, pairingDigest(challenge, 'client'));
+  assert.equal(request.includes(TOKEN), false);
+  assert.equal(request.includes('virtual-cookie'), false);
+  const { options } = state.requests[1];
   assert.deepEqual(Object.keys(JSON.parse(options.body)).sort(), ['id', 'storage_state', 'token']);
   assert.equal(JSON.parse(options.body).id, ID);
   assert.equal(JSON.parse(options.body).token, TOKEN);
   assert.equal(JSON.parse(options.body).storage_state.cookies.length, 1);
   const second = await state.handle(message(), sender('github', 21345));
   assert.deepEqual(second, protocol.safeResponse('repeated'));
-  assert.equal(state.requests.length, 1);
+  assert.equal(state.requests.length, 2);
   assert.equal(state.reads.length, 2);
   assertSafe(result);
+});
+
+test('missing, forged, reflected, replayed and refused proofs prevent all cookie access', async () => {
+  const genuine = fixture();
+  assert.deepEqual(await genuine.handle(message(), sender()), protocol.safeResponse('accepted'));
+  const previous = JSON.parse(genuine.requests[0].options.body);
+  const forgeries = [
+    () => response({ success: true }),
+    () => response({ proof: '0'.repeat(64), error: TOKEN }),
+    request => response({ proof: JSON.parse(request.body).code }),
+    request => response({ proof: pairingDigest(JSON.parse(request.body), 'server', 'c'.repeat(43)) }),
+    request => response({ proof: pairingDigest({ ...JSON.parse(request.body), provider: 'linuxdo' }, 'server') }),
+    request => response({ proof: pairingDigest({ ...JSON.parse(request.body), state: 'c'.repeat(32) }, 'server') }),
+    () => response({ proof: pairingDigest(previous, 'server') }),
+    request => ({ ...verificationReply(request), ok: false }),
+    () => ({ ok: true, text: async () => TOKEN }),
+    () => { throw new Error(TOKEN + ' virtual-cookie'); },
+  ];
+  for (const verifyImpl of forgeries) {
+    const state = fixture({ verifyImpl });
+    const result = await state.handle(message(), sender());
+    assert.deepEqual(result, protocol.safeResponse('pair_verify'));
+    assertSafe(result);
+    assert.deepEqual(state.phases, ['verify']);
+    assert.equal(state.reads.length, 0);
+    assert.notEqual(JSON.parse(state.requests[0].options.body).nonce, previous.nonce);
+    assert.deepEqual(await state.handle(message(), sender()), protocol.safeResponse('repeated'));
+    assert.equal(state.requests.length, 1);
+  }
 });
 
 test('background rejects wrong sender, wrong port and forged message before any cookie read', async () => {
@@ -233,15 +294,15 @@ test('cookie capture failures and empty sessions do not send data or expose diag
   state.browser.cookies.getAllCookieStores = async () => { throw new Error(TOKEN + ' virtual-cookie'); };
   const result = await state.handle(message(), sender());
   assert.deepEqual(result, protocol.safeResponse('cookie_read'));
-  assert.equal(state.requests.length, 0);
+  assert.deepEqual(state.phases, ['verify']);
   assertSafe(result);
   const empty = fixture({ values: [] });
   assert.deepEqual(await empty.handle(message(), sender()), protocol.safeResponse('empty_github'));
-  assert.equal(empty.requests.length, 0);
+  assert.equal(empty.requests.length, 1);
   const missingStore = fixture();
   missingStore.browser.cookies.getAllCookieStores = async () => [{ id: 'other', tabIds: [7] }];
   assert.deepEqual(await missingStore.handle(message(), sender()), protocol.safeResponse('cookie_read'));
-  assert.equal(missingStore.requests.length, 0);
+  assert.equal(missingStore.requests.length, 1);
 });
 
 test('network errors, refused responses and unreadable outcomes never retry or expose server content', async () => {
@@ -254,7 +315,7 @@ test('network errors, refused responses and unreadable outcomes never retry or e
     assert.deepEqual(result, protocol.safeResponse('unknown'));
     assertSafe(result);
     assert.deepEqual(await state.handle(message(), sender()), protocol.safeResponse('repeated'));
-    assert.equal(state.requests.length, 1);
+    assert.equal(state.requests.length, 2);
   }
   const state = fixture({ fetchImpl: async () => response({ success: true, message: TOKEN,
     storage_state: { cookies: [cookie()] }, login_id: ID }) });
@@ -263,16 +324,21 @@ test('network errors, refused responses and unreadable outcomes never retry or e
   assertSafe(result);
 });
 
-test('timeout aborts the pending request without resending the same pairing', async () => {
-  const state = fixture();
-  let attempts = 0;
-  const handle = createMessageHandler(state.browser, async (destination, options) => {
-    attempts++;
-    return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
-  }, { now: () => NOW, timeoutMs: 5 });
-  assert.deepEqual(await handle(message(), sender()), protocol.safeResponse('unknown'));
-  assert.deepEqual(await handle(message(), sender()), protocol.safeResponse('repeated'));
-  assert.equal(attempts, 1);
+test('timeout aborts verification or import without resending the same pairing', async () => {
+  for (const stalled of [VERIFY_PATH, IMPORT_PATH]) {
+    const state = fixture();
+    let attempts = 0;
+    const handle = createMessageHandler(state.browser, async (destination, options) => {
+      attempts++;
+      if (!destination.endsWith(stalled)) return verificationReply(options);
+      return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+    }, { now: () => NOW, timeoutMs: 5 });
+    const verifying = stalled === VERIFY_PATH;
+    assert.deepEqual(await handle(message(), sender()), protocol.safeResponse(verifying ? 'pair_verify' : 'unknown'));
+    assert.deepEqual(await handle(message(), sender()), protocol.safeResponse('repeated'));
+    assert.equal(attempts, verifying ? 1 : 2);
+    assert.equal(state.reads.length, verifying ? 0 : 2);
+  }
 });
 
 test('content script sends one pairing, reports only safe status, and removes the token from page history', async () => {
@@ -342,18 +408,15 @@ test('classic MV3 service worker imports the shared protocol and responds throug
   const state = fixture();
   let listener;
   state.browser.runtime.onMessage = { addListener(value) { listener = value; } };
-  const context = vm.createContext({ chrome: state.browser, URL, TextEncoder, AbortController,
-    setTimeout, clearTimeout, fetch: async (destination, options) => {
-      state.requests.push({ destination, options });
-      return response({ success: true, message: TOKEN });
-    } });
+  const context = vm.createContext({ chrome: state.browser, crypto: crypto.webcrypto, URL, TextEncoder, AbortController,
+    setTimeout, clearTimeout, fetch: state.fetch });
   context.importScripts = name => vm.runInContext(fs.readFileSync(path.join(directory, name), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(directory, 'background.js'), 'utf8'), context);
   assert.equal(typeof listener, 'function');
   assert.equal(listener({ type: 'unrelated' }, sender(), () => assert.fail('unrelated message response')), false);
   const result = await new Promise(resolve => assert.equal(listener(message(), sender(), resolve), true));
   assert.deepEqual(JSON.parse(JSON.stringify(result)), protocol.safeResponse('accepted'));
-  assert.equal(state.requests.length, 1);
+  assert.equal(state.requests.length, 2);
   assertSafe(result);
 });
 

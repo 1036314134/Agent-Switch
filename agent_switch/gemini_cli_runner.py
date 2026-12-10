@@ -21,6 +21,7 @@ import threading
 import time
 
 from .codex_cli_runner import build_cli_env, stage_native_skills, unlink_staged_skills
+from .subagent_isolation import write_quarantine_file
 from .telemetry import count
 
 
@@ -515,15 +516,10 @@ def run_gemini_cli_direct(
         cli_stderr_path = None
         if quarantine_dir is not None:
             try:
-                quarantine_dir.mkdir(parents=True, exist_ok=True)
                 if state["events"]:
-                    p_ev = quarantine_dir / "gemini_events.jsonl"
-                    p_ev.write_bytes(state["events"])
-                    cli_events_path = str(p_ev)
+                    cli_events_path = write_quarantine_file(quarantine_dir, "gemini_events.jsonl", state["events"])
                 if stderr_text:
-                    p_err = quarantine_dir / "gemini_stderr.log"
-                    p_err.write_text(stderr_text + "\n", encoding="utf-8")
-                    cli_stderr_path = str(p_err)
+                    cli_stderr_path = write_quarantine_file(quarantine_dir, "gemini_stderr.log", stderr_text + "\n")
             except OSError:
                 pass
 

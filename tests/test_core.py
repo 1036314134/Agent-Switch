@@ -12,7 +12,7 @@ import tempfile
 import threading
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -509,10 +509,11 @@ class CheckinTests(TemporaryStoreCase):
         session = {"user_id": "4", "username": "alice", "cookies": [cookie]}
         observed = {"status": "observed", "claim": "accepted", "balance": 34, "historicUsage": 2,
                     "username": "alice", "user_id": "4", "balance_session": session}
+        stop = threading.Event()
         with patch("agent_switch.anyrouter._login", return_value=observed) as browser:
-            first = site_balance(self.store, site["id"])
+            first = site_balance(self.store, site["id"], cancel_event=stop)
         self.assertEqual((first["status"], first["amount"]), ("ok", 34))
-        browser.assert_called_once_with("alice", "fixture-pass", balance_only=True)
+        browser.assert_called_once_with("alice", "fixture-pass", balance_only=True, cancel_event=stop)
         self.assertFalse(self.store.read()["checkins"])
         # The previous release recorded this observation on a password check-in.
         # The updated official site only accepts a verified token check-in.
@@ -666,6 +667,15 @@ class CheckinTests(TemporaryStoreCase):
             with self.subTest(expected=expected):
                 self.route("GET", "/api/status", body, headers={"Content-Encoding": "gzip"})
                 self.assertEqual(json_request(self.base + "/api/status"), expected)
+
+    def test_http_protocol_errors_have_a_redacted_connection_error(self):
+        opener = MagicMock()
+        response = opener.open.return_value.__enter__.return_value
+        for error in (http.client.IncompleteRead(b"fixture-only", 8), http.client.HTTPException()):
+            with self.subTest(error=type(error).__name__):
+                response.read.side_effect = error
+                with self.assertRaisesRegex(ValueError, r"^无法连接服务商或读取响应中断。$"):
+                    json_request(self.base + "/api/status", opener=opener)
 
     def test_newapi_nested_stats_already_does_not_post(self):
         site = self.site()

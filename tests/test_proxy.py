@@ -87,6 +87,8 @@ class ProxyTests(unittest.TestCase):
         self.telemetry.record = notify_record
         self.seen = []
         self.mode = "json"
+        self.catalog_status = 200
+        self.catalog_content_type = "application/json"
         self.stream_release = threading.Event()
         self.stream_first = threading.Event()
         self.stream_finished = threading.Event()
@@ -232,8 +234,8 @@ class ProxyTests(unittest.TestCase):
                 else:
                     catalog = {"object": "list", "data": [{"id": "gemini-4-carbon", "object": "model"}]}
                 raw = json.dumps(catalog).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_response(owner.catalog_status)
+                self.send_header("Content-Type", owner.catalog_content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -301,6 +303,28 @@ class ProxyTests(unittest.TestCase):
         self.assertAlmostEqual(event["estimate_usd"], .003)
         self.assertNotIn("DO NOT LOG", json.dumps(event))
         self.assertNotIn("SECRET", json.dumps(event))
+
+    def test_relay_allows_only_safe_media_types_and_adds_security_headers(self):
+        for status, content_type, expected_type in (
+            (200, "application/json; charset=utf-8", "application/json; charset=utf-8"),
+            (200, "application/problem+json", "application/problem+json"),
+            (200, "text/event-stream", "text/event-stream"),
+            (200, "text/plain", "text/plain"),
+            (200, "text/html; charset=utf-8", "application/octet-stream"),
+            (200, "image/svg+xml", "application/octet-stream"),
+            (400, "application/javascript", "application/octet-stream"),
+            (400, "application/json; param=value, text/html", "application/octet-stream"),
+        ):
+            with self.subTest(status=status, content_type=content_type):
+                self.catalog_status = status
+                self.catalog_content_type = content_type
+                connection, response = self.request("/v1/models", method="GET")
+                body = self.finish(connection, response)
+                self.assertEqual(response.status, status)
+                self.assertEqual(response.getheader("Content-Type"), expected_type)
+                self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(response.getheader("Content-Security-Policy"), "default-src 'none'")
+                self.assertEqual(json.loads(body)["object"], "list")
 
     def test_wrong_key_does_not_contact_upstream(self):
         # Exercise Windows' unread-request-data close behavior repeatedly.

@@ -21,9 +21,20 @@
   const anyRouterOrigin = "https://anyrouter.top";
   const anyRouterRequestTimeout = 375000;
   const expandedProviders = new Set();
+  const providerModelSaves = new Map();
+  // These POST endpoints do not change the state returned by /api/state.
+  const readOnlyPosts = new Set([
+    "/api/providers/models", "/api/antigravity/last-request", "/api/sites/balance",
+    "/api/codex/plan", "/api/codex-cli/plan",
+  ]);
   let currentPage = "overview";
   let overviewUsageRequest = 0;
   let refreshing = false;
+  let refreshQueued = false;
+  let refreshQueuedSilent = true;
+  let stateMutationGen = 0;
+  let activeModalSeq = 0;
+  let renderOpenModelList = null;
   let scheduleDirty = false;
   let networkMonitorDirty = false;
   let networkMonitorRequest = 0;
@@ -156,6 +167,8 @@
     if (!token) throw new Error("缺少本地连接令牌。请使用启动程序打开的工作台地址重新连接。");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
+    const mutating = body !== undefined && !readOnlyPosts.has(path);
+    if (mutating) ++stateMutationGen;
     try {
       const response = await fetch(path, {
         method: body === undefined ? "GET" : "POST",
@@ -175,7 +188,10 @@
       if (error.name === "AbortError") throw new Error("等待操作结果超时。服务器可能仍在处理，请先刷新记录，避免重复提交。");
       if (error instanceof TypeError) throw new Error("无法连接本地服务。请确认 Agent Switch 仍在运行。");
       throw error;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      if (mutating) ++stateMutationGen;
+    }
   }
 
   async function busy(target, action, message = "处理中") {
@@ -201,12 +217,25 @@
     if (!ok) errorBox.textContent = message;
   }
 
+  function queueRefresh(silent) {
+    refreshQueued = true;
+    refreshQueuedSilent &&= silent;
+  }
+
   async function refresh({ silent = false } = {}) {
-    if (refreshing) return;
+    if (refreshing) {
+      queueRefresh(silent);
+      return;
+    }
     refreshing = true;
+    const generation = stateMutationGen;
     if (currentPage === "settings") loadNetworkMonitor();
     try {
       const data = await api("/api/state", undefined, 20000);
+      if (generation !== stateMutationGen) {
+        queueRefresh(silent);
+        return;
+      }
       Object.assign(state, data);
       if (Array.isArray(data.pending_logins)) {
         const activeLoginIds = new Set(data.pending_logins.map((login) => login.id));
@@ -240,7 +269,15 @@
       connection(false, error.message);
       if (!silent && error.message !== lastError) showError(error);
       lastError = error.message;
-    } finally { refreshing = false; }
+    } finally {
+      refreshing = false;
+      if (refreshQueued) {
+        const queuedSilent = refreshQueuedSilent;
+        refreshQueued = false;
+        refreshQueuedSilent = true;
+        refresh({ silent: queuedSilent });
+      }
+    }
   }
 
   function expandCodexMenu(expanded) {
@@ -487,12 +524,13 @@
     const targetName = isCli ? "Codex CLI" : "Codex App";
     const providers = providersFor("codex").filter((p) => p.has_key);
     const saved = status.connection === "aggregation" ? state.active?.[slot] || {} : state.settings[aggKey] || {};
-    const { form, footer } = modalForm("预览聚合", async () => {
+    const { form, footer } = modalForm("预览聚合", async (_, modal) => {
       const members = choices.filter((x) => x.input.checked).map((x) => x.provider.id);
       const plan = await api(routePrefix + "/plan", { kind: "aggregation", selection: { members, default_id: select.value } });
-      const confirm = modalForm("启用聚合", async () => {
+      if (!modal.isCurrent()) return;
+      const confirm = modalForm("启用聚合", async (_, confirmation) => {
         const result = await api(routePrefix + "/activate", { plan_id: plan.plan_id });
-        closeModal();
+        confirmation.close();
         toast(result.message);
         await refresh({ silent: true });
       });
@@ -626,8 +664,7 @@
   }
 
   function providerModelsDialog(provider, models) {
-    let currentModel = provider.model || "";
-    let extraModels = [...arr(provider.extra_models)];
+    const currentProvider = () => state.providers.find((item) => item.id === provider.id);
     const clientName = clientLabels[provider.client] || pageNames[provider.client] || provider.client;
     const wrap = el("div", "sa-models-modal");
     const search = el("input", "sa-models-search");
@@ -636,34 +673,52 @@
     search.autocomplete = "off";
     const list = el("div", "sa-models-list");
 
-    const saveProviderModels = async (nextModel, nextExtra, successMsg) => {
-      const payload = {
-        id: provider.id,
-        client: provider.client,
-        name: provider.name,
-        protocol: provider.protocol,
-        base_url: provider.base_url,
-        effort: provider.effort || "",
-        prices: provider.prices || {},
-        aggregation_capabilities: provider.aggregation_capabilities || {},
-        model: nextModel,
-        extra_models: nextExtra,
-      };
-      if (provider.client === "antigravity") payload.antigravity_model = provider.antigravity_model || "";
-      const res = await api("/api/providers/save", payload);
-      if (res.provider) {
-        currentModel = res.provider.model;
-        extraModels = [...arr(res.provider.extra_models)];
-      } else {
-        currentModel = nextModel;
-        extraModels = [...nextExtra];
+    const saveModels = async (mid, makeDefault) => {
+      const previous = providerModelSaves.get(provider.id) || Promise.resolve();
+      const save = previous.catch(() => {}).then(async () => {
+        const latest = currentProvider();
+        if (!latest) throw new Error("此服务商已移除，请刷新后重试。");
+        const extraModels = arr(latest.extra_models);
+        const isAdded = extraModels.includes(mid);
+        if (mid === latest.model || (!makeDefault && isAdded)) return;
+        const model = makeDefault ? mid : latest.model;
+        let nextExtra = extraModels;
+        if (makeDefault && isAdded) {
+          nextExtra = [latest.model, ...extraModels.filter((id) => id !== mid)].filter(Boolean);
+        } else if (!makeDefault) {
+          if (extraModels.length >= 64) throw new Error("每家服务商最多可设置 65 个模型。");
+          nextExtra = [...extraModels, mid];
+        }
+        const res = await api("/api/providers/save", {
+          id: latest.id, client: latest.client, name: latest.name, model, extra_models: nextExtra,
+        });
+        state.providers = state.providers.map((item) => item.id === latest.id
+          ? res.provider || { ...item, model, extra_models: nextExtra } : item);
+        toast(makeDefault
+          ? `已将「${latest.name}」的默认模型切换为 ${mid}。若当前正在使用该服务商，请重新启用以生效。`
+          : `已将 ${mid} 加入「${latest.name}」的模型列表。`);
+        refresh({ silent: true });
+      });
+      providerModelSaves.set(provider.id, save);
+      renderOpenModelList?.();
+      try { await save; }
+      finally {
+        if (providerModelSaves.get(provider.id) === save) {
+          providerModelSaves.delete(provider.id);
+          renderOpenModelList?.();
+        }
       }
-      await refresh({ silent: true });
-      renderList();
-      toast(successMsg);
     };
 
     const renderList = () => {
+      const saving = providerModelSaves.has(provider.id);
+      list.setAttribute("aria-busy", String(saving));
+      const latest = currentProvider();
+      if (!latest) {
+        list.replaceChildren(el("p", "muted", "此服务商已移除。"));
+        return;
+      }
+      const extraModels = arr(latest.extra_models);
       const q = search.value.trim().toLowerCase();
       const filtered = q ? models.filter((m) => m.toLowerCase().includes(q)) : models;
       if (!filtered.length) {
@@ -671,31 +726,23 @@
         return;
       }
       list.replaceChildren(...filtered.map((mid) => {
-        const isCurrent = mid === currentModel;
-        const isAdded = !isCurrent && extraModels.includes(mid);
+        const isCurrent = mid === latest.model;
         const row = el("div", "sa-model-item" + (isCurrent ? " is-current" : ""));
         const rowActions = el("div", "sa-model-actions");
         if (isCurrent) {
           rowActions.append(tag("当前默认", "good"));
         } else {
-          if (isAdded) {
+          if (extraModels.includes(mid)) {
             rowActions.append(tag("已添加", "neutral"));
           } else {
-            rowActions.append(button("加入列表", (_, b) => busy(b, async () => {
-              if (1 + extraModels.length >= 65) throw new Error("每家服务商最多可设置 65 个模型。");
-              await saveProviderModels(currentModel, [...extraModels, mid], `已将 ${mid} 加入「${provider.name}」的模型列表。`);
-            }, "保存中"), "button subtle compact"));
+            rowActions.append(button("加入列表", () => saveModels(mid, false), "button subtle compact"));
           }
-          rowActions.append(button("设为默认", (_, b) => busy(b, async () => {
-            const nextExtra = isAdded
-              ? [currentModel, ...extraModels.filter((x) => x !== mid)].filter(Boolean)
-              : extraModels.filter((x) => x !== mid);
-            await saveProviderModels(mid, nextExtra, `已将「${provider.name}」的默认模型切换为 ${mid}。若当前正在使用该服务商，请重新启用以生效。`);
-          }, "保存中"), "button compact"));
+          rowActions.append(button("设为默认", () => saveModels(mid, true), "button compact"));
         }
         row.append(el("code", "", mid), rowActions);
         return row;
       }));
+      $$("button", list).forEach((control) => { control.disabled = saving; });
     };
 
     search.addEventListener("input", renderList);
@@ -703,6 +750,7 @@
     const footer = append(el("div", "form-footer"), button("关闭", closeModal, "button primary"));
     append(wrap, notice(`已从「${provider.name}」获取到 ${models.length} 个可用模型（仅本次手动触发，不会自动请求）。可直接设为默认模型，或加入该服务商的候选模型列表。`), search, list, footer);
     openModal("可用模型列表 · " + provider.name, `${provider.protocol === "gemini" ? "Gemini /v1beta/models" : "OpenAI /v1/models"} 实时查询结果（${clientName}）`, wrap);
+    renderOpenModelList = renderList;
   }
 
   function geminiRecoveryReason(reason) {
@@ -2459,7 +2507,7 @@
       : (arr(node.available_models).length ? [...arr(node.available_models)] : [node.model]);
     let modelOrder = [...initialModels];
 
-    const { form, footer } = modalForm("保存策略", async (formNode) => {
+    const { form, footer } = modalForm("保存策略", async (formNode, modal) => {
       const v = formObject(formNode);
       const maxConc = Number(v.max_concurrency);
       const priority = Number(v.priority);
@@ -2483,7 +2531,7 @@
       subagentsState.pool = arr(res.pool);
       if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
       if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
-      closeModal();
+      modal.close();
       renderSubagents();
       toast(res.message);
     });
@@ -2602,7 +2650,7 @@
       ["coding_only", "仅「编程与代码工程」启用摘要契约（检索/写作/画图直接返回结论正文）"],
       ["off", "默认关闭输出隔离契约（直接返回子代理原文）"],
     ];
-    const { form, footer } = modalForm("保存全局设置", async (formNode) => {
+    const { form, footer } = modalForm("保存全局设置", async (formNode, modal) => {
       const v = formObject(formNode);
       const maxRuns = Number(v.retention_max_runs);
       const days = Number(v.retention_days);
@@ -2616,7 +2664,7 @@
         notify_on_complete: formNode.elements.notify_on_complete.checked,
       });
       subagentsState.settings = res.settings;
-      closeModal();
+      modal.close();
       await loadSubagents();
       toast(res.message);
     });
@@ -2655,13 +2703,14 @@
         actions.append(button("编辑限制", () => subagentEditDomainPolicyDialog(item, true), "button compact"));
         if (item.restricted || item.has_saved_policy) {
           actions.append(button("恢复无限制", (_, b) => busy(b, async () => {
+            const modal = captureModal(b);
             const res = await api("/api/subagents/domains/delete", { domain: item.domain });
             subagentsState.domainPolicies = arr(res.domain_policies);
             subagentsState.pool = arr(res.pool);
             subagentsState.hiddenPool = arr(res.hidden_pool);
             renderSubagents();
             toast(res.message);
-            subagentDomainPoliciesDialog();
+            if (modal.isCurrent()) subagentDomainPoliciesDialog();
           }, "重置中"), "button subtle compact"));
         }
         const head = append(
@@ -2690,7 +2739,7 @@
 
   function subagentEditDomainPolicyDialog(policyItem = null, returnToList = true) {
     const existingCats = new Set(arr(policyItem?.allowed_categories).length ? arr(policyItem.allowed_categories) : saTaskCategories);
-    const { form, footer } = modalForm("保存域名策略", async (formNode) => {
+    const { form, footer } = modalForm("保存域名策略", async (formNode, modal) => {
       const v = formObject(formNode);
       const selectedCats = saTaskCategories.filter((cat) => formNode.querySelector(`input[data-cat="${cat}"]`)?.checked);
       if (!selectedCats.length) {
@@ -2710,8 +2759,9 @@
       subagentsState.hiddenPool = arr(res.hidden_pool);
       renderSubagents();
       toast(res.message);
-      if (returnToList) subagentDomainPoliciesDialog();
-      else closeModal();
+      if (returnToList) {
+        if (modal.isCurrent()) subagentDomainPoliciesDialog();
+      } else modal.close();
     });
     if (returnToList) {
       const cancelBtn = $("button", footer);
@@ -2801,7 +2851,7 @@
       model: node?.model || "",
       extra_models: arr(node?.available_models).filter((m) => m !== node?.model),
     });
-    const { form, footer } = modalForm(node ? "保存修改" : "添加公益站节点", async (formNode) => {
+    const { form, footer } = modalForm(node ? "保存修改" : "添加公益站节点", async (formNode, modal) => {
       const v = formObject(formNode);
       const maxConc = Number(v.max_concurrency);
       const priority = Number(v.priority);
@@ -2828,7 +2878,7 @@
       subagentsState.pool = arr(res.pool);
       if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
       if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
-      closeModal();
+      modal.close();
       renderSubagents();
       toast(res.message);
     });
@@ -2867,12 +2917,12 @@
   }
 
   function subagentDeleteEndpointDialog(node) {
-    const { form, footer } = modalForm("确认删除", async () => {
+    const { form, footer } = modalForm("确认删除", async (_, modal) => {
       const res = await api("/api/subagents/endpoints/delete", { id: node.provider_id });
       subagentsState.pool = arr(res.pool);
       if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
       if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
-      closeModal();
+      modal.close();
       renderSubagents();
       toast(res.message);
     });
@@ -2891,7 +2941,7 @@
     const availSkills = arr(subagentsState.availableSkills);
     const prefillSkills = new Set(arr(prefill.skills));
     const skillChecks = new Map();
-    const { form, footer } = modalForm("立即派发", async (formNode) => {
+    const { form, footer } = modalForm("立即派发", async (formNode, modal) => {
       const v = formObject(formNode);
       const chosenSkills = [...skillChecks.entries()].filter(([, cb]) => cb.checked).map(([name]) => name);
       const res = await api("/api/subagents/spawn", {
@@ -2911,9 +2961,9 @@
         allowed_paths: v.allowed_paths || "",
         verification_commands: v.verification_commands || "",
       });
-      closeModal();
+      const closed = modal.close();
       toast(res.message);
-      selectContentTab($("#sa-monitor-tab"));
+      if (closed) selectContentTab($("#sa-monitor-tab"));
       await loadSubagents();
       if (res.run?.id) await loadSubagentDetail(res.run.id, true);
     });
@@ -3051,6 +3101,8 @@
   }
 
   function openModal(title, description, content) {
+    ++activeModalSeq;
+    renderOpenModelList = null;
     $("#modal-title").textContent = title;
     $("#modal-description").textContent = description || "";
     replace("#modal-content", content);
@@ -3058,9 +3110,24 @@
   }
 
   function closeModal() {
+    ++activeModalSeq;
+    renderOpenModelList = null;
     $("#modal").close();
     $$("input[type=password], textarea[data-secret]", $("#modal-content")).forEach((input) => { input.value = ""; });
     replace("#modal-content");
+  }
+
+  function captureModal(content) {
+    const sequence = activeModalSeq;
+    const isCurrent = () => sequence === activeModalSeq && $("#modal-content").contains(content);
+    return {
+      isCurrent,
+      close() {
+        if (!isCurrent()) return false;
+        closeModal();
+        return true;
+      },
+    };
   }
 
   function field(labelText, name, { type = "text", value = "", placeholder = "", required = false, help, options, full = false, min, max, step } = {}) {
@@ -3114,12 +3181,15 @@
     form.noValidate = false;
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      const modal = captureModal(form);
+      if (!modal.isCurrent()) return;
       const submit = $("button[type=submit]", form);
       const errorBox = $(".modal-error", form);
       if (errorBox) errorBox.remove();
       await busy(submit, async () => {
-        try { await onSubmit(form); }
+        try { await onSubmit(form, modal); }
         catch (error) {
+          if (!modal.isCurrent()) return;
           const box = notice(error.message, "danger modal-error");
           box.setAttribute("role", "alert");
           form.insertBefore(box, $(".form-footer", form));
@@ -3205,7 +3275,7 @@
     const agy = client === "antigravity";
     const clientName = clientLabels[client] || pageNames[client];
     const modelsEditor = providerModelEditor(data);
-    const { form, footer } = modalForm("保存服务商", async (formNode) => {
+    const { form, footer } = modalForm("保存服务商", async (formNode, modal) => {
       const values = formObject(formNode);
       const payload = { ...values, client, prices: { input: values.price_input === "" ? null : Number(values.price_input), cached_input: values.price_cached === "" ? null : Number(values.price_cached), output: values.price_output === "" ? null : Number(values.price_output) } };
       ["price_input", "price_cached", "price_output"].forEach((key) => delete payload[key]);
@@ -3223,7 +3293,7 @@
       if (!payload.api_key) delete payload.api_key;
       await api("/api/providers/save", payload);
       formNode.elements.api_key.value = "";
-      closeModal();
+      modal.close();
       toast(clientName + " 服务商已保存。");
       await refresh({ silent: true });
     });
@@ -3281,9 +3351,9 @@
 
   function deleteProviderDialog(provider) {
     const clientName = clientLabels[provider.client] || pageNames[provider.client];
-    const { form, footer } = modalForm("删除服务商", async () => {
+    const { form, footer } = modalForm("删除服务商", async (_, modal) => {
       const result = await api("/api/providers/delete", { client: provider.client, id: provider.id });
-      closeModal();
+      modal.close();
       toast(result.message);
       await refresh({ silent: true });
     });
@@ -3304,19 +3374,19 @@
       "agy-save": { title: "保存当前 Antigravity 账号", description: "保存受支持的 Google 官方登录凭据，供后续切换。", route: "/api/antigravity/save", submit: "保存账号" },
     };
     const mode = modes[action];
-    const { form, footer } = modalForm(mode.submit, async (formNode) => {
+    const { form, footer } = modalForm(mode.submit, async (formNode, modal) => {
       const values = formObject(formNode);
       const result = await api(mode.route, values);
       if (action === "codex-login" || action === "codex-cli-login") {
         const id = result.id || result.login_id;
         const target = action === "codex-cli-login" ? "codex_cli" : "codex";
         if (id) pendingLogins.set(id, { ...result, name: values.name, target });
-        closeModal();
+        const closed = modal.close();
         toast(result.message || "已启动官方登录，请在打开的窗口中完成授权。", "warning");
         renderLogins();
-        navigate(mode.page);
+        if (closed) navigate(mode.page);
       } else {
-        closeModal();
+        modal.close();
         toast(result.message || "账号已加密保存。");
         await refresh({ silent: true });
       }
@@ -3358,7 +3428,7 @@
     const desktop = state.antigravity.desktop || {};
     const mode = provider ? "provider" : "official";
     const proxyEnabled = $("#agy-route").value === "proxy";
-    const { form, footer } = modalForm(provider ? "备份并启用" : "备份并恢复", async (formNode) => {
+    const { form, footer } = modalForm(provider ? "备份并启用" : "备份并恢复", async (formNode, modal) => {
       if (agyRouteSave) await agyRouteSave;
       const values = formObject(formNode);
       const payload = { mode };
@@ -3372,7 +3442,7 @@
       agyLaunchInitialized = true;
       updateAgyLaunch();
       if (provider) launchForm.elements.provider_id.value = provider.id;
-      closeModal();
+      modal.close();
       toast(result.message || (provider ? "桌面 API 连接已保存，请重新启动 Antigravity。" : "已恢复官方连接，请重新启动 Antigravity。"), result.restart_required ? "warning" : "");
       await refresh({ silent: true });
     });
@@ -3387,8 +3457,9 @@
   function confirmAgySwitch(account) {
     const content = append(el("div", "modal-body-text"), el("p", "", `切换到官方账号「${account.name}」。请先退出 Antigravity，以免客户端写回旧登录态。`), notice("切换前会保存当前凭据的加密备份。切换完成后重新启动客户端。", "warning"));
     append(content, append(el("div", "modal-actions"), button("取消", closeModal), button("备份并切换", (_, b) => busy(b, async () => {
+      const modal = captureModal(b);
       const result = await api("/api/antigravity/switch", { id: account.id });
-      closeModal();
+      modal.close();
       toast(result.message || "官方账号已切换，请重新启动 Antigravity。");
       await refresh({ silent: true });
     }, "正在切换"), "button primary")));
@@ -3397,7 +3468,7 @@
 
   function siteDialog(site = null) {
     const data = site || { adapter: "newapi", auth_mode: "cookie" };
-    const { form, footer } = modalForm("保存站点账号", async (formNode) => {
+    const { form, footer } = modalForm("保存站点账号", async (formNode, modal) => {
       const values = formObject(formNode);
       if (site) values.id = site.id;
       if (!values.credential) delete values.credential;
@@ -3413,7 +3484,7 @@
       if (values.adapter !== "agentrouter") delete values.login_provider;
       const result = await api("/api/sites/save", values);
       if (site) siteBalances.delete(site.id);
-      closeModal();
+      modal.close();
       toast(values.adapter === "agentrouter" && !result.site?.has_credential ? "站点账号已保存。点击「连接已有 Chrome」接入会话，登录成功后会自动保存。" : "站点账号已保存。");
       await refresh({ silent: true });
     });
@@ -3532,13 +3603,13 @@
   }
 
   function deleteSiteDialog(site) {
-    const { form, footer } = modalForm("删除站点账号", async () => {
+    const { form, footer } = modalForm("删除站点账号", async (_, modal) => {
       const result = await api("/api/sites/delete", { id: site.id });
       siteBalances.delete(site.id);
       for (const [id, login] of pendingSiteLogins.entries()) {
         if (login.site_id === site.id) pendingSiteLogins.delete(id);
       }
-      closeModal();
+      modal.close();
       toast(result.message || "站点账号已删除。");
       await refresh({ silent: true });
     });
@@ -3612,12 +3683,11 @@
   }
 
   function importDialog() {
-    const { form, footer } = modalForm("导入日志", async (formNode) => {
+    const { form, footer } = modalForm("导入日志", async (formNode, modal) => {
       const path = formNode.elements.path.value.trim();
       const payload = { source: formNode.elements.source.value };
       if (path) payload.path = path;
       const result = await api("/api/usage/import", payload, 300000);
-      closeModal();
       let message = result.message;
       if (!message) {
         const added = result.imported ?? result.inserted ?? result.added;
@@ -3625,23 +3695,23 @@
         if (result.errors || result.malformed) message += " 部分记录无法解析，详见返回统计。";
       }
       toast(message);
-      await refresh({ silent: true });
-      if (result.errors || result.malformed) {
+      if (modal.isCurrent() && (result.errors || result.malformed)) {
         const detail = append(el("div", "modal-body-text"), el("p", "", "导入结果"), el("pre", "code-block", JSON.stringify(result, null, 2)), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
         openModal("日志导入统计", "无法解析的记录不会补造模型或用量数据。", detail);
-      }
+      } else modal.close();
+      await refresh({ silent: true });
     });
     append(form, field("日志来源", "source", { value: "codex", options: [["codex", "Codex 会话日志"], ["antigravity", "Antigravity 官方日志"]] }), el("div", "small-meta", " "), pathField("会话目录或日志文件（可选）", "path", () => form.elements.source.value === "antigravity" ? "antigravity_log" : "codex_log", { placeholder: "留空使用所选客户端的默认目录", help: "只读导入；重复导入会按记录去重。" }), notice("导入历史日志可获取已记录的模型、思考强度和 Token；日志未包含的服务端响应信息保持未知。"), footer);
     openModal("导入客户端历史", "读取本机已有会话日志，不会向模型服务商发起请求。", form);
   }
 
   function priceDialog(model = "", price = {}) {
-    const { form, footer } = modalForm("保存模型价格", async (formNode) => {
+    const { form, footer } = modalForm("保存模型价格", async (formNode, modal) => {
       const values = formObject(formNode);
       const payload = { model: values.model };
       ["input", "cached_input", "output"].forEach((key) => { payload[key] = values[key] === "" ? null : Number(values[key]); });
       await api("/api/prices/save", payload);
-      closeModal();
+      modal.close();
       toast("模型价格已保存。");
       await refresh({ silent: true });
     });
@@ -3698,8 +3768,9 @@
   function restoreDialog(backup) {
     const content = append(el("div", "modal-body-text"), el("p", "", `恢复备份「${backup.kind || backup.name || backup.id}」，时间 ${date(backup.timestamp || backup.created_at)}。`), notice("请先关闭相关客户端。恢复将写回该备份对应的配置；当前配置也会另行备份。", "warning"));
     append(content, append(el("div", "modal-actions"), button("取消", closeModal), button("确认恢复", (_, b) => busy(b, async () => {
+      const modal = captureModal(b);
       const result = await api("/api/backups/restore", { id: backup.id });
-      closeModal();
+      modal.close();
       toast(result.message || "备份已恢复，请重新启动相关客户端。");
       await refresh({ silent: true });
       await loadBackups();

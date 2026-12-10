@@ -40,20 +40,30 @@
     const clock = options.now || (() => Date.now() / 1000);
     const timeoutMs = options.timeoutMs ?? 15000;
     const extensionId = browser.runtime.id;
-    async function submit(origin, body) {
+    async function postLocal(origin, path, body) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const response = await fetchImpl(origin + '/api/sites/browser-import', {
+        const response = await fetchImpl(origin + path, {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
           mode: 'cors', credentials: 'omit', redirect: 'error', cache: 'no-store',
           referrerPolicy: 'no-referrer', signal: controller.signal,
         });
-        if (!response?.ok) return false;
+        if (!response?.ok) return null;
         const text = await response.text();
-        return protocol.byteLength(text) <= 16 * 1024 && JSON.parse(text)?.success === true;
-      } catch { return false; }
+        return protocol.byteLength(text) <= 16 * 1024 ? JSON.parse(text) : null;
+      } catch { return null; }
       finally { clearTimeout(timer); }
+    }
+    async function submit(origin, body) {
+      return (await postLocal(origin, '/api/sites/browser-import', body))?.success === true;
+    }
+    async function verify(info) {
+      try {
+        const { body, proof } = await protocol.browserVerification(info);
+        const reply = await postLocal(info.origin, '/api/sites/browser-verify', body);
+        return reply?.proof === proof;
+      } catch { return false; }
     }
     const profile = createProfileFlow(browser, submit, clock);
     return async (message, sender) => {
@@ -70,6 +80,7 @@
         if (seen.has(info.token) || seen.size >= 1024) return protocol.safeResponse('repeated');
         seen.add(info.token);
         if (info.mode === 'profile') return protocol.safeResponse(await profile.start(info, sender));
+        if (!await verify(info)) return protocol.safeResponse('pair_verify');
         let allCookies;
         try {
           const stores = await browser.cookies.getAllCookieStores();

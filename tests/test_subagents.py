@@ -796,6 +796,25 @@ class SubagentTests(unittest.TestCase):
             snapshot.assert_not_called()
         self.assertEqual(manager.list_runs()["runs"], [])
 
+    def test_workspace_cannot_overlap_the_managed_data_directory(self):
+        managed = self.store.root
+        subdirectory = managed / "example"
+        subdirectory.mkdir()
+        alias = self.root / "data-alias"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(managed), str(alias))
+        else:
+            alias.symlink_to(managed, target_is_directory=True)
+        manager = self.app.subagents
+
+        with patch.object(manager, "_select_node") as select_node:
+            for workspace in (managed, managed.parent, subdirectory, alias):
+                with self.subTest(workspace=workspace), self.assertRaisesRegex(ValueError, "数据目录重叠"):
+                    manager.spawn(title="Fixture", prompt="test", workspace_dir=str(workspace))
+        select_node.assert_not_called()
+        self.assertEqual(manager.list_runs()["runs"], [])
+
     def test_queued_run_stops_on_downgrade_and_verification_rechecks_permission(self):
         manager = self.app.subagents
         ep = manager.save_endpoint({
@@ -862,10 +881,7 @@ class SubagentTests(unittest.TestCase):
         (repo / "src" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
         (repo / "preexisting.txt").write_text("before\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
         (repo / "preexisting.txt").write_text("dirty before dispatch\n", encoding="utf-8")
 
         self.app.subagents.save_endpoint({

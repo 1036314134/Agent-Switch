@@ -1,12 +1,16 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_switch import anyrouter
+from agent_switch.checkin import CheckinManager
 
 
 class AnyRouterBrowserTests(unittest.TestCase):
@@ -130,21 +134,83 @@ class AnyRouterBrowserTests(unittest.TestCase):
 
 class AnyRouterRunnerTests(unittest.TestCase):
     def test_fixed_helper_accepts_credentials_from_stdin_only(self):
-        with patch.object(anyrouter.shutil, 'which', return_value='node'), \
-                patch.object(Path, 'is_file', return_value=True), \
-                patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
-                    [], 0, stdout=b'{"status":"error","code":"LOGIN_FAILED"}')) as run:
+        with (patch.object(anyrouter.shutil, 'which', return_value='node'),
+              patch.object(subprocess, 'Popen') as popen):
+            process = popen.return_value
+            process.returncode = 0
+            process.communicate.return_value = (b'{"status":"error","code":"LOGIN_FAILED"}', None)
             result = anyrouter._login('fixture-user', 'fixture-secret')
         self.assertEqual(result['code'], 'LOGIN_FAILED')
-        args, opts = run.call_args
+        args, opts = popen.call_args
         self.assertEqual(args[0], ['node', str(anyrouter.HELPER)])
-        self.assertEqual(json.loads(opts['input']), {'username': 'fixture-user', 'password': 'fixture-secret'})
+        self.assertIs(opts['stdin'], subprocess.PIPE)
         self.assertIs(opts['stderr'], subprocess.DEVNULL)
+        self.assertEqual(opts['start_new_session'], os.name != 'nt')
+        self.assertEqual(json.loads(process.communicate.call_args.kwargs['input']),
+                         {'username': 'fixture-user', 'password': 'fixture-secret'})
 
     def test_uncertain_exit_discards_helper_output(self):
-        with patch.object(anyrouter.shutil, 'which', return_value='node'), \
-                patch.object(Path, 'is_file', return_value=True), \
-                patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
-                    [], 1, stdout=b'fixture-sensitive-output')):
+        with (patch.object(anyrouter.shutil, 'which', return_value='node'),
+              patch.object(subprocess, 'Popen') as popen):
+            popen.return_value.returncode = 1
+            popen.return_value.communicate.return_value = (b'fixture-sensitive-output', None)
             self.assertEqual(anyrouter._login('fixture-user', 'fixture-secret'),
                              {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'})
+
+    def test_timeout_terminates_the_process_tree_and_unregisters_it(self):
+        with (patch.object(anyrouter.shutil, 'which', return_value='node'),
+              patch.object(subprocess, 'Popen') as popen,
+              patch.object(subprocess, 'run') as taskkill,
+              patch.object(os, 'killpg', create=True) as killpg):
+            process = popen.return_value
+            process.pid = 123
+            process.poll.return_value = None
+            process.communicate.side_effect = subprocess.TimeoutExpired('node', 180)
+            self.assertEqual(anyrouter._login('fixture-user', 'fixture-secret'),
+                             {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'})
+            anyrouter.close_active_processes()
+
+        if os.name == 'nt':
+            taskkill.assert_called_once()
+            program, *switches = taskkill.call_args.args[0]
+            self.assertEqual(Path(program).name, 'taskkill.exe')
+            self.assertEqual(switches, ['/F', '/T', '/PID', '123'])
+        else:
+            killpg.assert_called_once_with(123, anyrouter.signal.SIGKILL)
+        process.wait.assert_called_once()
+
+    def test_posix_cleanup_signals_the_process_group_even_if_the_parent_exited(self):
+        process = Mock(pid=123)
+        process.poll.return_value = 0
+        with (patch.object(anyrouter, 'os') as posix,
+              patch.object(anyrouter, 'signal') as signals):
+            posix.name = 'posix'
+            anyrouter._kill_process_tree(process)
+        posix.killpg.assert_called_once_with(123, signals.SIGKILL)
+        process.wait.assert_called_once()
+
+    def test_checkin_close_terminates_an_active_helper(self):
+        started, stopped = threading.Event(), threading.Event()
+
+        def communicate(**kwargs):
+            started.set()
+            if not stopped.wait(5):
+                raise AssertionError('AnyRouter helper was left running')
+            return b'{"status":"ok"}', None
+
+        with (patch.object(anyrouter.shutil, 'which', return_value='node'),
+              patch.object(subprocess, 'Popen') as popen,
+              patch.object(anyrouter, '_kill_process_tree', side_effect=lambda proc: stopped.set()) as kill,
+              ThreadPoolExecutor(max_workers=1) as executor):
+            process = popen.return_value
+            process.returncode = 0
+            process.communicate.side_effect = communicate
+            manager = CheckinManager(None)
+            result = executor.submit(anyrouter._login, 'fixture-user', 'fixture-secret', cancel_event=manager._stop)
+            self.assertTrue(started.wait(5))
+            manager.close()
+            self.assertEqual(result.result(timeout=5), {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'})
+            anyrouter._login('fixture-user', 'fixture-secret', cancel_event=manager._stop)
+            popen.assert_called_once()
+            kill.assert_called_once_with(process)
+            self.assertTrue(manager.agentrouter.closed)

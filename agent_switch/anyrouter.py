@@ -8,7 +8,9 @@ import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
+import threading
 
 from .storage import find_item, local_now, now_iso
 
@@ -16,6 +18,8 @@ from .storage import find_item, local_now, now_iso
 ORIGIN = 'https://anyrouter.top'
 HELPER = Path(__file__).with_name('anyrouter_login.cjs')
 DAILY_CREDIT = 25
+_active_processes = set()
+_process_lock = threading.Lock()
 
 
 def _result(status, message, **extra):
@@ -82,14 +86,71 @@ def _old_records(username, ledger_link):
     return records
 
 
-def _login(username, password, *, balance_only=False):
+def _kill_process_tree(process):
+    try:
+        if os.name == 'nt':
+            if process.poll() is not None:
+                return
+            taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'taskkill.exe'
+            subprocess.run([str(taskkill), '/F', '/T', '/PID', str(process.pid)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=True)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def close_active_processes():
+    with _process_lock:
+        for process in _active_processes:
+            _kill_process_tree(process)
+        _active_processes.clear()
+
+
+def run_node(args, *, timeout, input_data=None, cwd=None, cancel_event=None):
+    with _process_lock:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        process = subprocess.Popen(
+            args, stdin=subprocess.PIPE if input_data is not None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=cwd,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+            start_new_session=os.name != 'nt')
+        _active_processes.add(process)
+    with process:
+        finished = False
+        try:
+            stdout, _ = process.communicate(input=input_data, timeout=timeout)
+            finished = True
+            if cancel_event is not None and cancel_event.is_set():
+                return None
+            return subprocess.CompletedProcess(args, process.returncode, stdout)
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            with _process_lock:
+                if process in _active_processes:
+                    if not finished:
+                        _kill_process_tree(process)
+                    _active_processes.remove(process)
+
+
+def _login(username, password, *, balance_only=False, cancel_event=None):
     payload = {'username': username, 'password': password}
     if balance_only:
         payload['mode'] = 'balance'
-    return _run_helper(HELPER, payload)
+    return _run_helper(HELPER, payload, cancel_event=cancel_event)
 
 
-def _run_helper(helper, payload, *, timeout=180):
+def _run_helper(helper, payload, *, timeout=180, cancel_event=None):
     node = shutil.which('node')
     if not node:
         bundled = (Path.home() / '.cache' / 'codex-runtimes' / 'codex-primary-runtime'
@@ -100,15 +161,11 @@ def _run_helper(helper, payload, *, timeout=180):
     if not helper.is_file():
         return {'status': 'error', 'code': 'HELPER_UNAVAILABLE'}
     try:
-        response = subprocess.run(
-            [node, str(helper)], input=json.dumps(payload).encode(),
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        response = run_node([node, str(helper)], input_data=json.dumps(payload).encode(),
+                            timeout=timeout, cancel_event=cancel_event)
     except OSError:
         return {'status': 'error', 'code': 'NODE_UNAVAILABLE'}
-    except subprocess.TimeoutExpired:
-        return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'}
-    if response.returncode == 0 and len(response.stdout) <= 64 * 1024:
+    if response is not None and response.returncode == 0 and len(response.stdout) <= 64 * 1024:
         try:
             result = json.loads(response.stdout)
             if isinstance(result, dict):
@@ -118,13 +175,13 @@ def _run_helper(helper, payload, *, timeout=180):
     return {'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN'}
 
 
-def token_action(site, secret, *, day=None):
+def token_action(site, secret, *, day=None, cancel_event=None):
     if site.get('base_url') != ORIGIN or site.get('adapter') != 'anyrouter' or site.get('auth_mode') != 'bearer':
         return _result('manual_required', '请在站点卡片中设置 AnyRouter 官网个人访问令牌。')
     result = _run_helper(HELPER.with_name('anyrouter_checkin.cjs'),
                          {'mode': 'checkin' if day else 'balance', 'day': day,
                           'token': secret.get('credential'), 'userId': site.get('user_id'),
-                          'username': secret.get('username')}, timeout=360)
+                          'username': secret.get('username')}, timeout=360, cancel_event=cancel_event)
     if not result.get('message') and result.get('status') != 'ok':
         messages = {'NODE_UNAVAILABLE': '未找到 Node.js，无法启动 AnyRouter 账号查询。',
                     'HELPER_UNAVAILABLE': '软件包中缺少 AnyRouter 签到组件。'}
@@ -153,13 +210,13 @@ def save_balance_session(store, site, secret, session):
         pass
 
 
-def browser_balance(store, site, secret):
+def browser_balance(store, site, secret, *, cancel_event=None):
     username, password = secret.get('username'), secret.get('password')
     if site.get('base_url') != ORIGIN or site.get('adapter') != 'anyrouter' or site.get('auth_mode') != 'password':
         return {'status': 'unavailable', 'message': '此账号未配置 AnyRouter 官网登录。'}
     if not isinstance(username, str) or not username or not isinstance(password, str) or not password:
         return {'status': 'manual_required', 'message': '请填写此账号的 AnyRouter 用户名和密码。'}
-    result = _login(username, password, balance_only=True)
+    result = _login(username, password, balance_only=True, cancel_event=cancel_event)
     if result.get('status') == 'observed' and _amount(result.get('balance')):
         if (result.get('username') == username and isinstance(result.get('user_id'), str)
                 and result['user_id'].isdigit() and (not site.get('user_id') or site['user_id'] == result['user_id'])):

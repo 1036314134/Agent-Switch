@@ -1065,6 +1065,9 @@ class SubagentMCP:
             return
         raw = handler.rfile.read(length)
         handler._agent_switch_body_read = len(raw)
+        if len(raw) != length:
+            handler.json(400, {"error": "MCP 请求体未完整接收。"})
+            return
         try:
             msg = json.loads(raw)
         except (ValueError, UnicodeDecodeError):

@@ -25,6 +25,8 @@ import urllib.request
 
 import tomlkit
 
+from .storage import atomic_write
+from .subagent_isolation import write_quarantine_file
 from .telemetry import count
 
 
@@ -313,6 +315,7 @@ def prepare_windows_elevated_sandbox(
     src_home = Path(host_codex_home) if host_codex_home is not None else Path(
         os.environ.get("CODEX_HOME") or (Path.home() / ".codex")
     )
+    created_dirs = []
     try:
         src_home = src_home.expanduser().resolve()
         if src_home == codex_home.resolve():
@@ -336,10 +339,18 @@ def prepare_windows_elevated_sandbox(
         dst_bin = codex_home / ".sandbox-bin"
         dst_secrets = codex_home / ".sandbox-secrets"
         dst_sandbox = codex_home / ".sandbox"
-        _winapi.CreateJunction(str(src_bin), str(dst_bin))
-        _winapi.CreateJunction(str(src_secrets), str(dst_secrets))
-        dst_sandbox.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src_marker, dst_sandbox / "setup_marker.json")
+        for source, target in ((src_bin, dst_bin), (src_secrets, dst_secrets)):
+            if os.path.lexists(target):
+                raise FileExistsError(target)
+            _winapi.CreateJunction(str(source), str(target))
+            created_dirs.append(target)
+        try:
+            dst_sandbox.mkdir()
+        except FileExistsError:
+            if not dst_sandbox.is_dir():
+                raise
+        else:
+            created_dirs.append(dst_sandbox)
 
         icacls = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "icacls.exe"
         if icacls.is_file():
@@ -355,16 +366,14 @@ def prepare_windows_elevated_sandbox(
                 )
                 if res.returncode != 0:
                     raise OSError(f"icacls exited with {res.returncode}")
+        atomic_write(dst_sandbox / "setup_marker.json", src_marker.read_bytes())
         return True
     except Exception:
-        for rel in (".sandbox-bin", ".sandbox-secrets"):
-            link = codex_home / rel
+        for directory in reversed(created_dirs):
             try:
-                if link.exists() or link.is_symlink():
-                    os.rmdir(link)
+                os.rmdir(directory)
             except OSError:
                 pass
-        shutil.rmtree(codex_home / ".sandbox", ignore_errors=True)
         return False
 
 
@@ -861,15 +870,10 @@ def run_codex_cli_direct(
         cli_stderr_path = None
         if quarantine_dir is not None:
             try:
-                quarantine_dir.mkdir(parents=True, exist_ok=True)
                 if state["events"]:
-                    p_ev = quarantine_dir / "codex_events.jsonl"
-                    p_ev.write_bytes(state["events"])
-                    cli_events_path = str(p_ev)
+                    cli_events_path = write_quarantine_file(quarantine_dir, "codex_events.jsonl", state["events"])
                 if stderr_text:
-                    p_err = quarantine_dir / "codex_stderr.log"
-                    p_err.write_text(stderr_text + "\n", encoding="utf-8")
-                    cli_stderr_path = str(p_err)
+                    cli_stderr_path = write_quarantine_file(quarantine_dir, "codex_stderr.log", stderr_text + "\n")
             except OSError:
                 pass
 

@@ -237,14 +237,14 @@ def _build_ps1_shim(cli_home: Path) -> str:
 
 
 def _build_cmd_shim(cli_home: Path) -> str:
-    home_str = str(cli_home)
+    home_str = str(cli_home).replace("%", "%%")
     return (
         "@ECHO off\r\n"
-        "SETLOCAL EnableExtensions\r\n"
+        "SETLOCAL EnableExtensions DisableDelayedExpansion\r\n"
         'SET "_AS_SHIM_DIR=%~dp0"\r\n'
-        f'IF "%CODEX_HOME%"=="" SET "CODEX_HOME={home_str}"\r\n'
+        f'IF NOT DEFINED CODEX_HOME SET "CODEX_HOME={home_str}"\r\n'
         'SET "_AS_TARGET="\r\n'
-        'FOR /F "usebackq delims=" %%I IN (`"%SystemRoot%\\System32\\where.exe" codex.exe codex.cmd 2^>NUL`) DO (\r\n'
+        'FOR /F "usebackq delims=" %%I IN (`"%SystemRoot%\\System32\\where.exe" $PATH:codex.exe $PATH:codex.cmd 2^>NUL`) DO (\r\n'
         "  IF NOT DEFINED _AS_TARGET (\r\n"
         '    IF /I NOT "%%~dpI"=="%_AS_SHIM_DIR%" SET "_AS_TARGET=%%~fI"\r\n'
         "  )\r\n"
@@ -253,7 +253,22 @@ def _build_cmd_shim(cli_home: Path) -> str:
         "  ECHO Agent Switch: 未在 PATH 中找到官方 Codex CLI（codex）。 1>&2\r\n"
         "  EXIT /B 1\r\n"
         ")\r\n"
+        'FOR %%I IN ("%_AS_TARGET%") DO SET "_AS_JS=%%~dpInode_modules\\@openai\\codex\\bin\\codex.js"\r\n'
+        'SET "_AS_NODE="\r\n'
+        'IF EXIST "%_AS_JS%" (\r\n'
+        '  FOR /F "usebackq delims=" %%I IN (`"%SystemRoot%\\System32\\where.exe" $PATH:node.exe 2^>NUL`) DO (\r\n'
+        '    IF NOT DEFINED _AS_NODE SET "_AS_NODE=%%~fI"\r\n'
+        "  )\r\n"
+        ")\r\n"
+        "IF DEFINED _AS_NODE GOTO AS_NODE\r\n"
+        'FOR %%I IN ("%_AS_TARGET%") DO IF /I "%%~xI"==".exe" GOTO AS_EXE\r\n'
         'CALL "%_AS_TARGET%" %*\r\n'
+        "EXIT /B %ERRORLEVEL%\r\n"
+        ":AS_NODE\r\n"
+        '"%_AS_NODE%" "%_AS_JS%" %*\r\n'
+        "EXIT /B %ERRORLEVEL%\r\n"
+        ":AS_EXE\r\n"
+        '"%_AS_TARGET%" %*\r\n'
         "EXIT /B %ERRORLEVEL%\r\n"
     )
 

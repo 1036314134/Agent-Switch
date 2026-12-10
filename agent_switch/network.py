@@ -1,5 +1,6 @@
 """Bounded HTTPS requests; credentials never follow redirects."""
 import gzip
+import http.client
 import io
 import ipaddress
 import json
@@ -68,5 +69,7 @@ def json_request(url, method='GET', headers=None, data=None, opener=None, timeou
     except urllib.error.HTTPError as exc:
         with exc:
             return {'_error': 'redirect_blocked' if 300 <= exc.code < 400 else 'http_error', '_status': exc.code}
+    except http.client.HTTPException:
+        raise ValueError('无法连接服务商或读取响应中断。') from None
     except (OSError, ValueError):
         return {'_error': 'connection_failed'}

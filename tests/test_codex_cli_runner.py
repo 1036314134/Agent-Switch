@@ -401,8 +401,7 @@ class CodexCliRunnerTests(unittest.TestCase):
         self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7890")
         self.assertIn("127.0.0.1", env["NO_PROXY"])
 
-    @unittest.skipUnless(os.name == "nt", "Windows sandbox junction setup")
-    def test_windows_elevated_sandbox_mounts_junctions_without_copying_auth(self):
+    def _make_elevated_sandbox_host(self):
         host_home = self.root / "host_codex"
         (host_home / ".sandbox-bin").mkdir(parents=True)
         (host_home / ".sandbox-bin" / "codex-command-runner.exe").write_bytes(b"MZ")
@@ -412,7 +411,11 @@ class CodexCliRunnerTests(unittest.TestCase):
         (host_home / ".sandbox" / "setup_marker.json").write_text("{}", encoding="utf-8")
         (host_home / "auth.json").write_text('{"OPENAI_API_KEY":"secret"}', encoding="utf-8")
         (host_home / "config.toml").write_text('[windows]\nsandbox = "elevated"\n', encoding="utf-8")
+        return host_home
 
+    @unittest.skipUnless(os.name == "nt", "Windows sandbox junction setup")
+    def test_windows_elevated_sandbox_mounts_junctions_without_copying_auth(self):
+        host_home = self._make_elevated_sandbox_host()
         isolated = self.root / "isolated_home"
         isolated.mkdir()
         with patch("agent_switch.codex_cli_runner.subprocess.run") as run_icacls:
@@ -425,6 +428,40 @@ class CodexCliRunnerTests(unittest.TestCase):
         self.assertTrue((isolated / ".sandbox-secrets" / "sandbox_users.json").is_file())
         self.assertTrue((isolated / ".sandbox" / "setup_marker.json").is_file())
         self.assertFalse((isolated / "auth.json").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows sandbox junction setup")
+    def test_windows_elevated_sandbox_keeps_preexisting_paths_on_failure(self):
+        host_home = self._make_elevated_sandbox_host()
+        isolated = self.root / "isolated_home"
+        marker = isolated / ".sandbox" / "setup_marker.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("existing marker", encoding="utf-8")
+        previous_secrets = isolated / ".sandbox-secrets"
+        previous_secrets.mkdir()
+
+        with patch("agent_switch.codex_cli_runner.tomllib.loads", side_effect=ValueError("fixture config failure")):
+            self.assertFalse(prepare_windows_elevated_sandbox(isolated, ["codex.exe"], host_codex_home=host_home))
+        self.assertEqual(marker.read_text(encoding="utf-8"), "existing marker")
+        self.assertTrue(previous_secrets.is_dir())
+
+        self.assertFalse(prepare_windows_elevated_sandbox(isolated, ["codex.exe"], host_codex_home=host_home))
+        self.assertEqual(marker.read_text(encoding="utf-8"), "existing marker")
+        self.assertTrue(previous_secrets.is_dir())
+        self.assertFalse(os.path.lexists(isolated / ".sandbox-bin"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows sandbox junction setup")
+    def test_windows_elevated_sandbox_removes_new_paths_on_late_failure(self):
+        host_home = self._make_elevated_sandbox_host()
+        isolated = self.root / "isolated_home"
+        isolated.mkdir()
+        with (patch("agent_switch.codex_cli_runner.subprocess.run") as run_icacls,
+              patch("agent_switch.codex_cli_runner.atomic_write", side_effect=OSError("fixture marker failure")) as write):
+            run_icacls.return_value.returncode = 0
+            self.assertFalse(prepare_windows_elevated_sandbox(isolated, ["codex.exe"], host_codex_home=host_home))
+        write.assert_called_once()
+        self.assertEqual(list(isolated.iterdir()), [])
+        self.assertTrue((host_home / ".sandbox-bin" / "codex-command-runner.exe").is_file())
+        self.assertTrue((host_home / ".sandbox-secrets" / "sandbox_users.json").is_file())
 
     def test_codex_cli_unstructured_output_skips_auto_repair_turn(self):
         self.mode_path.write_text("unstructured", encoding="utf-8")

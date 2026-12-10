@@ -186,7 +186,7 @@ def _script_balance(site, secret):
                          for name, (stamp, amount) in sorted(latest.items())]}
 
 
-def site_balance(store, site_id, allow_local=False):
+def site_balance(store, site_id, allow_local=False, *, cancel_event=None):
     with store.lock:
         site = find_item(store, 'sites', site_id)
         history = store.read()['checkins']
@@ -203,12 +203,12 @@ def site_balance(store, site_id, allow_local=False):
         if site['adapter'] == 'anyrouter-script':
             return _script_balance(site, secret)
         if site['adapter'] == 'anyrouter' and base == anyrouter.ORIGIN and site['auth_mode'] == 'bearer':
-            result = anyrouter.token_action(site, secret)
+            result = anyrouter.token_action(site, secret, cancel_event=cancel_event)
         else:
             result = _live(site, secret, base)
         if (result['status'] != 'ok' and site['adapter'] == 'anyrouter'
                 and site['auth_mode'] == 'password' and base == anyrouter.ORIGIN):
-            result = anyrouter.browser_balance(store, site, secret)
+            result = anyrouter.browser_balance(store, site, secret, cancel_event=cancel_event)
         if result['status'] != 'ok':
             previous = _previous(site, secret, history, store.root / 'anyrouter-ledger.json')
             if previous:

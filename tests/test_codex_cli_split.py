@@ -5,6 +5,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -259,6 +260,56 @@ class CodexCliSplitTests(unittest.TestCase):
         profile_after = self.ps_profile.read_text(encoding="utf-8-sig")
         self.assertNotIn(PROFILE_BEGIN, profile_after)
         self.assertIn("# Existing user profile line", profile_after)
+
+    @unittest.skipUnless(os.name == "nt", "Windows terminal shim execution test")
+    def test_windows_cmd_shim_passes_literal_arguments_to_the_npm_js_entry(self):
+        node = shutil.which("node.exe")
+        if not node:
+            self.skipTest("Node.js is required for the npm launcher fixture")
+        fake_npm = self.root / "npm & tools"
+        entry = fake_npm / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text(
+            "process.stdout.write(JSON.stringify({home: process.env.CODEX_HOME, args: process.argv.slice(2)}));\n"
+            "process.exitCode = 19;\n", encoding="utf-8",
+        )
+        (fake_npm / "codex.cmd").write_bytes(b"@EXIT /B 91\r\n")
+        self.shim.configure(True)
+
+        system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        env = os.environ.copy()
+        env.pop("CODEX_HOME", None)
+        env["PATH"] = os.pathsep.join(map(str, (self.shim.shim_dir, fake_npm, Path(node).parent)))
+        env["AS_SHIM_TEST_NESTED"] = "changed"
+        env["AS_SHIM_TEST_ARGS"] = '"%AS_SHIM_TEST_NESTED%" "literal!value!" "two & words"'
+        result = subprocess.run(
+            [str(system32 / "cmd.exe"), "/d", "/v:on", "/c", "codex !AS_SHIM_TEST_ARGS!"],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 19, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "home": str(self.cli_home),
+            "args": ["%AS_SHIM_TEST_NESTED%", "literal!value!", "two & words"],
+        })
+
+    @unittest.skipUnless(os.name == "nt", "Windows terminal shim execution test")
+    def test_windows_cmd_shim_passes_literal_arguments_to_an_exe(self):
+        system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        native_dir = self.root / "native & tools"
+        native_dir.mkdir()
+        shutil.copyfile(system32 / "where.exe", native_dir / "codex.exe")
+        fixture = native_dir / "%AS_SHIM_TEST_NESTED%-literal!value!.txt"
+        fixture.touch()
+        self.shim.configure(True)
+
+        env = {**os.environ, "PATH": os.pathsep.join(map(str, (self.shim.shim_dir, native_dir))),
+               "AS_SHIM_TEST_ARGS": f'"{fixture.name}"', "AS_SHIM_TEST_NESTED": "changed"}
+        result = subprocess.run(
+            [str(system32 / "cmd.exe"), "/d", "/v:on", "/c", "codex !AS_SHIM_TEST_ARGS!"],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(result.stdout.strip()).resolve(), fixture.resolve())
 
 
 if __name__ == "__main__":

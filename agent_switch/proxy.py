@@ -24,12 +24,21 @@ from .telemetry import count, utc_now
 MAX_REQUEST = 32 * 1024 * 1024
 MAX_METADATA = 8 * 1024 * 1024
 GEMINI_HEADER_GRACE = 1.0
+_SAFE_MEDIA_TYPES = {"application/json", "text/event-stream", "text/plain"}
+_JSON_MEDIA_TYPE = re.compile(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+\+json")
 
 
 def _relay_headers(handler, code, content_type, request_id, model=None):
+    content_type = content_type.strip().replace("\t", " ")
+    media_type = content_type.partition(";")[0].strip().lower()
+    if ((media_type not in _SAFE_MEDIA_TYPES and not _JSON_MEDIA_TYPE.fullmatch(media_type))
+            or not content_type.isascii() or not content_type.isprintable() or "," in content_type):
+        content_type = "application/octet-stream"
     handler.send_response(code)
     handler.send_header("Content-Type", content_type)
     handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Content-Security-Policy", "default-src 'none'")
     handler.send_header("X-Agent-Switch-Request-Id", request_id)
     if model and model.isascii() and model.isprintable():
         handler.send_header("openai-model", model)
@@ -565,6 +574,8 @@ class Proxy:
         handler.send_header("Content-Type", "application/json; charset=utf-8")
         handler.send_header("Content-Length", str(len(data)))
         handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Content-Security-Policy", "default-src 'none'")
         handler.send_header("Connection", "close")
         handler.end_headers()
         handler.wfile.write(data)

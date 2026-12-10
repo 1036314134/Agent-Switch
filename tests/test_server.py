@@ -1,10 +1,12 @@
 """Exercise the actual dashboard handler against isolated state and fake clients."""
 import http.client
+import hmac
 from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import time
@@ -12,7 +14,7 @@ import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from agent_switch.server import Application, make_server
 from agent_switch.browser_session import EXTENSION_ORIGIN
@@ -84,7 +86,7 @@ class ServerTests(unittest.TestCase):
         self.thread.join(2)
         self.tmp.cleanup()
 
-    def call(self, path, data=None, *, headers=None, authorized=True, raw=None, method=None):
+    def call(self, path, data=None, *, headers=None, authorized=True, raw=None, method=None, half_close=False):
         client = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         hdrs = {"Content-Type": "application/json"}
         if authorized:
@@ -92,12 +94,14 @@ class ServerTests(unittest.TestCase):
         if headers:
             hdrs.update(headers)
         payload = raw if raw is not None else json.dumps(data) if data is not None else None
-        client.request(method or ("POST" if payload is not None else "GET"), path, payload, hdrs)
-        response = client.getresponse()
-        body = response.read()
-        result = response.status, dict(response.getheaders()), body
-        client.close()
-        return result
+        try:
+            client.request(method or ("POST" if payload is not None else "GET"), path, payload, hdrs)
+            if half_close:
+                client.sock.shutdown(socket.SHUT_WR)
+            response = client.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            client.close()
 
     def test_site_balance_route_is_authenticated_and_reads_just_the_stored_card(self):
         code, _, body = self.call('/api/sites/save', {'name': 'Local fixture', 'adapter': 'wududu',
@@ -586,12 +590,30 @@ class ServerTests(unittest.TestCase):
                    'storage_state': {'cookies': [{'name': '_t', 'value': 'synthetic-only',
                      'domain': '.linux.do', 'path': '/', 'expires': -1, 'httpOnly': True,
                      'secure': True, 'sameSite': 'Lax'}], 'origins': []}}
+        nonce = '1' * 64
+        context = f"linuxdo:{pair['id']}:{nonce}"
+        key = payload['token'].encode('ascii')
+        verification = {'provider': 'linuxdo', 'state': pair['id'], 'nonce': nonce,
+                        'code': hmac.digest(key, f'browser-verify:client:{context}'.encode('ascii'), 'sha256').hex()}
+        verify_path = '/api/sites/browser-verify'
         for origin in (None, self.app.origin, 'https://unrelated.example',
                        'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'):
             headers = {'Origin': origin} if origin else {}
             self.assertEqual(self.call('/api/sites/browser-import', payload, headers=headers,
                                        authorized=False)[0], 403)
+            self.assertEqual(self.call(verify_path, verification, headers=headers, authorized=False)[0], 403)
+        extension_headers = {'Origin': EXTENSION_ORIGIN}
+        self.assertEqual(self.call(verify_path, verification, authorized=False,
+                                   headers={**extension_headers, 'Host': 'unrelated.example'})[0], 403)
         with patch.object(self.app.checkin.agentrouter, 'start_login', return_value={'id': 'f' * 32}) as login:
+            status, headers, body = self.call(verify_path, verification, headers=extension_headers, authorized=False)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(headers['Access-Control-Allow-Origin'], EXTENSION_ORIGIN)
+            self.assertEqual(headers['Vary'], 'Origin')
+            self.assertEqual(json.loads(body), {
+                'proof': hmac.digest(key, f'browser-verify:server:{context}'.encode('ascii'), 'sha256').hex(),
+            })
+            login.assert_not_called()
             code, headers, body = self.call('/api/sites/browser-import', payload,
                                            headers={'Origin': EXTENSION_ORIGIN}, authorized=False)
         self.assertEqual(code, 200, body)
@@ -603,6 +625,7 @@ class ServerTests(unittest.TestCase):
         login.assert_called_once_with(site['id'], storage_state=payload['storage_state'], background=False)
         self.assertEqual(self.call('/api/sites/browser-import', payload,
                                    headers={'Origin': EXTENSION_ORIGIN}, authorized=False)[0], 400)
+        self.assertEqual(self.call(verify_path, verification, headers=extension_headers, authorized=False)[0], 400)
         self.assertEqual(self.call('/api/state', headers={'Origin': EXTENSION_ORIGIN}, authorized=False)[0], 403)
         self.assertEqual(self.call('/api/sites/login', {'id': site['id']},
                                    headers={'Origin': EXTENSION_ORIGIN})[0], 403)
@@ -641,19 +664,20 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.call('/api/sites/login', {'id': site['id']})[0], 400)
         self.assertEqual([pending['id'] for pending in self.app.browser_sessions.pending_logins()], [pair['id']])
 
-    def test_browser_import_preflight_is_narrow(self):
+    def test_browser_session_preflight_is_narrow(self):
         headers = {'Origin': EXTENSION_ORIGIN, 'Access-Control-Request-Method': 'POST',
                    'Access-Control-Request-Headers': 'content-type'}
-        code, returned, _ = self.call('/api/sites/browser-import', headers=headers,
-                                     authorized=False, method='OPTIONS')
-        self.assertEqual(code, 204)
-        self.assertEqual(returned['Access-Control-Allow-Origin'], EXTENSION_ORIGIN)
-        for changes, path in (({'Access-Control-Request-Method': 'GET'}, '/api/sites/browser-import'),
-                              ({'Access-Control-Request-Headers': 'x-agent-switch-token'}, '/api/sites/browser-import'),
-                              ({'Host': 'unrelated.example'}, '/api/sites/browser-import'),
-                              ({}, '/api/state')):
-            self.assertEqual(self.call(path, headers={**headers, **changes}, authorized=False,
-                                       method='OPTIONS')[0], 403)
+        for path in ('/api/sites/browser-import', '/api/sites/browser-verify'):
+            with self.subTest(path=path):
+                code, returned, _ = self.call(path, headers=headers, authorized=False, method='OPTIONS')
+                self.assertEqual(code, 204)
+                self.assertEqual(returned['Access-Control-Allow-Origin'], EXTENSION_ORIGIN)
+                for changes in ({'Access-Control-Request-Method': 'GET'},
+                                {'Access-Control-Request-Headers': 'x-agent-switch-token'},
+                                {'Origin': 'https://unrelated.example'}, {'Host': 'unrelated.example'}):
+                    self.assertEqual(self.call(path, headers={**headers, **changes}, authorized=False,
+                                               method='OPTIONS')[0], 403)
+        self.assertEqual(self.call('/api/state', headers=headers, authorized=False, method='OPTIONS')[0], 403)
 
     def test_browser_connection_page_has_no_management_session(self):
         code, headers, body = self.call('/browser-connect', authorized=False)
@@ -688,6 +712,23 @@ class ServerTests(unittest.TestCase):
                 self.app._run_due_checkins()
                 self.assertEqual(run.call_count, expected_calls)
             self.assertTrue(run.call_args.kwargs["all_sites"])
+
+    def test_scheduler_continues_after_an_unexpected_checkin_failure(self):
+        with (patch.object(self.app.history, "start"),
+              patch.object(self.app.stop, "wait", side_effect=[False, False, True]),
+              patch.object(self.app, "_run_due_checkins", side_effect=[RuntimeError("fixture"), None]) as run):
+            self.app.start_scheduler()
+            self.app.scheduler_thread.join(timeout=2)
+        self.assertFalse(self.app.scheduler_thread.is_alive())
+        self.assertEqual(run.call_count, 2)
+
+    def test_close_still_cleans_anyrouter_if_another_manager_fails(self):
+        with (patch.object(self.app.subagents, "close", side_effect=OSError("fixture shutdown failure")),
+              patch("agent_switch.anyrouter.close_active_processes") as close):
+            with self.assertRaisesRegex(OSError, "fixture shutdown failure"):
+                self.app.close()
+        close.assert_called_once()
+        self.assertTrue(self.app.stop.is_set())
 
     def test_local_schedule_handles_spring_forward_and_repeated_autumn_hour(self):
         self.app.save_settings({"checkin_enabled": True, "checkin_time": "02:30"})
@@ -866,7 +907,8 @@ class ServerTests(unittest.TestCase):
 
         common = dict(source="proxy", timestamp="2026-01-01T00:00:00Z", status="success", input_tokens=3)
         model = "m%_+ /测试"
-        legacy = "p"  # A historical name can coincide with another provider's ID.
+        canonical_model = "测试"
+        legacy = "p"  # Name-only events share a display group with unnamed events for ID p.
         for fields in (dict(provider_id="p", provider_name="Old", request_model=model),
                        dict(provider_id="p", provider_name="Renamed", forwarded_model=model),
                        dict(provider_id="p", response_model=model, excluded_from_totals=True),
@@ -879,19 +921,20 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(first["summary"]["input_tokens"], 6)
         self.assertEqual(first["trend"]["buckets"][0]["input_tokens"], 6)
         options = json.loads(self.call("/api/state")[2])["summary"]["filter_options"]
-        self.assertEqual(set(options["models"]), {model, model + "-other", "archived-only"})
-        self.assertEqual(options["providers"], {"p": "Renamed", "p2": "Renamed", "name:" + legacy: legacy})
+        self.assertEqual(set(options["models"]), {canonical_model, canonical_model + "-other", "archived-only"})
+        self.assertEqual(options["providers"], {"Old": "Old", "Renamed": "Renamed", legacy: legacy})
         self.app.telemetry.record(dict(common, provider_id="p", response_model=model))
         last = query(model=model, provider="p", through=first["through"], page=3, size=1, trend_zone="UTC")
         self.assertEqual(last["events"][0]["provider_name"], "Old")
         self.assertEqual(last["trend"], first["trend"])
-        self.assertEqual(query(model=model)["total"], 5)
+        self.assertEqual(query(model=canonical_model)["total"], 5)
         self.assertEqual(query(provider="p2")["total"], 1)
-        self.assertEqual(query(provider="name:" + legacy)["summary"]["requests"], 0)
-        self.assertEqual(query(provider="name:" + legacy, model=model)["total"], 0)
+        self.assertEqual(query(provider="Renamed")["total"], 2)
+        self.assertEqual(query(provider="name:" + legacy)["summary"]["requests"], 2)
+        self.assertEqual(query(provider="name:" + legacy, model=model)["total"], 2)
         self.app.telemetry.record(dict(common, provider_id="name:p", response_model="rare"))
         self.assertEqual(query(provider="id:name:p")["events"][0]["response_model"], "rare")
-        self.assertEqual(query(provider="name:p")["total"], 1)
+        self.assertEqual(query(provider="name:p")["total"], 4)
         self.assertEqual(self.call(base + urlencode({"model": "x" * 301}))[0], 400)
 
     def test_usage_multiselect_unions_each_filter_and_intersects_dimensions(self):
@@ -905,7 +948,8 @@ class ServerTests(unittest.TestCase):
                      "request_model": "other", "forwarded_model": "served"}),
             ("excluded", {"excluded_from_totals": True}),
             ("wrong-model", {"request_model": "other"}),
-            ("wrong-provider", {"provider_id": "p2", "provider_name": legacy}),
+            ("same-provider-name", {"provider_id": "p2", "provider_name": legacy}),
+            ("wrong-provider", {"provider_id": "p3", "provider_name": "another account"}),
             ("wrong-source", {"source": "antigravity_session"}),
             ("wrong-status", {"status": "incomplete"}),
         ]
@@ -922,10 +966,11 @@ class ServerTests(unittest.TestCase):
         first = query(**filters)
         self.app.telemetry.record(common)
         second = query(**filters, through=first["through"], page=2)
-        self.assertEqual({e["request_id"] for e in first["events"] + second["events"]}, {"one", "two", "excluded"})
-        self.assertEqual((first["total"], first["pages"], first["summary"]["requests"]), (3, 2, 2))
-        self.assertEqual(first["summary"]["input_tokens"], 10)
-        self.assertEqual(first["trend"]["buckets"][0]["input_tokens"], 10)
+        self.assertEqual({e["request_id"] for e in first["events"] + second["events"]},
+                         {"one", "two", "excluded", "same-provider-name"})
+        self.assertEqual((first["total"], first["pages"], first["summary"]["requests"]), (4, 2, 3))
+        self.assertEqual(first["summary"]["input_tokens"], 15)
+        self.assertEqual(first["trend"]["buckets"][0]["input_tokens"], 15)
         self.assertEqual(second["summary"], first["summary"])
         self.assertEqual(second["trend"], first["trend"])
         self.assertEqual(query(model=[""] * 2, provider="", status="", source="")["total"], len(cases) + 1)
@@ -987,6 +1032,44 @@ class ServerTests(unittest.TestCase):
         status, _, body = self.call("/api/providers/save", data=["secret"])
         self.assertEqual(status, 400)
 
+    def test_post_rejects_short_bodies_even_when_the_json_is_complete(self):
+        mcp_path = urlsplit(self.app.mcp.endpoint_url()).path
+        requests = (
+            ("management", "/api/settings/save", b"{}", {}),
+            ("browser import", "/api/sites/browser-import", b"{}", {"Origin": EXTENSION_ORIGIN}),
+            ("browser verify", "/api/sites/browser-verify", b"{}", {"Origin": EXTENSION_ORIGIN}),
+            ("MCP", mcp_path, b'{"jsonrpc":"2.0","id":1,"method":"ping"}', {}),
+        )
+        with (patch.object(self.app, "post", return_value={}) as post,
+              patch.object(self.app.browser_sessions, "verify", return_value={}) as verify,
+              patch.object(self.app.browser_sessions, "accept", return_value={}) as accept):
+            for route, path, raw, headers in requests:
+                with self.subTest(route=route):
+                    status, _, body = self.call(path, raw=raw, half_close=True, headers={
+                        **headers, "Content-Length": str(len(raw) + 8),
+                    })
+                    self.assertEqual(status, 400, body)
+            post.assert_not_called()
+            accept.assert_not_called()
+            verify.assert_not_called()
+
+    def test_mcp_accepts_local_origins_and_rejects_cross_site_web_origins(self):
+        path = urlsplit(self.app.mcp.endpoint_url()).path
+        request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        origins = (
+            (None, 200),
+            (self.app.origin, 200),
+            ("vscode-file://vscode-app", 200),
+            ("http://example.test", 403),
+            ("HTTPS://example.test", 403),
+            ("null", 403),
+        )
+        for origin, expected_status in origins:
+            with self.subTest(origin=origin):
+                headers = {} if origin is None else {"Origin": origin}
+                status, _, body = self.call(path, data=request, headers=headers, authorized=False)
+                self.assertEqual(status, expected_status, body)
+
     def test_provider_save_is_local_and_public_state_hides_keys(self):
         # Port 9 has no fake inference service: creation must never probe it.
         status, _, body = self.call("/api/providers/save", data={"client": "codex", "name": "fixture", "base_url": "http://127.0.0.1:9",
@@ -1009,6 +1092,33 @@ class ServerTests(unittest.TestCase):
         status, _, body = self.call(f'/proxy/{saved["id"]}/v1/responses', data={"model": "m"})
         self.assertEqual(status, 401)
         self.assertIn("error", json.loads(body))
+
+    def test_provider_save_restores_the_old_secret_when_metadata_write_fails(self):
+        provider = self.app.save_provider({
+            "client": "codex", "name": "fixture", "base_url": "https://first.example.test",
+            "model": "m", "api_key": "first-key",
+        })["provider"]
+        secret_id = "provider:" + provider["id"]
+        secret_path = self.store._secret_path(secret_id)
+        original = secret_path.read_bytes()
+
+        with patch.object(self.store, "update", side_effect=OSError("fixture metadata failure")):
+            with self.assertRaises(OSError):
+                self.app.save_provider({**provider, "base_url": "https://second.example.test", "api_key": "second-key"})
+
+        self.assertEqual(secret_path.read_bytes(), original)
+        self.assertEqual(self.store.get_secret(secret_id)["api_key"], "first-key")
+        self.assertEqual(self.store.read()["providers"], [provider])
+
+    def test_provider_save_removes_new_ciphertext_when_metadata_write_fails(self):
+        with patch.object(self.store, "update", side_effect=OSError("fixture metadata failure")):
+            with self.assertRaises(OSError):
+                self.app.save_provider({
+                    "client": "codex", "name": "fixture", "base_url": "https://example.test",
+                    "model": "m", "api_key": "test-key",
+                })
+        self.assertEqual(list((self.store.root / "secrets").glob("*.dpapi")), [])
+        self.assertEqual(self.store.read()["providers"], [])
 
     def test_static_assets_are_allowlisted_and_have_csp(self):
         status, headers, _ = self.call("/")

@@ -26,6 +26,7 @@ PROFILE_ERRORS = {
 MAX_PAYLOAD_BYTES = 512 * 1024
 WAF_COOKIES = frozenset(('acw_tc', 'cf_clearance', '__cf_bm'))
 _ID = re.compile(r'[a-f0-9]{32}')
+_VERIFY_HEX = re.compile(r'[a-f0-9]{64}')
 
 
 def _pair_id(value):
@@ -164,6 +165,27 @@ class BridgeManager:
         with self.lock:
             self._expire_locked()
             return [self._pending(pair_id, entry) for pair_id, entry in self.pairs.items()]
+
+    def verify(self, data: dict) -> dict:
+        if not isinstance(data, dict) or set(data) != {'provider', 'state', 'code', 'nonce'}:
+            raise ValueError('浏览器配对预检格式无效，请重新连接。')
+        provider, state, code, nonce = (data[key] for key in ('provider', 'state', 'code', 'nonce'))
+        if (provider not in ('github', 'linuxdo') or not _pair_id(state)
+                or not all(isinstance(value, str) and _VERIFY_HEX.fullmatch(value) for value in (code, nonce))):
+            raise ValueError('浏览器配对预检格式无效，请重新连接。')
+        with self.lock:
+            entry = self.pairs.get(state)
+            if self.closed or entry is None or provider != entry['site']['login_provider']:
+                raise ValueError('浏览器配对无效或已结束，请重新连接。')
+            if time.monotonic() >= entry['expires']:
+                raise ValueError('浏览器配对已过期，请重新连接。')
+            key = entry['token'].encode('ascii')
+            context = f':{provider}:{state}:{nonce}'.encode('ascii')
+            # The request proves knowledge of the code without sending it to an unverified port.
+            expected = hmac.digest(key, b'browser-verify:client' + context, 'sha256').hex()
+            if not hmac.compare_digest(code, expected):
+                raise ValueError('浏览器配对无效或已结束，请重新连接。')
+            return {'proof': hmac.digest(key, b'browser-verify:server' + context, 'sha256').hex()}
 
     def accept(self, data):
         data = _payload(data)

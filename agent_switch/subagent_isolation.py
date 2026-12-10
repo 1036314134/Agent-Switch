@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 
+from .storage import atomic_write
 from .telemetry import utc_now
 
 
@@ -436,8 +437,8 @@ def run_verification_gate(
             "quarantined_log_path": None,
         }
 
+    log_path = _quarantine_target(quarantine_dir, "verification.log")
     quarantine_dir.mkdir(parents=True, exist_ok=True)
-    log_path = quarantine_dir / "verification.log"
     run_cwd = str(Path(cwd)) if cwd and Path(cwd).is_dir() else os.getcwd()
     timeout_s = max(5, min(300, int(timeout_seconds or DEFAULT_VERIFY_TIMEOUT_SECONDS)))
 
@@ -557,7 +558,7 @@ def run_verification_gate(
         })
 
     try:
-        log_path.write_text("\n".join(log_chunks), encoding="utf-8")
+        write_quarantine_file(quarantine_dir, log_path.name, "\n".join(log_chunks))
     except OSError:
         pass
 
@@ -569,16 +570,28 @@ def run_verification_gate(
     }
 
 
-def write_quarantine_file(quarantine_dir: Path, filename: str, content: str) -> str:
-    quarantine_dir.mkdir(parents=True, exist_ok=True)
+def _quarantine_target(quarantine_dir: Path, filename: str) -> Path:
+    if filename in ("", ".", "..") or Path(filename).name != filename:
+        raise ValueError("隔离文件名无效。")
     target = quarantine_dir / filename
-    target.write_text(content, encoding="utf-8")
+    for path in (*reversed(quarantine_dir.parents), quarantine_dir, target):
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("隔离目录及文件不能使用符号链接或重解析点。")
+    return target
+
+
+def write_quarantine_file(quarantine_dir: Path, filename: str, content: str | bytes | bytearray) -> str:
+    target = _quarantine_target(quarantine_dir, filename)
+    atomic_write(target, content.encode("utf-8") if isinstance(content, str) else content)
     return str(target)
 
 
 def save_quarantine_contract(quarantine_dir: Path, data: dict) -> str:
-    quarantine_dir.mkdir(parents=True, exist_ok=True)
-    target = quarantine_dir / "contract.json"
+    target = _quarantine_target(quarantine_dir, "contract.json")
     existing: dict = {}
     if target.exists():
         try:
@@ -588,7 +601,7 @@ def save_quarantine_contract(quarantine_dir: Path, data: dict) -> str:
         except (ValueError, OSError, UnicodeError):
             existing = {}
     merged = {**existing, **data, "updated_at": utc_now()}
-    target.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write(target, json.dumps(merged, ensure_ascii=False, indent=2).encode("utf-8"))
     return str(target)
 
 

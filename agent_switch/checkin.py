@@ -6,11 +6,9 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import threading
 import urllib.request
 import uuid
@@ -58,14 +56,19 @@ def newapi_password_session(base, secret, headers, opener=None):
 
 
 class CheckinManager:
-    def __init__(self, store, allow_local=False):
+    def __init__(self, store, allow_local=False, *, stop_event=None):
         self.store = store
         self.allow_local = allow_local
         self.lock = threading.Lock()
+        self._stop = stop_event if stop_event is not None else threading.Event()
         self.agentrouter = AgentRouterManager(store)
 
     def close(self):
-        self.agentrouter.close()
+        self._stop.set()
+        try:
+            anyrouter.close_active_processes()
+        finally:
+            self.agentrouter.close()
 
     def save_site(self, data):
         with self.store.lock:
@@ -305,11 +308,9 @@ class CheckinManager:
         node = shutil.which('node.exe') or shutil.which('node')
         if not node:
             return self._result('error', '未找到 Node.js；现有 AnyRouter 脚本需要此运行时。')
-        try:
-            result = subprocess.run([node, str(script)], cwd=script.parent, capture_output=True, timeout=600,
-                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        except subprocess.TimeoutExpired:
-            return self._result('unverified', '脚本执行超时，请检查原签到账本；不自动重跑。')
+        result = anyrouter.run_node([node, str(script)], cwd=script.parent, timeout=600, cancel_event=self._stop)
+        if result is None:
+            return self._result('unverified', '脚本执行超时或已取消，请检查原签到账本；不自动重跑。')
         lines = result.stdout.decode('utf-8', errors='replace').splitlines()
         records = []
         for line in lines:
@@ -341,11 +342,13 @@ class CheckinManager:
                 return {'results': []}
             raise ValueError('已有签到任务运行中，请等待完成。')
         try:
-            if start_if is not None and not start_if():
+            if self._stop.is_set() or (start_if is not None and not start_if()):
                 return {'results': []}
             sites = [s for s in self.store.read()['sites'] if s.get('enabled', True)] if all_sites else [find_item(self.store, 'sites', site_id)]
             results = []
             for site in sites:
+                if self._stop.is_set():
+                    break
                 with self.store.lock:
                     # URL and credential must come from the same version of a site.
                     current = self.store.read()
@@ -381,7 +384,7 @@ class CheckinManager:
                 if result is None:
                     try:
                         if official_anyrouter:
-                            result = anyrouter.token_action(site, secret, day=day)
+                            result = anyrouter.token_action(site, secret, day=day, cancel_event=self._stop)
                         elif agentrouter_login:
                             result = self.agentrouter.checkin(site, secret, history, day=day, interactive=start_if is None)
                             if result.pop('reused_record', False):

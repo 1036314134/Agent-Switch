@@ -31,6 +31,7 @@
     invalid_link: '连接页面无效或与组件设置不一致。请回 Agent Switch 重新点击「连接已有 Chrome」。',
     repeated: '这个连接页面已经处理过。请回 Agent Switch 查看账号状态，组件不会重复发送会话。',
     unknown: '这次浏览器接入的结果尚未确认。请回 Agent Switch 查看账号状态；请勿刷新或重复提交此链接，组件不会自动重发。',
+    pair_verify: '无法验证本机服务的浏览器配对。请确认 Agent Switch 正在运行，并重新发起连接。',
     cookie_read: '无法读取当前 Chrome 的登录会话。请确认已允许此组件，并使用保存登录的 Chrome 窗口重新连接。',
     empty_github: '当前 Chrome 中没有可用的 GitHub 会话。请先在当前浏览器登录 GitHub，再回 Agent Switch 重新连接。',
     empty_linuxdo: '当前 Chrome 中没有可用的 Linux DO 会话。请先在当前浏览器登录 Linux DO，再回 Agent Switch 重新连接。',
@@ -79,6 +80,23 @@
     if (!/^[a-f0-9]{32}$/.test(id || '') || !Object.hasOwn(PROVIDER_ROOTS, provider)
         || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
     return { origin: url.origin, id, provider, token, ...(profile ? { mode: 'profile' } : {}) };
+  }
+
+  function hex(bytes) {
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function browserVerification({ id: state, provider, token }) {
+    const { crypto } = globalThis;
+    const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey('raw', encoder.encode(token),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const digest = async direction => hex(new Uint8Array(await crypto.subtle.sign('HMAC', key,
+      encoder.encode(`browser-verify:${direction}:${provider}:${state}:${nonce}`))));
+    // Distinct challenges keep a server from reflecting the request as its proof.
+    const code = await digest('client');
+    return { body: JSON.stringify({ provider, state, code, nonce }), proof: await digest('server') };
   }
 
   function providerDomain(domain, provider) {
@@ -160,6 +178,6 @@
   }
 
   return Object.freeze({ DEFAULT_PORT, EXTENSION_ID, MESSAGE_TYPE, PROFILE_TYPE, PROFILE_STATUS, PROFILE_MESSAGES, MAX_COOKIES, MAX_BYTES,
-    PROVIDER_ROOTS, MESSAGES, BridgeError, servicePort, isConnectPage, parseConnectUrl,
+    PROVIDER_ROOTS, MESSAGES, BridgeError, servicePort, isConnectPage, parseConnectUrl, browserVerification,
     providerDomain, playwrightCookie, byteLength, storageState, importBody, safeResponse, safeContentResponse });
 });

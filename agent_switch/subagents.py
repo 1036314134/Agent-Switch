@@ -1827,6 +1827,8 @@ class SubagentManager:
             wp = Path(str(workspace_dir).strip()).expanduser().resolve()
             if not wp.is_dir():
                 raise ValueError(f"工作目录不存在：{workspace_dir}")
+            if wp.is_relative_to(self.store.root) or self.store.root.is_relative_to(wp):
+                raise ValueError("工作目录不得与 Agent Switch 数据目录重叠。")
             resolved_workspace = str(wp)
         elif permission_mode == "workspace_write":
             raise ValueError(f"使用「{PERMISSION_LABELS[permission_mode]}」模式时，必须提供有效的 workspace_dir。")
@@ -1885,7 +1887,7 @@ class SubagentManager:
 
         run_token = safe_file_token(run_id)
         if custom_quarantine:
-            base_q = Path(requested_quarantine).expanduser().resolve()
+            base_q = Path(requested_quarantine).expanduser().absolute()
             resolved_q_dir = base_q if base_q.name == run_token else (base_q / run_token)
         else:
             resolved_q_dir = self.quarantine_root / run_token

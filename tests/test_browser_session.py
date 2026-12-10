@@ -1,5 +1,6 @@
 """Browser pairing uses virtual cookies, an in-memory store and no live browser."""
 import copy
+import hmac
 import json
 import threading
 import unittest
@@ -76,6 +77,14 @@ class BrowserSessionTests(unittest.TestCase):
         return {'id': pair['id'], 'token': urlsplit(pair['url']).fragment,
                 'storage_state': {'cookies': cookies, 'origins': [] if origins is None else origins}}
 
+    def verify_payload(self, pair, nonce='1' * 64):
+        provider, state = pair['login_provider'], pair['id']
+        token = urlsplit(pair['url']).fragment.encode('ascii')
+        context = f'{provider}:{state}:{nonce}'
+        code = hmac.new(token, f'browser-verify:client:{context}'.encode('ascii'), 'sha256').hexdigest()
+        proof = hmac.new(token, f'browser-verify:server:{context}'.encode('ascii'), 'sha256').hexdigest()
+        return {'provider': provider, 'state': state, 'code': code, 'nonce': nonce}, proof
+
     def change_site(self, site_id, **changes):
         self.store.update(lambda s: s.__setitem__('sites', [dict(item, **changes)
                           if item['id'] == site_id else item for item in s['sites']]))
@@ -103,6 +112,57 @@ class BrowserSessionTests(unittest.TestCase):
     def test_origin_can_follow_application_random_port(self):
         self.bridge.origin = 'http://127.0.0.1:31415/'
         self.assertTrue(self.pair()['url'].startswith('http://127.0.0.1:31415/browser-connect?'))
+
+    def test_verify_binds_the_proof_to_the_pair_and_nonce_without_consuming_it(self):
+        for provider in ('github', 'linuxdo'):
+            with self.subTest(provider=provider):
+                pair = self.pair(provider)
+                data, proof = self.verify_payload(pair)
+                self.assertEqual(self.bridge.verify(data), {'proof': proof})
+                self.assertNotEqual(proof, data['code'])
+                different, next_proof = self.verify_payload(pair, nonce='2' * 64)
+                self.assertEqual(self.bridge.verify(different), {'proof': next_proof})
+                self.assertNotEqual(proof, next_proof)
+                self.assertEqual([item['id'] for item in self.bridge.pending_logins()], [pair['id']])
+                self.oauth.start_login.assert_not_called()
+                self.assertTrue(self.bridge.accept(self.payload(pair))['success'])
+                with self.assertRaises(ValueError):
+                    self.bridge.verify(data)
+                self.oauth.start_login.reset_mock()
+        self.assertEqual(self.store.writes, 0)
+
+    def test_verify_rejects_wrong_provider_state_code_or_nonce(self):
+        pair = self.pair()
+        data, server_proof = self.verify_payload(pair)
+        wrong_provider, _ = self.verify_payload({**pair, 'login_provider': 'linuxdo'})
+        cases = (None, {}, wrong_provider, {**data, 'state': 'b' * 32},
+                 {**data, 'code': server_proof}, {**data, 'code': 'b' * 64},
+                 {**data, 'code': urlsplit(pair['url']).fragment},
+                 {**data, 'nonce': '2' * 64}, {**data, 'nonce': data['nonce'] + '\n'},
+                 {**data, 'nonce': 2}, {**data, 'storage_state': {}})
+        for invalid in cases:
+            with self.assertRaises(ValueError):
+                self.bridge.verify(invalid)
+        self.assertEqual(self.bridge.verify(data), {'proof': server_proof})
+        self.oauth.start_login.assert_not_called()
+
+    def test_verify_rejects_replaced_cancelled_expired_and_closed_pairs(self):
+        old = self.pair()
+        current = self.pair()
+        with self.assertRaises(ValueError):
+            self.bridge.verify(self.verify_payload(old)[0])
+        self.bridge.cancel(current['id'])
+        with self.assertRaises(ValueError):
+            self.bridge.verify(self.verify_payload(current)[0])
+        expired = self.pair()
+        self.clock += browser_session.PAIR_LIFETIME
+        with self.assertRaisesRegex(ValueError, '过期'):
+            self.bridge.verify(self.verify_payload(expired)[0])
+        current = self.pair()
+        self.bridge.close()
+        with self.assertRaises(ValueError):
+            self.bridge.verify(self.verify_payload(current)[0])
+        self.oauth.start_login.assert_not_called()
 
     def test_profile_pair_rejects_mixed_protocols_and_only_saves_matching_identity(self):
         with self.assertRaises(ValueError):

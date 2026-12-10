@@ -29,7 +29,7 @@ from .network_monitor import NetworkMonitor, validate_settings as validate_netwo
 from .network_recovery import list_broadband_entries
 from .proxy import Proxy, drain_rejected_body, validate_upstream
 from .site_balance import site_balance
-from .storage import find_item, find_provider, local_now
+from .storage import atomic_write, find_item, find_provider, local_now
 from .subagents import SubagentManager
 from .telemetry import Telemetry
 from .pricing import ANYROUTER, ANYROUTER_DEFAULT, CATALOG, VERIFIED
@@ -57,7 +57,8 @@ class Application:
             isolated=codex_home is not None or codex_cli_home is not None,
         )
         self.antigravity = AntigravityManager(store, origin)
-        self.checkin = CheckinManager(store, allow_local_upstream)
+        self.stop = threading.Event()
+        self.checkin = CheckinManager(store, allow_local_upstream, stop_event=self.stop)
         self.browser_sessions = BridgeManager(store, self.checkin.agentrouter, origin)
         self.proxy = Proxy(store, self.telemetry, allow_local_upstream)
         self.desktop_notify = None
@@ -74,7 +75,6 @@ class Application:
                                gemini_home=resolved_gemini_home,
                                devin_home=devin_home)
         self.allow_local = allow_local_upstream
-        self.stop = threading.Event()
         self.network_monitor = NetworkMonitor()
         self.network_settings_error = None
         self.history = HistorySync(
@@ -162,7 +162,8 @@ class Application:
                         raise ValueError('价格超出允许范围。')
                     prices[key] = number
             pid = old.get('id', uuid.uuid4().hex)
-            secret = self.store.get_secret('provider:' + pid) or {}
+            secret_id = 'provider:' + pid
+            secret = self.store.get_secret(secret_id) or {}
             key = str(data.get('api_key', '')).strip()
             changed_destination = old and (old.get('base_url') != url or old.get('protocol') != protocol)
             retain_legacy_route = old.get('legacy_proxy_id') and not changed_destination and (
@@ -190,8 +191,20 @@ class Application:
             else:
                 secret.pop('legacy_proxy_key', None)
                 secret.pop('legacy_proxy_id', None)
-            self.store.put_secret('provider:' + pid, secret)
-            self.store.update(lambda s: s.__setitem__('providers', [p for p in s['providers'] if p['id'] != pid] + [item]))
+            secret_path = self.store._secret_path(secret_id)
+            try:
+                previous_ciphertext = secret_path.read_bytes()
+            except FileNotFoundError:
+                previous_ciphertext = None
+            self.store.put_secret(secret_id, secret)
+            try:
+                self.store.update(lambda s: s.__setitem__('providers', [p for p in s['providers'] if p['id'] != pid] + [item]))
+            except Exception:
+                if previous_ciphertext is None:
+                    secret_path.unlink(missing_ok=True)
+                else:
+                    atomic_write(secret_path, previous_ciphertext)
+                raise
             self.telemetry.set_prices(pid, {'model': model, **prices})
             return {'provider': item, 'message': '服务商已保存；尚未发起任何模型调用。'}
 
@@ -427,7 +440,7 @@ class Application:
         if path == '/api/sites/delete':
             return self.checkin.delete_site(data.get('id'), browser_sessions=self.browser_sessions)
         if path == '/api/sites/balance':
-            return site_balance(self.store, data.get('id'), self.allow_local)
+            return site_balance(self.store, data.get('id'), self.allow_local, cancel_event=self.stop)
         if path in ('/api/sites/browser-login', '/api/sites/chrome-login'):
             self.browser_sessions.origin = self.origin
             pending = self.browser_sessions.start(data.get('id'), profile=path == '/api/sites/chrome-login')
@@ -586,11 +599,12 @@ class Application:
                 except (TypeError, ValueError):
                     self.network_settings_error = '已保存的宽带重拨设置无效。请重新选择连接和检测间隔并保存。'
         self.history.start()
+
         def loop():
             while not self.stop.wait(20):
                 try:
                     self._run_due_checkins()
-                except (ValueError, OSError):
+                except Exception:
                     continue
         self.scheduler_thread = threading.Thread(target=loop, daemon=True, name='checkin-scheduler')
         self.scheduler_thread.start()
@@ -620,18 +634,22 @@ class Application:
     def close(self):
         with self.store.lock:
             self.stop.set()
-        self.network_monitor.close()
-        self.browser_sessions.close()
-        self.subagents.close()
         try:
-            self.checkin.close()
+            self.network_monitor.close()
+            self.browser_sessions.close()
+            self.subagents.close()
         finally:
-            self.history.close()
+            try:
+                self.checkin.close()
+            finally:
+                self.history.close()
         if self.scheduler_thread and self.scheduler_thread is not threading.current_thread():
             self.scheduler_thread.join(timeout=5)
 
 
 def handler_class(app):
+    browser_session_paths = {'/api/sites/browser-import', '/api/sites/browser-verify'}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
         server_version = 'AgentSwitch'
@@ -649,6 +667,15 @@ def handler_class(app):
         def _origin_ok(self):
             return self.headers.get('Origin') in (None, app.origin)
 
+        def _mcp_origin_ok(self):
+            origins = self.headers.get_all('Origin')
+            if not origins or origins == [app.origin]:
+                return True
+            if len(origins) != 1:
+                return False
+            desktop_origin = re.fullmatch(r'([a-zA-Z][a-zA-Z0-9+.-]*)://[^\s,]*', origins[0])
+            return bool(desktop_origin and desktop_origin[1].lower() not in ('http', 'https'))
+
         def json(self, status, value):
             if status >= 400:
                 drain_rejected_body(self)
@@ -658,7 +685,7 @@ def handler_class(app):
             self.send_header('Content-Length', str(len(payload)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
-            if self.headers.get('Origin') == EXTENSION_ORIGIN and urlsplit(self.path).path == '/api/sites/browser-import':
+            if self.headers.get('Origin') == EXTENSION_ORIGIN and urlsplit(self.path).path in browser_session_paths:
                 self.send_header('Access-Control-Allow-Origin', EXTENSION_ORIGIN)
                 self.send_header('Vary', 'Origin')
             self.send_header('Connection', 'close')
@@ -669,14 +696,17 @@ def handler_class(app):
 
         def _route(self):
             path = urlsplit(self.path).path
-            if path == '/api/sites/browser-import' and self.command == 'POST':
-                self._browser_import()
+            if path in browser_session_paths and self.command == 'POST':
+                self._browser_session(path)
                 return
             if not self._host_ok():
                 self.json(403, {'error': '仅允许本机同源访问。'})
                 return
             mcp_match = re.fullmatch(r'/mcp/([A-Za-z0-9_-]{16,128})/?', path)
             if mcp_match:
+                if not self._mcp_origin_ok():
+                    self.json(403, {'error': '不允许跨站网页访问 MCP 接口。'})
+                    return
                 app.mcp.handle_http(self, mcp_match.group(1))
                 return
             if not self._origin_ok():
@@ -728,6 +758,8 @@ def handler_class(app):
                         return
                     raw = self.rfile.read(length)
                     self._agent_switch_body_read = len(raw)
+                    if len(raw) != length:
+                        raise ValueError('请求体未完整接收。')
                     data = json.loads(raw)
                     if not isinstance(data, dict):
                         raise ValueError('请求必须是 JSON 对象。')
@@ -752,7 +784,7 @@ def handler_class(app):
                 return
             self.json(404, {'error': '路径不存在。'})
 
-        def _browser_import(self):
+        def _browser_session(self, path):
             if not self._host_ok() or self.headers.get('Origin') != EXTENSION_ORIGIN:
                 self.json(403, {'error': '仅允许本机 Chrome 连接组件提交会话。'})
                 return
@@ -771,10 +803,13 @@ def handler_class(app):
                 return
             raw = self.rfile.read(length)
             self._agent_switch_body_read = len(raw)
+            if len(raw) != length:
+                raise ValueError('请求体未完整接收。')
             data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError('请求必须是 JSON 对象。')
-            self.json(200, app.browser_sessions.accept(data))
+            operation = app.browser_sessions.verify if path == '/api/sites/browser-verify' else app.browser_sessions.accept
+            self.json(200, operation(data))
 
         def _dispatch(self):
             self.connection.settimeout(30)
@@ -835,7 +870,7 @@ def handler_class(app):
 
         def do_OPTIONS(self):
             headers = {name.strip().lower() for name in self.headers.get('Access-Control-Request-Headers', '').split(',') if name.strip()}
-            if (self._host_ok() and urlsplit(self.path).path == '/api/sites/browser-import'
+            if (self._host_ok() and urlsplit(self.path).path in browser_session_paths
                     and self.headers.get('Origin') == EXTENSION_ORIGIN
                     and self.headers.get('Access-Control-Request-Method') == 'POST'
                     and headers <= {'content-type'}):
