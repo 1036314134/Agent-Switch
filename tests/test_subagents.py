@@ -1343,6 +1343,22 @@ class SubagentTests(unittest.TestCase):
             steps_2 = self.app.subagents.get_run(id2, include_steps=True)["steps"]
             combined_titles = [s["title"] for s in [*steps_1, *steps_2]]
             self.assertTrue(any("同工作区写保护" in t for t in combined_titles))
+
+            # E) Verify MCP transport retry idempotency: retrying an identical subagent_spawn_batch POST
+            # reuses the existing run_ids instead of spawning duplicate subagent processes!
+            batch_args = {
+                "tasks": [
+                    {"title": "Idempotent A", "prompt": "check module A", "task_category": "research", "permission_mode": "full_access"},
+                    {"title": "Idempotent B", "prompt": "check module B", "task_category": "research", "permission_mode": "full_access"},
+                ],
+                "wait": False,
+            }
+            _, first_batch = self._mcp("tools/call", {"name": "subagent_spawn_batch", "arguments": batch_args})
+            _, retry_batch = self._mcp("tools/call", {"name": "subagent_spawn_batch", "arguments": {**batch_args, "wait": True}})
+            first_ids = json.loads(first_batch["result"]["content"][0]["text"])["run_ids"]
+            retry_data = json.loads(retry_batch["result"]["content"][0]["text"])
+            self.assertTrue(retry_data.get("deduplicated_retry"))
+            self.assertEqual([r["run_id"] for r in retry_data["runs"]], first_ids)
         finally:
             mcp_mod.MCP_SSE_HEARTBEAT_SEC = old_hb
 

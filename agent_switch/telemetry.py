@@ -12,7 +12,15 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .usage_query import MODEL_FIELDS, provider_filter_key, query_events, same_codex_response, utc_microseconds
+from .usage_query import (
+    MODEL_FIELDS,
+    canonical_model_name,
+    provider_filter_key,
+    query_events,
+    resolve_provider_account,
+    same_codex_response,
+    utc_microseconds,
+)
 from .pricing import ANYROUTER_DEFAULT, billable_input, observed_model, official_estimate
 
 
@@ -292,10 +300,10 @@ class Telemetry:
             apply = _price_view(db)
             return self._with_proxy_responses(db, [apply(dict(json.loads(row["payload"]), id=row["id"])) for row in rows])
 
-    def search_events(self, query_string):
+    def search_events(self, query_string, *, provider_map=None):
         with self._connect() as db:
             apply = _price_view(db)
-            page = query_events(db, query_string, apply)
+            page = query_events(db, query_string, apply, provider_map=provider_map)
             for event in page["events"]:
                 apply(event)
             self._with_proxy_responses(db, page["events"], page["through"])
@@ -348,25 +356,42 @@ class Telemetry:
                     event[key] = proxy[key]
         return events
 
-    def summary(self):
+    def summary(self, *, provider_map=None):
         def empty():
             return dict(requests=0, successes=0, errors=0, incomplete=0, input_tokens=0,
                         cached_input_tokens=0, output_tokens=0, reasoning_tokens=0, cache_write_tokens=0,
                         estimated_cost_usd=0.0, unpriced_requests=0, unknown_usage_requests=0)
+        pmap = {
+            str(k): str(v).strip()
+            for k, v in (provider_map or {}).items()
+            if k and isinstance(v, str) and v.strip()
+        }
+        cache_key = tuple(sorted(pmap.items()))
         with self.lock, self._connect() as db:
-            if self._summary_cache is not None:
-                return self._summary_cache
+            if self._summary_cache is not None and self._summary_cache[0] == cache_key:
+                return self._summary_cache[1]
             result = empty()
             result.update(by_source={}, by_model={}, excluded_records=0)
-            models, providers = set(), {}
+            models: set[str] = set()
+            providers_by_low: dict[str, str] = {}
             apply = _price_view(db)
             for row in db.execute("SELECT payload FROM events ORDER BY id"):
                 item = json.loads(row[0])
-                models.update(item[field] for field in MODEL_FIELDS if item.get(field))
-                provider = provider_filter_key(item.get("provider_id"), item.get("provider_name"))
-                if provider:
-                    providers[provider] = item.get("provider_name") or providers.get(provider, item.get("provider_id"))
-                if item.get("excluded_from_totals"):
+                for field in MODEL_FIELDS:
+                    if item.get(field):
+                        cm = canonical_model_name(item[field])
+                        if cm:
+                            models.add(cm)
+                is_excluded = bool(item.get("excluded_from_totals"))
+                pid = item.get("provider_id")
+                pname = item.get("provider_name")
+                if not (is_excluded and pid == "agent_switch"):
+                    acct = resolve_provider_account(pid, pname, pmap)
+                    if acct:
+                        low = acct.lower()
+                        if low not in providers_by_low or (pid in pmap and providers_by_low[low] != pmap[pid]):
+                            providers_by_low[low] = acct
+                if is_excluded:
                     result["excluded_records"] += 1
                     continue
                 apply(item)
@@ -385,8 +410,9 @@ class Telemetry:
                         group["unpriced_requests"] += 1
                     else:
                         group["estimated_cost_usd"] = round(group["estimated_cost_usd"] + cost, 12)
+            providers = {label: label for label in providers_by_low.values()}
             result["filter_options"] = {"models": sorted(models), "providers": providers}
-            self._summary_cache = result
+            self._summary_cache = (cache_key, result)
             return result
 
     def _cursor(self, path):

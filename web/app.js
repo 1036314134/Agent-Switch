@@ -1259,10 +1259,16 @@
     const filters = state.summary.filter_options;
     updateUsageFilter("model", (filters?.models || []).map((model) => [model, model]));
     const configured = new Map(state.providers.map((p) => [p.id, p.name]));
-    const providers = Object.entries(filters?.providers || {}).map(([id, name]) => [id, configured.get(id) || name]);
-    const counts = new Map();
-    for (const [, name] of providers) counts.set(name, (counts.get(name) || 0) + 1);
-    const choices = providers.map(([id, name]) => [id, counts.get(name) > 1 ? name + " · " + id : name]);
+    const byAccountLower = new Map();
+    for (const [id, rawName] of Object.entries(filters?.providers || {})) {
+      const resolved = String(configured.get(id) || rawName || id || "").trim();
+      if (!resolved) continue;
+      const low = resolved.toLowerCase();
+      if (!byAccountLower.has(low) || configured.has(id)) {
+        byAccountLower.set(low, resolved);
+      }
+    }
+    const choices = [...byAccountLower.values()].map((acct) => [acct, acct]);
     choices.sort((a, b) => a[1].localeCompare(b[1], "zh-CN"));
     updateUsageFilter("provider", choices);
     updateUsageFilter("source", ["proxy", "subagent", "codex_session", "antigravity_session"].map((s) => [s, sourceName(s)]));

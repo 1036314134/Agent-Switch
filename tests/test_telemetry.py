@@ -275,6 +275,39 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(self.telemetry.summary()["input_tokens"], 120)
         self.assertEqual(self.telemetry.list_events()[0]["response_model"], "gemini-a")
 
+    def test_usage_filters_merge_model_efforts_and_same_account_providers(self):
+        self.telemetry.record(dict(
+            source="proxy", provider_id="uuid-codex-hty", provider_name="Anyrouter-Huangtianyu",
+            request_model="ccs-newapi-2/gpt-6.1-sol", response_model="gpt-6.1-sol",
+            requested_effort="high", status="success", input_tokens=10, output_tokens=5,
+        ))
+        self.telemetry.record(dict(
+            source="proxy", provider_id="uuid-agy-hty", provider_name="Anyrouter-Huangtianyu",
+            request_model="gemini-4-neon-high", response_model="gemini-4-neon-xhigh",
+            status="success", input_tokens=20, output_tokens=8,
+        ))
+        self.telemetry.record(dict(
+            source="antigravity_session", provider_id="uuid-agy-hty", provider_name="anyrouter-huangtianyu",
+            request_model="gemini-4-neon-medium", status="success", input_tokens=30, output_tokens=12,
+        ))
+        self.telemetry.record(dict(
+            source="codex_session", provider_id="agent_switch", excluded_from_totals=True,
+            request_model="gpt-6.1-sol", status="success", input_tokens=10, output_tokens=5,
+        ))
+        pmap = {"uuid-codex-hty": "Anyrouter-Huangtianyu", "uuid-agy-hty": "Anyrouter-Huangtianyu"}
+        summary = self.telemetry.summary(provider_map=pmap)
+        self.assertEqual(summary["filter_options"]["models"], ["gemini-4-neon", "gpt-6.1-sol"])
+        self.assertEqual(list(summary["filter_options"]["providers"].values()), ["Anyrouter-Huangtianyu"])
+        self.assertNotIn("agent_switch", summary["filter_options"]["providers"])
+
+        by_neon = self.telemetry.search_events("model=gemini-4-neon", provider_map=pmap)
+        self.assertEqual(by_neon["total"], 2)
+        self.assertEqual(by_neon["summary"]["input_tokens"], 50)
+
+        by_hty = self.telemetry.search_events("provider=Anyrouter-Huangtianyu", provider_map=pmap)
+        self.assertEqual(by_hty["total"], 3)
+        self.assertEqual(by_hty["summary"]["input_tokens"], 60)
+
 
 if __name__ == "__main__":
     unittest.main()

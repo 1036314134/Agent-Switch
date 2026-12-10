@@ -87,8 +87,17 @@ class Application:
         for model, prices in store.read()['settings'].get('model_prices', {}).items():
             self.telemetry.set_prices('model:' + model, prices)
 
+    def _provider_name_map(self, state=None):
+        rows = (state if isinstance(state, dict) else self.store.read()).get('providers', ())
+        return {
+            p['id']: p['name']
+            for p in rows
+            if isinstance(p, dict) and p.get('id') and isinstance(p.get('name'), str) and p['name'].strip()
+        }
+
     def state(self):
         s = self.store.read()
+        pmap = self._provider_name_map(s)
         pending_logins = [
             {'id': key, 'name': value['name'], 'target': slot,
              'message': '完成官方浏览器授权后，点击完成登录。'}
@@ -100,7 +109,7 @@ class Application:
                 'codex_cli': {**self.codex_cli.status(), 'shim': self.codex_cli_shim.status()},
                 'antigravity': self.antigravity.status(),
                 'subagent_mcp': self.mcp.integration_status(),
-                'summary': self.telemetry.summary(), 'events': self.telemetry.list_events(5),
+                'summary': self.telemetry.summary(provider_map=pmap), 'events': self.telemetry.list_events(5),
                 'usage_sync': self.history.snapshot(), 'official_prices': {'verified': VERIFIED, 'models': CATALOG,
                     'anyrouter': ANYROUTER_DEFAULT, 'anyrouter_source': ANYROUTER},
                 'checkins': list(reversed(s['checkins'][-100:])), 'proxy_origin': self.origin,
@@ -689,7 +698,7 @@ def handler_class(app):
                     elif path == '/api/network-monitor':
                         self.json(200, app.network_status())
                     elif path == '/api/usage/events':
-                        self.json(200, app.telemetry.search_events(urlsplit(self.path).query))
+                        self.json(200, app.telemetry.search_events(urlsplit(self.path).query, provider_map=app._provider_name_map()))
                     elif path == '/api/backups':
                         self.json(200, {'backups': list(reversed(app.store.read()['backups']))})
                     elif path == '/api/subagents/state':

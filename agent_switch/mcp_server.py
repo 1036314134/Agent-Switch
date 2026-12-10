@@ -1,6 +1,7 @@
 """Streamable HTTP MCP server for Subagents and one-click Codex / Antigravity registration."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import threading
+import time
 import tomllib
 import uuid
 
@@ -26,6 +28,9 @@ DEVIN_MCP_ALLOW_RULE = "mcp__agent-switch-subagents__*"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 CODEX_MCP_TOOL_TIMEOUT_SEC = 3600
 CODEX_MCP_STARTUP_TIMEOUT_SEC = 30
+DEVIN_SAFE_WAIT_SEC = 120
+SPAWN_DEDUP_TTL_SEC = 900.0
+SPAWN_DEDUP_RECENT_WINDOW_SEC = 30.0
 MCP_SSE_HEARTBEAT_SEC = 10.0
 
 
@@ -361,6 +366,8 @@ class SubagentMCP:
         self.codex_cli_home = Path(codex_cli_home) if codex_cli_home else Path.home() / ".codex-cli"
         self.gemini_home = Path(gemini_home) if gemini_home else Path.home() / ".gemini"
         self.devin_home = Path(devin_home) if devin_home else _default_devin_home()
+        self._dedup_lock = threading.Lock()
+        self._spawn_dedup: dict[str, dict] = {}
 
     def _mcp_key(self, *, rotate: bool = False) -> str:
         with self.store.lock:
@@ -711,6 +718,80 @@ class SubagentMCP:
             return "antigravity"
         return "mcp"
 
+    @staticmethod
+    def _effective_wait_seconds(client_source: str, requested_sec: int) -> int:
+        bounded = max(1, min(3600, int(requested_sec)))
+        if client_source == "devin":
+            return min(DEVIN_SAFE_WAIT_SEC, bounded)
+        return bounded
+
+    @staticmethod
+    def _spawn_fingerprint(client_source: str, tool_name: str, args: dict) -> str:
+        canonical = {k: v for k, v in args.items() if k not in ("wait", "timeout_seconds")}
+        raw = json.dumps([client_source, tool_name, canonical], sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _dedup_or_create_runs(self, client_source: str, tool_name: str, args: dict, creator) -> tuple[list[dict], bool]:
+        """Prevent duplicate subagent creation when an MCP HTTP client retries an in-flight spawn/batch POST."""
+        fp = self._spawn_fingerprint(client_source, tool_name, args)
+        now_mono = time.monotonic()
+        wait_inflight: threading.Event | None = None
+        with self._dedup_lock:
+            stale_keys = [
+                k for k, entry in self._spawn_dedup.items()
+                if entry.get("ready") and now_mono - entry["created_mono"] > SPAWN_DEDUP_TTL_SEC
+            ]
+            for k in stale_keys:
+                self._spawn_dedup.pop(k, None)
+            existing = self._spawn_dedup.get(fp)
+            if existing is not None:
+                if not existing["ready"]:
+                    wait_inflight = existing["event"]
+                else:
+                    live_runs: list[dict] = []
+                    for rid in existing["run_ids"]:
+                        try:
+                            live_runs.append(self.subagents.get_run(rid, include_steps=False))
+                        except ValueError:
+                            live_runs = []
+                            break
+                    any_active = any(
+                        r["status"] in ("pending", "queued", "running", "waiting", "cancelling")
+                        for r in live_runs
+                    )
+                    recently_created = (now_mono - existing["created_mono"]) < SPAWN_DEDUP_RECENT_WINDOW_SEC
+                    if live_runs and (any_active or recently_created):
+                        return live_runs, True
+                    self._spawn_dedup.pop(fp, None)
+            if wait_inflight is None:
+                inflight_ev = threading.Event()
+                slot = {"created_mono": now_mono, "run_ids": [], "ready": False, "event": inflight_ev, "error": None}
+                self._spawn_dedup[fp] = slot
+
+        if wait_inflight is not None:
+            wait_inflight.wait(timeout=30.0)
+            with self._dedup_lock:
+                settled = self._spawn_dedup.get(fp)
+            if settled and settled.get("ready") and settled.get("run_ids"):
+                reused = [self.subagents.get_run(rid, include_steps=False) for rid in settled["run_ids"]]
+                return reused, True
+
+        try:
+            created_runs = creator()
+        except Exception as exc:
+            with self._dedup_lock:
+                failed_slot = self._spawn_dedup.pop(fp, None)
+                if failed_slot:
+                    failed_slot["error"] = exc
+                    failed_slot["event"].set()
+            raise
+        with self._dedup_lock:
+            slot["run_ids"] = [r["id"] for r in created_runs]
+            slot["created_mono"] = time.monotonic()
+            slot["ready"] = True
+            slot["event"].set()
+        return created_runs, False
+
     def _dispatch_tool(self, name: str, args: dict, client_source: str) -> tuple[dict, bool]:
         args = args if isinstance(args, dict) else {}
         try:
@@ -750,80 +831,113 @@ class SubagentMCP:
             if name == "subagent_spawn":
                 wait = args.get("wait", True)
                 timeout_val = args.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS
-                run = self.subagents.spawn(
-                    title=args.get("title") or "",
-                    prompt=args.get("prompt") or "",
-                    role=args.get("role") or "Worker",
-                    node_id=args.get("node_id"),
-                    model=args.get("model"),
-                    effort=args.get("effort"),
-                    tags=args.get("tags"),
-                    task_category=args.get("task_category"),
-                    exclude_domains=args.get("exclude_domains"),
-                    allowed_domains=args.get("allowed_domains"),
-                    skills=args.get("skills"),
-                    permission_mode=args.get("permission_mode"),
-                    workspace_dir=args.get("workspace_dir"),
-                    parent_id=args.get("parent_run_id"),
-                    client_source=client_source,
-                    max_turns=args.get("max_turns") or 10,
-                    timeout_seconds=timeout_val,
-                    allow_failover=args.get("allow_failover"),
-                    **_isolation_spawn_kwargs(args),
-                )
+
+                def _create_single():
+                    return [self.subagents.spawn(
+                        title=args.get("title") or "",
+                        prompt=args.get("prompt") or "",
+                        role=args.get("role") or "Worker",
+                        node_id=args.get("node_id"),
+                        model=args.get("model"),
+                        effort=args.get("effort"),
+                        tags=args.get("tags"),
+                        task_category=args.get("task_category"),
+                        exclude_domains=args.get("exclude_domains"),
+                        allowed_domains=args.get("allowed_domains"),
+                        skills=args.get("skills"),
+                        permission_mode=args.get("permission_mode"),
+                        workspace_dir=args.get("workspace_dir"),
+                        parent_id=args.get("parent_run_id"),
+                        client_source=client_source,
+                        max_turns=args.get("max_turns") or 10,
+                        timeout_seconds=timeout_val,
+                        allow_failover=args.get("allow_failover"),
+                        **_isolation_spawn_kwargs(args),
+                    )]
+
+                runs_list, deduplicated = self._dedup_or_create_runs(client_source, name, args, _create_single)
+                run = runs_list[0]
                 if wait:
-                    wait_sec = min(3600, max(int(timeout_val), DEFAULT_WAIT_TIMEOUT_SECONDS))
+                    raw_wait = min(3600, max(int(timeout_val), DEFAULT_WAIT_TIMEOUT_SECONDS))
+                    wait_sec = self._effective_wait_seconds(client_source, raw_wait)
                     final = self.subagents.wait([run["id"]], timeout_seconds=wait_sec)[0]
-                    return _compact_run(final, include_result=True), final["status"] == "failed"
-                return _compact_run(run, include_result=False), False
+                    done = final["status"] in ("completed", "failed", "cancelled")
+                    out = _compact_run(final, include_result=done)
+                    out["all_done"] = done
+                    if deduplicated:
+                        out["deduplicated_retry"] = True
+                    if not done:
+                        out["resume_hint"] = "Subagent is still running in background; call subagent_wait(run_ids=[run_id]) to continue silent waiting."
+                    return out, final["status"] == "failed"
+                out = _compact_run(run, include_result=False)
+                if deduplicated:
+                    out["deduplicated_retry"] = True
+                return out, False
 
             if name == "subagent_spawn_batch":
                 tasks = args.get("tasks")
                 if not isinstance(tasks, list) or not 1 <= len(tasks) <= 16:
                     raise ValueError("tasks 必须包含 1 至 16 个子任务。")
+                for item in tasks:
+                    if not isinstance(item, dict) or not str(item.get("prompt") or "").strip():
+                        raise ValueError("每个子任务必须是包含非空 prompt 的 JSON 对象。")
                 wait = args.get("wait", True)
                 parent_id = args.get("parent_run_id")
-                spawned = []
-                for item in tasks:
-                    if not isinstance(item, dict):
-                        raise ValueError("每个任务必须是 JSON 对象。")
-                    run = self.subagents.spawn(
-                        title=item.get("title") or "",
-                        prompt=item.get("prompt") or "",
-                        role=item.get("role") or "Worker",
-                        node_id=item.get("node_id"),
-                        model=item.get("model"),
-                        effort=item.get("effort"),
-                        tags=item.get("tags"),
-                        task_category=item.get("task_category"),
-                        exclude_domains=item.get("exclude_domains"),
-                        allowed_domains=item.get("allowed_domains"),
-                        skills=item.get("skills"),
-                        permission_mode=item.get("permission_mode"),
-                        workspace_dir=item.get("workspace_dir"),
-                        parent_id=parent_id,
-                        client_source=client_source,
-                        max_turns=item.get("max_turns") or 10,
-                        timeout_seconds=item.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS,
-                        allow_failover=item.get("allow_failover"),
-                        **_isolation_spawn_kwargs(item),
-                    )
-                    spawned.append(run)
+
+                def _create_batch():
+                    created = []
+                    for item in tasks:
+                        created.append(self.subagents.spawn(
+                            title=item.get("title") or "",
+                            prompt=item.get("prompt") or "",
+                            role=item.get("role") or "Worker",
+                            node_id=item.get("node_id"),
+                            model=item.get("model"),
+                            effort=item.get("effort"),
+                            tags=item.get("tags"),
+                            task_category=item.get("task_category"),
+                            exclude_domains=item.get("exclude_domains"),
+                            allowed_domains=item.get("allowed_domains"),
+                            skills=item.get("skills"),
+                            permission_mode=item.get("permission_mode"),
+                            workspace_dir=item.get("workspace_dir"),
+                            parent_id=parent_id,
+                            client_source=client_source,
+                            max_turns=item.get("max_turns") or 10,
+                            timeout_seconds=item.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS,
+                            allow_failover=item.get("allow_failover"),
+                            **_isolation_spawn_kwargs(item),
+                        ))
+                    return created
+
+                spawned, deduplicated = self._dedup_or_create_runs(client_source, name, args, _create_batch)
                 if wait:
+                    wait_sec = self._effective_wait_seconds(
+                        client_source,
+                        args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS,
+                    )
                     results = self.subagents.wait(
                         [r["id"] for r in spawned],
-                        timeout_seconds=args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS,
+                        timeout_seconds=wait_sec,
                         parent_run_id=parent_id,
                     )
                     all_done = all(r["status"] in ("completed", "failed", "cancelled") for r in results)
-                    return {
+                    reply_obj: dict = {
                         "all_done": all_done,
-                        "runs": [_compact_run(r, include_result=True) for r in results],
-                    }, False
-                return {
+                        "runs": [_compact_run(r, include_result=r["status"] == "completed") for r in results],
+                    }
+                    if deduplicated:
+                        reply_obj["deduplicated_retry"] = True
+                    if not all_done:
+                        reply_obj["resume_hint"] = "Some subagents are still running; call subagent_wait(wait_all_active=true) to continue silent waiting."
+                    return reply_obj, False
+                reply_async: dict = {
                     "run_ids": [r["id"] for r in spawned],
                     "runs": [_compact_run(r, include_result=False) for r in spawned],
-                }, False
+                }
+                if deduplicated:
+                    reply_async["deduplicated_retry"] = True
+                return reply_async, False
 
             if name == "subagent_status":
                 include_steps = bool(args.get("include_steps", False))
@@ -871,7 +985,8 @@ class SubagentMCP:
 
             if name == "subagent_wait":
                 run_ids = args.get("run_ids")
-                wait_timeout = args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS
+                raw_wait = args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS
+                wait_timeout = self._effective_wait_seconds(client_source, raw_wait)
                 if isinstance(run_ids, list) and run_ids:
                     results = self.subagents.wait(
                         [str(rid) for rid in run_ids[:32]],
@@ -885,11 +1000,14 @@ class SubagentMCP:
                 else:
                     raise ValueError("请提供 run_ids，或启用 wait_all_active 等待全部运行中的子代理。")
                 all_done = all(r["status"] in ("completed", "failed", "cancelled") for r in results)
-                return {
+                out_wait: dict = {
                     "all_done": all_done,
                     "count": len(results),
-                    "runs": [_compact_run(r, include_result=True) for r in results],
-                }, False
+                    "runs": [_compact_run(r, include_result=r["status"] == "completed") for r in results],
+                }
+                if not all_done:
+                    out_wait["resume_hint"] = "Still waiting on active subagents; call subagent_wait again to continue silent wait until all_done=true."
+                return out_wait, False
 
             if name == "subagent_cancel":
                 run = self.subagents.cancel(str(args.get("run_id") or ""))
@@ -1010,14 +1128,19 @@ class SubagentMCP:
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             accept_hdr = (handler.headers.get("Accept") or "").lower()
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            progress_token = meta.get("progressToken")
             is_blocking_wait = (
                 tool_name == "subagent_wait"
                 or (tool_name in ("subagent_spawn", "subagent_spawn_batch") and tool_args.get("wait", True))
             )
             client_source = self._detect_client(handler)
-            if is_blocking_wait and "text/event-stream" in accept_hdr:
-                meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-                progress_token = meta.get("progressToken")
+            use_sse = (
+                is_blocking_wait
+                and "text/event-stream" in accept_hdr
+                and (progress_token is not None or "application/json" not in accept_hdr)
+            )
+            if use_sse:
                 result_box: list[tuple[dict, bool]] = []
                 done_ev = threading.Event()
 
@@ -1027,11 +1150,19 @@ class SubagentMCP:
                     finally:
                         done_ev.set()
 
+                def _write_chunk(data_bytes: bytes):
+                    if not data_bytes:
+                        return
+                    header = f"{len(data_bytes):X}\r\n".encode("ascii")
+                    handler.wfile.write(header + data_bytes + b"\r\n")
+                    handler.wfile.flush()
+
                 worker = threading.Thread(target=_run_tool, daemon=True, name="mcp-wait")
                 worker.start()
                 handler.connection.settimeout(30)
                 handler.send_response(200)
                 handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                handler.send_header("Transfer-Encoding", "chunked")
                 handler.send_header("Cache-Control", "no-store")
                 handler.send_header("X-Content-Type-Options", "nosniff")
                 handler.send_header("Mcp-Session-Id", session_id)
@@ -1039,8 +1170,7 @@ class SubagentMCP:
                 handler.end_headers()
                 handler.close_connection = True
                 try:
-                    handler.wfile.write(b": keepalive\n\n")
-                    handler.wfile.flush()
+                    _write_chunk(b": keepalive\n\n")
                     tick = 0
                     while not done_ev.wait(timeout=MCP_SSE_HEARTBEAT_SEC):
                         tick += 1
@@ -1056,10 +1186,9 @@ class SubagentMCP:
                                 },
                             }
                             frame = json.dumps(notif, ensure_ascii=False).encode("utf-8")
-                            handler.wfile.write(b"event: message\ndata: " + frame + b"\n\n")
+                            _write_chunk(b"event: message\ndata: " + frame + b"\n\n")
                         else:
-                            handler.wfile.write(b": keepalive\n\n")
-                        handler.wfile.flush()
+                            _write_chunk(b": keepalive\n\n")
                     data, is_error = result_box[0] if result_box else ({"error": "Tool execution interrupted."}, True)
                     rpc_reply = {
                         "jsonrpc": "2.0",
@@ -1070,7 +1199,8 @@ class SubagentMCP:
                         },
                     }
                     encoded_reply = json.dumps(rpc_reply, ensure_ascii=False, allow_nan=False).encode("utf-8")
-                    handler.wfile.write(b"event: message\ndata: " + encoded_reply + b"\n\n")
+                    _write_chunk(b"event: message\ndata: " + encoded_reply + b"\n\n")
+                    handler.wfile.write(b"0\r\n\r\n")
                     handler.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     pass

@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, datetime, timedelta, timezone
+import re
 from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -14,6 +15,34 @@ SEARCH_FIELDS = (
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MICROSECOND = timedelta(microseconds=1)
 HOUR_US = 3_600_000_000
+_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:-(?:tiered))?-(?:none|minimal|low|medium|high|xhigh|max|ultra|thinking|nothinking)$",
+    re.IGNORECASE,
+)
+
+
+def canonical_model_name(model):
+    """Normalize model IDs for filtering by stripping route prefixes and trailing thinking-effort suffixes."""
+    if not isinstance(model, str):
+        return None
+    cleaned = model.strip()
+    if not cleaned:
+        return None
+    if "/" in cleaned:
+        tail = cleaned.rsplit("/", 1)[-1].strip()
+        if tail:
+            cleaned = tail
+    base = _EFFORT_SUFFIX_RE.sub("", cleaned)
+    return base or cleaned
+
+
+def resolve_provider_account(provider_id, provider_name, provider_map=None):
+    """Resolve an event's unified provider/public-site account display name."""
+    pid = provider_id.strip() if isinstance(provider_id, str) else ""
+    pname = provider_name.strip() if isinstance(provider_name, str) else ""
+    mapped = (provider_map.get(pid) or "").strip() if (pid and isinstance(provider_map, dict)) else ""
+    resolved = mapped or pname or pid
+    return resolved if resolved else None
 
 
 def provider_filter_key(provider_id, name):
@@ -133,7 +162,7 @@ def _token_trend(db, where, values, zone, bounds):
     return trend
 
 
-def query_events(db, query_string, price_view=None):
+def query_events(db, query_string, price_view=None, provider_map=None):
     db.create_function("reference_cost", 1,
                        (lambda payload: price_view(json.loads(payload))["estimate_usd"]) if price_view else (lambda _: None),
                        deterministic=True)
@@ -144,13 +173,15 @@ def query_events(db, query_string, price_view=None):
         raise ValueError("查询参数无效。")
     params = {key: values[0] for key, values in fields.items()}
     query = params.get("q", "").strip()
-    provider_ids, provider_names = [], []
+    provider_raw_vals, provider_acct_lowers = [], []
     for provider in filters["provider"]:
         name_only = provider.startswith("name:")
-        value = provider.removeprefix("name:" if name_only else "id:")
+        value = provider.removeprefix("name:" if name_only else "id:").strip()
         if not 1 <= len(value) <= 300:
             raise ValueError("筛选条件无效。")
-        (provider_names if name_only else provider_ids).append(value)
+        if not name_only:
+            provider_raw_vals.append(value)
+        provider_acct_lowers.append(value.lower())
     if (len(query) > 200 or any(len(v) > 300 for v in filters["model"])
             or set(filters["source"]) - {"proxy", "subagent", "codex_session", "antigravity_session"}
             or set(filters["status"]) - {"success", "error", "incomplete"}):
@@ -191,30 +222,41 @@ def query_events(db, query_string, price_view=None):
         if filters[key]:
             conditions.append(f"{column} IN (SELECT value FROM json_each(:{key}))")
             values[key] = json.dumps(filters[key])
-    provider_conditions = []
-    if provider_ids:
-        provider_conditions.append("json_extract(payload, '$.provider_id') IN (SELECT value FROM json_each(:provider_ids))")
-        values["provider_ids"] = json.dumps(provider_ids)
-    if provider_names:
-        provider_conditions.append("(NULLIF(json_extract(payload, '$.provider_id'), '') IS NULL "
-                                   "AND json_extract(payload, '$.provider_name') IN (SELECT value FROM json_each(:provider_names)))")
-        values["provider_names"] = json.dumps(provider_names)
-    if provider_conditions:
-        conditions.append("(" + " OR ".join(provider_conditions) + ")")
+    if provider_acct_lowers:
+        pmap = dict(provider_map) if isinstance(provider_map, dict) else {}
+        db.create_function(
+            "provider_acct_lower",
+            2,
+            lambda pid, pname: (acct.lower() if (acct := resolve_provider_account(pid, pname, pmap)) else None),
+            deterministic=True,
+        )
+        provider_parts = [
+            "provider_acct_lower(json_extract(payload, '$.provider_id'), json_extract(payload, '$.provider_name')) "
+            "IN (SELECT value FROM json_each(:provider_accts))"
+        ]
+        values["provider_accts"] = json.dumps(list(dict.fromkeys(provider_acct_lowers)))
+        if provider_raw_vals:
+            provider_parts.append("json_extract(payload, '$.provider_id') IN (SELECT value FROM json_each(:provider_ids))")
+            values["provider_ids"] = json.dumps(list(dict.fromkeys(provider_raw_vals)))
+        conditions.append("(" + " OR ".join(provider_parts) + ")")
     if filters["model"]:
-        # A Codex session can display a returned model from a uniquely matched proxy response.
+        # Match by canonical model name (ignoring trailing thinking-effort suffixes and route prefixes).
+        db.create_function("canonical_model", 1, canonical_model_name, deterministic=True)
         db.create_function("same_codex_response", 2, lambda p, s: same_codex_response(json.loads(p), json.loads(s)),
                            deterministic=True)
+        norm_models = list(dict.fromkeys(
+            cm for m in filters["model"] if (cm := canonical_model_name(m))
+        ))
         selected = "(SELECT value FROM json_each(:models))"
-        direct = " OR ".join(f"json_extract(payload, '$.{field}') IN {selected}" for field in MODEL_FIELDS)
+        direct = " OR ".join(f"canonical_model(json_extract(payload, '$.{field}')) IN {selected}" for field in MODEL_FIELDS)
         conditions.append(f"""({direct} OR (
             source = 'codex_session' AND response_id IS NOT NULL
             AND NULLIF(json_extract(payload, '$.response_model'), '') IS NULL
-            AND (SELECT MAX(json_extract(proxy.payload, '$.response_model')) FROM events AS proxy
+            AND canonical_model((SELECT MAX(json_extract(proxy.payload, '$.response_model')) FROM events AS proxy
                  WHERE proxy.response_id = events.response_id AND proxy.source = 'proxy'
                    AND proxy.id <= :through AND same_codex_response(proxy.payload, events.payload)
-                 HAVING COUNT(*) = 1) IN {selected}))""")
-        values["models"] = json.dumps(filters["model"])
+                 HAVING COUNT(*) = 1)) IN {selected}))""")
+        values["models"] = json.dumps(norm_models)
     if query:
         conditions.append("(" + " OR ".join(
             f"instr(lower(json_extract(payload, '$.{field}')), lower(:term)) > 0"
