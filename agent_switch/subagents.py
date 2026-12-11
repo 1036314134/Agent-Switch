@@ -23,6 +23,7 @@ from .codex_terminal_runner import run_codex_terminal_direct
 from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
+from .research_pipeline import ResearchPipelineManager
 from .subagent_isolation import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     QUARANTINE_POLICY_NOTICE,
@@ -42,11 +43,12 @@ from .telemetry import utc_now
 
 
 CLI_MODES_BY_PROTOCOL = {"openai": ("codex_cli", "codex_terminal"), "gemini": ("gemini_cli",)}
-PERMISSION_MODES = ("workspace_write", "full_access")
-PERMISSION_RANK = {"none": 0, "read_only": 1, "workspace_write": 2, "full_access": 3}
+PERMISSION_MODES = ("workspace_read", "workspace_write", "full_access")
+PERMISSION_RANK = {"none": 0, "read_only": 1, "workspace_read": 2, "workspace_write": 3, "full_access": 4}
 PERMISSION_LABELS = {
     "none": "纯文本推理",
     "read_only": "只读工作区",
+    "workspace_read": "工作区只读",
     "workspace_write": "工作区修改",
     "full_access": "完全访问 (Full Access)",
 }
@@ -257,6 +259,69 @@ def _normalize_domain_policy(domain: str, raw: dict | None) -> dict:
     }
 
 
+def _normalize_account_token(name: str | None) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(name or "").strip().lower())
+
+
+def _parse_reserve_quota(value, default: float = 0.0) -> float:
+    if value is None or value == "":
+        return float(default)
+    if isinstance(value, bool):
+        raise ValueError("保底保留额度必须是非负数字。")
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("保底保留额度必须是非负数字。") from None
+    if not (0.0 <= num <= 100000.0):
+        raise ValueError("保底保留额度需在 0 至 100000 美元之间（0 表示不启用保底限制）。")
+    return round(num, 2)
+
+
+def _lookup_known_balance_usd(state: dict, domain: str, node_name: str) -> float | None:
+    """Resolve most recent cached USD balance for a node from check-in site cards or check-in history (zero network calls)."""
+    norm_node = _normalize_account_token(node_name)
+    sites = state.get("sites") if isinstance(state.get("sites"), list) else []
+    matched_site_ids: set[str] = set()
+    best_bal: tuple[str, float] | None = None
+    for site in sites:
+        if not isinstance(site, dict):
+            continue
+        site_dom = extract_node_domain(site.get("base_url"))
+        norm_site = _normalize_account_token(site.get("name"))
+        same_account = bool(norm_node and norm_site and norm_node == norm_site)
+        same_dom_sub = bool(
+            site_dom and domain and _domain_matches(domain, site_dom)
+            and norm_node and norm_site and (norm_node in norm_site or norm_site in norm_node)
+        )
+        if not (same_account or same_dom_sub):
+            continue
+        sid = str(site.get("id") or "")
+        if sid:
+            matched_site_ids.add(sid)
+        lb = site.get("last_balance")
+        if isinstance(lb, dict) and str(lb.get("unit") or "USD").upper() == "USD":
+            amt = lb.get("amount")
+            if isinstance(amt, (int, float)) and not isinstance(amt, bool):
+                stamp = str(lb.get("checked_at") or "")
+                if best_bal is None or stamp >= best_bal[0]:
+                    best_bal = (stamp, round(float(amt), 2))
+    checkins = state.get("checkins") if isinstance(state.get("checkins"), list) else []
+    for rec in reversed(checkins):
+        if not isinstance(rec, dict):
+            continue
+        amt = rec.get("balance")
+        if not isinstance(amt, (int, float)) or isinstance(amt, bool):
+            continue
+        sid = str(rec.get("site_id") or "")
+        rec_name = _normalize_account_token(rec.get("site_name"))
+        if (sid and sid in matched_site_ids) or (norm_node and rec_name and norm_node == rec_name):
+            stamp = str(rec.get("balance_checked_at") or rec.get("timestamp") or "")
+            if best_bal is None or stamp > best_bal[0]:
+                best_bal = (stamp, round(float(amt), 2))
+            break
+    return best_bal[1] if best_bal is not None else None
+
+
 def _check_node_domain_compliance(
     node: dict,
     *,
@@ -267,8 +332,14 @@ def _check_node_domain_compliance(
     exclude_domains: list[str] | None = None,
     allowed_domains: list[str] | None = None,
     requested_skills: list[str] | None = None,
+    enforce_reserve: bool = True,
 ) -> str | None:
     domain = node.get("domain") or extract_node_domain(node.get("base_url", ""))
+    if enforce_reserve:
+        reserve = float(node.get("reserve_quota_usd") or 0.0)
+        known = node.get("known_balance_usd")
+        if reserve > 0 and isinstance(known, (int, float)) and known <= reserve:
+            return f"已知余额 (${known:.2f}) 低于或等于保底保留线 (${reserve:.2f})"
     if allowed_domains and not any(_domain_matches(domain, d) for d in allowed_domains):
         return f"不在指定允许域名（{', '.join(allowed_domains)}）范围内"
     if exclude_domains and any(_domain_matches(domain, d) for d in exclude_domains):
@@ -391,13 +462,17 @@ def _requested_node_permission(data: dict, current: str) -> str:
     if "max_permission_mode" in data:
         mode = str(data["max_permission_mode"] or "").strip()
         if mode not in PERMISSION_MODES:
-            raise ValueError("最高允许权限必须是 workspace_write 或 full_access。")
+            raise ValueError("最高允许权限必须是 workspace_read、workspace_write 或 full_access。")
         return mode
     if "allow_tools" in data:
         if not isinstance(data["allow_tools"], bool):
             raise ValueError("工具权限设置必须是布尔值。")
-        return _resolve_node_max_permission(data)
+        return _resolve_node_permission_legacy(data)
     return current
+
+
+def _resolve_node_permission_legacy(data: dict) -> str:
+    return _resolve_node_max_permission(data)
 
 
 def _node_enabled(data: dict, default: bool, mode: str) -> bool:
@@ -406,7 +481,7 @@ def _node_enabled(data: dict, default: bool, mode: str) -> bool:
         raise ValueError("启用开关必须是布尔值。")
     if mode not in PERMISSION_MODES:
         if data.get("enabled") is True:
-            raise ValueError("此节点使用旧权限，请先选择 workspace_write 或 full_access 再启用。")
+            raise ValueError("此节点使用旧权限，请先选择 workspace_read、workspace_write 或 full_access 再启用。")
         return False
     return enabled
 
@@ -498,6 +573,7 @@ class SubagentManager:
         self._closing = False
         self._init_db()
         self._prune_finished_runs()
+        self.pipelines = ResearchPipelineManager(self)
 
     @contextmanager
     def _connect(self):
@@ -718,6 +794,11 @@ class SubagentManager:
             max_perm = _resolve_node_max_permission(cfg, new_node=new_node)
             domain = extract_node_domain(prov["base_url"])
             domain_policy = _normalize_domain_policy(domain, domain_rules.get(domain))
+            try:
+                reserve_usd = _parse_reserve_quota(cfg.get("reserve_quota_usd", 0.0))
+            except ValueError:
+                reserve_usd = 0.0
+            known_bal = _lookup_known_balance_usd(state, domain, prov["name"])
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -743,6 +824,9 @@ class SubagentManager:
                 "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or _default_concurrency(api_mode)))),
                 "priority": max(1, min(999, int(cfg.get("priority") or 50))),
                 "cooldown_seconds": max(5, min(600, int(cfg.get("cooldown_seconds") or 60))),
+                "reserve_quota_usd": reserve_usd,
+                "known_balance_usd": known_bal,
+                "reserve_blocked": bool(reserve_usd > 0 and known_bal is not None and known_bal <= reserve_usd),
                 "max_permission_mode": max_perm,
                 "permission_review_required": max_perm not in PERMISSION_MODES,
                 "allow_tools": max_perm in PERMISSION_MODES,
@@ -764,6 +848,11 @@ class SubagentManager:
             max_perm = _resolve_node_max_permission({**ep, **cfg})
             domain = extract_node_domain(ep["base_url"])
             domain_policy = _normalize_domain_policy(domain, domain_rules.get(domain))
+            try:
+                reserve_usd = _parse_reserve_quota(cfg.get("reserve_quota_usd", ep.get("reserve_quota_usd", 0.0)))
+            except ValueError:
+                reserve_usd = 0.0
+            known_bal = _lookup_known_balance_usd(state, domain, ep["name"])
             with self._lock:
                 active = self._active_slots.get(node_id, 0)
                 queued = self._queued_counts.get(node_id, 0)
@@ -789,6 +878,9 @@ class SubagentManager:
                 "max_concurrency": max(1, min(16, int(cfg.get("max_concurrency") or ep.get("max_concurrency") or _default_concurrency(api_mode)))),
                 "priority": max(1, min(999, int(cfg.get("priority") or ep.get("priority") or 50))),
                 "cooldown_seconds": max(5, min(600, int(cfg.get("cooldown_seconds") or 60))),
+                "reserve_quota_usd": reserve_usd,
+                "known_balance_usd": known_bal,
+                "reserve_blocked": bool(reserve_usd > 0 and known_bal is not None and known_bal <= reserve_usd),
                 "max_permission_mode": max_perm,
                 "permission_review_required": max_perm not in PERMISSION_MODES,
                 "allow_tools": max_perm in PERMISSION_MODES,
@@ -1154,6 +1246,7 @@ class SubagentManager:
                 raise ValueError("熔断冷却时间需在 5 至 600 秒之间。")
             max_perm = _requested_node_permission(data, node["max_permission_mode"])
             enabled = _node_enabled(data, enabled, max_perm)
+            reserve_usd = _parse_reserve_quota(data.get("reserve_quota_usd", node.get("reserve_quota_usd", 0.0)))
             tags = _clean_tags(data.get("tags", node["tags"]))
             entry = {
                 "enabled": enabled,
@@ -1165,6 +1258,7 @@ class SubagentManager:
                 "max_concurrency": max_conc,
                 "priority": priority,
                 "cooldown_seconds": cooldown,
+                "reserve_quota_usd": reserve_usd,
                 "max_permission_mode": max_perm,
                 "allow_tools": max_perm != "none",
             }
@@ -1246,6 +1340,7 @@ class SubagentManager:
                 "has_key": True,
             }
             pool_models = _resolve_ordered_models(model_list(model, extra_models), old_rule)
+            reserve_usd = _parse_reserve_quota(data.get("reserve_quota_usd", old_rule.get("reserve_quota_usd", 0.0)))
             pool_entry = {
                 "enabled": enabled,
                 "api_mode": api_mode,
@@ -1256,6 +1351,7 @@ class SubagentManager:
                 "max_concurrency": max(1, min(16, int(max_concurrency))),
                 "priority": max(1, min(999, int(data.get("priority", old_rule.get("priority")) or 50))),
                 "cooldown_seconds": max(5, min(600, int(data.get("cooldown_seconds", old_rule.get("cooldown_seconds")) or 60))),
+                "reserve_quota_usd": reserve_usd,
                 "max_permission_mode": max_perm,
                 "allow_tools": max_perm != "none",
             }
@@ -1308,6 +1404,72 @@ class SubagentManager:
         self._broadcast("pool_updated", {"node_id": node_id})
         return {"pool": self.list_pool(), "hidden_pool": self.list_hidden_pool(), "message": "节点冷却状态已重置。"}
 
+    def batch_enable_pool_nodes(self, data: dict) -> dict:
+        """Enable multiple unhidden pool nodes (e.g. all Gemini providers) without sending any upstream requests."""
+        protocol = str(data.get("protocol") or "").strip().lower() or None
+        if protocol and protocol not in ("openai", "gemini", "all"):
+            raise ValueError("批量启用协议仅支持 openai、gemini 或 all。")
+        if protocol == "all":
+            protocol = None
+        raw_ids = data.get("node_ids")
+        wanted_ids = {str(x).strip() for x in raw_ids if str(x).strip()} if isinstance(raw_ids, list) else None
+        req_perm = data.get("max_permission_mode")
+        if req_perm is not None:
+            req_perm = str(req_perm).strip()
+            if req_perm not in PERMISSION_MODES:
+                raise ValueError("权限模式仅支持 workspace_read、workspace_write 或 full_access。")
+        enabled_names: list[str] = []
+        with self.store.lock:
+            pool = self.list_pool(include_hidden=False)
+            updates: dict[str, dict] = {}
+            for node in pool:
+                if wanted_ids is not None and node["node_id"] not in wanted_ids:
+                    continue
+                if protocol and node["protocol"] != protocol:
+                    continue
+                if node.get("permission_review_required") and not req_perm:
+                    continue
+                target_perm = req_perm or node["max_permission_mode"]
+                if target_perm not in PERMISSION_MODES:
+                    continue
+                if node["enabled"] and node["max_permission_mode"] == target_perm:
+                    continue
+                updates[node["node_id"]] = {
+                    "enabled": True,
+                    "api_mode": node["api_mode"],
+                    "model": node["model"],
+                    "model_priority": list(node["available_models"]),
+                    "effort": node["effort"],
+                    "tags": list(node["tags"]),
+                    "max_concurrency": node["max_concurrency"],
+                    "priority": node["priority"],
+                    "cooldown_seconds": node["cooldown_seconds"],
+                    "reserve_quota_usd": node.get("reserve_quota_usd", 0.0),
+                    "max_permission_mode": target_perm,
+                    "allow_tools": True,
+                }
+                enabled_names.append(node["name"])
+            if updates:
+                def mutate(s):
+                    pmap = s["settings"].setdefault("subagent_pool", {})
+                    for nid, entry in updates.items():
+                        pmap[nid] = entry
+                self.store.update(mutate)
+        if updates:
+            self._broadcast("pool_updated", {"batch_enabled": len(enabled_names)})
+        msg = (
+            f"已批量启用 {len(enabled_names)} 个公益站节点（{', '.join(enabled_names[:5])}{' 等' if len(enabled_names) > 5 else ''}）。"
+            if enabled_names else "符合条件的公益站节点均已处于启用状态。"
+        )
+        return {
+            "enabled_count": len(enabled_names),
+            "enabled_names": enabled_names,
+            "pool": self.list_pool(),
+            "hidden_pool": self.list_hidden_pool(),
+            "domain_policies": self.list_domain_policies(),
+            "message": msg,
+        }
+
     # --- Run Persistence & Querying ---
 
     @staticmethod
@@ -1339,6 +1501,18 @@ class SubagentManager:
         data["exclude_domains"] = _clean_domain_list(routing_obj.get("exclude_domains", []))
         data["allowed_domains"] = _clean_domain_list(routing_obj.get("allowed_domains", []))
         data["skills"] = _clean_skill_names(routing_obj.get("skills", []))
+        data["preferred_protocol"] = routing_obj.get("preferred_protocol")
+        verdict = data.get("status") or "pending"
+        if verdict == "completed" and isinstance(parsed_iso, dict):
+            vr = parsed_iso.get("verification_report") if isinstance(parsed_iso.get("verification_report"), dict) else {}
+            sa = parsed_iso.get("scope_audit") if isinstance(parsed_iso.get("scope_audit"), dict) else {}
+            if vr.get("configured") and vr.get("all_passed") is False:
+                verdict = "completed_with_warnings"
+            elif sa.get("out_of_scope_files"):
+                verdict = "completed_with_warnings"
+            elif vr.get("configured") and vr.get("all_passed") is True:
+                verdict = "verified"
+        data["delivery_verdict"] = verdict
         return data
 
     def _add_step(self, run_id: str, kind: str, title: str, detail: str = ""):
@@ -1537,6 +1711,7 @@ class SubagentManager:
             "available_skills": self.list_available_skills(),
             "runs": runs_data["runs"],
             "settings": self.get_settings(),
+            "research_pipelines": self.pipelines.snapshot(),
             "counts": {**runs_data["counts"], "enabled_nodes": len(enabled_nodes), "idle_nodes": idle_nodes},
         }
 
@@ -1553,6 +1728,8 @@ class SubagentManager:
 
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
                      exclude: set[str] | None = None,
+                     prefer_exclude_nodes: set[str] | list[str] | None = None,
+                     preferred_protocol: str | None = None,
                      min_permission: str = "workspace_write",
                      api_mode: str | None = None,
                      task_category: str | None = None,
@@ -1593,6 +1770,7 @@ class SubagentManager:
                 exclude_domains=exclude_domains,
                 allowed_domains=allowed_domains,
                 requested_skills=requested_skills,
+                enforce_reserve=False,
             )
             if violation:
                 raise ValueError(f"节点「{node['name']}」不满足域名限制策略：{violation}。")
@@ -1619,6 +1797,7 @@ class SubagentManager:
                 exclude_domains=exclude_domains,
                 allowed_domains=allowed_domains,
                 requested_skills=requested_skills,
+                enforce_reserve=True,
             )
             if violation:
                 dom_key = cand.get("domain") or cand["name"]
@@ -1630,6 +1809,15 @@ class SubagentManager:
             cat_note = f"（任务分类：{TASK_CATEGORY_LABELS.get(task_category, task_category)}）" if task_category else ""
             raise ValueError(f"没有符合当前任务限制策略的可用公益站{cat_note}。已跳过：{reasons}。")
         candidates = compliant
+        if prefer_exclude_nodes:
+            avoid = set(prefer_exclude_nodes)
+            distinct = [n for n in candidates if n["node_id"] not in avoid and n["name"] not in avoid]
+            if distinct:
+                candidates = distinct
+        if preferred_protocol in ("openai", "gemini"):
+            proto_matches = [n for n in candidates if n["protocol"] == preferred_protocol]
+            if proto_matches:
+                candidates = proto_matches
         if api_mode:
             mode_matches = [n for n in candidates if n["api_mode"] == api_mode]
             if mode_matches:
@@ -1700,9 +1888,10 @@ class SubagentManager:
         return healthy[0], skipped_notes
 
     @staticmethod
-    def _workspace_lock_key(workspace_dir: str | None, task_category: str | None) -> str | None:
-        """Serialize potentially mutating tasks targeting the same workspace directory while allowing parallel research reads."""
-        if not workspace_dir or task_category == "research":
+    def _workspace_lock_key(workspace_dir: str | None, task_category: str | None,
+                            permission_mode: str | None = None) -> str | None:
+        """Serialize potentially mutating tasks targeting the same workspace directory while allowing parallel read-only/research runs."""
+        if not workspace_dir or task_category == "research" or permission_mode == "workspace_read":
             return None
         if task_category in ("coding", "drawing", "writing", "general"):
             return os.path.normcase(str(Path(workspace_dir).resolve()))
@@ -1781,6 +1970,8 @@ class SubagentManager:
 
     def spawn(self, *, title: str, prompt: str, role: str = "Worker", node_id: str | None = None,
               model: str | None = None, effort: str | None = None, tags: list[str] | None = None,
+              preferred_protocol: str | None = None,
+              prefer_exclude_nodes: list[str] | set[str] | None = None,
               task_category: str | None = None,
               exclude_domains: list[str] | str | None = None,
               allowed_domains: list[str] | str | None = None,
@@ -1817,7 +2008,7 @@ class SubagentManager:
             permission_mode = settings["default_permission_mode"]
         permission_mode = str(permission_mode).strip()
         if permission_mode not in PERMISSION_MODES:
-            raise ValueError("权限模式仅支持 workspace_write 或 full_access。")
+            raise ValueError("权限模式仅支持 workspace_read、workspace_write 或 full_access。")
         verify_cmds = to_string_list(verification_commands)[:16]
         requested_quarantine = str(quarantine_dir or "").strip()
         custom_quarantine = bool(requested_quarantine and Path(requested_quarantine) != self.quarantine_root)
@@ -1864,9 +2055,16 @@ class SubagentManager:
             "allowed_domains": cleaned_allowed_domains,
             "requested_skills": resolved_skill_names,
         }
+        norm_pref_proto = str(preferred_protocol).strip().lower() if preferred_protocol and str(preferred_protocol).strip() else None
+        if norm_pref_proto == "any":
+            norm_pref_proto = None
+        if norm_pref_proto and norm_pref_proto not in ("openai", "gemini"):
+            raise ValueError("偏好协议仅支持 openai、gemini 或 any。")
         chosen = self._select_node(
             node_id=str(node_id).strip() if explicit_node else None,
             tags=cleaned_tags,
+            prefer_exclude_nodes=prefer_exclude_nodes,
+            preferred_protocol=norm_pref_proto,
             min_permission=permission_mode,
             **compliance_kwargs,
         )
@@ -1946,6 +2144,7 @@ class SubagentManager:
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
             "skills": resolved_skill_names,
+            "preferred_protocol": norm_pref_proto,
         }
         now = utc_now()
         with self._connect() as db:
@@ -2367,14 +2566,18 @@ class SubagentManager:
         origin_node_name = node["name"]
         failover_source: str | None = None
         tried_nodes: set[str] = {node["node_id"]}
-        ws_key = self._workspace_lock_key(workspace_dir, task_category)
+        ws_key = self._workspace_lock_key(workspace_dir, task_category, permission_mode)
         iso_enabled = bool(isolation_cfg.get("enabled"))
         node_contract_injected = bool(isolation_cfg.get("contract_injected"))
+        snapshot_refreshed = False
         try:
             while True:
                 acquired_node_id = current_node["node_id"]
                 self._acquire_slot(run_id, current_node, permission_mode, cancel_event, ws_key=ws_key)
                 try:
+                    if not snapshot_refreshed and iso_enabled and workspace_dir:
+                        isolation_cfg["git_before"] = capture_git_snapshot(workspace_dir)
+                        snapshot_refreshed = True
                     reset_attempt_usage()
                     domain_no_contract = bool((current_node.get("domain_policy") or {}).get("disable_output_contract", False))
                     attempt_prompt, node_contract_injected = compile_prompt_with_contract(
@@ -2633,6 +2836,10 @@ class SubagentManager:
                 self._reclaim_done_events()
 
     def close(self):
+        try:
+            self.pipelines.close()
+        except Exception:
+            pass
         with self._sched_cond:
             self._closing = True
             pending = [self._done_events[rid] for rid in self._active_workers]

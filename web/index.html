@@ -149,6 +149,7 @@
           <div class="switch-bar">
             <div class="switch-tabs" role="tablist" aria-label="Subagent 调度视图">
               <button role="tab" id="sa-monitor-tab" aria-controls="sa-monitor-pane" aria-selected="true">成员监控</button>
+              <button role="tab" id="sa-pipeline-tab" aria-controls="sa-pipeline-pane" aria-selected="false" tabindex="-1">科研流水线 <span id="sa-pipeline-active-badge"></span></button>
               <button role="tab" id="sa-pool-tab" aria-controls="sa-pool-pane" aria-selected="false" tabindex="-1">公益站链接池 <span id="sa-pool-enabled-badge"></span></button>
               <button role="tab" id="sa-mcp-tab" aria-controls="sa-mcp-pane" aria-selected="false" tabindex="-1">客户端接入 (MCP)</button>
             </div>
@@ -173,10 +174,37 @@
               </section>
             </div>
           </div>
+          <div role="tabpanel" id="sa-pipeline-pane" aria-labelledby="sa-pipeline-tab" tabindex="0" hidden>
+            <div class="switch-pane-toolbar">
+              <div>
+                <h2>模块化科研与自动成文流水线</h2>
+                <p class="muted" id="sa-pipeline-pool-banner">基于八大原子科研模块（文献、蓝图、实验、异站审计、串/并行撰稿、双轨制图、双盲挑刺、满页排版归档）自由拼装。</p>
+              </div>
+              <div class="heading-actions">
+                <button class="button" id="sa-pipeline-enable-gemini-button" hidden>一键启用 Gemini 节点</button>
+                <button class="button" id="sa-pipeline-new-tpl-button">＋ 新建自定义流水线</button>
+                <button class="button primary" id="sa-pipeline-start-button">▶ 启动科研流水线</button>
+              </div>
+            </div>
+            <div class="sa-tpl-grid" id="sa-pipeline-templates"></div>
+            <div class="sa-pipeline-grid">
+              <aside class="panel sa-pipe-list-panel" aria-label="科研流水线运行列表">
+                <div class="sa-pipe-list-head">
+                  <h3>流水线运行记录</h3>
+                  <button type="button" class="button subtle compact" id="sa-pipeline-clear-button">清理已结束</button>
+                </div>
+                <div class="sa-pipe-list" id="sa-pipeline-list"></div>
+              </aside>
+              <section class="panel sa-pipe-detail-panel" aria-label="流水线阶段进度与产物详情">
+                <div id="sa-pipeline-detail"></div>
+              </section>
+            </div>
+          </div>
           <div role="tabpanel" id="sa-pool-pane" aria-labelledby="sa-pool-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar">
               <h2>可选公益站与服务商链接 <span id="sa-pool-count"></span></h2>
               <div class="heading-actions">
+                <button class="button" id="sa-pool-enable-gemini-button" hidden>一键启用 Gemini 服务商</button>
                 <button class="button" id="sa-domain-policy-button">域名限制策略 <span id="sa-domain-policy-badge"></span></button>
                 <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
               </div>

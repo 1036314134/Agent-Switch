@@ -71,6 +71,8 @@ def _terminal_args(prefix, workspace, permission, prompt, task_dir, cleanup, no_
         args.append("--no-daemon")
     if permission == "full_access":
         args.append("--dangerously-bypass-approvals-and-sandbox")
+    elif permission == "workspace_read":
+        args.extend(["-s", "read-only"])
     else:
         args.extend(["-s", "workspace-write"])
     args.append("--")
@@ -108,8 +110,8 @@ def run_codex_terminal_direct(
     """Run an interactive CLI in a fresh Windows console, without shell or stdio redirection."""
     if os.name != "nt":
         raise ValueError("Codex 可见终端模式需要 Windows 桌面。")
-    if permission_mode not in ("workspace_write", "full_access"):
-        raise ValueError("Codex 可见终端仅支持工作区修改或完全访问。")
+    if permission_mode not in ("workspace_read", "workspace_write", "full_access"):
+        raise ValueError("Codex 可见终端仅支持工作区只读、工作区修改或完全访问。")
     if workspace_dir and not Path(workspace_dir).is_dir():
         raise ValueError("Codex 可见终端的工作目录不存在。")
     if permission_mode == "workspace_write" and not workspace_dir:

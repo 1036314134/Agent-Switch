@@ -1,0 +1,2383 @@
+"""Modular, customizable Research & Paper Automation Pipeline engine built on SubagentManager."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+from .storage import atomic_write
+from .subagent_isolation import safe_file_token
+from .telemetry import utc_now
+
+
+WRITING_MODES = ("serial", "parallel", "single_pass")
+WRITING_MODE_LABELS = {
+    "serial": "串行逐章精写（单写作节点友好，上下文前后承接最稳）",
+    "parallel": "骨架先行 + 多站并发撰稿（需多个写作节点，速度更快）",
+    "single_pass": "整稿单次连贯撰稿（适合短篇、单节补写或定向改写）",
+}
+REVIEW_MODES = ("dual_blind", "single")
+FIGURE_MODES = ("three_stage", "single_stage")
+FIGURE_TRACKS = ("data_eps", "concept_pptx")
+PIPELINE_ACTIVE_STATUSES = ("pending", "running", "cancelling")
+PIPELINE_TERMINAL_STATUSES = ("completed", "completed_with_warnings", "failed", "cancelled")
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+DEFAULT_SECTIONS = [
+    {
+        "key": "problem_method",
+        "title": "Problem Formulation & Proposed Method",
+        "label": "问题形式化定义与核心方法（骨架章）",
+        "guidance": "率先确立并严格锁定全文统一的数学符号、问题形式化定义、方法核心机制、模块真名与算法伪代码框。",
+    },
+    {
+        "key": "intro_related",
+        "title": "Introduction & Related Work",
+        "label": "引言与相关工作",
+        "guidance": "紧扣痛点动机、现有文献局限与本文贡献边界，所有术语和符号严格承接已定稿的方法骨架章。",
+    },
+    {
+        "key": "theory_experiments",
+        "title": "Theoretical Analysis & Experimental Evaluation",
+        "label": "理论性质分析与实验评估",
+        "guidance": "给出严密理论性质/复杂度推导，并严格依据工作区真实实验结果表撰写实验设置、主结果、消融与参数分析，严禁编造任何未实测数值。",
+    },
+    {
+        "key": "abstract_conclusion",
+        "title": "Abstract & Conclusion",
+        "label": "摘要、结论与全文统稿衔接",
+        "guidance": "统揽已定稿各章节，提炼精准紧凑的摘要与结论，检查章节过渡衔接并拼合完整手稿。",
+    },
+]
+
+ATOMIC_MODULES: dict[str, dict] = {
+    "lit_survey": {
+        "id": "lit_survey",
+        "code": "M1",
+        "name": "文献调研与对比矩阵",
+        "task_category": "research",
+        "default_permission": "full_access",
+        "preferred_protocol": "any",
+        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "recommended_skills": ["academic-research-suite"],
+        "uses_code_workspace": False,
+        "artifact_file": "01_literature_survey.md",
+        "description": "检索高水平顶会/顶刊正式发表文献（优先目标会议自身论文，非必要不引 arXiv），提炼研究空白、方法对比矩阵与候选 BibTeX。",
+    },
+    "blueprint_spec": {
+        "id": "blueprint_spec",
+        "code": "M2",
+        "name": "方案构思与全文蓝图",
+        "task_category": "research",
+        "default_permission": "workspace_read",
+        "preferred_protocol": "openai",
+        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "recommended_skills": ["paper-workflow"],
+        "uses_code_workspace": False,
+        "artifact_file": "02_blueprint.md",
+        "description": "围绕核心科学问题确立方法创新点、全局统一数学符号表（Notation Table）、章节篇幅预算、图表与实验清单。",
+    },
+    "code_experiment": {
+        "id": "code_experiment",
+        "code": "M3",
+        "name": "代码实现与实验跑数",
+        "task_category": "coding",
+        "default_permission": "full_access",
+        "preferred_protocol": "openai",
+        "auto_exclude_domains": [],
+        "recommended_skills": ["paper-workflow"],
+        "uses_code_workspace": True,
+        "artifact_file": "03_experiment_report.md",
+        "description": "在内层代码仓库实现核心算法、复现对比基线、运行评测与消融实验（优先路由至 AgentRouter 等编程站点），汇总实测指标。",
+    },
+    "data_audit": {
+        "id": "data_audit",
+        "code": "M4",
+        "name": "代码与数据独立审计",
+        "task_category": "coding",
+        "default_permission": "workspace_read",
+        "preferred_protocol": "any",
+        "auto_exclude_domains": [],
+        "recommended_skills": [],
+        "uses_code_workspace": True,
+        "artifact_file": "04_data_audit.md",
+        "description": "强制优先切换至另一公益站节点并以原生只读沙盒核查数据泄漏、随机种子、指标计算脚本与实验真值一致性；发现实质硬伤可自动打回返修。",
+    },
+    "section_writer": {
+        "id": "section_writer",
+        "code": "M5",
+        "name": "分章节主笔撰稿",
+        "task_category": "writing",
+        "default_permission": "workspace_write",
+        "preferred_protocol": "any",
+        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "recommended_skills": ["paper-workflow"],
+        "uses_code_workspace": False,
+        "artifact_file": "05_manuscript_draft.md",
+        "description": "真正的论文主笔模块：支持「串行逐章精写」（单节点友好，默认）、「骨架先行+并发撰稿」或「单次整稿」，写完自动过本地术语红黑榜门禁。",
+    },
+    "figure_builder": {
+        "id": "figure_builder",
+        "code": "M6",
+        "name": "双轨学术制图闭环",
+        "task_category": "drawing",
+        "default_permission": "full_access",
+        "preferred_protocol": "gemini",
+        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "recommended_skills": ["paper-workflow", "scientific-visualization"],
+        "uses_code_workspace": False,
+        "artifact_file": "06_figures_manifest.md",
+        "description": "支持实验统计图（纯矢量 .eps）与方法架构图（成对 .pptx + .eps），可执行「构图规范 → 脚本生图 → 视觉复检精修」三步跨模型接力。",
+    },
+    "cross_review": {
+        "id": "cross_review",
+        "code": "M7",
+        "name": "跨模型双盲审稿挑刺",
+        "task_category": "research",
+        "default_permission": "workspace_read",
+        "preferred_protocol": "any",
+        "auto_exclude_domains": ["agentrouter.org"],
+        "recommended_skills": ["academic-research-suite"],
+        "uses_code_workspace": False,
+        "artifact_file": "07_cross_review.md",
+        "description": "以原生只读沙盒启动「数理推导与反例防御官」+「顶会叙事与一致性审稿官」双盲挑刺，按实质硬伤 / 审稿攻击面 / 保守建议三级附行号输出。",
+    },
+    "typeset_archive": {
+        "id": "typeset_archive",
+        "code": "M8",
+        "name": "返修定稿与满页排版归档",
+        "task_category": "writing",
+        "default_permission": "full_access",
+        "preferred_protocol": "any",
+        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "recommended_skills": ["paper-workflow"],
+        "uses_code_workspace": False,
+        "artifact_file": "08_final_delivery.md",
+        "description": "逐条闭环修复双盲审稿硬伤，编译并核验版面饱满度（每段末行≥50%行宽、写满规定页数），按当日递增版本归档旧稿并清理编译缓存。",
+    },
+    "custom_task": {
+        "id": "custom_task",
+        "code": "M9",
+        "name": "自定义扩展模块",
+        "task_category": "general",
+        "default_permission": "workspace_write",
+        "preferred_protocol": "any",
+        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "recommended_skills": [],
+        "uses_code_workspace": False,
+        "artifact_file": "09_custom_output.md",
+        "description": "自由编写提示词、分类、沙盒权限与偏好协议的自定义流水线环节，可插入任意阶段。",
+    },
+}
+
+BUILTIN_TEMPLATES: list[dict] = [
+    {
+        "id": "preset_full_paper",
+        "name": "从零到完整论文全自动流水线",
+        "description": "文献调研 → 全文蓝图与符号表 → 代码实验 → 异站数据审计 → 串行/并发分章撰稿 → 学术制图 → 双盲挑刺 → 返修排版归档",
+        "builtin": True,
+        "default_writing_mode": "serial",
+        "stages": [
+            {
+                "stage_id": "s1_lit",
+                "title": "选题文献调研与对比矩阵",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m1", "module_id": "lit_survey", "preferred_protocol": "any", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s2_blueprint",
+                "title": "创新方案构思与全文符号蓝图",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m2", "module_id": "blueprint_spec", "preferred_protocol": "openai", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s3_exp",
+                "title": "算法代码实现与实验跑数",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m3", "module_id": "code_experiment", "preferred_protocol": "openai", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s4_audit",
+                "title": "异站只读代码与实验真值审计",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m4", "module_id": "data_audit", "preferred_protocol": "any", "max_repair_rounds": 1}],
+            },
+            {
+                "stage_id": "s5_write",
+                "title": "分章节主笔撰稿（含术语红黑榜门禁）",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m5", "module_id": "section_writer", "preferred_protocol": "any", "writing_mode": "serial", "enable_banlist_gate": True, "max_repair_rounds": 1}],
+            },
+            {
+                "stage_id": "s6_fig",
+                "title": "双轨学术制图闭环",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m6", "module_id": "figure_builder", "preferred_protocol": "gemini", "figure_mode": "three_stage", "figure_track": "data_eps", "max_repair_rounds": 1}],
+            },
+            {
+                "stage_id": "s7_review",
+                "title": "跨模型双盲审稿与理论挑刺",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m7", "module_id": "cross_review", "preferred_protocol": "any", "review_mode": "dual_blind", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s8_finalize",
+                "title": "返修定稿与满页排版归档",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m8", "module_id": "typeset_archive", "preferred_protocol": "any", "enable_layout_gate": True, "enable_version_archive": True, "max_repair_rounds": 1}],
+            },
+        ],
+    },
+    {
+        "id": "preset_exp_to_paper",
+        "name": "已有实验 → 自动成文与排版流水线",
+        "description": "适合代码与实验数据已就绪：提炼蓝图与符号表 → 核对实验真值 → 串行(可切并发)分章撰稿 → 制图 → 双盲挑刺 → 返修归档",
+        "builtin": True,
+        "default_writing_mode": "serial",
+        "stages": [
+            {
+                "stage_id": "s1_blueprint",
+                "title": "提炼全文蓝图与统一数学符号表",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m2", "module_id": "blueprint_spec", "preferred_protocol": "openai", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s2_audit",
+                "title": "核对现有代码与实验结果真值",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m4", "module_id": "data_audit", "preferred_protocol": "any", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s3_write",
+                "title": "分章节主笔撰稿（默认串行逐章精写）",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m5", "module_id": "section_writer", "preferred_protocol": "any", "writing_mode": "serial", "enable_banlist_gate": True, "max_repair_rounds": 1}],
+            },
+            {
+                "stage_id": "s4_fig",
+                "title": "实验统计图与方法插图制作",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m6", "module_id": "figure_builder", "preferred_protocol": "gemini", "figure_mode": "three_stage", "figure_track": "data_eps", "max_repair_rounds": 1}],
+            },
+            {
+                "stage_id": "s5_review",
+                "title": "跨模型双盲审稿挑刺",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m7", "module_id": "cross_review", "preferred_protocol": "any", "review_mode": "dual_blind", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s6_finalize",
+                "title": "返修收口与满页版本归档",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m8", "module_id": "typeset_archive", "preferred_protocol": "any", "enable_layout_gate": True, "enable_version_archive": True, "max_repair_rounds": 1}],
+            },
+        ],
+    },
+    {
+        "id": "preset_draft_polish",
+        "name": "论文初稿双盲挑刺与精修排版流水线",
+        "description": "适合已有初稿或审稿返修：跨模型双盲挑刺 → 定向改写与术语红黑榜清理 → 满页排版核验与按日版本归档",
+        "builtin": True,
+        "default_writing_mode": "single_pass",
+        "stages": [
+            {
+                "stage_id": "s1_review",
+                "title": "跨模型双盲审稿与理论漏洞挑刺",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m7", "module_id": "cross_review", "preferred_protocol": "any", "review_mode": "dual_blind", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s2_rewrite",
+                "title": "定向改写与术语红黑榜清零",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m5", "module_id": "section_writer", "preferred_protocol": "any", "writing_mode": "single_pass", "enable_banlist_gate": True, "max_repair_rounds": 1}],
+            },
+            {
+                "stage_id": "s3_finalize",
+                "title": "版面饱满度收口与版本归档",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m8", "module_id": "typeset_archive", "preferred_protocol": "any", "enable_layout_gate": True, "enable_version_archive": True, "max_repair_rounds": 1}],
+            },
+        ],
+    },
+    {
+        "id": "preset_code_audit",
+        "name": "实验攻坚与异站独立审计闭环",
+        "description": "实验与指标方案设计 → 编程公益站（如 AgentRouter）代码实现与跑数 → 异站只读审计（发现硬伤自动回修闭环）",
+        "builtin": True,
+        "default_writing_mode": "serial",
+        "stages": [
+            {
+                "stage_id": "s1_plan",
+                "title": "实验协议、基线与评测指标设计",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m2", "module_id": "blueprint_spec", "preferred_protocol": "openai", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s2_code",
+                "title": "算法实现与实验脚本执行",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m3", "module_id": "code_experiment", "preferred_protocol": "openai", "max_repair_rounds": 0}],
+            },
+            {
+                "stage_id": "s3_audit",
+                "title": "异站只读审计与自动返修闭环",
+                "parallel": False,
+                "checkpoint_after": False,
+                "steps": [{"step_id": "step_m4", "module_id": "data_audit", "preferred_protocol": "any", "max_repair_rounds": 1}],
+            },
+        ],
+    },
+]
+
+
+class PipelineCancelled(RuntimeError):
+    pass
+
+
+def _clip(text: str | None, limit: int = 300) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = text.strip()
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _find_python_interpreter() -> list[str] | None:
+    """Locate a real Python interpreter for external gate scripts (safe even inside PyInstaller frozen exe)."""
+    if not getattr(sys, "frozen", False) and sys.executable and Path(sys.executable).is_file():
+        return [sys.executable]
+    for candidate in ("python", "python3"):
+        found = shutil.which(candidate)
+        if found and "WindowsApps" not in found:
+            return [found]
+    if os.name == "nt":
+        py_launcher = shutil.which("py")
+        if py_launcher:
+            return [py_launcher, "-3"]
+    return None
+
+
+def _reject_linked_ancestors(target: Path, *, stop: Path | None = None):
+    stop_resolved = stop.resolve(strict=False) if stop is not None else None
+    chain: list[Path] = []
+    cur = target
+    while True:
+        chain.append(cur)
+        if stop_resolved is not None and os.path.normcase(str(cur)) == os.path.normcase(str(stop_resolved)):
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    for p in reversed(chain):
+        if stop_resolved is not None and os.path.normcase(str(p)) == os.path.normcase(str(stop_resolved)):
+            continue
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & reparse_flag):
+            raise ValueError("工作区流水线目录不能使用符号链接或目录联接。")
+
+
+def _write_pipeline_file(target: Path, content: str, *, boundary: Path) -> str:
+    resolved_boundary = boundary.resolve(strict=False)
+    _reject_linked_ancestors(target.parent, stop=resolved_boundary)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _reject_linked_ancestors(target, stop=resolved_boundary)
+    atomic_write(target, content.encode("utf-8"))
+    return str(target)
+
+
+def _read_text_safe(path_str: str | Path | None, max_chars: int = 16000) -> str:
+    if not path_str:
+        return ""
+    p = Path(path_str)
+    if not p.is_file() or p.is_symlink():
+        return ""
+    try:
+        raw = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return raw if len(raw) <= max_chars else (raw[:max_chars] + "\n...[已截断]...")
+
+
+def _extract_tagged_json(text: str, tag_name: str) -> dict | None:
+    pattern = re.compile(rf"<{re.escape(tag_name)}>\s*(\{{.*?\}})\s*</{re.escape(tag_name)}>", re.S)
+    matches = list(pattern.finditer(text or ""))
+    if not matches:
+        return None
+    try:
+        obj = json.loads(matches[-1].group(1))
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def _normalize_step(raw: dict, idx: int) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("流水线步骤配置必须是对象。")
+    mod_id = str(raw.get("module_id") or "").strip()
+    if mod_id not in ATOMIC_MODULES:
+        raise ValueError(f"未知的科研模块类型「{mod_id}」。可选：{', '.join(ATOMIC_MODULES)}。")
+    meta = ATOMIC_MODULES[mod_id]
+    step_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw.get("step_id") or f"step_{idx + 1}_{mod_id}").strip())[:48] or f"step_{idx + 1}"
+    title = _clip(str(raw.get("title") or meta["name"]).strip() or meta["name"], 100)
+    pref_proto = str(raw.get("preferred_protocol") or meta["preferred_protocol"] or "any").strip().lower()
+    if pref_proto not in ("any", "openai", "gemini"):
+        raise ValueError("步骤偏好协议仅支持 any、openai 或 gemini。")
+    w_mode = str(raw.get("writing_mode") or "serial").strip().lower()
+    if w_mode not in WRITING_MODES:
+        raise ValueError(f"写作模式仅支持 {', '.join(WRITING_MODES)}。")
+    r_mode = str(raw.get("review_mode") or "dual_blind").strip().lower()
+    if r_mode not in REVIEW_MODES:
+        raise ValueError(f"审稿模式仅支持 {', '.join(REVIEW_MODES)}。")
+    f_mode = str(raw.get("figure_mode") or "three_stage").strip().lower()
+    if f_mode not in FIGURE_MODES:
+        raise ValueError(f"制图模式仅支持 {', '.join(FIGURE_MODES)}。")
+    f_track = str(raw.get("figure_track") or "data_eps").strip().lower()
+    if f_track not in FIGURE_TRACKS:
+        raise ValueError(f"制图轨道仅支持 {', '.join(FIGURE_TRACKS)}。")
+    try:
+        repair_rounds = max(0, min(3, int(raw.get("max_repair_rounds", 0))))
+    except (TypeError, ValueError):
+        raise ValueError("自动返修轮数必须是 0 至 3 的整数。") from None
+    perm = str(raw.get("permission_mode") or meta["default_permission"]).strip()
+    if perm not in ("workspace_read", "workspace_write", "full_access"):
+        perm = meta["default_permission"]
+    cat = str(raw.get("task_category") or meta["task_category"]).strip().lower()
+    if cat not in ("coding", "research", "writing", "drawing", "general"):
+        cat = meta["task_category"]
+    custom_instructions = str(raw.get("custom_instructions") or "").strip()[:8000]
+    return {
+        "step_id": step_id,
+        "module_id": mod_id,
+        "module_code": meta["code"],
+        "module_name": meta["name"],
+        "title": title,
+        "task_category": cat,
+        "permission_mode": perm,
+        "preferred_protocol": pref_proto,
+        "writing_mode": w_mode,
+        "review_mode": r_mode,
+        "figure_mode": f_mode,
+        "figure_track": f_track,
+        "enable_banlist_gate": bool(raw.get("enable_banlist_gate", mod_id == "section_writer")),
+        "enable_layout_gate": bool(raw.get("enable_layout_gate", mod_id == "typeset_archive")),
+        "enable_version_archive": bool(raw.get("enable_version_archive", mod_id == "typeset_archive")),
+        "max_repair_rounds": repair_rounds,
+        "custom_instructions": custom_instructions,
+    }
+
+
+def normalize_pipeline_stages(raw_stages: list) -> list[dict]:
+    if not isinstance(raw_stages, list) or not raw_stages:
+        raise ValueError("流水线至少需要包含 1 个阶段（Stage）。")
+    if len(raw_stages) > 20:
+        raise ValueError("单条流水线最多支持 20 个阶段。")
+    out: list[dict] = []
+    step_counter = 0
+    for idx, st in enumerate(raw_stages):
+        if not isinstance(st, dict):
+            raise ValueError("阶段配置必须是对象。")
+        raw_steps = st.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            # Convenience shorthand: allow a stage dict that directly has module_id
+            if st.get("module_id"):
+                raw_steps = [st]
+            else:
+                raise ValueError(f"第 {idx + 1} 个阶段缺少步骤（steps）列表。")
+        if len(raw_steps) > 6:
+            raise ValueError("单个阶段内最多支持 6 个并行步骤。")
+        steps = []
+        for s_item in raw_steps:
+            steps.append(_normalize_step(s_item, step_counter))
+            step_counter += 1
+        stage_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(st.get("stage_id") or f"stage_{idx + 1}").strip())[:48] or f"stage_{idx + 1}"
+        default_title = " + ".join(s["title"] for s in steps[:2]) + (" 等" if len(steps) > 2 else "")
+        title = _clip(str(st.get("title") or default_title).strip() or default_title, 120)
+        out.append({
+            "stage_id": stage_id,
+            "index": idx,
+            "title": title,
+            "parallel": bool(st.get("parallel", len(steps) > 1)) and len(steps) > 1,
+            "checkpoint_after": bool(st.get("checkpoint_after", False)),
+            "steps": steps,
+        })
+    return out
+
+
+def _normalize_sections(raw_sections) -> list[dict]:
+    if not raw_sections:
+        return [dict(s) for s in DEFAULT_SECTIONS]
+    if isinstance(raw_sections, str):
+        parts = [p.strip() for p in re.split(r"[\r\n,，;；]+", raw_sections) if p.strip()]
+    elif isinstance(raw_sections, list):
+        parts = []
+        for item in raw_sections:
+            if isinstance(item, dict) and item.get("title"):
+                parts.append(item)
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+    else:
+        return [dict(s) for s in DEFAULT_SECTIONS]
+    if not parts:
+        return [dict(s) for s in DEFAULT_SECTIONS]
+    out: list[dict] = []
+    for idx, item in enumerate(parts[:12]):
+        if isinstance(item, dict):
+            key = re.sub(r"[^a-z0-9_]+", "_", str(item.get("key") or f"sec_{idx + 1}").lower()).strip("_") or f"sec_{idx + 1}"
+            title = _clip(str(item.get("title") or f"Section {idx + 1}"), 100)
+            label = _clip(str(item.get("label") or title), 100)
+            guidance = _clip(str(item.get("guidance") or "严格遵循全文蓝图、符号表与实验真值撰写本节。"), 600)
+            out.append({"key": key, "title": title, "label": label, "guidance": guidance})
+        else:
+            slug = re.sub(r"[^a-z0-9]+", "_", item.lower()).strip("_") or f"sec_{idx + 1}"
+            out.append({
+                "key": f"{idx + 1:02d}_{slug[:24]}",
+                "title": _clip(item, 100),
+                "label": _clip(item, 100),
+                "guidance": "严格遵循全文统一数学符号表、术语红黑榜与真实实验数据撰写本章节，保证上下文逻辑连贯。",
+            })
+    return out
+
+
+class ResearchPipelineManager:
+    """Orchestrates multi-stage, customizable research & paper generation pipelines."""
+
+    def __init__(self, subagents):
+        self.subagents = subagents
+        self.store = subagents.store
+        self._lock = threading.Lock()
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._done_events: dict[str, threading.Event] = {}
+        self._active_pipelines: set[str] = set()
+        self._active_child_runs: dict[str, set[str]] = {}
+        self._closing = False
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        return self.subagents._connect()
+
+    def _init_db(self):
+        with self._connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS pipelines (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    template_id TEXT,
+                    template_name TEXT,
+                    topic TEXT NOT NULL,
+                    workspace_dir TEXT NOT NULL,
+                    code_workspace_dir TEXT,
+                    status TEXT NOT NULL,
+                    current_stage_idx INTEGER NOT NULL DEFAULT 0,
+                    current_action TEXT,
+                    config_json TEXT NOT NULL,
+                    stages_json TEXT NOT NULL,
+                    artifacts_json TEXT NOT NULL,
+                    child_run_ids_json TEXT NOT NULL,
+                    error_message TEXT,
+                    client_source TEXT NOT NULL DEFAULT 'ui',
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS pipelines_created ON pipelines(created_at DESC);
+            """)
+            db.execute(
+                """UPDATE pipelines SET status='failed', current_action='进程已重启，流水线中止（可从当前阶段断点续跑）',
+                   error_message=COALESCE(error_message, '本地服务已重启，流水线已暂停，可点击断点重跑继续。'),
+                   finished_at=COALESCE(finished_at, ?)
+                   WHERE status IN ('pending', 'running', 'cancelling')""",
+                (utc_now(),),
+            )
+
+    # --- Modules & Templates ---
+
+    def list_modules(self) -> list[dict]:
+        return [dict(v) for v in ATOMIC_MODULES.values()]
+
+    def _custom_templates_map(self) -> dict[str, dict]:
+        raw = self.store.read().get("settings", {}).get("research_pipeline_templates")
+        return raw if isinstance(raw, dict) else {}
+
+    def list_templates(self) -> list[dict]:
+        builtins = [json.loads(json.dumps(t)) for t in BUILTIN_TEMPLATES]
+        custom_map = self._custom_templates_map()
+        customs: list[dict] = []
+        for tid, raw in custom_map.items():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                stages = normalize_pipeline_stages(raw.get("stages") or [])
+            except ValueError:
+                continue
+            customs.append({
+                "id": tid,
+                "name": _clip(str(raw.get("name") or "自定义流水线"), 80),
+                "description": _clip(str(raw.get("description") or ""), 240),
+                "builtin": False,
+                "default_writing_mode": raw.get("default_writing_mode") if raw.get("default_writing_mode") in WRITING_MODES else "serial",
+                "stages": stages,
+                "updated_at": raw.get("updated_at"),
+            })
+        customs.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        return builtins + customs
+
+    def get_template(self, template_id: str) -> dict:
+        tid = str(template_id or "").strip()
+        for item in self.list_templates():
+            if item["id"] == tid:
+                return item
+        raise ValueError(f"未找到流水线模板「{tid}」。")
+
+    def save_template(self, data: dict) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("模板数据格式无效。")
+        raw_id = str(data.get("id") or "").strip()
+        builtin_ids = {t["id"] for t in BUILTIN_TEMPLATES}
+        if raw_id in builtin_ids:
+            # Saving changes to a built-in template creates a custom copy automatically unless new id given
+            tid = "custom_" + uuid.uuid4().hex[:10]
+        elif raw_id:
+            tid = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_id)[:48]
+        else:
+            tid = "custom_" + uuid.uuid4().hex[:10]
+        name = str(data.get("name") or "").strip()
+        if not name or len(name) > 80:
+            raise ValueError("请输入 1–80 字符的流水线模板名称。")
+        desc = str(data.get("description") or "").strip()[:240]
+        w_mode = str(data.get("default_writing_mode") or "serial").strip().lower()
+        if w_mode not in WRITING_MODES:
+            raise ValueError(f"默认写作模式仅支持 {', '.join(WRITING_MODES)}。")
+        stages = normalize_pipeline_stages(data.get("stages") or [])
+        entry = {
+            "id": tid,
+            "name": name,
+            "description": desc,
+            "builtin": False,
+            "default_writing_mode": w_mode,
+            "stages": stages,
+            "updated_at": utc_now(),
+        }
+        with self.store.lock:
+            self.store.update(lambda s: s["settings"].setdefault("research_pipeline_templates", {}).__setitem__(tid, entry))
+        self.subagents._broadcast("pipeline_templates_updated", {"template_id": tid})
+        return {
+            "template": entry,
+            "templates": self.list_templates(),
+            "message": f"已保存自定义科研流水线模板「{name}」（共 {len(stages)} 个阶段）。",
+        }
+
+    def delete_template(self, template_id: str) -> dict:
+        tid = str(template_id or "").strip()
+        if not tid:
+            raise ValueError("缺少模板 ID。")
+        if any(t["id"] == tid for t in BUILTIN_TEMPLATES):
+            raise ValueError("内置预设模板不可删除；可基于它新建自定义模板。")
+        with self.store.lock:
+            customs = self._custom_templates_map()
+            if tid not in customs:
+                raise ValueError("指定的自定义模板不存在。")
+            name = customs[tid].get("name", tid)
+            self.store.update(lambda s: s["settings"].get("research_pipeline_templates", {}).pop(tid, None))
+        self.subagents._broadcast("pipeline_templates_updated", {"template_id": tid, "deleted": True})
+        return {
+            "deleted": True,
+            "template_id": tid,
+            "templates": self.list_templates(),
+            "message": f"已删除自定义流水线模板「{name}」。",
+        }
+
+    # --- Persistence Helpers ---
+
+    @staticmethod
+    def _row_to_pipeline(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        for col, key, fallback in (
+            ("config_json", "config", {}),
+            ("stages_json", "stages", []),
+            ("artifacts_json", "artifacts", {}),
+            ("child_run_ids_json", "child_run_ids", []),
+        ):
+            raw = d.pop(col, None)
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else fallback
+            except ValueError:
+                parsed = fallback
+            d[key] = parsed
+        stages = d["stages"] if isinstance(d["stages"], list) else []
+        done_stages = sum(1 for s in stages if isinstance(s, dict) and s.get("status") in ("completed", "completed_with_warnings"))
+        d["stage_count"] = len(stages)
+        d["completed_stages"] = done_stages
+        return d
+
+    def get_pipeline(self, pipeline_id: str) -> dict:
+        pid = str(pipeline_id or "").strip()
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM pipelines WHERE id=?", (pid,)).fetchone()
+        if not row:
+            raise ValueError("指定的科研流水线记录不存在。")
+        return self._row_to_pipeline(row)
+
+    def list_pipelines(self, *, limit: int = 40) -> list[dict]:
+        limit = max(1, min(200, int(limit)))
+        with self._connect() as db:
+            rows = db.execute("SELECT * FROM pipelines ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._row_to_pipeline(r) for r in rows]
+
+    def snapshot(self) -> dict:
+        pool = self.subagents.list_pool(include_hidden=False)
+        enabled = [n for n in pool if n["enabled"]]
+        return {
+            "modules": self.list_modules(),
+            "templates": self.list_templates(),
+            "pipelines": self.list_pipelines(limit=40),
+            "pool_summary": {
+                "total_nodes": len(pool),
+                "enabled_nodes": len(enabled),
+                "enabled_openai": sum(1 for n in enabled if n["protocol"] == "openai"),
+                "enabled_gemini": sum(1 for n in enabled if n["protocol"] == "gemini"),
+                "unenabled_gemini": sum(1 for n in pool if not n["enabled"] and n["protocol"] == "gemini" and not n.get("permission_review_required")),
+                "unenabled_openai": sum(1 for n in pool if not n["enabled"] and n["protocol"] == "openai" and not n.get("permission_review_required")),
+            },
+        }
+
+    def _save_pipeline_state(self, pipeline_id: str, **fields):
+        if not fields:
+            return
+        serialized = {}
+        for k, v in fields.items():
+            if k in ("config_json", "stages_json", "artifacts_json", "child_run_ids_json") and not isinstance(v, str):
+                serialized[k] = json.dumps(v, ensure_ascii=False)
+            else:
+                serialized[k] = v
+        cols = ", ".join(f"{k}=?" for k in serialized)
+        vals = list(serialized.values()) + [pipeline_id]
+        with self._connect() as db:
+            db.execute(f"UPDATE pipelines SET {cols} WHERE id=?", vals)
+            row = db.execute("SELECT * FROM pipelines WHERE id=?", (pipeline_id,)).fetchone()
+        if row:
+            self.subagents._broadcast("pipeline_updated", self._row_to_pipeline(row))
+
+    def _validate_workspace_path(self, raw_path: str | None, *, required: bool, label: str) -> Path | None:
+        text = str(raw_path or "").strip()
+        if not text:
+            if required:
+                raise ValueError(f"请填写有效的{label}路径。")
+            return None
+        wp = Path(text).expanduser().resolve()
+        if not wp.is_dir():
+            raise ValueError(f"{label}不存在：{text}")
+        if wp.is_relative_to(self.store.root) or self.store.root.is_relative_to(wp):
+            raise ValueError(f"{label}不得与 Agent Switch 数据目录重叠。")
+        _reject_linked_ancestors(wp)
+        return wp
+
+    def _filter_installed_skills(self, wanted: list[str]) -> list[str]:
+        if not wanted:
+            return []
+        avail = {item["name"].lower(): item["name"] for item in self.subagents.list_available_skills()}
+        return [avail[s.lower()] for s in wanted if s.lower() in avail]
+
+    # --- Start, Resume, Wait, Cancel, Delete ---
+
+    def start_pipeline(self, data: dict, *, client_source: str = "ui") -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("流水线启动参数无效。")
+        enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
+        if not enabled_pool:
+            raise ValueError("Subagent 链接池中尚无已启用的公益站节点，请先勾选至少一个可用节点。")
+
+        topic = str(data.get("topic") or data.get("prompt") or "").strip()
+        if not topic:
+            raise ValueError("请填写论文题目、研究目标或任务说明（topic）。")
+        if len(topic) > 64 * 1024:
+            raise ValueError("任务说明过长，请控制在 64 KB 以内。")
+
+        ws_path = self._validate_workspace_path(data.get("workspace_dir"), required=True, label="论文外层工作目录")
+        code_ws_path = self._validate_workspace_path(data.get("code_workspace_dir"), required=False, label="代码实验仓库目录")
+
+        template_id = str(data.get("template_id") or "").strip() or None
+        template_name = "自定义临时流水线"
+        default_w_mode = "serial"
+        if isinstance(data.get("stages"), list) and data["stages"]:
+            stages_spec = normalize_pipeline_stages(data["stages"])
+            if template_id:
+                try:
+                    tpl = self.get_template(template_id)
+                    template_name = tpl["name"]
+                    default_w_mode = tpl.get("default_writing_mode", "serial")
+                except ValueError:
+                    template_id = None
+        else:
+            tpl = self.get_template(template_id or "preset_exp_to_paper")
+            template_id = tpl["id"]
+            template_name = tpl["name"]
+            default_w_mode = tpl.get("default_writing_mode", "serial")
+            stages_spec = normalize_pipeline_stages(tpl["stages"])
+
+        writing_mode = str(data.get("writing_mode") or default_w_mode or "serial").strip().lower()
+        if writing_mode not in WRITING_MODES:
+            raise ValueError(f"写作模式仅支持 {', '.join(WRITING_MODES)}。")
+        # Propagate top-level writing_mode override to section_writer steps unless step was explicitly overridden in custom inline stages
+        if "writing_mode" in data and data.get("writing_mode"):
+            for st in stages_spec:
+                for step in st["steps"]:
+                    if step["module_id"] == "section_writer":
+                        step["writing_mode"] = writing_mode
+
+        manuscript_lang = str(data.get("language") or "en").strip().lower()
+        if manuscript_lang not in ("en", "zh", "bilingual"):
+            manuscript_lang = "en"
+        manuscript_format = str(data.get("manuscript_format") or "latex").strip().lower()
+        if manuscript_format not in ("latex", "markdown"):
+            manuscript_format = "latex"
+        ext = ".tex" if manuscript_format == "latex" else ".md"
+        manuscript_file = str(data.get("manuscript_filename") or f"paper_main{ext}").strip()
+        manuscript_file = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(manuscript_file).name) or f"paper_main{ext}"
+        if not manuscript_file.endswith((".tex", ".md")):
+            manuscript_file += ext
+
+        try:
+            page_limit = int(data["page_limit"]) if data.get("page_limit") not in (None, "", 0, "0") else None
+            if page_limit is not None and not (1 <= page_limit <= 200):
+                raise ValueError("目标页数需在 1 至 200 页之间。")
+        except (TypeError, ValueError) as exc:
+            if "目标页数" in str(exc):
+                raise
+            raise ValueError("目标页数必须是正整数。") from None
+
+        try:
+            step_timeout = max(30, min(3600, int(data.get("step_timeout_seconds") or 900)))
+        except (TypeError, ValueError):
+            step_timeout = 900
+
+        sections = _normalize_sections(data.get("sections"))
+        pipeline_id = uuid.uuid4().hex[:14]
+        title = _clip(str(data.get("title") or "").strip() or f"{template_name} · {_clip(topic.splitlines()[0], 42)}", 140)
+        pipeline_dir = ws_path / "working" / "pipelines" / safe_file_token(pipeline_id)
+        _write_pipeline_file(
+            pipeline_dir / "00_request.json",
+            json.dumps({"pipeline_id": pipeline_id, "title": title, "topic": topic, "created_at": utc_now()}, ensure_ascii=False, indent=2),
+            boundary=ws_path,
+        )
+
+        config = {
+            "writing_mode": writing_mode,
+            "language": manuscript_lang,
+            "manuscript_format": manuscript_format,
+            "manuscript_filename": manuscript_file,
+            "venue": _clip(str(data.get("venue") or "").strip(), 80),
+            "page_limit": page_limit,
+            "figure_style": _clip(str(data.get("figure_style") or "").strip(), 120),
+            "sections": sections,
+            "step_timeout_seconds": step_timeout,
+            "pipeline_dir": str(pipeline_dir),
+            "banlist_script": str(data.get("banlist_script") or "").strip() or None,
+            "layout_script": str(data.get("layout_script") or "").strip() or None,
+            "steering_notes": [],
+        }
+
+        runtime_stages = []
+        for st in stages_spec:
+            runtime_stages.append({
+                **st,
+                "status": "pending",
+                "started_at": None,
+                "finished_at": None,
+                "summary": "",
+                "run_ids": [],
+                "artifacts": [],
+                "gate_notes": [],
+            })
+
+        artifacts = {
+            "pipeline_dir": str(pipeline_dir),
+            "manuscript_path": str(ws_path / manuscript_file),
+            "stage_outputs": {},
+            "last_code_node_id": None,
+        }
+        now = utc_now()
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO pipelines (
+                    id, title, template_id, template_name, topic, workspace_dir, code_workspace_dir,
+                    status, current_stage_idx, current_action, config_json, stages_json,
+                    artifacts_json, child_run_ids_json, error_message, client_source, created_at, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    pipeline_id, title, template_id, template_name, topic,
+                    str(ws_path), str(code_ws_path) if code_ws_path else None,
+                    "running", 0, f"准备执行阶段 1/{len(runtime_stages)}：{runtime_stages[0]['title']}",
+                    json.dumps(config, ensure_ascii=False),
+                    json.dumps(runtime_stages, ensure_ascii=False),
+                    json.dumps(artifacts, ensure_ascii=False),
+                    "[]", None, client_source, now, now,
+                ),
+            )
+
+        cancel_ev = threading.Event()
+        done_ev = threading.Event()
+        with self._lock:
+            self._cancel_events[pipeline_id] = cancel_ev
+            self._done_events[pipeline_id] = done_ev
+            self._active_pipelines.add(pipeline_id)
+            self._active_child_runs[pipeline_id] = set()
+
+        pipe_obj = self.get_pipeline(pipeline_id)
+        self.subagents._broadcast("pipeline_updated", pipe_obj)
+        worker = threading.Thread(
+            target=self._run_pipeline_worker,
+            args=(pipeline_id, 0, cancel_ev, done_ev),
+            daemon=True,
+            name=f"pipeline-{pipeline_id[:8]}",
+        )
+        worker.start()
+        return pipe_obj
+
+    def resume_pipeline(
+        self,
+        pipeline_id: str,
+        *,
+        from_stage: int | None = None,
+        steering_note: str = "",
+        writing_mode: str | None = None,
+        client_source: str | None = None,
+    ) -> dict:
+        pid = str(pipeline_id or "").strip()
+        with self._lock:
+            if pid in self._active_pipelines:
+                raise ValueError("该流水线正在运行中，请先等待或中止后再执行断点重跑。")
+        pipe = self.get_pipeline(pid)
+        stages = pipe["stages"]
+        if not stages:
+            raise ValueError("该流水线没有可执行的阶段。")
+
+        if from_stage is None:
+            if pipe["status"] == "waiting_confirm":
+                start_idx = min(int(pipe["current_stage_idx"]), len(stages) - 1)
+            else:
+                # Default to first non-completed stage, or last stage if all completed
+                first_incomplete = next(
+                    (i for i, s in enumerate(stages) if s.get("status") not in ("completed", "completed_with_warnings")),
+                    len(stages) - 1,
+                )
+                start_idx = first_incomplete
+        else:
+            try:
+                start_idx = int(from_stage)
+            except (TypeError, ValueError):
+                raise ValueError("起始阶段编号（from_stage）必须是整数（从 0 开始）。") from None
+            if not (0 <= start_idx < len(stages)):
+                raise ValueError(f"起始阶段编号需在 0 至 {len(stages) - 1} 之间。")
+
+        config = dict(pipe["config"] or {})
+        note = str(steering_note or "").strip()
+        if note:
+            notes = list(config.get("steering_notes") or [])
+            notes.append({"at": utc_now(), "from_stage": start_idx, "note": _clip(note, 4000)})
+            config["steering_notes"] = notes[-10:]
+        if writing_mode:
+            wm = str(writing_mode).strip().lower()
+            if wm not in WRITING_MODES:
+                raise ValueError(f"写作模式仅支持 {', '.join(WRITING_MODES)}。")
+            config["writing_mode"] = wm
+            for idx in range(start_idx, len(stages)):
+                for step in stages[idx].get("steps", []):
+                    if step.get("module_id") == "section_writer":
+                        step["writing_mode"] = wm
+
+        for idx in range(start_idx, len(stages)):
+            stages[idx]["status"] = "pending"
+            stages[idx]["started_at"] = None
+            stages[idx]["finished_at"] = None
+            stages[idx]["summary"] = ""
+            stages[idx]["gate_notes"] = []
+
+        cancel_ev = threading.Event()
+        done_ev = threading.Event()
+        with self._lock:
+            self._cancel_events[pid] = cancel_ev
+            self._done_events[pid] = done_ev
+            self._active_pipelines.add(pid)
+            self._active_child_runs[pid] = set()
+
+        self._save_pipeline_state(
+            pid,
+            status="running",
+            current_stage_idx=start_idx,
+            current_action=f"从阶段 {start_idx + 1}/{len(stages)} 继续执行：{stages[start_idx]['title']}",
+            config_json=config,
+            stages_json=stages,
+            error_message=None,
+            finished_at=None,
+            **({"client_source": client_source} if client_source else {}),
+        )
+        worker = threading.Thread(
+            target=self._run_pipeline_worker,
+            args=(pid, start_idx, cancel_ev, done_ev),
+            daemon=True,
+            name=f"pipeline-{pid[:8]}",
+        )
+        worker.start()
+        return self.get_pipeline(pid)
+
+    def wait_pipeline(self, pipeline_id: str, *, timeout_seconds: int = 1800) -> dict:
+        pid = str(pipeline_id or "").strip()
+        pipe = self.get_pipeline(pid)
+        if pipe["status"] not in PIPELINE_ACTIVE_STATUSES:
+            return pipe
+        with self._lock:
+            ev = self._done_events.get(pid)
+        if ev is not None:
+            ev.wait(timeout=max(1, min(3600, int(timeout_seconds))))
+        return self.get_pipeline(pid)
+
+    def cancel_pipeline(self, pipeline_id: str) -> dict:
+        pid = str(pipeline_id or "").strip()
+        pipe = self.get_pipeline(pid)
+        with self._lock:
+            ev = self._cancel_events.get(pid)
+            child_ids = list(self._active_child_runs.get(pid, ()))
+        if ev is not None:
+            ev.set()
+            self._save_pipeline_state(pid, status="cancelling", current_action="正在中止当前阶段与子代理任务…")
+        for rid in child_ids:
+            try:
+                self.subagents.cancel(rid)
+            except Exception:
+                pass
+        if ev is None and pipe["status"] in ("waiting_confirm", "pending", "running", "cancelling"):
+            self._save_pipeline_state(pid, status="cancelled", current_action="已中止", finished_at=utc_now())
+        return self.get_pipeline(pid)
+
+    def delete_pipeline(self, pipeline_id: str) -> dict:
+        pid = str(pipeline_id or "").strip()
+        with self._lock:
+            if pid in self._active_pipelines:
+                raise ValueError("流水线正在运行中，请先中止后再删除。")
+        pipe = self.get_pipeline(pid)
+        with self._connect() as db:
+            db.execute("DELETE FROM pipelines WHERE id=?", (pid,))
+        with self._lock:
+            self._done_events.pop(pid, None)
+            self._cancel_events.pop(pid, None)
+            self._active_child_runs.pop(pid, None)
+        self.subagents._broadcast("pipeline_deleted", {"pipeline_id": pid})
+        return {"deleted": True, "pipeline_id": pid, "message": f"已删除流水线记录「{pipe['title']}」。"}
+
+    def clear_finished_pipelines(self) -> dict:
+        with self._lock:
+            active_ids = set(self._active_pipelines)
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT id FROM pipelines WHERE status IN ('completed', 'completed_with_warnings', 'failed', 'cancelled')"
+            ).fetchall()
+            to_del = [r[0] for r in rows if r[0] not in active_ids]
+            if to_del:
+                placeholders = ",".join("?" for _ in to_del)
+                db.execute(f"DELETE FROM pipelines WHERE id IN ({placeholders})", to_del)
+        for pid in to_del:
+            self.subagents._broadcast("pipeline_deleted", {"pipeline_id": pid})
+        return {"cleared": len(to_del), "message": f"已清理 {len(to_del)} 条已结束的流水线记录。"}
+
+    def close(self):
+        with self._lock:
+            self._closing = True
+            evs = list(self._cancel_events.values())
+            dones = list(self._done_events.values())
+        for ev in evs:
+            ev.set()
+        deadline = time.monotonic() + 10
+        for d in dones:
+            d.wait(max(0.0, deadline - time.monotonic()))
+
+    # --- Execution Engine ---
+
+    def _register_child_run(self, pipeline_id: str, run_id: str):
+        with self._lock:
+            self._active_child_runs.setdefault(pipeline_id, set()).add(run_id)
+        pipe = self.get_pipeline(pipeline_id)
+        all_ids = list(pipe.get("child_run_ids") or [])
+        if run_id not in all_ids:
+            all_ids.append(run_id)
+            self._save_pipeline_state(pipeline_id, child_run_ids_json=all_ids)
+
+    def _unregister_child_run(self, pipeline_id: str, run_id: str):
+        with self._lock:
+            if pipeline_id in self._active_child_runs:
+                self._active_child_runs[pipeline_id].discard(run_id)
+
+    def _spawn_and_wait_one(
+        self,
+        pipeline_id: str,
+        cancel_ev: threading.Event,
+        *,
+        title: str,
+        role: str,
+        prompt: str,
+        task_category: str,
+        permission_mode: str,
+        workspace_dir: str,
+        preferred_protocol: str = "any",
+        prefer_exclude_nodes: list[str] | None = None,
+        exclude_domains: list[str] | None = None,
+        skills: list[str] | None = None,
+        timeout_seconds: int = 900,
+        parent_id: str | None = None,
+        client_source: str = "ui",
+    ) -> dict:
+        if cancel_ev.is_set() or self._closing:
+            raise PipelineCancelled()
+        safe_skills = self._filter_installed_skills(skills or [])
+        try:
+            run = self.subagents.spawn(
+                title=title,
+                prompt=prompt,
+                role=role,
+                preferred_protocol=preferred_protocol,
+                prefer_exclude_nodes=prefer_exclude_nodes,
+                task_category=task_category,
+                exclude_domains=exclude_domains,
+                skills=safe_skills,
+                permission_mode=permission_mode,
+                workspace_dir=workspace_dir,
+                parent_id=parent_id,
+                client_source=client_source,
+                timeout_seconds=timeout_seconds,
+                output_isolation=False,
+            )
+        except ValueError as exc:
+            # If a site domain disallows external skills, retry once with skills=[] so strict sites don't block
+            if safe_skills and "Skill" in str(exc):
+                run = self.subagents.spawn(
+                    title=title,
+                    prompt=prompt,
+                    role=role,
+                    preferred_protocol=preferred_protocol,
+                    prefer_exclude_nodes=prefer_exclude_nodes,
+                    task_category=task_category,
+                    exclude_domains=exclude_domains,
+                    skills=[],
+                    permission_mode=permission_mode,
+                    workspace_dir=workspace_dir,
+                    parent_id=parent_id,
+                    client_source=client_source,
+                    timeout_seconds=timeout_seconds,
+                    output_isolation=False,
+                )
+            else:
+                raise
+        rid = run["id"]
+        self._register_child_run(pipeline_id, rid)
+        try:
+            deadline = time.monotonic() + timeout_seconds + 60
+            while time.monotonic() < deadline:
+                if cancel_ev.is_set() or self._closing:
+                    self.subagents.cancel(rid)
+                    raise PipelineCancelled()
+                res = self.subagents.wait([rid], timeout_seconds=min(5, max(1, int(deadline - time.monotonic()))))[0]
+                if res["status"] in ("completed", "failed", "cancelled"):
+                    if res["status"] == "cancelled":
+                        raise PipelineCancelled()
+                    if res["status"] == "failed":
+                        raise RuntimeError(f"子任务「{title}」在节点 {res.get('provider_name')} 执行失败：{res.get('error_message') or '未知错误'}")
+                    return self.subagents.get_run(rid, include_steps=False)
+            self.subagents.cancel(rid)
+            raise RuntimeError(f"子任务「{title}」等待超时。")
+        finally:
+            self._unregister_child_run(pipeline_id, rid)
+
+    def _spawn_and_wait_parallel(
+        self,
+        pipeline_id: str,
+        cancel_ev: threading.Event,
+        specs: list[dict],
+        *,
+        timeout_seconds: int = 900,
+    ) -> list[dict]:
+        if not specs:
+            return []
+        if len(specs) == 1:
+            return [self._spawn_and_wait_one(pipeline_id, cancel_ev, timeout_seconds=timeout_seconds, **specs[0])]
+        results: list[dict | None] = [None] * len(specs)
+        errors: list[BaseException] = []
+        with ThreadPoolExecutor(max_workers=min(4, len(specs)), thread_name_prefix="pipe-par") as pool:
+            fut_map = {
+                pool.submit(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds, **sp): idx
+                for idx, sp in enumerate(specs)
+            }
+            for fut in as_completed(fut_map):
+                idx = fut_map[fut]
+                try:
+                    results[idx] = fut.result()
+                except BaseException as exc:
+                    errors.append(exc)
+                    cancel_ev.set()
+        if errors:
+            first = errors[0]
+            if isinstance(first, PipelineCancelled):
+                raise first
+            raise RuntimeError(str(first))
+        return [r for r in results if r is not None]
+
+    # --- Local Deterministic Quality Gates ---
+
+    def _find_banlist_script(self, config: dict) -> Path | None:
+        custom = config.get("banlist_script")
+        if custom and Path(custom).is_file():
+            return Path(custom)
+        candidates = []
+        if self.subagents.codex_home:
+            candidates.append(self.subagents.codex_home / "skills" / "paper-workflow" / "01-writing" / "scripts" / "terminology_banlist.py")
+            candidates.append(self.subagents.codex_home / "skills" / "group-paper-style" / "scripts" / "terminology_banlist.py")
+        candidates.append(Path.home() / ".codex" / "skills" / "paper-workflow" / "01-writing" / "scripts" / "terminology_banlist.py")
+        candidates.append(Path.home() / ".codex" / "skills" / "group-paper-style" / "scripts" / "terminology_banlist.py")
+        return next((p for p in candidates if p.is_file()), None)
+
+    def _run_banlist_gate(self, target_file: Path, config: dict) -> dict:
+        script = self._find_banlist_script(config)
+        py_cmd = _find_python_interpreter()
+        if not script or not py_cmd or not target_file.is_file():
+            return {"ran": False, "passed": True, "findings_text": ""}
+        lang_flag = "zh" if config.get("language") == "zh" else ("en" if config.get("language") == "en" else "both")
+        try:
+            proc = subprocess.run(
+                [*py_cmd, str(script), "scan", "--lang", lang_flag, "--json", str(target_file)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"ran": False, "passed": True, "findings_text": ""}
+        raw_out = (proc.stdout or "").strip()
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                hits = parsed.get("findings") or parsed.get("matches") or parsed.get("violations") or []
+                total = parsed.get("total_hits", parsed.get("count", len(hits) if isinstance(hits, list) else 0))
+                passed = bool(total == 0 and proc.returncode == 0)
+                return {"ran": True, "passed": passed, "findings_text": _clip(raw_out, 3000)}
+            if isinstance(parsed, list):
+                return {"ran": True, "passed": len(parsed) == 0 and proc.returncode == 0, "findings_text": _clip(raw_out, 3000)}
+        except ValueError:
+            pass
+        has_hit = proc.returncode != 0 or ("hit" in raw_out.lower() and "0 hit" not in raw_out.lower())
+        return {"ran": True, "passed": not has_hit, "findings_text": _clip(raw_out or proc.stderr, 3000)}
+
+    def _find_layout_script(self, config: dict) -> Path | None:
+        custom = config.get("layout_script")
+        if custom and Path(custom).is_file():
+            return Path(custom)
+        candidates = []
+        if self.subagents.codex_home:
+            candidates.append(self.subagents.codex_home / "skills" / "paper-workflow" / "04-typesetting" / "scripts" / "check_pdf_layout.py")
+        candidates.append(Path.home() / ".codex" / "skills" / "paper-workflow" / "04-typesetting" / "scripts" / "check_pdf_layout.py")
+        return next((p for p in candidates if p.is_file()), None)
+
+    def _run_layout_gate(self, workspace_dir: Path, manuscript_path: Path, config: dict) -> dict:
+        pdf_path = manuscript_path.with_suffix(".pdf")
+        if not pdf_path.is_file():
+            # Check newest pdf in workspace root
+            pdfs = sorted(workspace_dir.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+            pdf_path = pdfs[0] if pdfs else pdf_path
+        script = self._find_layout_script(config)
+        py_cmd = _find_python_interpreter()
+        if not script or not py_cmd or not pdf_path.is_file():
+            return {"ran": False, "passed": True, "findings_text": ""}
+        cmd = [*py_cmd, str(script), str(pdf_path), "--json"]
+        if config.get("page_limit"):
+            cmd.extend(["--expected-pages", str(config["page_limit"])])
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"ran": False, "passed": True, "findings_text": ""}
+        out = (proc.stdout or proc.stderr or "").strip()
+        passed = proc.returncode == 0
+        try:
+            parsed = json.loads(proc.stdout or "")
+            if isinstance(parsed, dict) and "passed" in parsed:
+                passed = bool(parsed["passed"])
+            elif isinstance(parsed, dict) and "ok" in parsed:
+                passed = bool(parsed["ok"])
+        except ValueError:
+            pass
+        return {"ran": True, "passed": passed, "pdf_path": str(pdf_path), "findings_text": _clip(out, 3000)}
+
+    def _archive_manuscript_version(self, workspace_dir: Path, manuscript_path: Path) -> str | None:
+        """Archive older dated versions into working/manuscript_backups/ and copy/tag today's vN snapshot."""
+        if not manuscript_path.is_file() or manuscript_path.is_symlink():
+            return None
+        today_str = datetime.now(BEIJING_TZ).strftime("%Y%m%d")
+        stem = re.sub(r"_(?:20\d{6}_)?v\d+$", "", manuscript_path.stem)
+        ext = manuscript_path.suffix
+        backup_dir = workspace_dir / "working" / "manuscript_backups"
+        _reject_linked_ancestors(backup_dir, stop=workspace_dir)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        version_re = re.compile(rf"^{re.escape(stem)}_(\d{{8}})_v(\d+){re.escape(ext)}$")
+        max_today_v = 0
+        for existing in list(workspace_dir.iterdir()):
+            if not existing.is_file() or existing.is_symlink():
+                continue
+            m = version_re.match(existing.name)
+            if not m:
+                continue
+            d_part, v_part = m.group(1), int(m.group(2))
+            if d_part == today_str:
+                max_today_v = max(max_today_v, v_part)
+            dest = backup_dir / existing.name
+            if dest.exists():
+                dest = backup_dir / f"{existing.stem}_{int(time.time())}{existing.suffix}"
+            shutil.move(str(existing), str(dest))
+            pdf_sibling = existing.with_suffix(".pdf")
+            if pdf_sibling.is_file() and not pdf_sibling.is_symlink():
+                shutil.move(str(pdf_sibling), str(backup_dir / pdf_sibling.name))
+
+        next_v = max_today_v + 1
+        versioned_path = workspace_dir / f"{stem}_{today_str}_v{next_v}{ext}"
+        if versioned_path.resolve() != manuscript_path.resolve():
+            _write_pipeline_file(versioned_path, manuscript_path.read_text(encoding="utf-8", errors="replace"), boundary=workspace_dir)
+        # Clean LaTeX build intermediates in workspace_dir
+        for aux_ext in (".aux", ".log", ".out", ".toc", ".bbl", ".blg", ".synctex.gz", ".fls", ".fdb_latexmk"):
+            for aux in workspace_dir.glob(f"*{aux_ext}"):
+                if aux.is_file() and not aux.is_symlink():
+                    try:
+                        aux.unlink()
+                    except OSError:
+                        pass
+        return str(versioned_path)
+
+    # --- Context & Module Execution ---
+
+    def _build_shared_context(self, pipe: dict, artifacts: dict, *, max_each: int = 8000) -> str:
+        cfg = pipe["config"]
+        parts = [
+            f"【全局研究主题与目标】\n{pipe['topic']}",
+            f"【工作区配置】\n- 论文外层目录：{pipe['workspace_dir']}\n"
+            + (f"- 内层代码仓库：{pipe['code_workspace_dir']}\n" if pipe.get("code_workspace_dir") else "")
+            + f"- 目标语种：{cfg.get('language', 'en')} · 格式：{cfg.get('manuscript_format', 'latex')} · 主稿文件名：{cfg.get('manuscript_filename')}"
+            + (f" · 目标会议/期刊：{cfg['venue']}" if cfg.get("venue") else "")
+            + (f" · 页数上限：{cfg['page_limit']} 页" if cfg.get("page_limit") else ""),
+        ]
+        notes = cfg.get("steering_notes") or []
+        if notes:
+            latest_notes = "\n".join(f"- [{n.get('at', '')}] {n.get('note', '')}" for n in notes[-3:])
+            parts.append(f"【用户最新指导修正意见（最高优先级）】\n{latest_notes}")
+        stage_outs = artifacts.get("stage_outputs") or {}
+        for mod_key, label in (
+            ("lit_survey", "前期文献调研摘要（M1）"),
+            ("blueprint_spec", "全文统一蓝图与数学符号表（M2，必须严格遵守其中的符号与术语约定）"),
+            ("code_experiment", "真实代码实验与指标记录（M3，严禁编造此外的实验数字）"),
+            ("data_audit", "代码与实验真值审计结论（M4）"),
+            ("cross_review", "跨模型双盲审稿问题清单（M7）"),
+        ):
+            path = stage_outs.get(mod_key)
+            content = _read_text_safe(path, max_chars=max_each)
+            if content:
+                parts.append(f"【{label}（文件：{path}）】\n{content}")
+        return "\n\n".join(parts)
+
+    def _execute_step(
+        self,
+        pipe: dict,
+        stage_idx: int,
+        step: dict,
+        artifacts: dict,
+        cancel_ev: threading.Event,
+        parent_anchor_id: str | None,
+    ) -> dict:
+        pid = pipe["id"]
+        cfg = pipe["config"]
+        ws_dir = Path(pipe["workspace_dir"])
+        code_ws_dir = Path(pipe["code_workspace_dir"]) if pipe.get("code_workspace_dir") else ws_dir
+        pipeline_dir = Path(cfg["pipeline_dir"])
+        mod_id = step["module_id"]
+        meta = ATOMIC_MODULES[mod_id]
+        timeout_sec = int(cfg.get("step_timeout_seconds") or 900)
+        client_source = pipe.get("client_source") or "ui"
+        shared_ctx = self._build_shared_context(pipe, artifacts)
+        extra_inst = f"\n\n【本环节补充要求】\n{step['custom_instructions']}" if step.get("custom_instructions") else ""
+        artifact_path = pipeline_dir / meta["artifact_file"]
+        step_runs: list[str] = []
+        gate_notes: list[str] = []
+        warnings = False
+
+        # --- M5: Section Writer (Serial / Parallel / Single-Pass + Terminology Banlist Gate) ---
+        if mod_id == "section_writer":
+            w_mode = step.get("writing_mode") or cfg.get("writing_mode") or "serial"
+            sections = _normalize_sections(cfg.get("sections"))
+            manuscript_path = Path(artifacts.get("manuscript_path") or (ws_dir / cfg["manuscript_filename"]))
+            ext = manuscript_path.suffix or ".tex"
+            sections_dir = pipeline_dir / "sections"
+            existing_draft = _read_text_safe(manuscript_path, max_chars=18000)
+
+            if w_mode == "single_pass":
+                self._save_pipeline_state(pid, current_action=f"M5 整稿连贯撰写中 · {manuscript_path.name}")
+                prompt = (
+                    f"你是论文主笔撰稿专家（M5 · 单次连贯撰稿模式）。请严格遵循全局蓝图、数学符号表与真实实验数据，完成论文文稿的撰写或改写，直接将完整稿件写入 `{manuscript_path}`，并在回复中概述各节完成情况。\n\n"
+                    f"硬性写作红线：\n"
+                    f"1. 严禁编造任何实验数值、文献引用或未证明结论；\n"
+                    f"2. 保持句间、段间与章节间严密逻辑过渡，优先采用直接肯定陈述，避免“不是…而是…”句式、破折号滥用和生造缩写标签；\n"
+                    f"3. 若已有前序草稿或双盲审稿意见，请逐条落实修改。\n\n"
+                    + (f"【当前已有文稿内容（供改写参考）】\n{existing_draft}\n\n" if existing_draft else "")
+                    + shared_ctx + extra_inst
+                )
+                r = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title=f"[M5] 连贯主笔撰稿 · {manuscript_path.name}",
+                    role="Writer",
+                    prompt=prompt,
+                    task_category="writing",
+                    permission_mode=step["permission_mode"],
+                    workspace_dir=str(ws_dir),
+                    preferred_protocol=step["preferred_protocol"],
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(r["id"])
+                if not manuscript_path.is_file() and r.get("result_text"):
+                    _write_pipeline_file(manuscript_path, r["result_text"], boundary=ws_dir)
+                draft_text = _read_text_safe(manuscript_path, max_chars=200000) or r.get("result_text", "")
+                _write_pipeline_file(artifact_path, draft_text, boundary=ws_dir)
+
+            elif w_mode == "serial":
+                # Serial chapter-by-chapter drafting: works with even a SINGLE writing node!
+                written_map: dict[str, str] = {}
+                rolling_digest: list[str] = []
+                for s_idx, sec in enumerate(sections):
+                    sec_file = sections_dir / f"{s_idx + 1:02d}_{sec['key']}{ext}"
+                    self._save_pipeline_state(
+                        pid,
+                        current_action=f"M5 串行撰稿 ({s_idx + 1}/{len(sections)})：{sec['label']}",
+                    )
+                    prior_context = "\n\n".join(rolling_digest[-3:]) if rolling_digest else "（当前为第一顺位核心骨架章节，请确立并锁定符号与术语基准）"
+                    sec_prompt = (
+                        f"你是论文主笔撰稿专家（M5 · 串行逐章精写模式 · 第 {s_idx + 1}/{len(sections)} 步）。\n"
+                        f"当前负责撰写章节：**{sec['title']}**（{sec['label']}）。\n"
+                        f"本章职责：{sec['guidance']}\n"
+                        f"输出要求：请将本章完整正文（{'LaTeX 源码，仅输出本章内容，不含 \\documentclass 外壳' if ext == '.tex' else 'Markdown 正文'}）写入文件 `{sec_file}`，同时在最终回复中直接给出本章正文。\n\n"
+                        f"硬性红线：零杜撰数值与引用；全篇数学符号与方法模块名必须与蓝图及已写章节 100% 一致；避免 AI 腔调、破折号与“不是…而是…”反转句式。\n\n"
+                        f"【已完稿前序章节衔接锚点】\n{prior_context}\n\n"
+                        + shared_ctx + extra_inst
+                    )
+                    r = self._spawn_and_wait_one(
+                        pid, cancel_ev,
+                        title=f"[M5 串行 {s_idx + 1}/{len(sections)}] {sec['label']}",
+                        role="Writer",
+                        prompt=sec_prompt,
+                        task_category="writing",
+                        permission_mode=step["permission_mode"],
+                        workspace_dir=str(ws_dir),
+                        preferred_protocol=step["preferred_protocol"],
+                        exclude_domains=meta["auto_exclude_domains"],
+                        skills=meta["recommended_skills"],
+                        timeout_seconds=timeout_sec,
+                        parent_id=parent_anchor_id,
+                        client_source=client_source,
+                    )
+                    step_runs.append(r["id"])
+                    sec_content = _read_text_safe(sec_file, max_chars=120000) or (r.get("result_text") or "").strip()
+                    _write_pipeline_file(sec_file, sec_content, boundary=ws_dir)
+                    written_map[sec["key"]] = sec_content
+                    rolling_digest.append(f"### 已完成章节：{sec['title']}\n{_clip(sec_content, 3500)}")
+
+                assembled = self._assemble_manuscript(sections, written_map, cfg)
+                _write_pipeline_file(manuscript_path, assembled, boundary=ws_dir)
+                _write_pipeline_file(artifact_path, assembled, boundary=ws_dir)
+
+            else:
+                # Parallel mode: Anchor skeleton first -> parallel middle chapters -> synthesis chapter
+                written_map = {}
+                anchor_sec = sections[0]
+                anchor_file = sections_dir / f"01_{anchor_sec['key']}{ext}"
+                self._save_pipeline_state(pid, current_action=f"M5 骨架先行：{anchor_sec['label']}")
+                anchor_prompt = (
+                    f"你是论文首席方法主笔（M5 · 骨架先行阶段）。请先撰写核心骨架章节 **{anchor_sec['title']}**（{anchor_sec['guidance']}），锁定全篇统一的数学符号、模块名与形式化表达。\n"
+                    f"请将本章正文写入 `{anchor_file}`，并在最终回复中输出本章内容。\n\n" + shared_ctx + extra_inst
+                )
+                r0 = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title=f"[M5 骨架] {anchor_sec['label']}",
+                    role="Writer",
+                    prompt=anchor_prompt,
+                    task_category="writing",
+                    permission_mode=step["permission_mode"],
+                    workspace_dir=str(ws_dir),
+                    preferred_protocol=step["preferred_protocol"],
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(r0["id"])
+                anchor_text = _read_text_safe(anchor_file, max_chars=120000) or (r0.get("result_text") or "").strip()
+                _write_pipeline_file(anchor_file, anchor_text, boundary=ws_dir)
+                written_map[anchor_sec["key"]] = anchor_text
+
+                middle_secs = sections[1:-1] if len(sections) > 2 else sections[1:]
+                tail_sec = sections[-1] if len(sections) > 2 else None
+                if middle_secs:
+                    self._save_pipeline_state(pid, current_action=f"M5 多站并发撰稿（{len(middle_secs)} 章并行）…")
+                    par_specs = []
+                    for m_idx, msec in enumerate(middle_secs, start=2):
+                        # Note: pass workspace_read so parallel writers don't serialize on workspace write lock;
+                        # Agent Switch persists each returned chapter file deterministically on completion!
+                        par_specs.append({
+                            "title": f"[M5 并发] {msec['label']}",
+                            "role": "Writer",
+                            "prompt": (
+                                f"你是论文分章主笔（M5 · 多站并发撰稿）。请严格依据已锁定的方法骨架章与全局蓝图，撰写章节 **{msec['title']}**（{msec['guidance']}）。\n"
+                                f"请直接在最终回复中完整输出本章{' LaTeX 源码（不含 \\documentclass 外壳）' if ext == '.tex' else ' Markdown 正文'}，零废话、零杜撰数值。\n\n"
+                                f"【已锁定的方法骨架章（符号与术语基准）】\n{_clip(anchor_text, 6000)}\n\n"
+                                + shared_ctx + extra_inst
+                            ),
+                            "task_category": "writing",
+                            "permission_mode": "workspace_read",
+                            "workspace_dir": str(ws_dir),
+                            "preferred_protocol": step["preferred_protocol"],
+                            "exclude_domains": meta["auto_exclude_domains"],
+                            "skills": meta["recommended_skills"],
+                            "parent_id": parent_anchor_id,
+                            "client_source": client_source,
+                        })
+                    par_runs = self._spawn_and_wait_parallel(pid, cancel_ev, par_specs, timeout_seconds=timeout_sec)
+                    for offset, (msec, pr) in enumerate(zip(middle_secs, par_runs), start=2):
+                        step_runs.append(pr["id"])
+                        m_text = (pr.get("result_text") or "").strip()
+                        m_file = sections_dir / f"{offset:02d}_{msec['key']}{ext}"
+                        _write_pipeline_file(m_file, m_text, boundary=ws_dir)
+                        written_map[msec["key"]] = m_text
+
+                if tail_sec:
+                    tail_file = sections_dir / f"{len(sections):02d}_{tail_sec['key']}{ext}"
+                    self._save_pipeline_state(pid, current_action=f"M5 统稿收尾：{tail_sec['label']}")
+                    body_preview = "\n\n".join(f"### {s['title']}\n{_clip(written_map.get(s['key'], ''), 2500)}" for s in sections[:-1])
+                    tail_prompt = (
+                        f"你是论文统稿主笔（M5 · 摘要与结论收口）。请统揽已完成各章，撰写 **{tail_sec['title']}**（{tail_sec['guidance']}），写入 `{tail_file}` 并在最终回复中完整输出。\n\n"
+                        f"【已完成正文各章摘要】\n{body_preview}\n\n" + shared_ctx + extra_inst
+                    )
+                    rt = self._spawn_and_wait_one(
+                        pid, cancel_ev,
+                        title=f"[M5 收口] {tail_sec['label']}",
+                        role="Writer",
+                        prompt=tail_prompt,
+                        task_category="writing",
+                        permission_mode=step["permission_mode"],
+                        workspace_dir=str(ws_dir),
+                        preferred_protocol=step["preferred_protocol"],
+                        exclude_domains=meta["auto_exclude_domains"],
+                        skills=meta["recommended_skills"],
+                        timeout_seconds=timeout_sec,
+                        parent_id=parent_anchor_id,
+                        client_source=client_source,
+                    )
+                    step_runs.append(rt["id"])
+                    t_text = _read_text_safe(tail_file, max_chars=80000) or (rt.get("result_text") or "").strip()
+                    _write_pipeline_file(tail_file, t_text, boundary=ws_dir)
+                    written_map[tail_sec["key"]] = t_text
+
+                assembled = self._assemble_manuscript(sections, written_map, cfg)
+                _write_pipeline_file(manuscript_path, assembled, boundary=ws_dir)
+                _write_pipeline_file(artifact_path, assembled, boundary=ws_dir)
+
+            # Terminology Banlist Gate + Auto-Repair Loop
+            if step.get("enable_banlist_gate", True):
+                gate = self._run_banlist_gate(manuscript_path, cfg)
+                rounds = 0
+                while gate.get("ran") and not gate.get("passed") and rounds < step.get("max_repair_rounds", 1):
+                    rounds += 1
+                    self._save_pipeline_state(pid, current_action=f"M5 术语红黑榜自动清零返修（第 {rounds} 轮）…")
+                    fix_prompt = (
+                        f"本地术语红黑榜扫描器在文稿 `{manuscript_path}` 中检测到禁用词命中。请在不改变学术原意与数学符号的前提下，精准替换所有命中项并直接更新 `{manuscript_path}`：\n\n"
+                        f"【扫描器命中详情】\n{gate['findings_text']}\n"
+                    )
+                    rf = self._spawn_and_wait_one(
+                        pid, cancel_ev,
+                        title=f"[M5 红黑榜返修 #{rounds}] {manuscript_path.name}",
+                        role="Editor",
+                        prompt=fix_prompt,
+                        task_category="writing",
+                        permission_mode="workspace_write",
+                        workspace_dir=str(ws_dir),
+                        preferred_protocol=step["preferred_protocol"],
+                        exclude_domains=meta["auto_exclude_domains"],
+                        skills=meta["recommended_skills"],
+                        timeout_seconds=timeout_sec,
+                        parent_id=parent_anchor_id,
+                        client_source=client_source,
+                    )
+                    step_runs.append(rf["id"])
+                    gate = self._run_banlist_gate(manuscript_path, cfg)
+                if gate.get("ran"):
+                    if gate["passed"]:
+                        gate_notes.append("术语红黑榜扫描通过（0 禁用词命中）")
+                    else:
+                        warnings = True
+                        gate_notes.append("术语红黑榜扫描仍存在待人工复核项")
+
+            artifacts["stage_outputs"]["section_writer"] = str(manuscript_path)
+            return {
+                "artifact_path": str(manuscript_path),
+                "run_ids": step_runs,
+                "gate_notes": gate_notes,
+                "warnings": warnings,
+                "summary": f"已完成论文主笔撰稿（模式：{WRITING_MODE_LABELS.get(w_mode, w_mode).split('（')[0]}），输出至 {manuscript_path.name}。",
+            }
+
+        # --- M6: Dual-Track Figure Builder (3-Stage Draft -> Code -> Visual Refine) ---
+        if mod_id == "figure_builder":
+            fig_dir = ws_dir / "figures"
+            _reject_linked_ancestors(fig_dir, stop=ws_dir)
+            fig_dir.mkdir(parents=True, exist_ok=True)
+            f_mode = step.get("figure_mode") or "three_stage"
+            f_track = step.get("figure_track") or "data_eps"
+            f_style = cfg.get("figure_style") or "顶会沉稳学术配色、四面全包裹坐标框配内向刻度、紧凑无大片留白"
+            track_desc = (
+                "实验数据统计图轨道（直出纯矢量 `.eps` + 供视觉复检的 `.png` 预览，严守真实实验数据比例）"
+                if f_track == "data_eps"
+                else "方法/架构/动机插图轨道（使用 python-pptx 或矢量脚本成对产出可编辑 `.pptx` + 纯矢量 `.eps` + `.png` 预览，以字定框消除右侧空白）"
+            )
+            if f_mode == "single_stage":
+                self._save_pipeline_state(pid, current_action="M6 学术图表脚本生成与渲染…")
+                p_fig = (
+                    f"你是科研图表工程专家（M6）。请按「{track_desc}」及风格「{f_style}」，为当前论文规划并编写可复现绘图脚本，在 `{fig_dir}` 下生成最终图件，并将图件清单说明写入 `{artifact_path}`。\n\n"
+                    + shared_ctx + extra_inst
+                )
+                r = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title="[M6] 学术图表生成与渲染",
+                    role="Artist",
+                    prompt=p_fig,
+                    task_category="drawing",
+                    permission_mode=step["permission_mode"],
+                    workspace_dir=str(ws_dir),
+                    preferred_protocol=step["preferred_protocol"],
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(r["id"])
+                if not artifact_path.is_file():
+                    _write_pipeline_file(artifact_path, r.get("result_text") or "", boundary=ws_dir)
+            else:
+                design_file = pipeline_dir / "06_01_figure_design.md"
+                script_note_file = pipeline_dir / "06_02_figure_code.md"
+                self._save_pipeline_state(pid, current_action="M6 (1/3 Draft) 规划版式布局与视觉规范…")
+                r1 = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title="[M6 1/3 Draft] 图表版式与数据映射设计",
+                    role="Designer",
+                    prompt=(
+                        f"你是学术视觉构图设计师（M6 Stage 1/3 Draft）。请针对当前论文蓝图与实验结果，制定精确的图表版式规范（含子图排布、色板色值、字号层级、坐标轴/模块框尺寸及对应数据来源）。\n"
+                        f"- 制图轨道：{track_desc}\n- 指定风格：{f_style}\n"
+                        f"请在最终回复中完整输出该设计规范。\n\n" + shared_ctx + extra_inst
+                    ),
+                    task_category="drawing",
+                    permission_mode="workspace_read",
+                    workspace_dir=str(ws_dir),
+                    preferred_protocol="gemini",
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(r1["id"])
+                design_text = (r1.get("result_text") or "").strip()
+                _write_pipeline_file(design_file, design_text, boundary=ws_dir)
+
+                self._save_pipeline_state(pid, current_action="M6 (2/3 Code) 编写可复现绘图脚本并渲染图件…")
+                r2 = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title="[M6 2/3 Code] 编写绘图脚本并渲染矢量图",
+                    role="PlotCoder",
+                    prompt=(
+                        f"你是科学可视化代码工程师（M6 Stage 2/3 Code）。请严格按照下方《图表版式设计规范》，编写可复现 Python 脚本（保存在 `{pipeline_dir}` 下）并在本地运行，将最终图件输出至 `{fig_dir}`（同时生成 `.png` 预览供下一阶段视觉复检）。若脚本运行报错请当场修复直至渲染成功。\n\n"
+                        f"【图表版式设计规范】\n{design_text}\n\n" + shared_ctx + extra_inst
+                    ),
+                    task_category="drawing",
+                    permission_mode=step["permission_mode"],
+                    workspace_dir=str(ws_dir),
+                    preferred_protocol="openai",
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(r2["id"])
+                _write_pipeline_file(script_note_file, r2.get("result_text") or "", boundary=ws_dir)
+
+                self._save_pipeline_state(pid, current_action="M6 (3/3 Refine) 视觉复检与排版细节精修…")
+                r3 = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title="[M6 3/3 Refine] 视觉审图与脚本精修定稿",
+                    role="VisualCritic",
+                    prompt=(
+                        f"你是顶会视觉审图与精修专家（M6 Stage 3/3 Refine）。请检查 `{fig_dir}` 下刚渲染生成的预览图与 `{pipeline_dir}` 下的绘图脚本，重点排查文字重叠遮挡、字号过小、框内右侧留白过大、图例挤压或配色对比度不足问题；若有瑕疵请直接修正脚本重新生成最终图件，并将最终图表清单与图注建议汇总写入 `{artifact_path}`。\n\n"
+                        f"【Stage 1 设计规范】\n{_clip(design_text, 4000)}\n\n"
+                        f"【Stage 2 生成记录】\n{_clip(r2.get('result_text', ''), 4000)}\n"
+                    ),
+                    task_category="drawing",
+                    permission_mode=step["permission_mode"],
+                    workspace_dir=str(ws_dir),
+                    preferred_protocol="gemini",
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(r3["id"])
+                if not artifact_path.is_file():
+                    _write_pipeline_file(artifact_path, r3.get("result_text") or "", boundary=ws_dir)
+
+            artifacts["stage_outputs"]["figure_builder"] = str(artifact_path)
+            return {
+                "artifact_path": str(artifact_path),
+                "run_ids": step_runs,
+                "gate_notes": [f"制图闭环已完成（目录：{fig_dir}）"],
+                "warnings": False,
+                "summary": f"已完成学术图表生成与精修（模式：{f_mode}，轨道：{f_track}）。",
+            }
+
+        # --- M7: Cross-Model Blind Peer Review & Defense ---
+        if mod_id == "cross_review":
+            manuscript_path = Path(artifacts.get("manuscript_path") or (ws_dir / cfg["manuscript_filename"]))
+            draft_content = _read_text_safe(manuscript_path, max_chars=30000)
+            r_mode = step.get("review_mode") or "dual_blind"
+            verdict_schema_hint = (
+                "\n请在评审报告末尾附带如下 JSON 总结块，供下游自动返修环节精确读取：\n"
+                "<REVIEW_VERDICT_JSON>\n"
+                '{"verdict": "pass 或 revise", "blocking_issues": ["实质硬伤（附章节/行号与证据）"], '
+                '"attack_surface": ["审稿人潜在攻击点"], "polish_notes": ["保守表达建议"]}\n'
+                "</REVIEW_VERDICT_JSON>"
+            )
+            prompt_defender = (
+                f"你是顶会理论防御与实验挑刺审稿人（Reviewer A · Theory & Empirical Defender）。请以严苛审稿人视角对当前论文手稿 `{manuscript_path}` 与实验证据做只读审查：\n"
+                f"1. 重点核查数学定义/定理推导漏洞、符号前后不一致、反例边界、实验对比公平性与数值矛盾；\n"
+                f"2. 严格区分【实质硬伤（Blocking）】、【审稿人潜在攻击面】与【保守改进提示】，每条必须指明具体章节/段落/公式位置与依据，禁止空泛客套。"
+                f"{verdict_schema_hint}\n\n"
+                + (f"【当前论文手稿摘录】\n{draft_content}\n\n" if draft_content else "")
+                + shared_ctx + extra_inst
+            )
+            if r_mode == "single":
+                self._save_pipeline_state(pid, current_action="M7 审稿挑刺与硬伤核查中…")
+                ra = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title="[M7] 审稿挑刺与理论核查",
+                    role="Reviewer",
+                    prompt=prompt_defender,
+                    task_category="research",
+                    permission_mode="workspace_read",
+                    workspace_dir=str(ws_dir),
+                    preferred_protocol=step["preferred_protocol"],
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(ra["id"])
+                combined_md = ra.get("result_text") or ""
+                parsed_v = _extract_tagged_json(combined_md, "REVIEW_VERDICT_JSON") or {}
+                blocking = list(parsed_v.get("blocking_issues") or [])
+            else:
+                self._save_pipeline_state(pid, current_action="M7 跨模型双盲审稿（数理挑刺官 + 顶会叙事审稿官）…")
+                prompt_narrative = (
+                    f"你是顶会资深领域主席/审稿人（Reviewer B · Narrative, Venue Fit & Consistency Reviewer）。请独立盲审论文手稿 `{manuscript_path}`：\n"
+                    f"1. 重点检查核心故事线与贡献证据闭环、段落逻辑过渡、文献引用高水准度（是否误引非必要预印本）、图表与正文呼应及语言规范；\n"
+                    f"2. 按【实质硬伤】、【审稿攻击面】、【润色建议】三级给出带具体位置与证据的修改清单。"
+                    f"{verdict_schema_hint}\n\n"
+                    + (f"【当前论文手稿摘录】\n{draft_content}\n\n" if draft_content else "")
+                    + shared_ctx + extra_inst
+                )
+                # Check how many compliant enabled nodes exist; if >=2 run concurrently, else run sequentially
+                compliant_count = sum(1 for n in self.subagents.list_pool() if n["enabled"] and n.get("domain") != "agentrouter.org")
+                if compliant_count >= 2:
+                    runs_ab = self._spawn_and_wait_parallel(
+                        pid, cancel_ev,
+                        [
+                            {
+                                "title": "[M7 盲审 A] 数理逻辑与实验挑刺官",
+                                "role": "Defender",
+                                "prompt": prompt_defender,
+                                "task_category": "research",
+                                "permission_mode": "workspace_read",
+                                "workspace_dir": str(ws_dir),
+                                "preferred_protocol": "openai",
+                                "exclude_domains": meta["auto_exclude_domains"],
+                                "skills": meta["recommended_skills"],
+                                "parent_id": parent_anchor_id,
+                                "client_source": client_source,
+                            },
+                            {
+                                "title": "[M7 盲审 B] 顶会叙事与规范审稿官",
+                                "role": "Reviewer",
+                                "prompt": prompt_narrative,
+                                "task_category": "research",
+                                "permission_mode": "workspace_read",
+                                "workspace_dir": str(ws_dir),
+                                "preferred_protocol": "gemini",
+                                "exclude_domains": meta["auto_exclude_domains"],
+                                "skills": meta["recommended_skills"],
+                                "parent_id": parent_anchor_id,
+                                "client_source": client_source,
+                            },
+                        ],
+                        timeout_seconds=timeout_sec,
+                    )
+                    ra, rb = runs_ab[0], runs_ab[1]
+                else:
+                    ra = self._spawn_and_wait_one(
+                        pid, cancel_ev,
+                        title="[M7 盲审 A] 数理逻辑与实验挑刺官",
+                        role="Defender",
+                        prompt=prompt_defender,
+                        task_category="research",
+                        permission_mode="workspace_read",
+                        workspace_dir=str(ws_dir),
+                        preferred_protocol="openai",
+                        exclude_domains=meta["auto_exclude_domains"],
+                        skills=meta["recommended_skills"],
+                        timeout_seconds=timeout_sec,
+                        parent_id=parent_anchor_id,
+                        client_source=client_source,
+                    )
+                    rb = self._spawn_and_wait_one(
+                        pid, cancel_ev,
+                        title="[M7 盲审 B] 顶会叙事与规范审稿官",
+                        role="Reviewer",
+                        prompt=prompt_narrative,
+                        task_category="research",
+                        permission_mode="workspace_read",
+                        workspace_dir=str(ws_dir),
+                        preferred_protocol="gemini",
+                        prefer_exclude_nodes=[ra["node_id"]],
+                        exclude_domains=meta["auto_exclude_domains"],
+                        skills=meta["recommended_skills"],
+                        timeout_seconds=timeout_sec,
+                        parent_id=parent_anchor_id,
+                        client_source=client_source,
+                    )
+                step_runs.extend([ra["id"], rb["id"]])
+                combined_md = (
+                    f"# 跨模型双盲审稿汇总报告\n\n"
+                    f"## Reviewer A（{ra.get('provider_name')} · {ra.get('model')}）— 数理与实验挑刺\n\n{ra.get('result_text', '')}\n\n"
+                    f"---\n\n"
+                    f"## Reviewer B（{rb.get('provider_name')} · {rb.get('model')}）— 叙事与规范审校\n\n{rb.get('result_text', '')}\n"
+                )
+                va = _extract_tagged_json(ra.get("result_text", ""), "REVIEW_VERDICT_JSON") or {}
+                vb = _extract_tagged_json(rb.get("result_text", ""), "REVIEW_VERDICT_JSON") or {}
+                blocking = list(dict.fromkeys([*(va.get("blocking_issues") or []), *(vb.get("blocking_issues") or [])]))
+
+            _write_pipeline_file(artifact_path, combined_md, boundary=ws_dir)
+            verdict_file = pipeline_dir / "07_review_verdict.json"
+            _write_pipeline_file(
+                verdict_file,
+                json.dumps({"blocking_count": len(blocking), "blocking_issues": blocking}, ensure_ascii=False, indent=2),
+                boundary=ws_dir,
+            )
+            artifacts["stage_outputs"]["cross_review"] = str(artifact_path)
+            gate_notes.append(f"双盲审稿发现 {len(blocking)} 项实质硬伤待精修闭环" if blocking else "双盲审稿未发现阻断性硬伤")
+            return {
+                "artifact_path": str(artifact_path),
+                "run_ids": step_runs,
+                "gate_notes": gate_notes,
+                "warnings": False,
+                "summary": f"已完成跨模型审稿挑刺（共识别 {len(blocking)} 项优先修复问题）。",
+            }
+
+        # --- M4: Independent Read-Only Code & Data Audit (+ Optional Auto-Repair Loop with M3) ---
+        if mod_id == "data_audit":
+            prior_code_node = artifacts.get("last_code_node_id")
+            avoid_nodes = [prior_code_node] if prior_code_node else None
+            audit_schema = (
+                "\n请在报告末尾输出机器可读审计结论块：\n"
+                "<AUDIT_VERDICT_JSON>\n"
+                '{"verdict": "pass 或 fail", "blocking_issues": ["具体代码/数据硬伤（附文件路径与行号）"]}\n'
+                "</AUDIT_VERDICT_JSON>"
+            )
+            rounds = 0
+            while True:
+                self._save_pipeline_state(pid, current_action=f"M4 异站只读代码与实验真值审计{'（复审）' if rounds else ''}…")
+                ra = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title=f"[M4] 代码与实验真值只读审计{' #' + str(rounds + 1) if rounds else ''}",
+                    role="Auditor",
+                    prompt=(
+                        f"你是独立代码与实验数据审计官（M4 · 原生只读沙盒）。请全面审查 `{code_ws_dir}` 中的实现与实验结果文件：\n"
+                        f"1. 检查是否存在训练/测试集信息泄漏、评测指标计算错误、硬编码作弊常数或未保存的实验口径偏差；\n"
+                        f"2. 核对实验汇总报告中的全部数值是否均能在真实产出文件（CSV/JSON/Log）中找到一一对应来源。"
+                        f"{audit_schema}\n\n" + shared_ctx + extra_inst
+                    ),
+                    task_category="coding",
+                    permission_mode="workspace_read",
+                    workspace_dir=str(code_ws_dir),
+                    preferred_protocol=step["preferred_protocol"],
+                    prefer_exclude_nodes=avoid_nodes,
+                    exclude_domains=meta["auto_exclude_domains"],
+                    skills=meta["recommended_skills"],
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(ra["id"])
+                audit_md = ra.get("result_text") or ""
+                _write_pipeline_file(artifact_path, audit_md, boundary=ws_dir)
+                verdict_obj = _extract_tagged_json(audit_md, "AUDIT_VERDICT_JSON") or {}
+                blocking = list(verdict_obj.get("blocking_issues") or [])
+                failed_audit = str(verdict_obj.get("verdict") or "").lower() == "fail" or bool(blocking)
+                if not failed_audit or rounds >= step.get("max_repair_rounds", 0):
+                    if failed_audit:
+                        warnings = True
+                        gate_notes.append(f"数据审计保留 {len(blocking)} 项待人工裁决问题")
+                    else:
+                        gate_notes.append(f"异站只读审计通过（节点：{ra.get('provider_name')}）")
+                    break
+                rounds += 1
+                self._save_pipeline_state(pid, current_action=f"M4→M3 自动触发代码返修（第 {rounds} 轮）…")
+                rfix = self._spawn_and_wait_one(
+                    pid, cancel_ev,
+                    title=f"[M3 自动返修 #{rounds}] 修复审计发现的代码/实验硬伤",
+                    role="Experimenter",
+                    prompt=(
+                        f"独立审计官（M4）在代码与实验数据中发现了以下实质性硬伤，请立即在 `{code_ws_dir}` 中修复并重新验证，更新实验汇总 `{pipeline_dir / '03_experiment_report.md'}`：\n\n"
+                        f"【审计报告】\n{audit_md}\n"
+                    ),
+                    task_category="coding",
+                    permission_mode="full_access",
+                    workspace_dir=str(code_ws_dir),
+                    preferred_protocol="openai",
+                    timeout_seconds=timeout_sec,
+                    parent_id=parent_anchor_id,
+                    client_source=client_source,
+                )
+                step_runs.append(rfix["id"])
+                artifacts["last_code_node_id"] = rfix.get("node_id")
+                avoid_nodes = [rfix["node_id"]] if rfix.get("node_id") else avoid_nodes
+
+            artifacts["stage_outputs"]["data_audit"] = str(artifact_path)
+            return {
+                "artifact_path": str(artifact_path),
+                "run_ids": step_runs,
+                "gate_notes": gate_notes,
+                "warnings": warnings,
+                "summary": f"已完成代码与实验数据独立审计（共执行 {rounds} 轮自动返修）。",
+            }
+
+        # --- M8: Revision, Typesetting Gate & Versioned Archiving ---
+        if mod_id == "typeset_archive":
+            manuscript_path = Path(artifacts.get("manuscript_path") or (ws_dir / cfg["manuscript_filename"]))
+            self._save_pipeline_state(pid, current_action=f"M8 审稿意见闭环精修与排版收口 · {manuscript_path.name}")
+            page_rule = f"严格写满 {cfg['page_limit']} 页且末页最后一行落底收尾；" if cfg.get("page_limit") else ""
+            p_fin = (
+                f"你是论文终稿精修与排版收口专家（M8）。请针对 `{manuscript_path}` 完成最终定稿：\n"
+                f"1. 逐条核对并闭环解决双盲审稿报告（M7）中的全部实质硬伤与高价值改进项；\n"
+                f"2. 版面与行文收口：{page_rule}确保每段最后一行占有效行宽 ≥50%，消除孤行与大块留白，若本机安装了 LaTeX 工具链且文稿为 `.tex` 请编译生成最新 `.pdf`；\n"
+                f"3. 交付前确保零禁用词残留，并将本次精修逐条响应记录输出在最终回复中。\n\n"
+                + shared_ctx + extra_inst
+            )
+            r = self._spawn_and_wait_one(
+                pid, cancel_ev,
+                title=f"[M8] 终稿返修与版面收口 · {manuscript_path.name}",
+                role="Finalizer",
+                prompt=p_fin,
+                task_category="writing",
+                permission_mode=step["permission_mode"],
+                workspace_dir=str(ws_dir),
+                preferred_protocol=step["preferred_protocol"],
+                exclude_domains=meta["auto_exclude_domains"],
+                skills=meta["recommended_skills"],
+                timeout_seconds=timeout_sec,
+                parent_id=parent_anchor_id,
+                client_source=client_source,
+            )
+            step_runs.append(r["id"])
+            _write_pipeline_file(artifact_path, r.get("result_text") or "", boundary=ws_dir)
+
+            # Re-verify banlist & PDF layout gate
+            ban_gate = self._run_banlist_gate(manuscript_path, cfg)
+            if ban_gate.get("ran") and not ban_gate.get("passed"):
+                warnings = True
+                gate_notes.append("终稿术语红黑榜复检仍有命中项")
+            elif ban_gate.get("ran"):
+                gate_notes.append("终稿术语红黑榜复检通过")
+
+            if step.get("enable_layout_gate", True):
+                l_gate = self._run_layout_gate(ws_dir, manuscript_path, cfg)
+                rounds = 0
+                while l_gate.get("ran") and not l_gate.get("passed") and rounds < step.get("max_repair_rounds", 1):
+                    rounds += 1
+                    self._save_pipeline_state(pid, current_action=f"M8 版面饱满度自动微调（第 {rounds} 轮）…")
+                    rl = self._spawn_and_wait_one(
+                        pid, cancel_ev,
+                        title=f"[M8 版面微调 #{rounds}] 修正页数与段落末行占宽",
+                        role="Typesetter",
+                        prompt=(
+                            f"本地 PDF 版面检查器 `check_pdf_layout.py` 对 `{l_gate.get('pdf_path')}` 报告以下版面未达标项，请微调 `{manuscript_path}` 的措辞紧密度与排版并重新编译 PDF：\n\n"
+                            f"{l_gate['findings_text']}\n"
+                        ),
+                        task_category="writing",
+                        permission_mode="full_access",
+                        workspace_dir=str(ws_dir),
+                        preferred_protocol=step["preferred_protocol"],
+                        exclude_domains=meta["auto_exclude_domains"],
+                        skills=meta["recommended_skills"],
+                        timeout_seconds=timeout_sec,
+                        parent_id=parent_anchor_id,
+                        client_source=client_source,
+                    )
+                    step_runs.append(rl["id"])
+                    l_gate = self._run_layout_gate(ws_dir, manuscript_path, cfg)
+                if l_gate.get("ran"):
+                    if l_gate["passed"]:
+                        gate_notes.append("PDF 版面与末行饱满度检查通过")
+                    else:
+                        warnings = True
+                        gate_notes.append("PDF 版面检查仍有提示项待微调")
+
+            archived_to = None
+            if step.get("enable_version_archive", True):
+                archived_to = self._archive_manuscript_version(ws_dir, manuscript_path)
+                if archived_to:
+                    gate_notes.append(f"已按北京日期归档最新版：{Path(archived_to).name}")
+
+            artifacts["stage_outputs"]["typeset_archive"] = str(artifact_path)
+            if archived_to:
+                artifacts["versioned_manuscript_path"] = archived_to
+            return {
+                "artifact_path": archived_to or str(manuscript_path),
+                "run_ids": step_runs,
+                "gate_notes": gate_notes,
+                "warnings": warnings,
+                "summary": f"已完成终稿精修与排版收口" + (f"（生成 {Path(archived_to).name}）" if archived_to else "。"),
+            }
+
+        # --- M1 / M2 / M3 / M9 Standard Single-Module Execution ---
+        target_ws = code_ws_dir if meta.get("uses_code_workspace") else ws_dir
+        role_map = {
+            "lit_survey": ("Researcher", "你是高水平学术文献调研专家（M1）。请围绕研究主题检索并梳理顶会/顶刊正式发表文献（优先目标会议自身论文，非必要不引 arXiv 预印本），构建研究空白对比矩阵与经过核验的候选 BibTeX，输出完整调研报告。"),
+            "blueprint_spec": ("Architect", "你是论文总设计师（M2）。请结合研究目标与工作区现有资产，制定《全文蓝图与统一数学符号表》：包含 1) 精确科学问题与核心贡献列表；2) 全篇强制统一的数学符号表（Notation Table）与方法模块标准命名；3) 各章节篇幅与逻辑承接蓝图；4) 计划图表与实验对照表。"),
+            "code_experiment": ("Experimenter", f"你是科研算法与实验工程师（M3）。请在代码工作区 `{target_ws}` 中完成核心算法实现、基线对齐或实验脚本运行，并将真实实验配置、运行命令、结果路径与实测指标对比表完整整理到 `{artifact_path}` 及最终回复中（严禁伪造任何未实测数据）。"),
+            "custom_task": ("Worker", "请按以下自定义流水线环节要求高质量完成任务，并在最终回复中给出完整结果："),
+        }
+        role_label, lead_prompt = role_map.get(mod_id, ("Worker", f"请执行模块 {meta['name']}："))
+        self._save_pipeline_state(pid, current_action=f"{meta['code']} {step['title']} 执行中…")
+        full_prompt = f"{lead_prompt}\n\n{shared_ctx}{extra_inst}"
+        r = self._spawn_and_wait_one(
+            pid, cancel_ev,
+            title=f"[{meta['code']}] {step['title']}",
+            role=role_label,
+            prompt=full_prompt,
+            task_category=step["task_category"],
+            permission_mode=step["permission_mode"],
+            workspace_dir=str(target_ws),
+            preferred_protocol=step["preferred_protocol"],
+            exclude_domains=meta["auto_exclude_domains"],
+            skills=meta["recommended_skills"],
+            timeout_seconds=timeout_sec,
+            parent_id=parent_anchor_id,
+            client_source=client_source,
+        )
+        step_runs.append(r["id"])
+        out_text = _read_text_safe(artifact_path, max_chars=200000) or (r.get("result_text") or "").strip()
+        _write_pipeline_file(artifact_path, out_text, boundary=ws_dir)
+        artifacts["stage_outputs"][mod_id] = str(artifact_path)
+        if mod_id == "code_experiment":
+            artifacts["last_code_node_id"] = r.get("node_id")
+        return {
+            "artifact_path": str(artifact_path),
+            "run_ids": step_runs,
+            "gate_notes": [],
+            "warnings": False,
+            "summary": f"已完成 {meta['code']} {step['title']}（节点：{r.get('provider_name')}）。",
+        }
+
+    @staticmethod
+    def _assemble_manuscript(sections: list[dict], written_map: dict[str, str], cfg: dict) -> str:
+        """Assemble drafted sections in canonical academic reading order (Abstract -> Intro/Related -> Method -> Experiments -> Conclusion)."""
+        is_latex = cfg.get("manuscript_format") == "latex"
+        by_key = dict(written_map)
+        ordered_blocks: list[str] = []
+
+        # If standard 4-block structure was used, place Abstract before Intro if abstract_conclusion contains \begin{abstract} or ## Abstract
+        abs_conc = by_key.get("abstract_conclusion", "")
+        abstract_head = ""
+        conclusion_tail = abs_conc
+        if abs_conc:
+            if is_latex and "\\begin{abstract}" in abs_conc and "\\end{abstract}" in abs_conc:
+                idx_end = abs_conc.index("\\end{abstract}") + len("\\end{abstract}")
+                abstract_head = abs_conc[:idx_end].strip()
+                conclusion_tail = abs_conc[idx_end:].strip()
+            else:
+                m = re.search(r"(?im)^(#+\s*(?:Conclusion|结论)\b.*)$", abs_conc, re.S)
+                if m:
+                    abstract_head = abs_conc[: m.start()].strip()
+                    conclusion_tail = abs_conc[m.start() :].strip()
+
+        if abstract_head:
+            ordered_blocks.append(abstract_head)
+
+        # Canonical order for standard keys, preserving custom section order otherwise
+        key_order = [s["key"] for s in sections]
+        if set(key_order) >= {"problem_method", "intro_related", "theory_experiments"}:
+            body_keys = ["intro_related", "problem_method", "theory_experiments"] + [
+                k for k in key_order if k not in ("problem_method", "intro_related", "theory_experiments", "abstract_conclusion")
+            ]
+        else:
+            body_keys = [k for k in key_order if k != "abstract_conclusion"]
+
+        for k in body_keys:
+            txt = (by_key.get(k) or "").strip()
+            if txt:
+                ordered_blocks.append(txt)
+        if conclusion_tail:
+            ordered_blocks.append(conclusion_tail)
+
+        body = "\n\n".join(ordered_blocks).strip()
+        if is_latex and "\\documentclass" not in body:
+            title_escaped = re.sub(r"([#$%&_{}])", r"\\\1", _clip(cfg.get("venue") or "Research Manuscript", 80))
+            return (
+                "\\documentclass[10pt,twocolumn]{article}\n"
+                "\\usepackage[utf8]{inputenc}\n"
+                "\\usepackage{amsmath,amssymb,amsfonts,amsthm}\n"
+                "\\usepackage{graphicx}\n"
+                "\\usepackage{booktabs}\n"
+                "\\usepackage{algorithm,algorithmic}\n"
+                "\\usepackage{hyperref}\n\n"
+                f"\\title{{{title_escaped}}}\n"
+                "\\author{Anonymous Authors}\n"
+                "\\date{}\n\n"
+                "\\begin{document}\n"
+                "\\maketitle\n\n"
+                f"{body}\n\n"
+                "\\end{document}\n"
+            )
+        return body + "\n"
+
+    def _run_pipeline_worker(
+        self,
+        pipeline_id: str,
+        start_stage_idx: int,
+        cancel_ev: threading.Event,
+        done_ev: threading.Event,
+    ):
+        any_warnings = False
+        try:
+            pipe = self.get_pipeline(pipeline_id)
+            stages = pipe["stages"]
+            artifacts = dict(pipe["artifacts"] or {})
+            artifacts.setdefault("stage_outputs", {})
+            ws_dir = Path(pipe["workspace_dir"])
+            pipeline_dir = Path(pipe["config"]["pipeline_dir"])
+
+            for idx in range(start_stage_idx, len(stages)):
+                if cancel_ev.is_set() or self._closing:
+                    raise PipelineCancelled()
+                pipe = self.get_pipeline(pipeline_id)
+                stages = pipe["stages"]
+                stage = stages[idx]
+                stage["status"] = "running"
+                stage["started_at"] = utc_now()
+                self._save_pipeline_state(
+                    pipeline_id,
+                    status="running",
+                    current_stage_idx=idx,
+                    current_action=f"正在执行阶段 {idx + 1}/{len(stages)}：{stage['title']}",
+                    stages_json=stages,
+                )
+
+                steps = stage.get("steps") or []
+                stage_run_ids: list[str] = []
+                stage_artifacts: list[str] = []
+                stage_gates: list[str] = []
+                stage_summaries: list[str] = []
+                stage_warn = False
+
+                if stage.get("parallel") and len(steps) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(steps)), thread_name_prefix="stage-par") as ex:
+                        futs = {
+                            ex.submit(self._execute_step, pipe, idx, st_step, artifacts, cancel_ev, None): s_i
+                            for s_i, st_step in enumerate(steps)
+                        }
+                        ordered_res: list[dict | None] = [None] * len(steps)
+                        errs: list[BaseException] = []
+                        for fut in as_completed(futs):
+                            s_i = futs[fut]
+                            try:
+                                ordered_res[s_i] = fut.result()
+                            except BaseException as exc:
+                                errs.append(exc)
+                                cancel_ev.set()
+                        if errs:
+                            raise errs[0]
+                    for res in ordered_res:
+                        if not res:
+                            continue
+                        stage_run_ids.extend(res["run_ids"])
+                        if res.get("artifact_path"):
+                            stage_artifacts.append(res["artifact_path"])
+                        stage_gates.extend(res.get("gate_notes") or [])
+                        stage_summaries.append(res["summary"])
+                        stage_warn = stage_warn or bool(res.get("warnings"))
+                else:
+                    for st_step in steps:
+                        res = self._execute_step(pipe, idx, st_step, artifacts, cancel_ev, None)
+                        stage_run_ids.extend(res["run_ids"])
+                        if res.get("artifact_path"):
+                            stage_artifacts.append(res["artifact_path"])
+                        stage_gates.extend(res.get("gate_notes") or [])
+                        stage_summaries.append(res["summary"])
+                        stage_warn = stage_warn or bool(res.get("warnings"))
+
+                any_warnings = any_warnings or stage_warn
+                stage["status"] = "completed_with_warnings" if stage_warn else "completed"
+                stage["finished_at"] = utc_now()
+                stage["run_ids"] = stage_run_ids
+                stage["artifacts"] = stage_artifacts
+                stage["gate_notes"] = stage_gates
+                stage["summary"] = "；".join(stage_summaries)
+
+                _write_pipeline_file(
+                    pipeline_dir / "pipeline_manifest.json",
+                    json.dumps(
+                        {
+                            "pipeline_id": pipeline_id,
+                            "title": pipe["title"],
+                            "updated_at": utc_now(),
+                            "completed_stage_index": idx,
+                            "artifacts": artifacts,
+                            "stages": stages,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    boundary=ws_dir,
+                )
+
+                # Human confirmation checkpoint if configured and not the final stage
+                if stage.get("checkpoint_after") and idx + 1 < len(stages):
+                    self._save_pipeline_state(
+                        pipeline_id,
+                        status="waiting_confirm",
+                        current_stage_idx=idx + 1,
+                        current_action=f"已完成「{stage['title']}」，停在人工确认检查点（确认后继续执行阶段 {idx + 2}：{stages[idx + 1]['title']}）",
+                        stages_json=stages,
+                        artifacts_json=artifacts,
+                    )
+                    return
+
+                self._save_pipeline_state(
+                    pipeline_id,
+                    current_stage_idx=min(idx + 1, len(stages) - 1),
+                    stages_json=stages,
+                    artifacts_json=artifacts,
+                )
+
+            final_status = "completed_with_warnings" if any_warnings else "completed"
+            final_msg = "整条科研流水线已完成（含门禁复核提示）" if any_warnings else "整条科研流水线已全部完成"
+            self._save_pipeline_state(
+                pipeline_id,
+                status=final_status,
+                current_stage_idx=len(stages) - 1,
+                current_action=final_msg,
+                stages_json=stages,
+                artifacts_json=artifacts,
+                finished_at=utc_now(),
+            )
+            if self.subagents.get_settings().get("notify_on_complete") and callable(self.subagents._on_notify):
+                try:
+                    self.subagents._on_notify("科研流水线已完成", f"「{pipe['title']}」已完成全部 {len(stages)} 个阶段。")
+                except Exception:
+                    pass
+
+        except PipelineCancelled:
+            pipe_now = self.get_pipeline(pipeline_id)
+            stages_now = pipe_now["stages"]
+            idx_now = pipe_now["current_stage_idx"]
+            if 0 <= idx_now < len(stages_now) and stages_now[idx_now].get("status") == "running":
+                stages_now[idx_now]["status"] = "cancelled"
+                stages_now[idx_now]["finished_at"] = utc_now()
+            self._save_pipeline_state(
+                pipeline_id,
+                status="cancelled",
+                current_action="已中止（可随时从中断阶段断点续跑）",
+                stages_json=stages_now,
+                finished_at=utc_now(),
+            )
+        except Exception as exc:
+            err = _clip(str(exc) or type(exc).__name__, 500)
+            pipe_now = self.get_pipeline(pipeline_id)
+            stages_now = pipe_now["stages"]
+            idx_now = pipe_now["current_stage_idx"]
+            if 0 <= idx_now < len(stages_now) and stages_now[idx_now].get("status") == "running":
+                stages_now[idx_now]["status"] = "failed"
+                stages_now[idx_now]["finished_at"] = utc_now()
+                stages_now[idx_now]["summary"] = err
+            self._save_pipeline_state(
+                pipeline_id,
+                status="failed",
+                current_action=f"阶段 {idx_now + 1} 执行失败（修复配置后可从阶段 {idx_now + 1} 断点续跑）",
+                stages_json=stages_now,
+                error_message=err,
+                finished_at=utc_now(),
+            )
+        finally:
+            with self._lock:
+                self._active_pipelines.discard(pipeline_id)
+                self._cancel_events.pop(pipeline_id, None)
+                self._active_child_runs.pop(pipeline_id, None)
+            done_ev.set()

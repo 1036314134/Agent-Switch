@@ -8,6 +8,8 @@
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, codex_cli: {}, antigravity: {}, summary: {} };
   const subagentsState = {
     pool: [], hiddenPool: [], domainPolicies: [], availableSkills: [], runs: [], counts: {}, settings: null, mcp: null,
+    researchPipelines: { modules: [], templates: [], pipelines: [], pool_summary: {} },
+    selectedPipelineId: "",
     selectedRunId: "", selectedDetail: null, detailLoading: false,
     finishedGroupOpen: false, hiddenPoolOpen: false, listGen: 0, detailReqId: 0, rosterGen: 0,
     deletedIds: new Set(),
@@ -1646,7 +1648,7 @@
     failed: "执行失败",
     cancelled: "已中止",
   };
-  const saPermRank = { workspace_write: 1, full_access: 2 };
+  const saPermRank = { workspace_read: 1, workspace_write: 2, full_access: 3 };
   const saApiModeLabels = {
     codex_cli: "Codex Exec CLI 直连（本地监听）",
     codex_terminal: "Codex CLI 直连（可见终端，本地监听）",
@@ -1662,13 +1664,35 @@
   const saPermLabels = {
     none: "纯文本推理",
     read_only: "只读工作区",
+    workspace_read: "工作区只读",
     workspace_write: "工作区修改",
     full_access: "完全访问 (Full Access)",
   };
   const saPermOptions = [
-    ["workspace_write", "工作区修改（原生 CLI 可在沙箱内执行命令）"],
-    ["full_access", "完全访问 Full Access（读写 + 免审批执行命令）"],
+    ["workspace_read", "工作区只读（原生只读沙盒，安全多路并行审查）"],
+    ["workspace_write", "工作区修改（原生 CLI 可在沙箱内读写工作区）"],
+    ["full_access", "完全访问 Full Access（读写 + 免审批执行验证/实验命令）"],
   ];
+  const saWritingModeOptions = [
+    ["serial", "串行逐章精写（推荐：单写作节点即可稳跑，上下文前后承接最严密）"],
+    ["parallel", "骨架先行 + 多站并发撰稿（需多个写作节点，多账号并行加速）"],
+    ["single_pass", "整稿单次连贯撰稿（适合短篇草稿、单节补写或审稿定向改写）"],
+  ];
+  const saWritingModeShortLabels = {
+    serial: "串行撰稿",
+    parallel: "并发撰稿",
+    single_pass: "整稿连贯",
+  };
+  const saPipelineStatusMeta = {
+    pending: ["等待启动", "neutral"],
+    running: ["正在运行", "purple"],
+    waiting_confirm: ["待人工确认（检查点）", "warn"],
+    cancelling: ["正在中止", "warn"],
+    completed: ["全部完成", "good"],
+    completed_with_warnings: ["已完成（含门禁提示）", "warn"],
+    failed: ["阶段失败（可断点重跑）", "bad"],
+    cancelled: ["已中止（可断点续跑）", "neutral"],
+  };
   const saTaskCategories = ["coding", "research", "writing", "drawing", "general"];
   const saTaskCategoryLabels = {
     coding: "编程与代码工程",
@@ -1774,6 +1798,15 @@
     subagentsState.counts = data.counts || {};
     subagentsState.settings = data.settings || subagentsState.settings;
     subagentsState.mcp = data.mcp || state.subagent_mcp || null;
+    if (data.research_pipelines) {
+      subagentsState.researchPipelines = data.research_pipelines;
+      const pList = arr(data.research_pipelines.pipelines);
+      if (!subagentsState.selectedPipelineId && pList.length) {
+        subagentsState.selectedPipelineId = pList[0].id;
+      } else if (subagentsState.selectedPipelineId && !pList.some((p) => p.id === subagentsState.selectedPipelineId)) {
+        subagentsState.selectedPipelineId = pList[0]?.id || "";
+      }
+    }
     if (subagentsState.selectedRunId) {
       const stillExists = subagentsState.runs.some((r) => r.id === subagentsState.selectedRunId);
       if (stillExists) {
@@ -1829,6 +1862,7 @@
       subagentsState.counts = msg.data.counts || {};
       subagentsState.settings = msg.data.settings || subagentsState.settings;
       subagentsState.mcp = msg.data.mcp || subagentsState.mcp;
+      if (msg.data.research_pipelines) subagentsState.researchPipelines = msg.data.research_pipelines;
       if (subagentsState.selectedRunId) {
         const stillExists = subagentsState.runs.some((r) => r.id === subagentsState.selectedRunId);
         if (!stillExists) {
@@ -1875,7 +1909,31 @@
       loadSubagentDetail(msg.data.run_id, true).catch(() => {});
       return;
     }
-    if (msg.type === "pool_updated" || msg.type === "runs_cleared") {
+    if (msg.type === "pipeline_updated" && msg.data?.id) {
+      const rp = subagentsState.researchPipelines || { modules: [], templates: [], pipelines: [], pool_summary: {} };
+      const list = arr(rp.pipelines);
+      const idx = list.findIndex((p) => p.id === msg.data.id);
+      if (idx >= 0) list[idx] = msg.data;
+      else list.unshift(msg.data);
+      rp.pipelines = list;
+      if (!subagentsState.selectedPipelineId) subagentsState.selectedPipelineId = msg.data.id;
+      renderResearchPipelines();
+      renderSubagentLiveStatus();
+      return;
+    }
+    if (msg.type === "pipeline_deleted" && msg.data?.pipeline_id) {
+      const rp = subagentsState.researchPipelines;
+      if (rp) {
+        rp.pipelines = arr(rp.pipelines).filter((p) => p.id !== msg.data.pipeline_id);
+        if (subagentsState.selectedPipelineId === msg.data.pipeline_id) {
+          subagentsState.selectedPipelineId = rp.pipelines[0]?.id || "";
+        }
+      }
+      renderResearchPipelines();
+      renderSubagentLiveStatus();
+      return;
+    }
+    if (msg.type === "pool_updated" || msg.type === "runs_cleared" || msg.type === "pipeline_templates_updated") {
       loadSubagents().catch(() => {});
     }
   }
@@ -1927,14 +1985,20 @@
   function renderSubagentLiveStatus() {
     const enabledNodes = subagentsState.pool.filter((n) => n.enabled);
     const activeRuns = subagentsState.runs.filter((r) => saActiveStatuses.has(r.status)).length;
+    const pipes = arr(subagentsState.researchPipelines?.pipelines);
+    const activePipes = pipes.filter((p) => ["pending", "running", "waiting_confirm", "cancelling"].includes(p.status)).length;
     const badge = $("#sa-pool-enabled-badge");
     if (badge) badge.textContent = enabledNodes.length ? `(${enabledNodes.length})` : "";
+    const pipeBadge = $("#sa-pipeline-active-badge");
+    if (pipeBadge) pipeBadge.textContent = activePipes ? `(${activePipes})` : "";
     const statusText = enabledNodes.length
-      ? `已启用 ${enabledNodes.length} 个公益站 · ${activeRuns} 个运行中`
+      ? `已启用 ${enabledNodes.length} 个公益站 · ${activeRuns} 个子任务运行中` + (activePipes ? ` · ${activePipes} 条流水线进行中` : "")
       : "尚未勾选可用公益站";
     replace("#sa-live-status", el("span", "switch-secondary", statusText));
     const dispatchBtn = $("#sa-dispatch-button");
     if (dispatchBtn) dispatchBtn.disabled = enabledNodes.length === 0;
+    const pipeStartBtn = $("#sa-pipeline-start-button");
+    if (pipeStartBtn) pipeStartBtn.disabled = enabledNodes.length === 0;
   }
 
   function buildSubagentTree(runs) {
@@ -2101,7 +2165,10 @@
     }
     const isActive = saActiveStatuses.has(run.status);
     const isCancelling = run.status === "cancelling";
-    const statusKind = run.status === "completed" ? "good" : run.status === "failed" ? "bad" : run.status === "running" ? "purple" : run.status === "waiting" || run.status === "queued" || isCancelling ? "warn" : "neutral";
+    const hasVerdictWarn = run.status === "completed" && run.delivery_verdict === "completed_with_warnings";
+    const isVerified = run.status === "completed" && run.delivery_verdict === "verified";
+    const statusKind = hasVerdictWarn ? "warn" : run.status === "completed" ? "good" : run.status === "failed" ? "bad" : run.status === "running" ? "purple" : run.status === "waiting" || run.status === "queued" || isCancelling ? "warn" : "neutral";
+    const statusLabelText = hasVerdictWarn ? "已完成（含审计/验证告警）" : isVerified ? "验收通过" : (saStatusLabels[run.status] || run.status);
     const actions = el("div", "heading-actions");
     const targetRunId = run.id;
     if (isActive) {
@@ -2160,7 +2227,7 @@
         el("h3", "", `${run.role || "Worker"} · ${run.title || "未命名任务"}`),
         append(
           el("div", "sa-detail-sub"),
-          tag(saStatusLabels[run.status] || run.status, statusKind),
+          tag(statusLabelText, statusKind),
           el("span", "", `来源：${({ antigravity: "Antigravity MCP", codex: "Codex MCP", devin: "Devin MCP", ui: "手动派发", mcp: "MCP 客户端" })[run.client_source] || run.client_source}`),
           el("span", "", `创建于 ${date(run.created_at)}`),
         ),
@@ -2302,6 +2369,12 @@
     const restrictedCount = arr(subagentsState.domainPolicies).filter((d) => d.restricted).length;
     const domainBadge = $("#sa-domain-policy-badge");
     if (domainBadge) domainBadge.textContent = restrictedCount ? `(${restrictedCount})` : "";
+    const unenabledGemini = pool.filter((n) => !n.enabled && n.protocol === "gemini" && !n.permission_review_required).length;
+    const poolGemBtn = $("#sa-pool-enable-gemini-button");
+    if (poolGemBtn) {
+      poolGemBtn.hidden = unenabledGemini === 0;
+      if (unenabledGemini > 0) poolGemBtn.textContent = `一键启用 ${unenabledGemini} 个 Gemini 节点`;
+    }
     $("#sa-pool-count").textContent = `${pool.filter((n) => n.enabled).length} / ${pool.length} 已启用` + (hidden.length ? ` · 已移出 ${hidden.length} 个` : "");
     if (!pool.length) {
       replace("#sa-pool-list", hidden.length
@@ -2315,13 +2388,16 @@
         const identity = switchIdentity(node.name, node.base_url, badgeText, node.protocol);
         const tagsText = node.tags?.length ? " · 标签：" + node.tags.join(", ") : "";
         const domainRuleText = node.domain_policy?.restricted ? ` · 域名限制：${node.domain_policy.summary}` : "";
+        const reserveText = node.reserve_quota_usd > 0
+          ? ` · 保底 $${node.reserve_quota_usd}` + (known(node.known_balance_usd) ? `（当前 $${node.known_balance_usd}${node.reserve_blocked ? " · 已护底停接自动路由" : ""}）` : "")
+          : "";
         const permText = node.permission_review_required ? "旧权限已停用，请在策略中重新选择" : saPermLabels[node.max_permission_mode];
         const modelCount = arr(node.available_models).length;
         const modelSummary = modelCount > 1 ? `${node.model}（已同步 ${modelCount} 个模型，#1 出战）` : node.model;
         const meta = append(
           el("div", "switch-row-meta"),
           el("strong", "", `${modelSummary} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
-          el("span", "", `并发 ${node.active_runs}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority} · 上限：${permText}${domainRuleText}${tagsText}`),
+          el("span", "", `并发 ${node.active_runs}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority} · 上限：${permText}${reserveText}${domainRuleText}${tagsText}`),
         );
 
         const toggleLabel = el("label", "sa-pool-toggle" + (node.enabled ? " enabled" : ""));
@@ -2483,12 +2559,15 @@
     }));
 
     const guide = $("#sa-mcp-guide");
-    const toolTags = ["subagent_list_pool", "subagent_spawn", "subagent_spawn_batch", "subagent_status", "subagent_wait", "subagent_cancel"];
+    const toolTags = [
+      "subagent_list_pool", "subagent_spawn", "subagent_spawn_batch", "subagent_status", "subagent_wait", "subagent_cancel",
+      "pipeline_list", "pipeline_save_template", "pipeline_run", "pipeline_status", "pipeline_resume", "pipeline_cancel",
+    ];
     guide.replaceChildren(
-      el("h3", "", "在 Codex / Devin / Antigravity 中如何调度公益站"),
-      el("p", "", "接入 MCP 并勾选至少一个公益站后，已启用域名的「限制策略」与可挂载的原生 Skill 清单会自动同步给主 Agent（支持 Codex、Devin、Antigravity 一键接入，底层均通过本机官方原生 Codex / Gemini CLI 发包，不暴露主 Agent 客户端身份）。若当前站点的 #1 模型失败，立即停止该站并切往下一合规公益站："),
-      append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, "purple"))),
-      el("p", "", "零 Token 静默等待与全员完成自动续跑：Codex 接入已自动配置 3600 秒工具超时与本地 SSE 保活心跳。主 Agent 派发单个或批量子任务后将静默挂起（等待期间 0 Token 消耗，不轮询），待全部子代理执行完毕后一次性汇总唤醒主 Agent 继续后续任务。"),
+      el("h3", "", "在 Codex / Devin / Antigravity 中如何调度公益站与科研流水线"),
+      el("p", "", "接入 MCP 并勾选至少一个公益站后，主 Agent 既可派发单点/并发子任务，也可直接调用模块化科研流水线（支持串行逐章精写、跨模型双盲挑刺、三阶段学术制图与任意阶段断点重跑）。所有请求均通过本机独立隔离目录的官方原生 Codex / Gemini CLI 发包，不暴露主客户端身份："),
+      append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, t.startsWith("pipeline_") ? "good" : "purple"))),
+      el("p", "", "零 Token 静默等待与全员完成自动续跑：Codex 接入已自动配置 3600 秒工具超时与本地 SSE 保活心跳（Devin 自动启用安全分段静默接力）。主 Agent 派发子代理或启动整条科研流水线后将静默挂起（等待期 0 Token 消耗），完成后自动唤醒继续工作。"),
     );
   }
 
@@ -2496,6 +2575,7 @@
     renderSubagentLiveStatus();
     renderSubagentRoster();
     renderSubagentInspector();
+    renderResearchPipelines();
     renderSubagentPool();
     renderSubagentMCP();
     updateSubagentStreamPill();
@@ -2512,9 +2592,11 @@
       const maxConc = Number(v.max_concurrency);
       const priority = Number(v.priority);
       const cooldown = Number(v.cooldown_seconds);
+      const reserveUsd = v.reserve_quota_usd === "" ? 0 : Number(v.reserve_quota_usd);
       if (!Number.isInteger(maxConc) || maxConc < 1 || maxConc > 16) throw new Error("单站最大并发必须是 1 至 16 的整数。");
       if (!Number.isInteger(priority) || priority < 1 || priority > 999) throw new Error("路由优先级必须是 1 至 999 的整数。");
       if (!Number.isInteger(cooldown) || cooldown < 5 || cooldown > 600) throw new Error("熔断冷却时间必须是 5 至 600 的整数。");
+      if (!Number.isFinite(reserveUsd) || reserveUsd < 0 || reserveUsd > 100000) throw new Error("保底保留额度需在 0 至 100000 美元之间。");
       const res = await api("/api/subagents/pool/update", {
         node_id: node.node_id,
         enabled: formNode.elements.enabled.checked,
@@ -2526,6 +2608,7 @@
         max_concurrency: maxConc,
         priority,
         cooldown_seconds: cooldown,
+        reserve_quota_usd: reserveUsd,
         max_permission_mode: v.max_permission_mode,
       });
       subagentsState.pool = arr(res.pool);
@@ -2637,6 +2720,7 @@
       field("单站最大并发", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node.max_concurrency, required: true, help: "超出上限的任务将进入并发队列排队（1-16）。" }),
       field("路由优先级", "priority", { type: "number", min: 1, max: 999, step: 1, value: node.priority, required: true, help: "数字越小越优先被自动路由选中（1-999）；相同优先级会按负载自动均衡。" }),
       field("429/5xx 熔断冷却（秒）", "cooldown_seconds", { type: "number", min: 5, max: 600, step: 1, value: node.cooldown_seconds, required: true, help: "遇限流或上游故障时暂停自动分配的时长（5-600）。" }),
+      field("保底保留额度（USD，可选）", "reserve_quota_usd", { type: "number", min: 0, max: 100000, step: "0.01", value: node.reserve_quota_usd ?? 0, help: (known(node.known_balance_usd) ? `当前已知余额 $${node.known_balance_usd}。` : "结合签到页查得的账号余额生效。") + "当已知余额 ≤ 保底线时自动停接后台流水线与自动路由（0 表示不限）。" }),
     );
     append(form, grid, footer);
     openModal("配置 Subagent 策略 · " + node.name, "设置该节点的模型优先顺序、并发与权限上限；保存策略不会发起任何上游请求。", form);
@@ -3098,6 +3182,565 @@
     );
     append(form, grid, footer);
     openModal("手动派发 Subagent 任务", "任务将在后台异步运行，并在「成员监控」树中实时更新状态。", form);
+  }
+
+  /* --- Research & Paper Automation Pipeline Studio (v2.0) --- */
+
+  async function batchEnableGeminiPoolNodes(btn) {
+    await busy(btn, async () => {
+      const res = await api("/api/subagents/pool/batch-enable", { protocol: "gemini" });
+      subagentsState.pool = arr(res.pool);
+      if (res.hidden_pool) subagentsState.hiddenPool = arr(res.hidden_pool);
+      if (res.domain_policies) subagentsState.domainPolicies = arr(res.domain_policies);
+      await loadSubagents();
+      toast(res.message);
+    }, "启用中");
+  }
+
+  function renderResearchPipelines() {
+    const tplRoot = $("#sa-pipeline-templates");
+    const listRoot = $("#sa-pipeline-list");
+    const detailRoot = $("#sa-pipeline-detail");
+    if (!tplRoot || !listRoot || !detailRoot) return;
+
+    const rp = subagentsState.researchPipelines || { modules: [], templates: [], pipelines: [], pool_summary: {} };
+    const summary = rp.pool_summary || {};
+    const banner = $("#sa-pipeline-pool-banner");
+    if (banner) {
+      const openCnt = summary.enabled_openai ?? subagentsState.pool.filter((n) => n.enabled && n.protocol === "openai").length;
+      const gemCnt = summary.enabled_gemini ?? subagentsState.pool.filter((n) => n.enabled && n.protocol === "gemini").length;
+      banner.textContent = `当前池内已启用 Codex 节点 ${openCnt} 个 · Gemini 节点 ${gemCnt} 个（M5 主笔默认采用「串行逐章精写」，哪怕只有 1 个写作节点也能稳定写完整篇论文；多节点时可一键切换并发撰稿）。`;
+    }
+    const unenabledGem = summary.unenabled_gemini ?? subagentsState.pool.filter((n) => !n.enabled && n.protocol === "gemini" && !n.permission_review_required).length;
+    const pipeGemBtn = $("#sa-pipeline-enable-gemini-button");
+    if (pipeGemBtn) {
+      pipeGemBtn.hidden = unenabledGem === 0;
+      if (unenabledGem > 0) pipeGemBtn.textContent = `一键启用 ${unenabledGem} 个 Gemini 节点`;
+    }
+
+    const templates = arr(rp.templates);
+    tplRoot.replaceChildren(...templates.map((tpl) => {
+      const card = el("article", "sa-tpl-card" + (tpl.builtin ? "" : " is-custom"));
+      const wLabel = saWritingModeShortLabels[tpl.default_writing_mode || "serial"] || "串行撰稿";
+      const head = append(
+        el("div", "sa-tpl-head"),
+        append(el("div"), el("h3", "", tpl.name), el("p", "sa-tpl-desc", tpl.description || "")),
+        tag(tpl.builtin ? `预设 · ${wLabel}` : `自定义 · ${wLabel}`, tpl.builtin ? "neutral" : "purple"),
+      );
+      const chain = el("div", "sa-tpl-chain");
+      const stages = arr(tpl.stages);
+      stages.forEach((st, idx) => {
+        if (idx > 0) chain.append(el("span", "sa-tpl-arrow", "→"));
+        const codes = arr(st.steps).map((s) => s.module_code || s.module_id).join(st.parallel ? "+" : "/");
+        chain.append(el("span", "sa-tpl-step-pill", `${codes} ${st.title.slice(0, 10)}` + (st.checkpoint_after ? " ⏸" : "")));
+      });
+      const actions = el("div", "sa-model-actions");
+      actions.append(button("▶ 以此启动", () => pipelineStartDialog(tpl), "button primary compact"));
+      actions.append(button(tpl.builtin ? "基于此自定义" : "编辑编排", () => pipelineTemplateDialog(tpl), "button compact"));
+      if (!tpl.builtin) {
+        actions.append(button("删除", (_, b) => busy(b, async () => {
+          const res = await api("/api/subagents/pipelines/template/delete", { id: tpl.id });
+          subagentsState.researchPipelines.templates = arr(res.templates);
+          renderResearchPipelines();
+          toast(res.message);
+        }, "删除中"), "button danger compact"));
+      }
+      const foot = append(el("div", "sa-tpl-foot"), el("small", "muted", `共 ${stages.length} 个阶段`), actions);
+      return append(card, head, chain, foot);
+    }));
+
+    const pipelines = arr(rp.pipelines);
+    if (!pipelines.length) {
+      listRoot.replaceChildren(empty("暂无运行记录", "选择上方任意流水线模板或新建自定义流水线开始自动化产出论文。"));
+      detailRoot.replaceChildren(empty(
+        "模块化科研流水线就绪",
+        "支持从文献调研、蓝图与数学符号表、代码实验、异站只读审计、串行/并发分章撰稿、三步学术制图到双盲挑刺与满页归档的全自动闭环，也可随时从任意阶段断点重跑。",
+        () => pipelineStartDialog(templates[1] || templates[0] || null),
+        "启动第一条流水线",
+      ));
+      return;
+    }
+
+    if (!subagentsState.selectedPipelineId || !pipelines.some((p) => p.id === subagentsState.selectedPipelineId)) {
+      subagentsState.selectedPipelineId = pipelines[0].id;
+    }
+
+    listRoot.replaceChildren(...pipelines.map((p) => {
+      const [stText, stKind] = saPipelineStatusMeta[p.status] || [p.status, "neutral"];
+      const btn = el("button", "sa-pipe-item" + (subagentsState.selectedPipelineId === p.id ? " selected" : ""));
+      btn.type = "button";
+      const wShort = saWritingModeShortLabels[p.config?.writing_mode || "serial"] || "串行撰稿";
+      append(
+        btn,
+        append(el("div", "sa-pipe-item-top"), el("strong", "", p.title || "科研流水线"), tag(stText, stKind)),
+        el("div", "sa-pipe-item-sub", `${p.completed_stages || 0}/${p.stage_count || arr(p.stages).length} 阶段 · ${wShort} · ${p.current_action || ""}`),
+      );
+      btn.addEventListener("click", () => {
+        subagentsState.selectedPipelineId = p.id;
+        renderResearchPipelines();
+      });
+      return btn;
+    }));
+
+    const cur = pipelines.find((p) => p.id === subagentsState.selectedPipelineId) || pipelines[0];
+    const [curStText, curStKind] = saPipelineStatusMeta[cur.status] || [cur.status, "neutral"];
+    const isRunning = ["pending", "running", "cancelling"].includes(cur.status);
+    const isWaitingConfirm = cur.status === "waiting_confirm";
+
+    const headActions = el("div", "heading-actions");
+    if (isRunning) {
+      headActions.append(button(cur.status === "cancelling" ? "正在中止…" : "中止流水线", (_, b) => busy(b, async () => {
+        const res = await api("/api/subagents/pipelines/cancel", { id: cur.id });
+        if (res.research_pipelines) subagentsState.researchPipelines = res.research_pipelines;
+        renderSubagents();
+        toast(res.message);
+      }, "中止中"), "button danger compact"));
+    } else {
+      if (isWaitingConfirm) {
+        headActions.append(button("✓ 确认检查点并继续执行", () => pipelineResumeDialog(cur, cur.current_stage_idx, true), "button primary compact"));
+      } else {
+        headActions.append(button("断点续跑 / 重跑某阶段…", () => pipelineResumeDialog(cur, null, false), "button primary compact"));
+      }
+      headActions.append(button("删除记录", (_, b) => busy(b, async () => {
+        const res = await api("/api/subagents/pipelines/delete", { id: cur.id });
+        if (res.research_pipelines) subagentsState.researchPipelines = res.research_pipelines;
+        renderSubagents();
+        toast(res.message);
+      }, "删除中"), "button danger compact"));
+    }
+
+    const detailHead = append(
+      el("div", "sa-detail-head"),
+      append(
+        el("div"),
+        el("h3", "", cur.title),
+        append(
+          el("div", "sa-detail-sub"),
+          tag(curStText, curStKind),
+          tag(saWritingModeShortLabels[cur.config?.writing_mode || "serial"] || "串行撰稿", "purple"),
+          cur.template_name ? el("span", "", `模板：${cur.template_name}`) : null,
+          el("span", "", `创建于 ${date(cur.created_at)}`),
+        ),
+      ),
+      headActions,
+    );
+
+    const facts = [
+      ["当前进度", `${cur.completed_stages || 0} / ${cur.stage_count || arr(cur.stages).length} 阶段 · ${cur.current_action || "—"}`],
+      ["论文外层工作区", cur.workspace_dir || "—"],
+      ["内层代码实验仓", cur.code_workspace_dir || "复用外层目录"],
+      ["文稿配置", `${cur.config?.language || "en"} · ${cur.config?.manuscript_format || "latex"} · ${cur.config?.manuscript_filename || "paper_main.tex"}` + (cur.config?.page_limit ? ` · 限 ${cur.config.page_limit} 页` : "")],
+      ["目标顶会 / 图风", [cur.config?.venue, cur.config?.figure_style].filter(Boolean).join(" · ") || "默认学术规范"],
+      ["最终文稿路径", cur.artifacts?.versioned_manuscript_path || cur.artifacts?.manuscript_path || "—"],
+    ];
+    const factsGrid = el("div", "sa-detail-facts");
+    for (const [k, v] of facts) {
+      factsGrid.append(append(el("div"), el("small", "", k), el("strong", "", display(v, "—"))));
+    }
+
+    const parts = [detailHead, factsGrid];
+    if (cur.error_message) parts.push(notice(cur.error_message, "danger"));
+    if (isWaitingConfirm) {
+      parts.push(notice(`流水线已停在人工检查点：${cur.current_action}。你可以先核查工作区产物，再点击右上角「确认检查点并继续执行」（可附带补充修改指示）。`, "warning"));
+    }
+
+    parts.push(el("h4", "sa-section-title", "阶段执行链路（支持从任意阶段断点重跑，自动复用前序产物）"));
+    const stagesWrap = el("div", "sa-pipe-stages");
+    arr(cur.stages).forEach((st, idx) => {
+      const stStatus = st.status || "pending";
+      const stBadgeMap = {
+        pending: ["待执行", "neutral"],
+        running: ["执行中", "purple"],
+        completed: ["已完成", "good"],
+        completed_with_warnings: ["完成·含提示", "warn"],
+        failed: ["执行失败", "bad"],
+        cancelled: ["已中止", "neutral"],
+      };
+      const [bLabel, bKind] = stBadgeMap[stStatus] || [stStatus, "neutral"];
+      const stCard = el("div", "sa-pipe-stage-card " + stStatus);
+      const stepLabels = arr(st.steps).map((s) => {
+        let extra = "";
+        if (s.module_id === "section_writer") extra = `（${saWritingModeShortLabels[s.writing_mode || cur.config?.writing_mode || "serial"]}）`;
+        return `[${s.module_code || s.module_id}] ${s.title}${extra}`;
+      }).join(st.parallel ? "  ∥  " : "  →  ");
+
+      const rightBtns = el("div", "sa-model-actions");
+      rightBtns.append(tag(bLabel, bKind));
+      if (st.checkpoint_after) rightBtns.append(tag("检查点 ⏸", "warn"));
+      if (!isRunning) {
+        rightBtns.append(button(`从阶段 ${idx + 1} 重跑`, () => pipelineResumeDialog(cur, idx, false), "button subtle compact"));
+      }
+
+      stCard.append(append(
+        el("div", "sa-pipe-stage-head"),
+        el("strong", "", `阶段 ${idx + 1} · ${st.title}`),
+        rightBtns,
+      ));
+      stCard.append(el("div", "sa-pipe-stage-meta", `模块组成：${stepLabels}`));
+      if (st.summary) stCard.append(el("div", "sa-pipe-stage-meta", `阶段摘要：${st.summary}`));
+      if (arr(st.gate_notes).length) {
+        stCard.append(el("div", "sa-pipe-stage-meta", `质量门禁：${arr(st.gate_notes).join(" ； ")}`));
+      }
+      if (arr(st.artifacts).length) {
+        stCard.append(el("div", "sa-iso-path", `产出文件：${arr(st.artifacts).join(" , ")}`));
+      }
+      const rids = arr(st.run_ids);
+      if (rids.length) {
+        const runsRow = el("div", "sa-pipe-runs-row");
+        runsRow.append(el("small", "muted", "关联子代理："));
+        for (const rid of rids) {
+          const rMatch = subagentsState.runs.find((r) => r.id === rid);
+          const label = rMatch ? `${rMatch.provider_name || "节点"} · ${rMatch.title.slice(0, 18)}` : rid.slice(0, 8);
+          const jumpBtn = button(label + " ↗", () => {
+            selectContentTab($("#sa-monitor-tab"));
+            loadSubagentDetail(rid);
+          }, "button subtle compact");
+          runsRow.append(jumpBtn);
+        }
+        stCard.append(runsRow);
+      }
+      stagesWrap.append(stCard);
+    });
+    parts.push(stagesWrap);
+    parts.push(el("h4", "sa-section-title", "研究主题与总体要求"));
+    parts.push(el("pre", "code-block", cur.topic || ""));
+    detailRoot.replaceChildren(...parts);
+  }
+
+  function pipelineStartDialog(template = null, prefill = {}) {
+    const enabled = subagentsState.pool.filter((n) => n.enabled);
+    if (!enabled.length) {
+      toast("请先在「公益站链接池」勾选至少一个允许调用的站点。", "warning");
+      selectContentTab($("#sa-pool-tab"));
+      return;
+    }
+    const templates = arr(subagentsState.researchPipelines?.templates);
+    const chosenTpl = template || templates.find((t) => t.id === "preset_exp_to_paper") || templates[0];
+    const tplOptions = templates.map((t) => [t.id, `${t.builtin ? "[预设] " : "[自定义] "}${t.name}（${arr(t.stages).length} 阶段）`]);
+
+    const { form, footer } = modalForm("启动流水线", async (formNode, modal) => {
+      const v = formObject(formNode);
+      const pageLimit = v.page_limit.trim() ? Number(v.page_limit) : null;
+      if (pageLimit !== null && (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 200)) {
+        throw new Error("目标页数需为 1 至 200 的整数（留空表示不限页数）。");
+      }
+      const sectionsList = v.sections.trim()
+        ? v.sections.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      const res = await api("/api/subagents/pipelines/start", {
+        title: v.title.trim(),
+        template_id: v.template_id,
+        writing_mode: v.writing_mode,
+        workspace_dir: v.workspace_dir.trim(),
+        code_workspace_dir: v.code_workspace_dir.trim() || null,
+        language: v.language,
+        manuscript_format: v.manuscript_format,
+        manuscript_filename: v.manuscript_filename.trim() || undefined,
+        venue: v.venue.trim(),
+        page_limit: pageLimit,
+        figure_style: v.figure_style.trim(),
+        sections: sectionsList,
+        topic: v.topic.trim(),
+      });
+      if (res.research_pipelines) subagentsState.researchPipelines = res.research_pipelines;
+      if (res.pipeline?.id) subagentsState.selectedPipelineId = res.pipeline.id;
+      const closed = modal.close();
+      if (closed) selectContentTab($("#sa-pipeline-tab"));
+      renderSubagents();
+      toast(res.message);
+    });
+
+    const tplField = field("选择流水线模板", "template_id", {
+      value: chosenTpl?.id || "",
+      options: tplOptions,
+      required: true,
+      full: true,
+      help: "你也可以先关闭此窗口，点击「＋ 新建自定义流水线」自由增删与组合模块。",
+    });
+    const wModeField = field("M5 主笔写作模式（单写作节点友好）", "writing_mode", {
+      value: prefill.writing_mode || chosenTpl?.default_writing_mode || "serial",
+      options: saWritingModeOptions,
+      required: true,
+      full: true,
+      help: "当可用于写作的 Gemini / 通用节点较少时，保持默认「串行逐章精写」即可一章接一章稳步完成全文，不抢并发。",
+    });
+    $("select", tplField).addEventListener("change", (ev) => {
+      const found = templates.find((t) => t.id === ev.target.value);
+      if (found?.default_writing_mode) $("select", wModeField).value = found.default_writing_mode;
+    });
+
+    const advFold = el("details", "sa-dispatch-iso full-width");
+    advFold.append(
+      el("summary", "", "高级文稿与章节设置（可选：自定义语种、顶会模板、页数上限、图风与自定义章节列表）"),
+      append(
+        el("div", "form-grid"),
+        field("文稿语种", "language", { value: prefill.language || "en", options: [["en", "英文论文 (English)"], ["zh", "中文论文 / 专著 / 基金"], ["bilingual", "中英双语对照"]] }),
+        field("文稿格式", "manuscript_format", { value: prefill.manuscript_format || "latex", options: [["latex", "LaTeX (.tex)"], ["markdown", "Markdown (.md)"]] }),
+        field("主稿文件名", "manuscript_filename", { value: prefill.manuscript_filename || "paper_main.tex", placeholder: "paper_main.tex" }),
+        field("目标会议 / 期刊（可选）", "venue", { value: prefill.venue || "", placeholder: "例如 ICML / NeurIPS / VLDB / SIGMOD" }),
+        field("严格目标页数（可选）", "page_limit", { type: "number", min: 1, max: 200, step: 1, value: prefill.page_limit || "", placeholder: "例如 9 或 12" }),
+        field("图表视觉风格说明（可选）", "figure_style", { value: prefill.figure_style || "", placeholder: "例如 顶会沉稳蓝灰配色、四面全包裹坐标框" }),
+        field("自定义章节顺序（可选，每行一章；留空采用标准四段式学术章节）", "sections", {
+          type: "textarea",
+          value: prefill.sections || "",
+          placeholder: "留空默认：\n1. Problem Formulation & Proposed Method（先锁符号与算法框）\n2. Introduction & Related Work\n3. Theoretical Analysis & Experimental Evaluation\n4. Abstract & Conclusion",
+          full: true,
+        }),
+      ),
+    );
+
+    const grid = append(
+      el("div", "form-grid"),
+      tplField,
+      wModeField,
+      field("流水线任务标题（可选）", "title", { value: prefill.title || "", placeholder: "留空自动根据模板与研究主题生成", full: true }),
+      field("论文外层工作区目录（必填，存放论文手稿、图表与流水线产物）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 E:\\ZMY\\Papers\\MyPaper2026", required: true, full: true }),
+      field("内层代码与实验 Git 仓库目录（可选，M3/M4 编码与实验审计专用）", "code_workspace_dir", { value: prefill.code_workspace_dir || "", placeholder: "例如 E:\\ZMY\\Papers\\MyPaper2026\\CodeRepo（留空则共用外层工作区）", full: true }),
+      field("研究主题、核心创新点与实验说明（必填）", "topic", {
+        type: "textarea",
+        value: prefill.topic || "",
+        placeholder: "写明你的论文核心研究问题、方法思路、已有实验数据位置（如有）以及希望重点突出的贡献…",
+        required: true,
+        full: true,
+      }),
+      advFold,
+    );
+    append(form, grid, footer);
+    openModal("启动模块化科研流水线", "各环节将自动按站点准入规则（如编程走 AgentRouter、写作与审图自动绕开限制站）在后台接力完成。", form);
+  }
+
+  function pipelineResumeDialog(pipe, stageIndex = null, isCheckpointConfirm = false) {
+    const stages = arr(pipe.stages);
+    const defaultIdx = stageIndex !== null ? stageIndex : Math.min(pipe.current_stage_idx || 0, Math.max(0, stages.length - 1));
+    const stageOptions = stages.map((st, idx) => [String(idx), `阶段 ${idx + 1}：${st.title}（当前：${st.status || "pending"}）`]);
+
+    const { form, footer } = modalForm(isCheckpointConfirm ? "确认并继续执行" : "开始断点重跑", async (formNode, modal) => {
+      const v = formObject(formNode);
+      const res = await api("/api/subagents/pipelines/resume", {
+        id: pipe.id,
+        from_stage: Number(v.from_stage),
+        writing_mode: v.writing_mode || undefined,
+        steering_note: v.steering_note.trim(),
+      });
+      if (res.research_pipelines) subagentsState.researchPipelines = res.research_pipelines;
+      modal.close();
+      renderSubagents();
+      toast(res.message);
+    });
+
+    const grid = append(
+      el("div", "form-grid"),
+      field("起始执行阶段（此前已完成的阶段产物将直接复用）", "from_stage", { value: String(defaultIdx), options: stageOptions, required: true, full: true }),
+      field("后续 M5 写作模式", "writing_mode", { value: pipe.config?.writing_mode || "serial", options: saWritingModeOptions, full: true }),
+      field("补充指导或修改要求（可选，将置顶注入后续所有阶段上下文）", "steering_note", {
+        type: "textarea",
+        value: "",
+        placeholder: "例如：请将方法第 3.2 节的复杂度界收紧，图表配色改用深蓝+暖橙对比…",
+        full: true,
+      }),
+    );
+    append(form, grid, footer);
+    openModal(
+      isCheckpointConfirm ? `确认检查点 · ${pipe.title}` : `断点重跑 · ${pipe.title}`,
+      "前序已产出的蓝图、实验汇总与草稿会自动保留，仅重跑所选阶段及其后续阶段。",
+      form,
+    );
+  }
+
+  function pipelineTemplateDialog(existingTpl = null) {
+    const modules = arr(subagentsState.researchPipelines?.modules);
+    const modOptions = (modules.length ? modules : [
+      { id: "lit_survey", code: "M1", name: "文献调研与对比矩阵" },
+      { id: "blueprint_spec", code: "M2", name: "方案构思与全文蓝图" },
+      { id: "code_experiment", code: "M3", name: "代码实现与实验跑数" },
+      { id: "data_audit", code: "M4", name: "代码与数据独立审计" },
+      { id: "section_writer", code: "M5", name: "分章节主笔撰稿" },
+      { id: "figure_builder", code: "M6", name: "双轨学术制图闭环" },
+      { id: "cross_review", code: "M7", name: "跨模型双盲审稿挑刺" },
+      { id: "typeset_archive", code: "M8", name: "返修定稿与满页排版归档" },
+      { id: "custom_task", code: "M9", name: "自定义扩展模块" },
+    ]).map((m) => [m.id, `${m.code} · ${m.name}`]);
+    const modNameMap = Object.fromEntries(modOptions.map(([id, label]) => [id, label.split(" · ")[1] || label]));
+
+    let draftStages = arr(existingTpl?.stages).length
+      ? JSON.parse(JSON.stringify(existingTpl.stages))
+      : [
+          { title: "提炼蓝图与符号表", parallel: false, checkpoint_after: false, steps: [{ module_id: "blueprint_spec", title: "方案构思与全文蓝图", preferred_protocol: "openai", writing_mode: "serial", max_repair_rounds: 0 }] },
+          { title: "串行分章节主笔撰稿", parallel: false, checkpoint_after: false, steps: [{ module_id: "section_writer", title: "分章节主笔撰稿", preferred_protocol: "any", writing_mode: "serial", max_repair_rounds: 1 }] },
+          { title: "跨模型双盲审稿挑刺", parallel: false, checkpoint_after: false, steps: [{ module_id: "cross_review", title: "跨模型双盲审稿挑刺", preferred_protocol: "any", review_mode: "dual_blind", max_repair_rounds: 0 }] },
+          { title: "返修收口与版本归档", parallel: false, checkpoint_after: false, steps: [{ module_id: "typeset_archive", title: "返修定稿与满页排版归档", preferred_protocol: "any", max_repair_rounds: 1 }] },
+        ];
+
+    const builderBox = el("div", "sa-priority-box full-width");
+    const builderList = el("div", "sa-builder-list");
+
+    const renderBuilder = () => {
+      builderList.replaceChildren(...draftStages.map((st, sIdx) => {
+        const stBox = el("div", "sa-builder-stage");
+        const titleInput = Object.assign(el("input"), { type: "text", value: st.title || "", placeholder: `阶段 ${sIdx + 1} 标题` });
+        titleInput.style.flex = "1";
+        titleInput.addEventListener("input", () => { st.title = titleInput.value; });
+
+        const cpCb = Object.assign(el("input"), { type: "checkbox", checked: Boolean(st.checkpoint_after) });
+        cpCb.addEventListener("change", () => { st.checkpoint_after = cpCb.checked; });
+        const cpLabel = append(el("label", "sa-pool-toggle"), cpCb, document.createTextNode("完成后暂停确认"));
+
+        const parCb = Object.assign(el("input"), { type: "checkbox", checked: Boolean(st.parallel) && arr(st.steps).length > 1, disabled: arr(st.steps).length < 2 });
+        parCb.addEventListener("change", () => { st.parallel = parCb.checked; });
+        const parLabel = append(el("label", "sa-pool-toggle"), parCb, document.createTextNode("同阶段并行"));
+
+        const stBtns = el("div", "sa-priority-actions");
+        const upBtn = button("↑", () => {
+          if (sIdx <= 0) return;
+          [draftStages[sIdx - 1], draftStages[sIdx]] = [draftStages[sIdx], draftStages[sIdx - 1]];
+          renderBuilder();
+        }, "button subtle compact");
+        upBtn.disabled = sIdx === 0;
+        const downBtn = button("↓", () => {
+          if (sIdx >= draftStages.length - 1) return;
+          [draftStages[sIdx], draftStages[sIdx + 1]] = [draftStages[sIdx + 1], draftStages[sIdx]];
+          renderBuilder();
+        }, "button subtle compact");
+        downBtn.disabled = sIdx === draftStages.length - 1;
+        const addStepBtn = button("＋ 同阶段模块", () => {
+          if (arr(st.steps).length >= 6) return;
+          st.steps.push({ module_id: "custom_task", title: "自定义扩展模块", preferred_protocol: "any", writing_mode: "serial", max_repair_rounds: 0 });
+          st.parallel = st.steps.length > 1;
+          renderBuilder();
+        }, "button subtle compact");
+        const delStBtn = button("移除阶段", () => {
+          if (draftStages.length <= 1) return;
+          draftStages.splice(sIdx, 1);
+          renderBuilder();
+        }, "button danger compact");
+        delStBtn.disabled = draftStages.length <= 1;
+        append(stBtns, cpLabel, parLabel, addStepBtn, upBtn, downBtn, delStBtn);
+
+        stBox.append(append(el("div", "sa-builder-stage-head"), tag(`阶段 ${sIdx + 1}`, "purple"), titleInput, stBtns));
+
+        const stepsWrap = el("div", "sa-builder-steps");
+        arr(st.steps).forEach((step, kIdx) => {
+          const row = el("div", "sa-builder-step");
+          const modSel = el("select");
+          modOptions.forEach(([val, text]) => modSel.append(new Option(text, val)));
+          modSel.value = step.module_id || "section_writer";
+          modSel.addEventListener("change", () => {
+            step.module_id = modSel.value;
+            step.title = modNameMap[modSel.value] || modSel.value;
+            if (draftStages[sIdx].steps.length === 1) draftStages[sIdx].title = step.title;
+            renderBuilder();
+          });
+
+          const protoSel = el("select");
+          [["any", "自动按站规选站"], ["openai", "优先 Codex 节点"], ["gemini", "优先 Gemini 节点"]].forEach(([v, t]) => protoSel.append(new Option(t, v)));
+          protoSel.value = step.preferred_protocol || "any";
+          protoSel.addEventListener("change", () => { step.preferred_protocol = protoSel.value; });
+
+          let modeControl;
+          if (step.module_id === "section_writer") {
+            modeControl = el("select");
+            [["serial", "串行逐章精写"], ["parallel", "多站并发撰稿"], ["single_pass", "单次整稿"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
+            modeControl.value = step.writing_mode || "serial";
+            modeControl.addEventListener("change", () => { step.writing_mode = modeControl.value; });
+          } else if (step.module_id === "cross_review") {
+            modeControl = el("select");
+            [["dual_blind", "双模型盲审"], ["single", "单审稿人"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
+            modeControl.value = step.review_mode || "dual_blind";
+            modeControl.addEventListener("change", () => { step.review_mode = modeControl.value; });
+          } else if (step.module_id === "figure_builder") {
+            modeControl = el("select");
+            [["data_eps", "统计图 (.eps)"], ["concept_pptx", "架构图 (.pptx+.eps)"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
+            modeControl.value = step.figure_track || "data_eps";
+            modeControl.addEventListener("change", () => { step.figure_track = modeControl.value; });
+          } else {
+            modeControl = el("select");
+            [["0", "不自动返修"], ["1", "硬伤自动返修 1 轮"], ["2", "硬伤自动返修 2 轮"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
+            modeControl.value = String(step.max_repair_rounds ?? 0);
+            modeControl.addEventListener("change", () => { step.max_repair_rounds = Number(modeControl.value); });
+          }
+
+          const stepAct = el("div", "sa-priority-actions");
+          const noteRow = el("div", "sa-builder-note-row");
+          noteRow.hidden = !step.custom_instructions && step._noteOpen !== true;
+          const noteInput = Object.assign(el("input"), {
+            type: "text",
+            value: step.custom_instructions || "",
+            placeholder: `本环节专属提示词要求（例如重点公式、评测数据集或写作侧重，可选）…`,
+          });
+          noteInput.addEventListener("input", () => {
+            step.custom_instructions = noteInput.value.trim();
+            promptBtn.textContent = step.custom_instructions ? "收起要求 ✓" : "附加要求";
+          });
+          noteRow.append(noteInput);
+          const promptBtn = button(step.custom_instructions ? "收起要求 ✓" : "附加要求", () => {
+            step._noteOpen = noteRow.hidden;
+            noteRow.hidden = !noteRow.hidden;
+            if (!noteRow.hidden) noteInput.focus();
+          }, "button subtle compact");
+          stepAct.append(promptBtn);
+          if (st.steps.length > 1) {
+            stepAct.append(button("×", () => {
+              st.steps.splice(kIdx, 1);
+              if (st.steps.length < 2) st.parallel = false;
+              renderBuilder();
+            }, "button danger compact"));
+          }
+          append(row, modSel, protoSel, modeControl, stepAct);
+          stepsWrap.append(row, noteRow);
+        });
+        stBox.append(stepsWrap);
+        return stBox;
+      }));
+    };
+    renderBuilder();
+
+    builderBox.append(
+      append(
+        el("div", "sa-priority-head"),
+        el("strong", "", "自定义阶段编排（自由组合 M1~M9 模块、串并行、门禁返修与检查点）"),
+        button("＋ 添加新阶段", () => {
+          if (draftStages.length >= 20) return;
+          draftStages.push({ title: "新增阶段", parallel: false, checkpoint_after: false, steps: [{ module_id: "section_writer", title: "分章节主笔撰稿", preferred_protocol: "any", writing_mode: "serial", max_repair_rounds: 1 }] });
+          renderBuilder();
+        }, "button compact"),
+      ),
+      builderList,
+    );
+
+    const isEditingCustom = Boolean(existingTpl && !existingTpl.builtin);
+    const defaultName = existingTpl
+      ? (existingTpl.builtin ? `${existingTpl.name}（自定义版）` : existingTpl.name)
+      : "我的自定义论文流水线";
+
+    const { form, footer } = modalForm("保存流水线模板", async (formNode, modal) => {
+      const v = formObject(formNode);
+      const res = await api("/api/subagents/pipelines/template/save", {
+        id: isEditingCustom ? existingTpl.id : undefined,
+        name: v.name.trim(),
+        description: v.description.trim(),
+        default_writing_mode: v.default_writing_mode,
+        stages: draftStages,
+      });
+      if (!subagentsState.researchPipelines) subagentsState.researchPipelines = {};
+      subagentsState.researchPipelines.templates = arr(res.templates);
+      modal.close();
+      renderResearchPipelines();
+      toast(res.message);
+    });
+
+    const grid = append(
+      el("div", "form-grid"),
+      field("模板名称", "name", { value: defaultName, required: true }),
+      field("默认主笔写作模式", "default_writing_mode", { value: existingTpl?.default_writing_mode || "serial", options: saWritingModeOptions }),
+      field("模板简介（可选）", "description", { value: existingTpl?.description || "", placeholder: "简述该流水线适用的论文或实验场景", full: true }),
+      builderBox,
+    );
+    append(form, grid, footer);
+    openModal(
+      isEditingCustom ? `编辑自定义流水线 · ${existingTpl.name}` : "新建自定义科研流水线模板",
+      "保存后的模板既可在界面一键启动，也会自动同步至本地 MCP 供 Codex / Devin / Antigravity 直接调用。",
+      form,
+    );
   }
 
   function openModal(title, description, content) {
@@ -3894,6 +4537,16 @@
   $("#sa-endpoint-add-button").addEventListener("click", () => subagentEndpointDialog());
   $("#sa-domain-policy-button").addEventListener("click", () => subagentDomainPoliciesDialog());
   $("#sa-pool-add-button").addEventListener("click", () => subagentEndpointDialog());
+  $("#sa-pipeline-new-tpl-button")?.addEventListener("click", () => pipelineTemplateDialog(null));
+  $("#sa-pipeline-start-button")?.addEventListener("click", () => pipelineStartDialog(null));
+  $("#sa-pipeline-enable-gemini-button")?.addEventListener("click", (event) => batchEnableGeminiPoolNodes(event.currentTarget).catch(showError));
+  $("#sa-pool-enable-gemini-button")?.addEventListener("click", (event) => batchEnableGeminiPoolNodes(event.currentTarget).catch(showError));
+  $("#sa-pipeline-clear-button")?.addEventListener("click", (event) => busy(event.currentTarget, async () => {
+    const res = await api("/api/subagents/pipelines/clear-finished", {});
+    if (res.research_pipelines) subagentsState.researchPipelines = res.research_pipelines;
+    renderSubagents();
+    toast(res.message);
+  }, "清理中").catch(showError));
   $("#sa-clear-finished-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
     const res = await api("/api/subagents/clear-finished", {});
     toast(res.message);

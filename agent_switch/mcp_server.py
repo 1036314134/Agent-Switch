@@ -28,7 +28,7 @@ DEVIN_MCP_ALLOW_RULE = "mcp__agent-switch-subagents__*"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 CODEX_MCP_TOOL_TIMEOUT_SEC = 3600
 CODEX_MCP_STARTUP_TIMEOUT_SEC = 30
-DEVIN_SAFE_WAIT_SEC = 120
+DEVIN_SAFE_WAIT_SEC = 45
 SPAWN_DEDUP_TTL_SEC = 900.0
 SPAWN_DEDUP_RECENT_WINDOW_SEC = 30.0
 MCP_SSE_HEARTBEAT_SEC = 10.0
@@ -45,9 +45,10 @@ def _default_devin_home() -> Path:
 def _mcp_tools(subagents=None) -> list[dict]:
     permission = {
         "type": "string",
-        "enum": ["workspace_write", "full_access"],
+        "enum": ["workspace_read", "workspace_write", "full_access"],
         "description": (
-            "workspace_write requires workspace_dir (Codex CLI uses workspace-write sandbox; Gemini CLI uses auto_edit). "
+            "workspace_read runs native CLI read-only sandbox (Codex `-s read-only`, Gemini `--approval-mode plan`) for safe parallel review/audit. "
+            "workspace_write requires workspace_dir (Codex workspace-write sandbox; Gemini auto_edit). "
             "full_access executes commands and accesses files with the current user's permissions without interactive approval."
         ),
     }
@@ -265,6 +266,103 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "required": ["run_id"],
             },
         },
+        {
+            "name": "pipeline_list",
+            "description": (
+                "List the 8 modular Research & Paper Automation building blocks (M1 lit_survey, M2 blueprint_spec, "
+                "M3 code_experiment, M4 data_audit, M5 section_writer [supports serial / parallel / single_pass], "
+                "M6 figure_builder, M7 cross_review, M8 typeset_archive), all built-in and custom pipeline templates, "
+                "and current OpenAI/Gemini pool readiness."
+            ),
+            "inputSchema": {"type": "object", "properties": {}, "required": []},
+        },
+        {
+            "name": "pipeline_save_template",
+            "description": "Save a reusable custom modular research/paper pipeline template (serial or parallel stages, checkpoints, repair loops, and writing_mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Optional template ID when updating a custom template."},
+                    "name": {"type": "string", "description": "Template display name."},
+                    "description": {"type": "string", "description": "Short description of the workflow."},
+                    "default_writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Default M5 writing mode ('serial' recommended when Gemini/writing nodes are limited)."},
+                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Ordered list of stage objects, each containing `title`, `parallel`, `checkpoint_after`, and `steps` ([{module_id, ...}])."},
+                },
+                "required": ["name", "stages"],
+            },
+        },
+        {
+            "name": "pipeline_run",
+            "description": (
+                "Start an end-to-end or custom modular research/paper pipeline across compliant public-site nodes. "
+                "Supports `writing_mode='serial'` (default, sequential chapter drafting suitable even for 1 writing node), "
+                "`'parallel'` (skeleton-first then multi-site concurrent chapter drafting), or `'single_pass'`. "
+                "Keep `wait=true` (default) to silently suspend at 0 main-agent token cost until the pipeline finishes or hits a user checkpoint."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Optional pipeline run title."},
+                    "template_id": {"type": "string", "description": "Preset or custom template ID (e.g. 'preset_exp_to_paper', 'preset_full_paper', 'preset_draft_polish', 'preset_code_audit')."},
+                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Optional inline custom stages overriding template_id."},
+                    "topic": {"type": "string", "description": "Core research question, paper topic, key claims, and specific requirements."},
+                    "workspace_dir": {"type": "string", "description": "Absolute path to the outer paper workspace directory."},
+                    "code_workspace_dir": {"type": "string", "description": "Optional absolute path to the inner Git code/experiment repository."},
+                    "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Section drafting mode for M5 ('serial' by default)."},
+                    "language": {"type": "string", "enum": ["en", "zh", "bilingual"], "description": "Target manuscript language (default 'en')."},
+                    "manuscript_format": {"type": "string", "enum": ["latex", "markdown"], "description": "Target manuscript format (default 'latex')."},
+                    "manuscript_filename": {"type": "string", "description": "Target manuscript file name in workspace_dir (e.g. 'paper_main.tex')."},
+                    "venue": {"type": "string", "description": "Optional target conference/journal (e.g. ICML, NeurIPS, VLDB, SIGMOD)."},
+                    "page_limit": {"type": "integer", "description": "Optional strict page budget for M8 layout verification."},
+                    "figure_style": {"type": "string", "description": "Optional visual figure style specification for M6."},
+                    "sections": {"type": "array", "items": {"type": "string"}, "description": "Optional custom chapter titles in drafting order."},
+                    "step_timeout_seconds": {"type": "integer", "description": "Per-subtask timeout in seconds (30-3600, default 900)."},
+                    "wait": {"type": "boolean", "description": "Wait silently until pipeline finishes or pauses at a checkpoint (default true)."},
+                    "timeout_seconds": {"type": "integer", "description": "Wait timeout in seconds (default 1800, max 3600)."},
+                },
+                "required": ["topic", "workspace_dir"],
+            },
+        },
+        {
+            "name": "pipeline_status",
+            "description": "Inspect one pipeline (`pipeline_id`) or recent pipelines. Set `wait=true` with `pipeline_id` to continue zero-token silent waiting on an active pipeline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pipeline_id": {"type": "string", "description": "Pipeline ID to inspect or wait on."},
+                    "wait": {"type": "boolean", "description": "If true and pipeline is active, silently wait until completion/checkpoint (default false)."},
+                    "timeout_seconds": {"type": "integer", "description": "Silent wait timeout in seconds when wait=true."},
+                },
+                "required": [],
+            },
+        },
+        {
+            "name": "pipeline_resume",
+            "description": "Resume a checkpoint-paused, failed, or completed pipeline from its paused stage or any specified `from_stage` (0-based index), reusing all earlier stage artifacts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pipeline_id": {"type": "string", "description": "Pipeline ID to resume."},
+                    "from_stage": {"type": "integer", "description": "Optional 0-based stage index to restart from."},
+                    "steering_note": {"type": "string", "description": "Optional author feedback or adjustment instructions for downstream stages."},
+                    "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Optional override for M5 writing mode on remaining stages."},
+                    "wait": {"type": "boolean", "description": "Wait silently until completion or next checkpoint (default true)."},
+                    "timeout_seconds": {"type": "integer", "description": "Wait timeout in seconds (default 1800)."},
+                },
+                "required": ["pipeline_id"],
+            },
+        },
+        {
+            "name": "pipeline_cancel",
+            "description": "Cancel a running or checkpoint-paused research pipeline and its active child subagents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pipeline_id": {"type": "string", "description": "Pipeline ID to cancel."},
+                },
+                "required": ["pipeline_id"],
+            },
+        },
     ]
 
 
@@ -278,6 +376,7 @@ def _compact_run(run: dict, *, include_result: bool = True, allow_raw: bool = Fa
         "role": run.get("role"),
         "title": run.get("title"),
         "status": run.get("status"),
+        "delivery_verdict": run.get("delivery_verdict") or run.get("status"),
         "current_action": run.get("current_action"),
         "provider_name": run.get("provider_name"),
         "model": run.get("model"),
@@ -721,7 +820,7 @@ class SubagentMCP:
     @staticmethod
     def _effective_wait_seconds(client_source: str, requested_sec: int) -> int:
         bounded = max(1, min(3600, int(requested_sec)))
-        if client_source == "devin":
+        if client_source in ("devin", "mcp"):
             return min(DEVIN_SAFE_WAIT_SEC, bounded)
         return bounded
 
@@ -814,6 +913,9 @@ class SubagentMCP:
                         "queued_runs": n["queued_runs"],
                         "healthy": n["healthy"],
                         "cooldown_remaining": n["cooldown_remaining"],
+                        "reserve_quota_usd": n.get("reserve_quota_usd", 0.0),
+                        "known_balance_usd": n.get("known_balance_usd"),
+                        "reserve_blocked": n.get("reserve_blocked", False),
                         "max_permission_mode": n["max_permission_mode"],
                         "allow_tools": n["allow_tools"],
                     }
@@ -1013,6 +1115,65 @@ class SubagentMCP:
                 run = self.subagents.cancel(str(args.get("run_id") or ""))
                 return _compact_run(run, include_result=False), False
 
+            if name == "pipeline_list":
+                return self.subagents.pipelines.snapshot(), False
+
+            if name == "pipeline_save_template":
+                res = self.subagents.pipelines.save_template(args)
+                return {"template": res["template"], "message": res["message"]}, False
+
+            if name == "pipeline_run":
+                wait = args.get("wait", True)
+                pipe = self.subagents.pipelines.start_pipeline(args, client_source=client_source)
+                if wait:
+                    wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
+                    pipe = self.subagents.pipelines.wait_pipeline(pipe["id"], timeout_seconds=wait_sec)
+                done = pipe["status"] not in ("pending", "running", "cancelling")
+                out_p = {**pipe, "all_done": done}
+                if not done:
+                    out_p["resume_hint"] = f"Pipeline is running in background; call pipeline_status(pipeline_id='{pipe['id']}', wait=true) to continue silent waiting."
+                return out_p, pipe["status"] == "failed"
+
+            if name == "pipeline_status":
+                pid = str(args.get("pipeline_id") or "").strip()
+                if pid:
+                    if args.get("wait", False):
+                        wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
+                        pipe = self.subagents.pipelines.wait_pipeline(pid, timeout_seconds=wait_sec)
+                    else:
+                        pipe = self.subagents.pipelines.get_pipeline(pid)
+                    done = pipe["status"] not in ("pending", "running", "cancelling")
+                    out_ps = {**pipe, "all_done": done}
+                    if not done and args.get("wait", False):
+                        out_ps["resume_hint"] = f"Pipeline still running; call pipeline_status(pipeline_id='{pid}', wait=true) again to continue silent wait."
+                    return out_ps, False
+                pipes = self.subagents.pipelines.list_pipelines(limit=20)
+                active_n = sum(1 for p in pipes if p["status"] in ("pending", "running", "cancelling"))
+                return {"active_count": active_n, "pipelines": pipes}, False
+
+            if name == "pipeline_resume":
+                pid = str(args.get("pipeline_id") or "").strip()
+                wait = args.get("wait", True)
+                pipe = self.subagents.pipelines.resume_pipeline(
+                    pid,
+                    from_stage=args.get("from_stage"),
+                    steering_note=str(args.get("steering_note") or ""),
+                    writing_mode=args.get("writing_mode"),
+                    client_source=client_source,
+                )
+                if wait:
+                    wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
+                    pipe = self.subagents.pipelines.wait_pipeline(pid, timeout_seconds=wait_sec)
+                done = pipe["status"] not in ("pending", "running", "cancelling")
+                out_pr = {**pipe, "all_done": done}
+                if not done:
+                    out_pr["resume_hint"] = f"Pipeline is running; call pipeline_status(pipeline_id='{pid}', wait=true) to continue silent waiting."
+                return out_pr, pipe["status"] == "failed"
+
+            if name == "pipeline_cancel":
+                pipe = self.subagents.pipelines.cancel_pipeline(str(args.get("pipeline_id") or ""))
+                return pipe, False
+
             return {"error": f"Unknown tool: {name}"}, True
         except Exception as exc:
             return {"error": str(exc) or type(exc).__name__}, True
@@ -1135,7 +1296,8 @@ class SubagentMCP:
             progress_token = meta.get("progressToken")
             is_blocking_wait = (
                 tool_name == "subagent_wait"
-                or (tool_name in ("subagent_spawn", "subagent_spawn_batch") and tool_args.get("wait", True))
+                or (tool_name in ("subagent_spawn", "subagent_spawn_batch", "pipeline_run", "pipeline_resume") and tool_args.get("wait", True))
+                or (tool_name == "pipeline_status" and bool(tool_args.get("wait", False)))
             )
             client_source = self._detect_client(handler)
             use_sse = (

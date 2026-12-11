@@ -212,7 +212,20 @@ def site_balance(store, site_id, allow_local=False, *, cancel_event=None):
         if result['status'] != 'ok':
             previous = _previous(site, secret, history, store.root / 'anyrouter-ledger.json')
             if previous:
-                return {**previous, 'message': result['message']}
+                result = {**previous, 'message': result['message']}
+        if result.get('status') in ('ok', 'historical') and anyrouter._amount(result.get('amount')):
+            cached = {
+                'amount': float(result['amount']),
+                'unit': str(result.get('unit') or 'USD'),
+                'checked_at': str(result.get('checked_at') or now_iso()),
+            }
+            with store.lock:
+                def _save_bal(s):
+                    for row in s.get('sites', []):
+                        if row.get('id') == site_id:
+                            row['last_balance'] = cached
+                            break
+                store.update(_save_bal)
         return result
     except (OSError, KeyError, TypeError, ValueError):
         return _failure('无法读取此账号的余额，请核对站点配置与本机记录。')

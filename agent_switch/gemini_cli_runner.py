@@ -242,9 +242,11 @@ def run_gemini_cli_direct(
     on_side_effect=None,
 ) -> dict:
     """Execute a direct `gemini -o stream-json` subprocess and monitor its JSONL event stream."""
-    if permission_mode not in ("workspace_write", "full_access"):
-        raise ValueError("Gemini CLI 直连仅支持工作区修改或完全访问。")
-    if permission_mode == "workspace_write" and (not workspace_dir or not Path(workspace_dir).is_dir()):
+    if permission_mode not in ("workspace_read", "workspace_write", "full_access"):
+        raise ValueError("Gemini CLI 直连仅支持工作区只读、工作区修改或完全访问。")
+    if workspace_dir and not Path(workspace_dir).is_dir():
+        raise ValueError("使用该模式提供的工作目录不存在。")
+    if permission_mode == "workspace_write" and not workspace_dir:
         raise ValueError("使用工作区修改模式必须提供有效的 workspace_dir。")
     if cancel_event.is_set() or closing_check():
         return {"cancelled": True}
@@ -299,7 +301,12 @@ def run_gemini_cli_direct(
         )
         system_settings_path.write_text(settings_json, encoding="utf-8")
 
-        approval_mode = "yolo" if permission_mode == "full_access" else "auto_edit"
+        if permission_mode == "full_access":
+            approval_mode = "yolo"
+        elif permission_mode == "workspace_read":
+            approval_mode = "plan"
+        else:
+            approval_mode = "auto_edit"
         cmd = [
             *cmd_prefix,
             "-m", model,

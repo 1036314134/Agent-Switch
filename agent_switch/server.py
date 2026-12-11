@@ -495,6 +495,8 @@ class Application:
             raise ValueError('该备份类型暂不支持自动恢复。')
         if path == '/api/subagents/pool/update':
             return self.subagents.update_pool_node(data)
+        if path == '/api/subagents/pool/batch-enable':
+            return self.subagents.batch_enable_pool_nodes(data)
         if path == '/api/subagents/domains/save':
             return self.subagents.save_domain_policy(data)
         if path == '/api/subagents/domains/delete':
@@ -545,6 +547,31 @@ class Application:
             return self.subagents.save_settings(data)
         if path == '/api/subagents/clear-finished':
             return self.subagents.clear_finished_runs()
+        if path == '/api/subagents/pipelines/template/save':
+            return self.subagents.pipelines.save_template(data)
+        if path == '/api/subagents/pipelines/template/delete':
+            return self.subagents.pipelines.delete_template(str(data.get('id') or ''))
+        if path == '/api/subagents/pipelines/start':
+            pipe = self.subagents.pipelines.start_pipeline(data, client_source='ui')
+            return {'pipeline': pipe, 'research_pipelines': self.subagents.pipelines.snapshot(), 'message': f'已启动科研流水线「{pipe["title"]}」。'}
+        if path == '/api/subagents/pipelines/resume':
+            pipe = self.subagents.pipelines.resume_pipeline(
+                str(data.get('id') or ''),
+                from_stage=data.get('from_stage'),
+                steering_note=str(data.get('steering_note') or ''),
+                writing_mode=data.get('writing_mode') or None,
+                client_source='ui',
+            )
+            return {'pipeline': pipe, 'research_pipelines': self.subagents.pipelines.snapshot(), 'message': f'已从阶段 {pipe["current_stage_idx"] + 1} 继续执行「{pipe["title"]}」。'}
+        if path == '/api/subagents/pipelines/cancel':
+            pipe = self.subagents.pipelines.cancel_pipeline(str(data.get('id') or ''))
+            return {'pipeline': pipe, 'research_pipelines': self.subagents.pipelines.snapshot(), 'message': '已请求中止该科研流水线。'}
+        if path == '/api/subagents/pipelines/delete':
+            res = self.subagents.pipelines.delete_pipeline(str(data.get('id') or ''))
+            return {**res, 'research_pipelines': self.subagents.pipelines.snapshot()}
+        if path == '/api/subagents/pipelines/clear-finished':
+            res = self.subagents.pipelines.clear_finished_pipelines()
+            return {**res, 'research_pipelines': self.subagents.pipelines.snapshot()}
         if path == '/api/subagents/mcp/configure':
             client = str(data.get('client') or '').strip()
             enable = bool(data.get('enable', True))
@@ -737,6 +764,10 @@ def handler_class(app):
                         from urllib.parse import parse_qs
                         rid = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
                         self.json(200, {'run': app.subagents.get_run(rid, include_steps=True)})
+                    elif path == '/api/subagents/pipeline':
+                        from urllib.parse import parse_qs
+                        pid = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
+                        self.json(200, {'pipeline': app.subagents.pipelines.get_pipeline(pid)})
                     elif path == '/api/subagents/stream':
                         self._subagent_stream()
                     else:
