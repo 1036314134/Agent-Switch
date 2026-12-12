@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from . import method_paper
+from . import method_paper, paper_assets
 from .research_git import ResearchGit
 from .storage import atomic_write
 from .subagent_isolation import safe_file_token
@@ -647,7 +647,7 @@ class ResearchPipelineManager:
                 parsed = fallback
             d[key] = parsed
         stages = d["stages"] if isinstance(d["stages"], list) else []
-        done_stages = sum(1 for s in stages if isinstance(s, dict) and s.get("status") in ("completed", "completed_with_warnings"))
+        done_stages = sum(1 for s in stages if isinstance(s, dict) and s.get("status") in ("completed", "completed_with_warnings", "skipped"))
         d["stage_count"] = len(stages)
         d["completed_stages"] = done_stages
         return d
@@ -761,14 +761,26 @@ class ResearchPipelineManager:
         definition = {**tpl, **data}
         stages_spec = normalize_pipeline_stages(raw_stages, default_w_mode, workflow=definition.get("workflow"))
         order = normalize_node_order(data.get("node_order", tpl.get("node_order", [])))
-        _validate_routes(stages_spec, order, {n["node_id"] for n in enabled_pool})
         options = method_paper.options(definition, stages_spec)
+        options.update(method_paper.launch_options(data, bool(options)))
+        existing = options.get("start_mode") == "existing"
+        required = stages_spec
+        if existing:
+            for stage, title in zip(stages_spec, method_paper.TAKEOVER_TITLES):
+                stage["title"] = stage["steps"][0]["title"] = title
+            if "experiments" not in options["takeover_scopes"]:
+                required = stages_spec[:1] + stages_spec[3:]
+                if method_paper.can_experiment(options):
+                    # The assessment may choose experiments. Enforce routing boundaries now,
+                    # but check availability only if those stages will actually run.
+                    _validate_routes(stages_spec[1:3], order)
+        _validate_routes(required, order, {n["node_id"] for n in enabled_pool})
         if options:
             auto = data.get("auto_continue", client_source == "ui")
             if not isinstance(auto, bool):
                 raise ValueError("auto_continue 必须为布尔值。")
             options["auto_continue"] = auto
-            method_paper.validate_command_nodes(stages_spec, order, enabled_pool)
+            method_paper.validate_command_nodes(required, order, enabled_pool)
 
         writing_mode = str(data.get("writing_mode") or default_w_mode or "serial").strip().lower()
         if writing_mode not in WRITING_MODES:
@@ -783,16 +795,24 @@ class ResearchPipelineManager:
         manuscript_lang = str(data.get("language") or "en").strip().lower()
         if manuscript_lang not in ("en", "zh", "bilingual"):
             manuscript_lang = "en"
-        manuscript_format = str(data.get("manuscript_format") or "latex").strip().lower()
+        filename = data.get("manuscript_filename")
+        inferred_md = existing and str(filename).lower().endswith(".md")
+        manuscript_format = str(data.get("manuscript_format") or ("markdown" if inferred_md else "latex")).strip().lower()
         if manuscript_format not in ("latex", "markdown"):
+            if existing:
+                raise ValueError("接手的主稿格式必须为 latex 或 markdown。")
             manuscript_format = "latex"
         ext = ".tex" if manuscript_format == "latex" else ".md"
-        manuscript_file = str(data.get("manuscript_filename") or f"paper_main{ext}").strip()
-        manuscript_file = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(manuscript_file).name) or f"paper_main{ext}"
-        if not manuscript_file.endswith((".tex", ".md")):
-            manuscript_file += ext
-        if options and not manuscript_file.endswith(ext):
-            raise ValueError("主稿文件名的扩展名必须与所选文稿格式一致。")
+        if existing:
+            manuscript = paper_assets.existing_manuscript(ws_path, filename, ext)
+            manuscript_file = manuscript.relative_to(ws_path).as_posix()
+        else:
+            manuscript_file = str(filename or f"paper_main{ext}").strip()
+            manuscript_file = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(manuscript_file).name) or f"paper_main{ext}"
+            if not manuscript_file.endswith((".tex", ".md")):
+                manuscript_file += ext
+            if options and not manuscript_file.endswith(ext):
+                raise ValueError("主稿文件名的扩展名必须与所选文稿格式一致。")
 
         try:
             page_limit = int(data["page_limit"]) if data.get("page_limit") not in (None, "", 0, "0") else None
@@ -813,7 +833,9 @@ class ResearchPipelineManager:
         title = _clip(str(data.get("title") or "").strip() or f"{template_name} · {_clip(topic.splitlines()[0], 42)}", 140)
         pipeline_dir = ws_path / "working" / "pipelines" / safe_file_token(pipeline_id)
         if options.get("git_commit"):
-            ResearchGit(ws_path, code_ws_path or ws_path, pipeline_dir)
+            git = ResearchGit(ws_path, code_ws_path or ws_path, pipeline_dir)
+            if existing and options["takeover_scopes"] not in (["figures"], ["auto"]):
+                git.check_existing_source(manuscript)
         _write_pipeline_file(
             pipeline_dir / "00_request.json",
             json.dumps({"pipeline_id": pipeline_id, "title": title, "topic": topic, "created_at": utc_now()}, ensure_ascii=False, indent=2),
@@ -859,6 +881,13 @@ class ResearchPipelineManager:
         }
         if options:
             artifacts["research"] = method_paper.initial_state()
+        if existing:
+            original, digest = paper_assets.preserve_original(manuscript, ws_path, pipeline_dir)
+            artifacts["original_manuscript_path"] = original
+            artifacts["research"].update(phase=runtime_stages[0]["title"], original_sha256=digest, paper_sha256=digest)
+            if not method_paper.can_experiment(options):
+                for stage in runtime_stages[1:3]:
+                    stage.update(status="skipped", summary="本次接手范围不含实验。")
         now = utc_now()
         with self._connect() as db:
             db.execute(
@@ -959,7 +988,8 @@ class ResearchPipelineManager:
 
         enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
         order = config.get("node_order") or []
-        _validate_routes(stages[start_idx:], order, {n["node_id"] for n in enabled_pool})
+        pending = [stages[start_idx]] if config.get("start_mode") == "existing" else stages[start_idx:]
+        _validate_routes(pending, order, {n["node_id"] for n in enabled_pool})
         if is_method:
             method_paper.options(config, stages)
             if not state.get("experiment_pending"):
@@ -2288,13 +2318,76 @@ class ResearchPipelineManager:
             cancel_ev.wait(5)
         path = folder / "scores.json"
         scores = self._research_json(path, code)
-        state.update(rank=method_paper.rank_scores(scores, state), scores_path=str(path),
-                     scores_sha256=method_paper.scores_digest(scores))
+        record = state["history"][-1]
+        if cfg.get("start_mode") == "existing" and "checks" in state["protocol"]:
+            method_paper.verify_observations(scores, state)
+            state["evidence_digests"] = paper_assets.evidence_digests(code, scores.get("evidence"), path)
+            state.pop("rank", None)
+            record["summary"] += " 已收齐定向实验的实测值与证据文件，等待核验。"
+        else:
+            state.pop("evidence_digests", None)
+            state["rank"] = method_paper.rank_scores(scores, state)
+            record["rank"] = state["rank"]
+            record["summary"] += f" 验证集综合排名第 {state['rank']}。"
+        state.update(scores_path=str(path), scores_sha256=method_paper.scores_digest(scores))
         state.pop("experiment_pending")
-        state["history"][-1]["decision"] = "ready"
-        state["history"][-1]["rank"] = state["rank"]
-        state["history"][-1]["summary"] += f" 验证集综合排名第 {state['rank']}。"
+        record["decision"] = "ready"
+        record["scores_path"] = str(path)
         pipe["stages"][1]["artifacts"].append(str(path))
+
+    def _verified_scores(self, state, code):
+        path = Path(state["scores_path"])
+        scores = self._research_json(path, code)
+        if method_paper.scores_digest(scores) != state["scores_sha256"]:
+            raise ValueError("本轮实验结果在验收后发生变化，请核对原始结果。")
+        if "evidence_digests" in state:
+            if paper_assets.evidence_digests(code, scores["evidence"], path) != state["evidence_digests"]:
+                raise ValueError("定向实验的原始证据在验收后发生变化，请核对版本。")
+        return scores
+
+    def _check_experiments(self, state, code, idx, existing):
+        # A later ablation must not silently overwrite evidence already used by the paper.
+        for previous in state.get("accepted_experiments", []):
+            self._verified_scores(previous, code)
+        if idx >= 2 and (not existing or idx == 2 or "scores_path" in state):
+            return self._verified_scores(state, code)
+        return None
+
+    @staticmethod
+    def _check_existing_assets(pipe, idx, result=None):
+        """Compare before and after each task, including retries and handoffs."""
+        artifacts = pipe["artifacts"]
+        state = artifacts["research"]
+        ws = Path(pipe["workspace_dir"])
+        manuscript = Path(artifacts["manuscript_path"])
+        original = Path(artifacts["original_manuscript_path"])
+        if paper_assets.manuscript_digest(ws, original) != state["original_sha256"]:
+            raise ValueError("原稿备份发生变化，已暂停接手。")
+        actions = state.get("actions", [])
+        editing = idx in (3, 5) and (result is not None or state.get("writing_stage") == idx)
+        digest = paper_assets.manuscript_digest(ws, manuscript)
+        changed = digest != state["paper_sha256"]
+        if changed and (not editing or actions == ["figures"]):
+            raise ValueError("主稿在允许的修改范围外发生变化，请核对主稿及原稿备份。")
+        prior = state.get("figure_digests", {})
+        names = list(prior)
+        if result is not None and idx in (0, 3, 5, 6):
+            names = result.get("figures", names if idx == 5 else None)
+        figures = paper_assets.asset_digests(ws, manuscript, names)
+        if idx != 0 and figures != prior and (not editing or "figures" not in actions):
+            raise ValueError("已登记的论文图文件或其内容发生变化，请核对接手范围。")
+        if result is not None:
+            files = result.get("files", [])
+            if idx == 6 and files:
+                raise ValueError("定稿核验不得修改已审源码或文稿，改动需先返修并复审。")
+            if actions == ["figures"] and any(Path(name).suffix.lower() in (".md", ".tex", ".bib") for name in files):
+                raise ValueError("仅提升图片时不得修改文稿或参考文献。")
+            if idx in (3, 5, 6) and "figures" in actions and not figures:
+                raise ValueError("图片提升任务需要至少一个有效图文件。")
+            if idx == 5 and (changed or figures != prior or files):
+                state["accepted"] = False
+            state.update(paper_sha256=digest, figure_digests=figures)
+            artifacts["figures"] = [str(ws / name) for name in figures]
 
     def _check_paper_files(self, pipe, result, idx):
         workspace = Path(pipe["workspace_dir"])
@@ -2303,7 +2396,7 @@ class ResearchPipelineManager:
         if not manuscript.is_file() or not _read_text_safe(manuscript, 512).strip():
             raise ValueError(f"未找到有效主稿：{manuscript}")
         figures = result.get("figures")
-        if not isinstance(figures, list) or not figures:
+        if not isinstance(figures, list) or (not figures and pipe["config"].get("start_mode") != "existing"):
             raise ValueError("请提供论文实际使用的图文件清单 figures。")
         verified = []
         for name in figures:
@@ -2311,7 +2404,7 @@ class ResearchPipelineManager:
                 raise ValueError("图文件必须使用论文工作区内的相对路径。")
             target = workspace / name
             _reject_linked_ancestors(target, stop=workspace)
-            if (target.suffix.lower() not in (".eps", ".pdf", ".png", ".svg", ".jpg", ".jpeg", ".webp", ".tif", ".tiff")
+            if (target.suffix.lower() not in paper_assets.FIGURE_SUFFIXES
                     or target == manuscript.with_suffix(".pdf") or not target.is_file() or not target.stat().st_size):
                 raise ValueError(f"未找到有效的论文图文件：{target}")
             verified.append(str(target))
@@ -2325,7 +2418,10 @@ class ResearchPipelineManager:
             if manuscript.suffix.lower() == ".tex":
                 pdf = manuscript.with_suffix(".pdf")
                 _reject_linked_ancestors(pdf, stop=workspace)
-                if not pdf.is_file() or not pdf.stat().st_size or pdf.stat().st_mtime_ns < manuscript.stat().st_mtime_ns:
+                inputs = [manuscript]
+                if pipe["config"].get("start_mode") == "existing":
+                    inputs.extend(Path(name) for name in verified)
+                if not pdf.is_file() or not pdf.stat().st_size or pdf.stat().st_mtime_ns < max(p.stat().st_mtime_ns for p in inputs):
                     raise ValueError("定稿缺少与主稿一致的最新 PDF。")
                 pipe["artifacts"]["pdf_path"] = str(pdf)
 
@@ -2334,22 +2430,24 @@ class ResearchPipelineManager:
         state, stage = artifacts["research"], pipe["stages"][idx]
         step, ws = stage["steps"][0], Path(pipe["workspace_dir"])
         pid = pipe["id"]
+        existing = cfg.get("start_mode") == "existing"
+        if existing:
+            self._check_existing_assets(pipe, idx)
         git = None
         if cfg["git_commit"] and step["permission_mode"] != "workspace_read":
             git = ResearchGit(ws, code, Path(cfg["pipeline_dir"]), baseline=state.get("git_baseline"))
+            if existing and idx in (3, 5) and state["actions"] != ["figures"]:
+                git.check_existing_source(Path(artifacts["manuscript_path"]))
             if "git_baseline" not in state:
                 state["git_baseline"] = git.baseline()
                 self._save_pipeline_state(pid, artifacts_json=artifacts)
-        if idx >= 2:
-            scores = self._research_json(Path(state["scores_path"]), code)
-            if method_paper.scores_digest(scores) != state["scores_sha256"]:
-                raise ValueError("本轮实验结果在验收后发生变化，请核对原始结果。")
-        if idx >= 4 and state.get("writing_stage") != idx:
+        self._check_experiments(state, code, idx, existing)
+        if not existing and idx >= 4 and state.get("writing_stage") != idx:
             manuscript = Path(artifacts["manuscript_path"])
             _reject_linked_ancestors(manuscript, stop=ws)
             if hashlib.sha256(manuscript.read_bytes()).hexdigest() != state["paper_sha256"]:
                 raise ValueError("主稿在两次任务间被修改，请核对已审核版本。")
-        if idx in (5, 6):
+        if idx in (5, 6) or (existing and idx == 3):
             state["writing_stage"] = idx
             self._save_pipeline_state(pid, artifacts_json=artifacts)
         skills = ["paper-workflow"]
@@ -2375,22 +2473,43 @@ class ResearchPipelineManager:
             raise PipelineCancelled()
         raw = run.get("result_text") or ""
         result = _extract_tagged_json(raw, "RESEARCH_RESULT")
-        decision, summary, files = method_paper.decode_result(result, idx)
-        if idx == 0:
+        allowed = method_paper.decisions(idx, cfg, state)
+        decision, summary, files = method_paper.decode_result(result, idx, allowed)
+        if idx == 0 and existing:
+            state["actions"] = method_paper.assess_existing(cfg, result)
+            if "experiments" not in state["actions"]:
+                for skipped in pipe["stages"][1:3]:
+                    skipped.update(status="skipped", summary="本次提升复用已有成果，无需补实验。")
+            else:
+                state["protocol"] = result["protocol"]
+        elif idx == 0:
             state["protocol"] = result["protocol"]
-        if idx == 2:
-            scores = self._research_json(Path(state["scores_path"]), code)
+        scores = self._check_experiments(state, code, idx, existing)
+        if idx == 2 and "evidence_digests" not in state:
             rank = method_paper.rank_scores(scores, state)
-            if (method_paper.scores_digest(scores) != state["scores_sha256"]
-                    or type(result.get("rank")) is not int or result["rank"] != rank or state["rank"] != rank
+            if (type(result.get("rank")) is not int or result["rank"] != rank or state["rank"] != rank
                     or (decision == "first") != (rank == 1)):
                 raise ValueError("评估结论与实际综合排名不一致。")
-        if idx in (3, 6):
+        if existing and decision == "supplement":
+            protocol = result.get("protocol", state.get("protocol"))
+            method_paper.validate_experiment(protocol)
+            if "scores_path" in state:
+                state.setdefault("accepted_experiments", []).append({
+                    k: state[k] for k in ("scores_path", "scores_sha256", "evidence_digests") if k in state
+                })
+                for k in ("scores_path", "scores_sha256", "evidence_digests", "rank"):
+                    state.pop(k, None)
+            state["protocol"] = protocol
+            if "experiments" not in state["actions"]:
+                state["actions"].append("experiments")
+            for experiment in pipe["stages"][1:3]:
+                if experiment["status"] == "skipped":
+                    experiment.update(status="pending", summary="")
+        if existing:
+            self._check_existing_assets(pipe, idx, result)
+        if idx == 6 or (idx == 3 and not existing):
             self._check_paper_files(pipe, result, idx)
-        if idx >= 3:
-            scores = self._research_json(Path(state["scores_path"]), code)
-            if method_paper.scores_digest(scores) != state["scores_sha256"]:
-                raise ValueError("任务执行期间实验结果发生变化，请核对原始结果。")
+        if not existing and idx >= 3:
             manuscript = Path(artifacts["manuscript_path"])
             _reject_linked_ancestors(manuscript, stop=ws)
             digest = hashlib.sha256(manuscript.read_bytes()).hexdigest()
@@ -2403,7 +2522,8 @@ class ResearchPipelineManager:
         sequence = len(state["history"]) + 1
         path = Path(cfg["pipeline_dir"]) / f"{sequence:03d}_{stage['stage_id']}_{uuid.uuid4().hex[:8]}.md"
         _write_pipeline_file(path, raw, boundary=ws)
-        title = f"research: {method_paper.STAGES[idx][1]} · 第 {round_no} 轮 ({pid})"
+        label = method_paper.TAKEOVER_TITLES[idx] if existing else method_paper.STAGES[idx][1]
+        title = f"research: {label} · 第 {round_no} 轮 ({pid})"
         commits = git.commit(title, files) if git else []
         state.pop("git_baseline", None)
         state.pop("writing_stage", None)

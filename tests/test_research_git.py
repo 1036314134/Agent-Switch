@@ -186,12 +186,7 @@ class ResearchGitTests(unittest.TestCase):
             task.commit("硬链接", ["link.txt"])
         self.assertEqual(git(self.ws, "ls-files").strip(), b"main.py")
 
-    def test_method_pipeline_commits_experiment_and_hands_back_to_agent(self):
-        code = self.ws / "code"
-        code.mkdir()
-        git(code, "init", "-q")
-        (code / "user.md").write_bytes(b"keep staged")
-        git(code, "add", "--", "user.md")
+    def _pipeline_manager(self):
         db = sqlite3.connect(":memory:", check_same_thread=False)
         db.row_factory = sqlite3.Row
         self.addCleanup(db.close)
@@ -208,6 +203,51 @@ class ResearchGitTests(unittest.TestCase):
             list_pool=lambda: [{"node_id": "fake", "enabled": True, "protocol": "openai"}],
         ))
         self.addCleanup(manager.close)
+        return manager
+
+    def test_existing_paper_preflight_and_commit_preserve_user_index_and_backup(self):
+        manager = self._pipeline_manager()
+        manuscript = self.ws / "draft.md"
+        manuscript.write_bytes(b"Original draft")
+        params = {"template_id": "method_paper", "topic": "Polish",
+                  "workspace_dir": str(self.ws), "start_mode": "existing",
+                  "takeover_scopes": ["text"], "manuscript_filename": "draft.md"}
+        with self.assertRaisesRegex(ValueError, "自动提交"):
+            manager.start_pipeline(params)
+        git(self.ws, "add", "--", "draft.md")
+        git(self.ws, "commit", "-qm", "Original")
+        (self.ws / "personal.md").write_bytes(b"keep staged")
+        git(self.ws, "add", "--", "personal.md")
+
+        def worker(pid, cancel, *, role, **kwargs):
+            if role == "plan":
+                result = {"decision": "assessed", "actions": ["text"], "figures": [], "summary": "assess"}
+            else:
+                self.assertEqual(role, "draft")
+                manuscript.write_bytes(b"Revised draft")
+                result = {"decision": "updated", "figures": [], "summary": "update", "files": [str(manuscript)]}
+            return {"id": role, "result_text": f"<RESEARCH_RESULT>{json.dumps(result)}</RESEARCH_RESULT>"}
+
+        manager._spawn_and_wait_one = worker
+        pid = manager.start_pipeline(params, client_source="codex")["id"]
+        assessed = manager.wait_pipeline(pid, timeout_seconds=30)
+        self.assertEqual(assessed["status"], "awaiting_agent", assessed["error_message"])
+        manager.resume_pipeline(pid, handoff_id=assessed["artifacts"]["research"]["handoff_id"])
+        edited = manager.wait_pipeline(pid, timeout_seconds=30)
+        self.assertEqual(edited["status"], "awaiting_agent", edited["error_message"])
+        self.assertEqual(edited["current_stage_idx"], 4)
+        self.assertEqual(Path(edited["artifacts"]["original_manuscript_path"]).read_bytes(), b"Original draft")
+        self.assertEqual(git(self.ws, "show", "HEAD:draft.md"), b"Revised draft")
+        self.assertEqual(git(self.ws, "ls-tree", "--name-only", "HEAD").strip(), b"draft.md")
+        self.assertEqual(git(self.ws, "show", ":personal.md"), b"keep staged")
+
+    def test_method_pipeline_commits_experiment_and_hands_back_to_agent(self):
+        code = self.ws / "code"
+        code.mkdir()
+        git(code, "init", "-q")
+        (code / "user.md").write_bytes(b"keep staged")
+        git(code, "add", "--", "user.md")
+        manager = self._pipeline_manager()
         protocol = {
             "method": "ours", "baselines": ["base"], "metric": "loss", "aggregation": "mean",
             "benchmark": "fixture", "direction": "min",

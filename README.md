@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本为 2.2.1。
+当前版本为 2.3.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 2.2.1\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 2.3.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 2.2.1" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 2.3.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -60,6 +60,8 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 在节点「策略」中设置后台模型、思考强度、并发上限和权限。Codex 默认读取 App 配置。Antigravity 配置只有内部编号时，首次使用预填 `gemini-4-neon` 和 `high`，可改为账号支持的其他模型和档位。清空模型后优先读取可识别的客户端默认模型，缺少时使用官方后台默认值。设置仅影响之后派发的子任务，不会改动桌面主会话，也不会跟随某个对话临时切换的模型。
 
 在「Subagent 调度 → 科研流水线」打开「方法论文自主科研」，或自行组合模块。主 Agent 通过 MCP 启动时，每个任务完成后会收到下一步派工提示。直接从界面启动时，Agent Switch 会在本地连续调度。可在启动窗口调整轮数、监督间隔和本地 Git 提交。详见[七阶段流程与接入示例](docs/method-paper.md)。
+
+**接手已有论文**时，填写论文工作区内现有的 `.tex` 或 `.md` 主稿相对路径。选择智能评估，或组合文字精修、图片提升、实验增强、审稿返修。手动模式未选实验增强时跳过实验和排名。程序先备份主稿，随后在原目录修改，沿用已配置的各阶段节点与模型。用 Codex 发起时请指定 `start_mode="existing"`，参见[接手范围、原稿保护及 MCP 示例](docs/method-paper.md#接手已有论文)。
 
 在科研流水线的模板中勾选节点并上下排序。启动时可以临时调整，单个步骤可继承流水线设置或从中再选一部分。并行步骤按顺序轮流分配起始节点，同一工作目录的写任务排队执行。故障切换和重跑始终遵守已选范围，全部不可用时停止派发。未勾选节点的流水线使用自动调度。通过 MCP 创建模板或启动时，可用 `node_order` 传入有序节点 ID 列表，例如 `["app:codex", "app:antigravity"]`。
 

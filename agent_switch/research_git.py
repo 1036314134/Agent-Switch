@@ -188,6 +188,14 @@ class ResearchGit:
         identity.update(json.dumps(self.before, sort_keys=True).encode())
         return {"identity": identity.hexdigest(), "changes": dict(self.before)}
 
+    def check_existing_source(self, path: Path) -> None:
+        """Do not edit a user's uncommitted manuscript only to reject it at commit time."""
+        root = max((r for r in self.roots if path.is_relative_to(r)), key=lambda r: len(r.parts))
+        rel = path.relative_to(root)
+        if (_path_key(path) in self.before or not _source(rel)
+                or not _git(root, "ls-files", "-z", "--", rel.as_posix())):
+            raise ValueError("自动提交需要主稿已纳入 Git 且没有未提交改动。请先保存原稿版本，或关闭本次自动提交。")
+
     def _changes(self) -> dict:
         changes = {}
         for root in self.roots:

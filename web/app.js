@@ -1675,7 +1675,7 @@
     ["workspace_write", "工作区修改（直接修改所选目录的真实文件）"],
     ["full_access", "完全访问（可在工作区外读写文件和执行命令，无需逐项审批）"],
   ];
-  const saWorkspaceHelp = "写入会直接更改所选目录中的文件。选择正式仓库就会修改该仓库。系统不创建副本，取消或失败也不会自动回滚。";
+  const saWorkspaceHelp = "写入会直接更改所选目录中的文件。选择正式仓库就会修改该仓库。系统不会复制整个工作区，取消或失败也不会自动回滚。";
   const saWritingModeOptions = [
     ["serial", "串行逐章精写（推荐：单写作节点即可稳跑，上下文前后承接最严密）"],
     ["parallel", "骨架先行 + 多站并发撰稿（需多个写作节点，多账号并行加速）"],
@@ -2565,6 +2565,7 @@
     guide.replaceChildren(
       el("h3", "", "在 Codex / Devin / Antigravity 中如何调度子任务与科研流水线"),
       el("p", "", "与主 Agent 确定方向后，使用 pipeline_list 选择方法论文模板，再用 pipeline_run 启动。用 subagent_list_pool 查询节点 ID，通过 node_order 设置优先顺序，通过步骤的 node_models 为各节点指定模型。"),
+      el("p", "", "接手已有论文时，在 pipeline_run 中设置 start_mode 为 existing，manuscript_filename 填写主稿相对路径。takeover_scopes 可单选 auto，或组合 text、figures、experiments 和 review。"),
       append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, t.startsWith("pipeline_") ? "good" : "purple"))),
       el("p", "", "主 Agent 使用 wait=true 静默等待。收到 awaiting_agent 后，主 Agent 核对结果，带上 pipeline_id、handoff_id 和后续要求调用 pipeline_resume。等待超时时可用 pipeline_status 继续等待。请保持客户端与 Agent Switch 连接，断开的会话需要重新接入。"),
     );
@@ -3340,7 +3341,7 @@
     return "";
   }
 
-  function validatePipelineNodes(order, stages, { launching = false, method = false } = {}) {
+  function validatePipelineNodes(order, stages, { launching = false, method = false, intake } = {}) {
     const available = new Set(subagentsState.pool.filter((n) => n.enabled && !n.unavailable_reason).map((n) => n.node_id));
     function check(ids, label) {
       if (launching && ids.length && !ids.some((id) => available.has(id))) {
@@ -3349,17 +3350,20 @@
     }
     check(order, "流水线");
     stages.forEach((stage, idx) => {
+      const experiment = [1, 2].includes(idx) && experimentPolicy(intake);
+      if (experiment === "skip") return;
       for (const step of arr(stage.steps)) {
         const ids = arr(step.node_order);
-        const label = `阶段 ${idx + 1}「${step.title || step.module_id}」`;
+        const label = `阶段 ${idx + 1}「${intake ? takeoverStages[idx] : step.title || step.module_id}」`;
         if (method && step.permission_mode === "full_access") {
           if (ids.length !== 1 || ids[0] !== agyAppId) throw new Error(`${label}完全访问仅允许 Antigravity App 单独执行。`);
           const issue = agyAccessIssue(order);
-          if (issue && launching) throw new Error(label + issue);
+          if (issue && launching && experiment !== "optional") throw new Error(label + issue);
         }
         if (order.length && ids.some((id) => !order.includes(id))) {
           throw new Error(`${label}包含流水线未勾选的节点，请调整选择。`);
         }
+        if (experiment === "optional") continue;
         for (const [id, model] of Object.entries(step.node_models || {})) {
           const node = subagentsState.pool.find((n) => n.node_id === id);
           if (!ids.includes(id)) throw new Error(`${label}的模型指定了未勾选的节点。`);
@@ -3382,6 +3386,15 @@
     return config?.workflow === "method_paper";
   }
 
+  const takeoverScopes = { auto: "智能接手", text: "文字精修", figures: "图片提升", experiments: "实验增强", review: "审稿返修" };
+  const takeoverStages = ["现稿评估", "补充实验", "实验核验", "原稿提升", "独立审稿", "分析意见与返修", "核验与定稿"];
+
+  function experimentPolicy(scopes) {
+    if (!scopes) return "required";
+    if (scopes.includes("auto")) return "optional";
+    return scopes.includes("experiments") ? "required" : "skip";
+  }
+
   function methodSettings(tpl) {
     const rounds = { type: "number", min: 1, max: 100, step: 1, required: true };
     const git = Object.assign(el("input"), { type: "checkbox", name: "git_commit", checked: tpl.git_commit !== false });
@@ -3390,7 +3403,7 @@
         field("实验轮数上限", "max_experiment_rounds", { ...rounds, value: tpl.max_experiment_rounds ?? 5 }),
         field("审稿轮数上限", "max_review_rounds", { ...rounds, value: tpl.max_review_rounds ?? 3 }),
         field("实验检查间隔（分钟）", "monitor_minutes", { ...rounds, max: 1440, value: tpl.monitor_minutes ?? 30 })),
-      el("p", "", "验证集综合排名第一（含并列）后撰稿。审稿返修可补实验，达到轮数上限仍未通过时停止。"),
+      el("p", "sa-new-paper-rule", "验证集综合排名第一（含并列）后撰稿。审稿返修可补实验，达到轮数上限仍未通过时停止。"),
       append(el("label", "sa-method-commit"), git, document.createTextNode("自动在本地提交本任务的代码和文稿更改")),
       el("p", "", "开启后请填写论文仓库根目录。代码可放在同一仓库，或另填代码仓库根目录。只提交本任务申报的源码和文本，不推送到 GitHub。关闭后文件改动仍会保留。"));
   }
@@ -3398,37 +3411,41 @@
   function methodSettingsData(v) {
     return {
       workflow: "method_paper",
-      max_experiment_rounds: Number(v.max_experiment_rounds),
+      max_experiment_rounds: v.max_experiment_rounds ? Number(v.max_experiment_rounds) : undefined,
       max_review_rounds: Number(v.max_review_rounds),
-      monitor_minutes: Number(v.monitor_minutes),
+      monitor_minutes: v.monitor_minutes ? Number(v.monitor_minutes) : undefined,
       git_commit: v.git_commit === "on",
     };
   }
 
-  function methodAccessNotice(stages, editing = false) {
-    const nums = stages.flatMap((st, i) => st.steps?.[0]?.permission_mode === "full_access" ? [i + 1] : []);
+  function methodAccessNotice(stages, editing = false, intake) {
+    const nums = stages.flatMap((st, i) => st.steps?.[0]?.permission_mode === "full_access"
+      && (i !== 1 || experimentPolicy(intake) !== "skip") ? [i + 1] : []);
     const alert = el("div", "sa-method-access full-width");
     alert.hidden = !nums.length;
     if (nums.length) {
-      alert.append(el("strong", "", `第 ${nums.join("、")} 阶段由 Antigravity App 单独执行，拥有完全访问权限。`),
+      const condition = intake ? "如需运行，" : "";
+      alert.append(el("strong", "", `${condition}第 ${nums.join("、")} 阶段由 Antigravity App 单独执行，拥有完全访问权限。`),
         document.createTextNode("可在工作区外读写文件和执行命令，无需逐项审批。" + (editing ? "保存后，使用此模板时会沿用该授权方式。" : "")));
     }
     return alert;
   }
 
-  function pipelineRouteSettings(tpl, order, stages, { editing = false, onChange } = {}) {
+  function pipelineRouteSettings(tpl, order, stages, { editing = false, onChange, intake } = {}) {
     const method = isMethodPaper(tpl);
     const stepList = el("details", "sa-dispatch-iso");
-    let accessNotice = method && methodAccessNotice(stages, editing);
+    let accessNotice = method && methodAccessNotice(stages, editing, intake);
     const alternateRoutes = new Map();
 
     function stagePicker(st, index, step) {
       const mod = arr(subagentsState.researchPipelines?.modules).find((m) => m.id === step.module_id);
       const mode = !method && step.module_id === "section_writer" && saWritingModeShortLabels[step.writing_mode || tpl.default_writing_mode];
-      const name = method ? st.title : step.title || mod?.name || st.title;
+      const name = intake ? takeoverStages[index] : method ? st.title : step.title || mod?.name || st.title;
+      const experiment = [1, 2].includes(index) && experimentPolicy(intake);
+      if (experiment === "skip") return el("div", "sa-pipe-stage-meta", `${index + 1} · ${name} · 本次跳过`);
       const exclusive = method && step.permission_mode === "full_access";
       const picker = pipelineNodePicker(step.node_order ??= [], {
-        title: [index + 1, name, mode, saPermLabels[step.permission_mode || mod?.default_permission]].filter(Boolean).join(" · "),
+        title: [index + 1, name, mode, saPermLabels[step.permission_mode || mod?.default_permission], experiment === "optional" && "按需执行"].filter(Boolean).join(" · "),
         models: step.node_models ??= {}, parentOrder: order, editing, onChange, exclusive,
         requiresCommands: method && step.permission_mode === "workspace_write",
       });
@@ -3451,7 +3468,7 @@
           next.open = true;
           picker.replaceWith(next);
           $("select", next).focus();
-          const warning = methodAccessNotice(stages, editing);
+          const warning = methodAccessNotice(stages, editing, intake);
           accessNotice.replaceWith(warning);
           accessNotice = warning;
           onChange?.();
@@ -3476,7 +3493,7 @@
       const steps = stages.flatMap((st, index) => arr(st.steps).map((step) => stagePicker(st, index, step)));
       stepList.replaceChildren(el("summary", "", method ? "各阶段节点、模型和补充要求" : "各步骤节点、模型和优先顺序"));
       if (method && subagentsState.pool.some((n) => n.api_mode === "antigravity_app")) {
-        stepList.append(el("p", "sa-pipe-stage-meta", "第 2、4、6、7 阶段需要执行命令。Antigravity App 在工作区模式下不能运行命令，可逐阶段选择完全访问，由它单独执行。"));
+        stepList.append(el("p", "sa-pipe-stage-meta", "需要运行命令时，Antigravity App 仅支持完全访问。可逐阶段选择由它单独执行。"));
       }
       stepList.append(...steps);
     };
@@ -3505,6 +3522,7 @@
 
   function methodHistory(pipe) {
     const decisions = {
+      assessed: "现稿已评估", updated: "原稿已改进", verified: "实验已核验",
       feasible: "路线可行", monitor: "静默监督", ready: "实验完成",
       improve: "继续改进", first: "综合第一", draft: "初稿完成", revise: "需要返修",
       accept: "审稿通过", supplement: "补充实验", revised: "返修完成", final: "已定稿", blocked: "受阻",
@@ -3584,8 +3602,8 @@
     if (!pipelines.length) {
       listRoot.replaceChildren(empty("暂无运行记录", "启动后可在这里查看进度和阶段产物。"));
       detailRoot.replaceChildren(empty(
-        templates.length ? "从研究方向开始" : "还没有流水线模板",
-        templates.length ? "与主 Agent 确定方向后，可通过 MCP 逐步派工。也可以从这里启动，由 Agent Switch 在本地自动推进。" : "新建方法论文流水线，或自行组合调研、实验、撰稿和审稿等模块。",
+        templates.length ? "从研究方向或已有论文开始" : "还没有流水线模板",
+        templates.length ? "方法论文可从零开始，也可接手已有文稿进行提升。通过 MCP 由主 Agent 逐项派工，从这里启动则由 Agent Switch 在本地自动推进。" : "新建方法论文流水线，或自行组合调研、实验、撰稿和审稿等模块。",
       ));
       return;
     }
@@ -3598,7 +3616,7 @@
       const [stText, stKind] = saPipelineStatusMeta[p.status] || [p.status, "neutral"];
       const btn = el("button", "sa-pipe-item" + (subagentsState.selectedPipelineId === p.id ? " selected" : ""));
       btn.type = "button";
-      const wShort = isMethodPaper(p.config) ? p.artifacts?.research?.phase || "方法论文"
+      const wShort = isMethodPaper(p.config) ? [p.config.start_mode === "existing" && "已有论文", p.artifacts?.research?.phase || "方法论文"].filter(Boolean).join(" · ")
         : saWritingModeShortLabels[pipelineWritingMode(p.stages, p.config?.writing_mode)] || "分步撰稿";
       append(
         btn,
@@ -3617,6 +3635,7 @@
     const isRunning = ["pending", "running", "cancelling"].includes(cur.status);
     const isWaitingConfirm = cur.status === "waiting_confirm";
     const method = isMethodPaper(cur.config);
+    const existing = method && cur.config.start_mode === "existing";
     const awaitingAgent = cur.status === "awaiting_agent";
     const research = cur.artifacts?.research || {};
 
@@ -3662,7 +3681,7 @@
     );
 
     const facts = [
-      ["当前进度", `${cur.completed_stages || 0} / ${cur.stage_count || arr(cur.stages).length} 阶段 · ${cur.current_action || "—"}`],
+      ["当前进度", `${existing ? "已处理 " : ""}${cur.completed_stages || 0} / ${cur.stage_count || arr(cur.stages).length} 阶段 · ${cur.current_action || "—"}`],
       ["节点优先顺序", pipelineNodeNames(cur.config?.node_order) || "自动调度"],
       ["论文外层工作区", cur.workspace_dir || "—"],
       ["内层代码实验仓", cur.code_workspace_dir || "复用外层目录"],
@@ -3672,15 +3691,23 @@
     ];
     if (method) {
       facts.splice(1, 0,
-        ["实验轮次", `${research.experiment_round ?? 0} / ${cur.config.max_experiment_rounds} · 每 ${cur.config.monitor_minutes} 分钟检查`],
+        ["实验轮次", cur.stages?.[1]?.status === "skipped" ? "已跳过" : `${research.experiment_round ?? 0} / ${cur.config.max_experiment_rounds} · 每 ${cur.config.monitor_minutes} 分钟检查`],
         ["审稿轮次", `${research.review_round ?? 0} / ${cur.config.max_review_rounds}`],
         ["调度方式", cur.config.auto_continue ? "本地自动推进" : "主 Agent 逐项派工"],
         ["Git 本地自动提交", cur.config.git_commit ? "已启用" : "已关闭"]);
       const protocol = research.protocol;
-      if (protocol) facts.splice(3, 0,
+      if (protocol?.checks) facts.splice(3, 0,
+        ["定向实验目标", protocol.objective], ["核验项", arr(protocol.checks).join("、")]);
+      else if (protocol) facts.splice(3, 0,
         ["最近一次验证集综合排名", research.rank ? `第 ${research.rank} 名 · 共 ${arr(protocol.baselines).length + 1} 种方法` : "等待实验结果"],
         ["评测基准", protocol.benchmark],
         ["综合指标", `${protocol.metric} · ${protocol.direction === "min" ? "越低越好" : "越高越好"} · ${protocol.aggregation}`]);
+      if (existing) {
+        const labels = scopes => arr(scopes).map(scope => takeoverScopes[scope] || scope).join("、");
+        facts.splice(1, 0, ["接手已有论文", labels(cur.config.takeover_scopes)],
+          ["评估后执行范围", labels(research.actions) || "等待现稿评估"]);
+        if (cur.artifacts?.original_manuscript_path) facts.push(["原主稿备份", cur.artifacts.original_manuscript_path]);
+      }
       if (cur.artifacts?.pdf_path) facts.push(["定稿 PDF", cur.artifacts.pdf_path]);
       if (arr(cur.artifacts?.figures).length) facts.push(["论文图件", cur.artifacts.figures.join(" · ")]);
     }
@@ -3711,6 +3738,7 @@
         running: ["执行中", "purple"],
         completed: ["已完成", "good"],
         completed_with_warnings: ["完成·含提示", "warn"],
+        skipped: ["已跳过", "neutral"],
         failed: ["执行失败", "bad"],
         cancelled: ["已中止", "neutral"],
       };
@@ -3726,7 +3754,7 @@
 
       const rightBtns = el("div", "sa-model-actions");
       rightBtns.append(tag(bLabel, bKind));
-      if (method && st.steps?.[0]?.permission_mode === "full_access") rightBtns.append(tag("完全访问", "warn"));
+      if (method && stStatus !== "skipped" && st.steps?.[0]?.permission_mode === "full_access") rightBtns.append(tag("完全访问", "warn"));
       if (st.checkpoint_after) rightBtns.append(tag("检查点 ⏸", "warn"));
       if (!isRunning && !method) {
         rightBtns.append(button(`从阶段 ${idx + 1} 重跑`, () => pipelineResumeDialog(cur, idx, false), "button subtle compact"));
@@ -3737,7 +3765,7 @@
         el("strong", "", `阶段 ${idx + 1} · ${st.title}`),
         rightBtns,
       ));
-      stCard.append(el("div", "sa-pipe-stage-meta", (method ? "节点与模型 · " : "模块组成 · ") + stepLabels));
+      if (stStatus !== "skipped") stCard.append(el("div", "sa-pipe-stage-meta", (method ? "节点与模型 · " : "模块组成 · ") + stepLabels));
       if (st.summary) stCard.append(el("div", "sa-pipe-stage-meta", `阶段摘要：${st.summary}`));
       if (arr(st.gate_notes).length) {
         stCard.append(el("div", "sa-pipe-stage-meta", `质量门禁：${arr(st.gate_notes).join(" ； ")}`));
@@ -3765,7 +3793,70 @@
     parts.push(stagesWrap);
     parts.push(el("h4", "sa-section-title", "研究主题与总体要求"));
     parts.push(el("pre", "code-block", cur.topic || ""));
+    if (existing && cur.config.review_feedback) {
+      parts.push(append(el("details", "sa-dispatch-iso"), el("summary", "", "已有审稿意见"), el("pre", "code-block", cur.config.review_feedback)));
+    }
     detailRoot.replaceChildren(...parts);
+  }
+
+  function methodIntakeFields(onChange) {
+    const mode = el("div", "sa-start-mode full-width");
+    mode.setAttribute("role", "radiogroup");
+    mode.setAttribute("aria-label", "启动方式");
+    for (const [value, text] of [["new", "从零开始"], ["existing", "接手已有论文"]]) {
+      const radio = Object.assign(el("input"), { type: "radio", name: "start_mode", value, checked: value === "new" });
+      mode.append(append(el("label"), radio, document.createTextNode(text)));
+    }
+    mode.addEventListener("change", onChange);
+
+    const choices = el("div", "sa-takeover-choices");
+    const options = Object.entries(takeoverScopes).map(([value, text]) => {
+      const cb = Object.assign(el("input"), { type: "checkbox", name: "takeover_scopes", value, checked: value === "auto" });
+      choices.append(append(el("label"), cb, document.createTextNode(text)));
+      return cb;
+    });
+    const feedback = field("已有审稿意见（可选）", "review_feedback", {
+      type: "textarea", placeholder: "粘贴审稿意见，或在提升要求中注明意见文件路径。意见仅在所选范围内处理。",
+    });
+    $("textarea", feedback).maxLength = 16000;
+    const note = el("p");
+    note.setAttribute("aria-live", "polite");
+    const controls = append(el("div", "sa-method-settings sa-takeover full-width"),
+      field("已有主稿路径（相对论文工作区）", "existing_manuscript", {
+        placeholder: "例如 paper/main.tex 或 draft.md",
+        help: "选择 UTF-8 文稿。启动时仅备份主稿，随后在原目录修改。",
+      }),
+      append(el("fieldset"), el("legend", "", "提升范围 · 可组合选择"), choices, note),
+      append(el("details"), el("summary", "", "附上审稿意见（可选）"), feedback));
+    choices.addEventListener("change", event => {
+      const selected = event.target;
+      if (selected.checked) {
+        for (const option of options) {
+          if ((selected.value === "auto") !== (option.value === "auto")) option.checked = false;
+        }
+        if (selected.value === "review") $("details", controls).open = true;
+      }
+      onChange();
+    });
+    function update(method) {
+      mode.hidden = !method;
+      const existing = method && $("input:checked", mode).value === "existing";
+      controls.hidden = !existing;
+      $("input[name=existing_manuscript]", controls).required = existing;
+      if (!existing) return null;
+      const scopes = options.filter(input => input.checked).map(input => input.value);
+      const experiment = experimentPolicy(scopes);
+      if (!scopes.length) note.textContent = "请选择智能接手，或至少选择一项具体工作。";
+      else if (experiment === "optional") note.textContent = "先只读评估现稿，再决定改进范围。可能补做实验。";
+      else if (experiment === "required") note.textContent = "先只读评估现稿，复用已有结果。补充实验经核验后写回原稿。";
+      else {
+        const preserve = scopes.length === 1 && scopes[0] === "figures" ? "保留主稿内容，" :
+          scopes.length === 1 && scopes[0] === "text" ? "保留图文件，" : "";
+        note.textContent = "先只读评估现稿。" + preserve + "跳过实验和排名检查。";
+      }
+      return scopes;
+    }
+    return { mode, controls, update };
   }
 
   function pipelineStartDialog(template = null, prefill = {}) {
@@ -3780,42 +3871,76 @@
     if (!chosenTpl) return pipelineTemplateDialog(subagentsState.researchPipelines?.method_paper_template);
     const tplOptions = templates.map((t) => [t.id, `${t.name}（${arr(t.stages).length} 阶段）`]);
     const nodeSettings = el("div", "sa-pipe-node-settings full-width");
-    let nodeOrder, stages, stepsChanged, method;
+    const launchFields = methodIntakeFields(updateLaunch);
+    const topic = field("", "topic", { type: "textarea", value: prefill.topic || "", required: true, full: true });
+    const newFormat = field("文稿格式", "manuscript_format", { value: prefill.manuscript_format || "latex", options: [["latex", "LaTeX (.tex)"], ["markdown", "Markdown (.md)"]] });
+    const newFilename = field("主稿文件名", "manuscript_filename", { value: prefill.manuscript_filename || "", placeholder: "默认按格式采用 paper_main.tex 或 .md" });
+    let nodeOrder, stages, stepsChanged, method, intake, selected, settings;
+
+    function updateLaunch() {
+      intake = launchFields.update(method);
+      newFormat.hidden = newFilename.hidden = sections.hidden = !!intake;
+      topic.firstChild.textContent = intake ? "提升要求与限制（必填）" : "研究主题、核心创新点与实验说明（必填）";
+      $("textarea", topic).placeholder = intake
+        ? "说明希望改善的部分、已有资产路径和需保留的内容。例如仅调整图 2 和图 3，保留原始数据。"
+        : "写明商定的研究方向、可复用的 benchmark 与已有资产路径、综合排名口径和资源限制。";
+      if (method) {
+        $(".sa-new-paper-rule", settings).hidden = !!intake;
+        const skip = experimentPolicy(intake) === "skip";
+        for (const input of $$("[name=max_experiment_rounds],[name=monitor_minutes]", settings)) {
+          input.disabled = input.parentElement.hidden = skip;
+        }
+      }
+      const routes = pipelineRouteSettings(selected, nodeOrder, stages, { intake, onChange: () => { stepsChanged = true; } });
+      nodeSettings.replaceChildren(...(settings ? [settings, routes] : [routes]));
+    }
 
     function loadTemplateNodes(tpl) {
+      selected = tpl;
       method = isMethodPaper(tpl);
       nodeOrder = [...arr(tpl?.node_order)];
       stages = structuredClone(arr(tpl?.stages));
       stepsChanged = false;
       wModeField.hidden = method;
       $("select", wModeField).disabled = method;
-      nodeSettings.replaceChildren();
-      if (method) nodeSettings.append(methodSettings(tpl));
-      nodeSettings.append(pipelineRouteSettings(tpl, nodeOrder, stages, { onChange: () => { stepsChanged = true; } }));
+      settings = method && methodSettings(tpl);
+      updateLaunch();
     }
 
     const { form, footer } = modalForm("启动流水线", async (formNode, modal) => {
       const v = formObject(formNode);
-      validatePipelineNodes(nodeOrder, stages, { launching: true, method });
+      let filename = v.manuscript_filename.trim();
+      let format = v.manuscript_format;
+      if (intake) {
+        if (!intake.length) throw new Error("请至少选择一项提升范围。");
+        filename = v.existing_manuscript.trim();
+        if (!/\.(tex|md)$/i.test(filename) || /^[\\/]|[:*?"<>|]/.test(filename) ||
+            filename.split(/[\\/]/).some(part => !part || part === ".." || part === ".")) {
+          throw new Error("请填写论文工作区内已有主稿的相对路径，扩展名须为 .tex 或 .md。");
+        }
+        format = /\.md$/i.test(filename) ? "markdown" : "latex";
+      }
+      validatePipelineNodes(nodeOrder, stages, { launching: true, method, intake });
       const pageLimit = v.page_limit.trim() ? Number(v.page_limit) : null;
       if (pageLimit !== null && (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 200)) {
         throw new Error("目标页数需为 1 至 200 的整数（留空表示不限页数）。");
       }
-      const sectionsList = v.sections.trim()
+      const sectionsList = !intake && v.sections.trim()
         ? v.sections.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean)
         : undefined;
       const res = await api("/api/subagents/pipelines/start", {
         title: v.title.trim(),
         template_id: v.template_id,
-        ...(method ? methodSettingsData(v) : {}),
+        ...(method ? { ...methodSettingsData(v), start_mode: v.start_mode } : {}),
+        ...(intake ? { takeover_scopes: intake, review_feedback: v.review_feedback.trim() || undefined } : {}),
         node_order: nodeOrder,
         stages: method || stepsChanged ? stages : undefined,
         writing_mode: v.writing_mode === "by_step" ? undefined : v.writing_mode,
         workspace_dir: v.workspace_dir.trim(),
         code_workspace_dir: v.code_workspace_dir.trim() || null,
         language: v.language,
-        manuscript_format: v.manuscript_format,
-        manuscript_filename: v.manuscript_filename.trim() || undefined,
+        manuscript_format: format,
+        manuscript_filename: filename || undefined,
         venue: v.venue.trim(),
         page_limit: pageLimit,
         figure_style: v.figure_style.trim(),
@@ -3843,6 +3968,12 @@
       full: true,
       help: "选择统一的写作模式会覆盖本次运行的所有 M5 步骤。",
     });
+    const sections = field("自定义章节顺序（可选，每行一章，留空采用标准四段式学术章节）", "sections", {
+      type: "textarea",
+      value: prefill.sections || "",
+      placeholder: "1. Problem Formulation & Proposed Method（先锁符号与算法框）\n2. Introduction & Related Work\n3. Theoretical Analysis & Experimental Evaluation\n4. Abstract & Conclusion",
+      full: true,
+    });
     loadTemplateNodes(chosenTpl);
     $("select", tplField).addEventListener("change", (ev) => {
       const found = templates.find((t) => t.id === ev.target.value);
@@ -3852,37 +3983,28 @@
 
     const advFold = el("details", "sa-dispatch-iso full-width");
     advFold.append(
-      el("summary", "", "高级文稿与章节设置（可选：自定义语种、顶会模板、页数上限、图风与自定义章节列表）"),
+      el("summary", "", "高级文稿设置（可选）"),
       append(
         el("div", "form-grid"),
         field("文稿语种", "language", { value: prefill.language || "en", options: [["en", "英文论文 (English)"], ["zh", "中文论文 / 专著 / 基金"], ["bilingual", "中英双语对照"]] }),
-        field("文稿格式", "manuscript_format", { value: prefill.manuscript_format || "latex", options: [["latex", "LaTeX (.tex)"], ["markdown", "Markdown (.md)"]] }),
-        field("主稿文件名", "manuscript_filename", { value: prefill.manuscript_filename || "", placeholder: "默认按格式采用 paper_main.tex 或 .md" }),
+        newFormat,
+        newFilename,
         field("目标会议 / 期刊（可选）", "venue", { value: prefill.venue || "", placeholder: "例如 ICML / NeurIPS / VLDB / SIGMOD" }),
         field("严格目标页数（可选）", "page_limit", { type: "number", min: 1, max: 200, step: 1, value: prefill.page_limit || "", placeholder: "例如 9 或 12" }),
         field("图表视觉风格说明（可选）", "figure_style", { value: prefill.figure_style || "", placeholder: "例如 顶会沉稳蓝灰配色、四面全包裹坐标框" }),
-        field("自定义章节顺序（可选，每行一章；留空采用标准四段式学术章节）", "sections", {
-          type: "textarea",
-          value: prefill.sections || "",
-          placeholder: "留空默认：\n1. Problem Formulation & Proposed Method（先锁符号与算法框）\n2. Introduction & Related Work\n3. Theoretical Analysis & Experimental Evaluation\n4. Abstract & Conclusion",
-          full: true,
-        }),
+        sections,
       ),
     );
 
     const grid = append(
       el("div", "form-grid"),
       tplField,
+      launchFields.mode,
       field("流水线任务标题（可选）", "title", { value: prefill.title || "", placeholder: "留空自动根据模板与研究主题生成", full: true }),
       field("论文外层工作区目录（必填，存放论文手稿、图表与流水线产物）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 D:\\Papers\\Demo", required: true, full: true }),
+      launchFields.controls,
       field("代码与实验目录（可选，留空则沿用论文工作区）", "code_workspace_dir", { value: prefill.code_workspace_dir || "", placeholder: "例如 D:\\Papers\\Demo\\CodeRepo", full: true, help: saWorkspaceHelp }),
-      field("研究主题、核心创新点与实验说明（必填）", "topic", {
-        type: "textarea",
-        value: prefill.topic || "",
-        placeholder: "写明商定的研究方向、可复用的 benchmark 与已有资产路径、综合排名口径和资源限制。",
-        required: true,
-        full: true,
-      }),
+      topic,
       nodeSettings,
       wModeField,
       advFold,
@@ -3916,7 +4038,7 @@
 
     const grid = append(
       el("div", "form-grid"),
-      method && methodAccessNotice(stages),
+      method && methodAccessNotice(stages, false, pipe.config.takeover_scopes),
       !method && field("起始执行阶段（此前已完成的阶段产物将直接复用）", "from_stage", { value: String(defaultIdx), options: stageOptions, required: true, full: true }),
       !method && field("后续 M5 写作模式", "writing_mode", { value: "", options: [["", "保留原步骤的写作模式"], ...saWritingModeOptions], full: true }),
       awaitingAgent && field("后续调度", "auto_continue", { options: [["", "执行下一项，完成后交回主 Agent"], ["yes", "改由本地自动推进"]], full: true }),

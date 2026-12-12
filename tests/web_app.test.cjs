@@ -447,6 +447,9 @@ test('method paper pipeline preserves stage contracts, edits models and rounds, 
   await step.locator('textarea').fill('按验证集平均排名');
   await submit('启动流水线');
   assert.equal(starts[0].git_commit, false);
+  assert.equal(starts[0].start_mode, 'new');
+  assert.equal(starts[0].takeover_scopes, undefined);
+  assert.equal(starts[0].review_feedback, undefined);
   assert.equal(starts[0].max_review_rounds, 2);
   assert.equal(starts[0].writing_mode, undefined);
   assert.equal(starts[0].stages[6].steps[0].permission_mode, 'full_access');
@@ -528,6 +531,152 @@ test('method stages respect Antigravity permission caps and pipeline node select
   await step.locator('summary').click();
   assert.equal(await mode.isDisabled(), true);
   await step.getByText(/请先在「流水线节点」/).waitFor();
+});
+
+test('existing papers use the original draft, exclude unrequested experiments and keep review notes local to one run', async t => {
+  const { pool, factory, rp } = methodFixture();
+  Object.assign(factory.stages[1].steps[0], { permission_mode: 'full_access', node_order: ['app:antigravity'] });
+  pool[1].max_permission_mode = 'workspace_write';
+  const starts = [];
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: rp }),
+    '/api/subagents/pipelines/start': req => {
+      const body = req.postDataJSON();
+      starts.push(body);
+      const pipeline = {
+        id: 'takeover', title: '已有论文', status: 'awaiting_agent', current_stage_idx: 4, config: body,
+        stages: body.stages.map((s, i) => ({ ...s, status: [1, 2].includes(i) ? 'skipped' : 'pending' })),
+        artifacts: { original_manuscript_path: 'original/draft.md', research: {
+          actions: body.takeover_scopes, handoff_id: 'handoff',
+          history: [{ stage: 1, decision: 'assessed' }, { stage: 4, decision: 'updated' }],
+        } },
+      };
+      rp.pipelines = [pipeline];
+      return { pipeline, research_pipelines: rp };
+    },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pipeline-tab').click();
+  const modal = page.locator('#modal');
+  const scope = name => modal.getByRole('checkbox', { name, exact: true });
+  const start = modal.getByRole('button', { name: '启动流水线' });
+  const open = () => page.getByRole('button', { name: '▶ 以此启动' }).click();
+  const existing = modal.getByRole('radio', { name: '接手已有论文' });
+  const manuscript = modal.locator('[name=existing_manuscript]');
+  await open();
+  assert.equal(await modal.getByRole('radio', { name: '从零开始' }).isChecked(), true);
+  await existing.check();
+  assert.equal(await scope('智能接手').isChecked(), true);
+  await modal.getByText(/可能补做实验/).waitFor();
+  await modal.getByText(/现稿评估.*工作区只读/).waitFor();
+  await modal.getByText(/原稿提升.*工作区修改/).waitFor();
+  await modal.locator('[name=workspace_dir]').fill('D:\\Paper');
+  await modal.locator('[name=topic]').fill('按意见修订摘要，保持数据不变');
+  await modal.locator('[name=max_review_rounds]').fill('6');
+  await start.click();
+  assert.equal(await manuscript.evaluate(e => e.validity.valueMissing), true);
+  await manuscript.fill('../draft.md');
+  await start.click();
+  await modal.locator('.modal-error').getByText(/相对路径/).waitFor();
+  await manuscript.fill('manuscript/draft.md');
+  await scope('图片提升').check();
+  assert.equal(await scope('智能接手').isChecked(), false);
+  await modal.getByText(/保留主稿内容/).waitFor();
+  await scope('图片提升').uncheck();
+  await start.click();
+  await modal.locator('.modal-error').getByText(/至少选择一项/).waitFor();
+  await scope('文字精修').check();
+  await modal.getByText(/保留图文件/).waitFor();
+  await scope('审稿返修').check();
+  await modal.locator('[name=review_feedback]').fill('请精简摘要。');
+  await scope('实验增强').check();
+  await modal.getByText(/第 2 阶段由 Antigravity/).waitFor();
+  await start.click();
+  await modal.locator('.modal-error').getByText(/最高允许权限/).waitFor();
+  assert.equal(starts.length, 0);
+  await scope('实验增强').uncheck();
+  assert.equal(await modal.locator('.sa-method-access').isVisible(), false);
+  assert.equal(await modal.locator('[name=monitor_minutes]').isVisible(), false);
+  assert.equal(await modal.getByText(/本次跳过/).count(), 2);
+  await start.click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(starts[0].start_mode, 'existing');
+  assert.deepEqual(starts[0].takeover_scopes, ['text', 'review']);
+  assert.equal(starts[0].review_feedback, '请精简摘要。');
+  assert.equal(starts[0].max_review_rounds, 6);
+  assert.equal(starts[0].manuscript_filename, 'manuscript/draft.md');
+  assert.equal(starts[0].manuscript_format, 'markdown');
+  assert.equal(starts[0].stages.length, 7);
+  assert.equal(starts[0].monitor_minutes, undefined);
+  const detail = page.locator('#sa-pipeline-detail');
+  await detail.getByText('original/draft.md').waitFor();
+  await detail.getByText('现稿已评估').waitFor();
+  await detail.getByText('原稿已改进').waitFor();
+  assert.equal(await detail.locator('.sa-pipe-stage-card').getByText('已跳过').count(), 2);
+  assert.equal(await detail.getByText('完全访问').count(), 0);
+  await detail.getByRole('button', { name: '继续执行' }).click();
+  assert.equal(await modal.locator('.sa-method-access').isVisible(), false);
+  await modal.getByRole('button', { name: '取消' }).click();
+  await open();
+  assert.equal(await modal.getByRole('radio', { name: '从零开始' }).isChecked(), true);
+  await existing.check();
+  assert.equal(await manuscript.inputValue(), '');
+  assert.equal(await modal.locator('[name=review_feedback]').inputValue(), '');
+  await manuscript.fill('draft.md');
+  await scope('审稿返修').check();
+  await modal.locator('[name=review_feedback]').fill('仅属于旧稿的意见');
+  await modal.getByRole('radio', { name: '从零开始' }).check();
+  await modal.locator('[name=workspace_dir]').fill('D:\\Next');
+  await modal.locator('[name=topic]').fill('新项目');
+  await modal.locator('.sa-dispatch-iso .sa-pipe-nodes').nth(1).locator('summary').click();
+  await modal.locator('.sa-dispatch-iso .sa-pipe-nodes').nth(1).getByLabel('执行方式').selectOption('workspace_write');
+  await start.click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(starts[1].start_mode, 'new');
+  assert.equal(starts[1].review_feedback, undefined);
+  assert.equal(starts[1].takeover_scopes, undefined);
+  assert.equal(starts[1].manuscript_filename, undefined);
+});
+
+test('automatic takeover defers optional experiment nodes and displays targeted verification without a leaderboard', async t => {
+  const { pool, factory, rp } = methodFixture();
+  factory.stages[1].steps[0].node_order = ['offline'];
+  const starts = [];
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: rp }),
+    '/api/subagents/pipelines/start': req => {
+      const body = req.postDataJSON();
+      starts.push(body);
+      const pipeline = {
+        id: 'auto', title: '自动评估', status: 'running', current_stage_idx: 3, config: body, stages: body.stages,
+        artifacts: { research: { actions: ['experiments'], protocol: { objective: '验证泛化', checks: ['迁移误差', '训练耗时'] },
+          history: [{ stage: 3, decision: 'verified' }] } },
+      };
+      rp.pipelines = [pipeline];
+      return { pipeline, research_pipelines: rp };
+    },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pipeline-tab').click();
+  await page.getByRole('button', { name: '▶ 以此启动' }).click();
+  const modal = page.locator('#modal');
+  await modal.getByRole('radio', { name: '接手已有论文' }).check();
+  await modal.locator('[name=existing_manuscript]').fill('tex\\main.tex');
+  await modal.locator('[name=workspace_dir]').fill('D:\\Paper');
+  await modal.locator('[name=topic]').fill('只补缺失证据');
+  await modal.getByRole('checkbox', { name: '文字精修' }).check();
+  await modal.getByRole('checkbox', { name: '图片提升' }).check();
+  await modal.getByRole('checkbox', { name: '智能接手' }).check();
+  assert.equal(await modal.locator('[name=takeover_scopes]:checked').count(), 1);
+  await modal.getByRole('button', { name: '启动流水线' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(starts[0].takeover_scopes, ['auto']);
+  assert.equal(starts[0].manuscript_format, 'latex');
+  assert.equal(starts[0].manuscript_filename, 'tex\\main.tex');
+  const detail = page.locator('#sa-pipeline-detail');
+  await detail.getByText('迁移误差、训练耗时').waitFor();
+  await detail.getByText('实验已核验').waitFor();
+  assert.equal(await detail.getByText(/排名|undefined/).count(), 0);
 });
 
 test('pipeline node order is scoped to the template, run and step', { timeout: 22000 }, async t => {
