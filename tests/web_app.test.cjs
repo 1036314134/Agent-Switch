@@ -44,6 +44,52 @@ async function dashboard(t, handlers = {}) {
   return page;
 }
 
+test('App nodes require individual opt-in and retain editable model and effort settings', async t => {
+  const pool = [
+    { node_id: 'app:antigravity', name: 'Antigravity App', source_kind: 'app', source_client: 'antigravity',
+      protocol: 'gemini', api_mode: 'antigravity_app', model: 'gemini-4-neon', model_override: 'gemini-4-neon',
+      app_model: 'app-default', effort: 'high', effort_override: 'high', enabled: false, healthy: true,
+      max_permission_mode: 'workspace_write', max_concurrency: 2, priority: 50, cooldown_seconds: 60, tags: [],
+      active_runs: 0, queued_runs: 0, domain: 'antigravity.google' },
+    { node_id: 'app:codex', name: 'Codex App', source_kind: 'app', source_client: 'codex',
+      protocol: 'openai', api_mode: 'codex_app', model: 'abc', enabled: false, healthy: false,
+      max_permission_mode: 'workspace_write', unavailable_reason: '请先在 Codex App 登录。' },
+  ];
+  const updates = [];
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool, runs: [] }),
+    '/api/subagents/pool/update': req => {
+      const body = req.postDataJSON();
+      updates.push(body);
+      Object.assign(pool[0], body, { model: body.model_override, effort_override: body.effort });
+      return { pool, message: '已保存' };
+    },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pool-tab').click();
+  const pane = page.locator('#sa-pool-list');
+  assert.equal(await page.locator('#sa-pool-enable-gemini-button').isVisible(), false);
+  assert.equal(await pane.getByRole('button', { name: /删除|移出调度池|解除冷却/ }).count(), 0);
+  assert.equal(await pane.getByRole('checkbox', { name: /Codex App/ }).isDisabled(), true);
+  await pane.locator('article').filter({ hasText: 'Antigravity App' }).getByRole('button', { name: '策略' }).click();
+  const modal = page.locator('#modal');
+  assert.equal(await modal.locator('input[name=model_override]').inputValue(), 'gemini-4-neon');
+  assert.equal(await modal.locator('select[name=effort]').inputValue(), 'high');
+  await modal.locator('input[name=enabled]').check();
+  await modal.locator('input[name=model_override]').fill('gemini-4-hydrogen');
+  await modal.locator('select[name=effort]').selectOption('medium');
+  await modal.getByRole('button', { name: '保存策略' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].node_id, 'app:antigravity');
+  assert.equal(updates[0].enabled, true);
+  assert.equal(updates[0].effort, 'medium');
+  assert.equal(updates[0].model_override, 'gemini-4-hydrogen');
+  assert.ok(!('model_priority' in updates[0]));
+  assert.ok(!('api_mode' in updates[0]));
+  assert.match(await pane.innerText(), /gemini-4-hydrogen · medium/);
+});
+
 test('model changes queue per provider and use the preceding save result', { timeout: 12000 }, async t => {
   let provider = { id: 'fixture', name: 'Fixture', client: 'codex', protocol: 'openai',
     base_url: 'https://example.test/v1', has_key: true, model: 'base', extra_models: ['existing'] };
@@ -275,4 +321,125 @@ test('research pipeline studio supports serial/parallel writing modes, custom te
   assert.equal(startedPayloads.length, 1);
   assert.equal(startedPayloads[0].writing_mode, 'serial');
   assert.equal(startedPayloads[0].workspace_dir, 'E:\\Papers\\Demo');
+});
+
+test('pipeline node order is scoped to the template, run and step', { timeout: 22000 }, async t => {
+  const pool = [
+    { node_id: 'app:codex', name: 'Codex App', source_kind: 'app', protocol: 'openai', enabled: true },
+    { node_id: 'app:antigravity', name: 'Antigravity App', source_kind: 'app', protocol: 'gemini', enabled: true },
+    { node_id: 'provider:a', name: 'Other', source_kind: 'provider', protocol: 'openai', enabled: true },
+    { node_id: 'app:missing', name: 'Offline', source_kind: 'app', protocol: 'gemini', enabled: false, unavailable_reason: '未安装' },
+  ].map(node => ({ max_permission_mode: 'workspace_write', model: 'test', healthy: true,
+    max_concurrency: 1, priority: 1, active_runs: 0, queued_runs: 0, ...node }));
+  const templates = [
+    { id: 'preset_exp_to_paper', name: '预设', builtin: true, default_writing_mode: 'serial',
+      stages: [{ title: '提纲', steps: [{ module_id: 'blueprint_spec', preferred_protocol: 'gemini' }] }] },
+    { id: 'stale', name: '旧节点', node_order: ['provider:gone'], stages: [{ title: '提纲', steps: [{ module_id: 'blueprint_spec' }] }] },
+  ];
+  const writes = [], starts = [];
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: { templates, pipelines: [] } }),
+    '/api/subagents/pipelines/template/save': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      templates.push({ ...body, id: 'custom_1', builtin: false });
+      return { templates };
+    },
+    '/api/subagents/pipelines/start': req => {
+      const body = req.postDataJSON();
+      starts.push(body);
+      const pipeline = { id: 'run1', title: 'Demo', status: 'running', config: { node_order: body.node_order }, stages: body.stages };
+      return { pipeline, research_pipelines: { templates, pipelines: [pipeline] } };
+    },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pipeline-tab').click();
+  await page.locator('#sa-pipeline-templates button', { hasText: '基于此自定义' }).click();
+  const modal = page.locator('#modal');
+  const order = modal.locator('.sa-pipe-nodes').first();
+  const choose = (scope, name) => scope.getByRole('checkbox', { name, exact: true }).click();
+  assert.equal(await order.getByRole('checkbox', { name: 'Offline' }).isDisabled(), true);
+  await choose(order, 'Codex App');
+  await choose(order, 'Antigravity App');
+  await order.getByRole('button', { name: '上移 Antigravity App' }).click();
+  const step = modal.locator('.sa-builder-steps .sa-pipe-nodes').first();
+  await step.locator('summary').click();
+  await step.getByRole('checkbox').first().waitFor();
+  assert.equal(await step.getByRole('checkbox').count(), 2);
+  await choose(step, 'Codex App');
+  await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
+  await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
+  await modal.locator('.sa-builder-step').last().locator('select').last().selectOption('parallel');
+  await modal.getByRole('button', { name: '保存流水线模板' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(writes[0].node_order, ['app:antigravity', 'app:codex']);
+  assert.deepEqual(writes[0].stages[0].steps[0].node_order, ['app:codex']);
+  assert.equal(writes[0].stages[0].steps[0].preferred_protocol, 'gemini');
+
+  await page.locator('#sa-pipeline-start-button').click();
+  const template = modal.locator('select[name=template_id]');
+  assert.equal(await order.getByRole('checkbox', { checked: true }).count(), 0);
+  await choose(order, 'Other');
+  await template.selectOption('stale');
+  await order.getByRole('checkbox', { name: 'provider:gone', checked: true }).waitFor();
+  await modal.locator('input[name=workspace_dir]').fill('E:\\Papers\\Demo');
+  await modal.locator('textarea[name=topic]').fill('Demo');
+  const submit = modal.getByRole('button', { name: '启动流水线' });
+  await submit.click();
+  await modal.locator('.modal-error').filter({ hasText: '均不可用' }).waitFor();
+  assert.equal(starts.length, 0);
+  await template.selectOption('custom_1');
+  assert.equal(await modal.locator('select[name=writing_mode]').inputValue(), 'by_step');
+  assert.deepEqual(await order.locator('.is-selected strong').allTextContents(), ['Antigravity App', 'Codex App']);
+  await choose(order, 'Codex App');
+  await submit.click();
+  await modal.locator('.modal-error').filter({ hasText: '未勾选' }).waitFor();
+  assert.equal(starts.length, 0);
+  await choose(order, 'Codex App');
+  await order.getByRole('button', { name: '下移 Antigravity App' }).click();
+  const runStep = modal.locator('.sa-dispatch-iso .sa-pipe-nodes').first();
+  await runStep.locator('summary').click();
+  await choose(runStep, 'Antigravity App');
+  await choose(runStep, 'Codex App');
+  await submit.click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(starts[0].node_order, ['app:codex', 'app:antigravity']);
+  assert.deepEqual(starts[0].stages[0].steps[0].node_order, ['app:antigravity']);
+  assert.equal(Object.hasOwn(starts[0], 'writing_mode'), false);
+  await page.locator('#sa-pipeline-detail .sa-detail-facts').getByText('Codex App → Antigravity App').waitFor();
+  await page.locator('#sa-pipeline-templates').getByText('节点优先顺序 · Antigravity App → Codex App').waitFor();
+});
+
+test('editing a normalized pipeline step applies the new module defaults and keeps its node order', { timeout: 12000 }, async t => {
+  const modules = [
+    { id: 'code_experiment', code: 'M3', name: '代码实验', default_permission: 'full_access' },
+    { id: 'section_writer', code: 'M5', name: '撰稿', default_permission: 'workspace_write' },
+  ];
+  const step = { title: '代码实验', module_id: 'code_experiment', permission_mode: 'full_access', task_category: 'coding',
+    enable_banlist_gate: false, node_order: ['provider:old'], custom_instructions: '检查数据来源' };
+  const templates = [{ id: 'edited', name: '自定义模板', default_writing_mode: 'parallel', stages: [{ title: '代码实验', steps: [step] }] }];
+  let saved;
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool: [], runs: [], research_pipelines: { modules, templates, pipelines: [] } }),
+    '/api/subagents/pipelines/template/save': req => {
+      saved = req.postDataJSON();
+      return { templates };
+    },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pipeline-tab').click();
+  await page.getByRole('button', { name: '编辑编排' }).click();
+  const modal = page.locator('#modal');
+  await modal.locator('.sa-builder-step select').first().selectOption('section_writer');
+  await modal.locator('.sa-builder-steps summary').filter({ hasText: '工作区修改' }).waitFor();
+  assert.equal(await modal.locator('.sa-builder-step select').last().inputValue(), 'parallel');
+  await modal.getByRole('button', { name: '保存流水线模板' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  const updated = saved.stages[0].steps[0];
+  assert.equal(updated.module_id, 'section_writer');
+  assert.equal(updated.custom_instructions, step.custom_instructions);
+  assert.deepEqual(updated.node_order, ['provider:old']);
+  for (const key of ['permission_mode', 'task_category', 'enable_banlist_gate']) {
+    assert.equal(Object.hasOwn(updated, key), false);
+  }
 });

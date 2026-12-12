@@ -69,6 +69,7 @@ class Application:
             on_notify=self._notify_desktop,
             codex_home=self.codex.home,
             gemini_home=resolved_gemini_home,
+            desktop_accounts=codex_home is None and gemini_home is None,
         )
         self.mcp = SubagentMCP(store, self.subagents, origin, codex_home=self.codex.home,
                                codex_cli_home=self.codex_cli.home,

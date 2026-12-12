@@ -1316,6 +1316,8 @@ class SubagentTests(unittest.TestCase):
             id1 = json.loads(a1["result"]["content"][0]["text"])["run_id"]
             id2 = json.loads(a2["result"]["content"][0]["text"])["run_id"]
 
+            # Both jobs were submitted by Antigravity. Codex has no jobs to wait on.
+            self.assertEqual(self.app.subagents.wait_all_active(client_source="codex", timeout_seconds=1), [])
             # Call subagent_wait with Accept: text/event-stream and progressToken (omitting run_ids -> wait_all_active=True)
             sse_req = urllib.request.Request(
                 self.app.mcp.endpoint_url(),
@@ -1332,7 +1334,7 @@ class SubagentTests(unittest.TestCase):
                 headers={
                     "Content-Type": "application/json",
                     "Accept": "application/json, text/event-stream",
-                    "User-Agent": "codex-cli/1.0",
+                    "User-Agent": "Antigravity/2.30",
                 },
                 method="POST",
             )

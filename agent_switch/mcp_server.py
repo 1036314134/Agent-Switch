@@ -43,6 +43,15 @@ def _default_devin_home() -> Path:
 
 
 def _mcp_tools(subagents=None) -> list[dict]:
+    node_order = {
+        "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+        "description": (
+            "Ordered node IDs from subagent_list_pool, e.g. ['app:codex', 'app:antigravity']. "
+            "If nonempty, only these nodes may receive work or failover. Parallel siblings start on "
+            "successive nodes. Omit to inherit the template order, or use [] for automatic routing. "
+            "Each stages[].steps[] may set node_order to an ordered subset."
+        ),
+    }
     permission = {
         "type": "string",
         "enum": ["workspace_read", "workspace_write", "full_access"],
@@ -106,7 +115,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "subagent_list_pool",
             "description": (
-                "List enabled community/third-party LLM nodes, per-domain restriction policies, and mountable native host skills "
+                "List enabled App account and third-party nodes, per-domain restriction policies, and native host skills "
                 "configured in Agent Switch, ordered by user-configured site priority (smaller priority number = higher priority). "
                 "Routing is SUITABILITY-FIRST, THEN PRIORITY: check domain_policies first, pass task_category and "
                 "exclude_domains when needed, and omit node_id/model unless the user explicitly requested a specific site."
@@ -120,9 +129,10 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "subagent_spawn",
             "description": (
-                "Delegate a subtask to an enabled Subagent node in Agent Switch (saving main-agent quota). "
-                "All nodes execute via native local CLI (`codex exec`, visible `codex` terminal, or `gemini -o stream-json`) "
-                "using isolated home directories and native CLI instructions. If the selected site's #1 prioritized model fails, "
+                "Delegate a subtask to an enabled Subagent node in Agent Switch. "
+                "App nodes launch new native sessions using the signed-in desktop account and its quota. "
+                "They use codex exec or agy. Provider nodes use Codex or Gemini CLI with isolated settings. "
+                "If the selected site's #1 prioritized model fails, "
                 "Agent Switch immediately stops retrying models on that site, places it in cooldown, and fails over to the next "
                 "healthy compliant site. "
                 "Routing is SUITABILITY-FIRST, THEN SITE-PRIORITY: evaluate which domains suit this task, set `task_category` "
@@ -269,9 +279,9 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "pipeline_list",
             "description": (
-                "List the 8 modular Research & Paper Automation building blocks (M1 lit_survey, M2 blueprint_spec, "
+                "List the 9 modular Research & Paper Automation building blocks (M1 lit_survey, M2 blueprint_spec, "
                 "M3 code_experiment, M4 data_audit, M5 section_writer [supports serial / parallel / single_pass], "
-                "M6 figure_builder, M7 cross_review, M8 typeset_archive), all built-in and custom pipeline templates, "
+                "M6 figure_builder, M7 cross_review, M8 typeset_archive, M9 custom_task), all built-in and custom pipeline templates, "
                 "and current OpenAI/Gemini pool readiness."
             ),
             "inputSchema": {"type": "object", "properties": {}, "required": []},
@@ -284,6 +294,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "properties": {
                     "id": {"type": "string", "description": "Optional template ID when updating a custom template."},
                     "name": {"type": "string", "description": "Template display name."},
+                    "node_order": node_order,
                     "description": {"type": "string", "description": "Short description of the workflow."},
                     "default_writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Default M5 writing mode ('serial' recommended when Gemini/writing nodes are limited)."},
                     "stages": {"type": "array", "items": {"type": "object"}, "description": "Ordered list of stage objects, each containing `title`, `parallel`, `checkpoint_after`, and `steps` ([{module_id, ...}])."},
@@ -294,7 +305,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "pipeline_run",
             "description": (
-                "Start an end-to-end or custom modular research/paper pipeline across compliant public-site nodes. "
+                "Start an end-to-end or custom modular research/paper pipeline across enabled App and site nodes. "
                 "Supports `writing_mode='serial'` (default, sequential chapter drafting suitable even for 1 writing node), "
                 "`'parallel'` (skeleton-first then multi-site concurrent chapter drafting), or `'single_pass'`. "
                 "Keep `wait=true` (default) to silently suspend at 0 main-agent token cost until the pipeline finishes or hits a user checkpoint."
@@ -303,6 +314,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Optional pipeline run title."},
+                    "node_order": node_order,
                     "template_id": {"type": "string", "description": "Preset or custom template ID (e.g. 'preset_exp_to_paper', 'preset_full_paper', 'preset_draft_polish', 'preset_code_audit')."},
                     "stages": {"type": "array", "items": {"type": "object"}, "description": "Optional inline custom stages overriding template_id."},
                     "topic": {"type": "string", "description": "Core research question, paper topic, key claims, and specific requirements."},
@@ -868,12 +880,13 @@ class SubagentMCP:
                 self._spawn_dedup[fp] = slot
 
         if wait_inflight is not None:
-            wait_inflight.wait(timeout=30.0)
-            with self._dedup_lock:
-                settled = self._spawn_dedup.get(fp)
-            if settled and settled.get("ready") and settled.get("run_ids"):
-                reused = [self.subagents.get_run(rid, include_steps=False) for rid in settled["run_ids"]]
-                return reused, True
+            # Keep the original slot even if a failed creator removes it. A duplicate
+            # POST must never launch a second batch when the first one fails or stalls.
+            if not wait_inflight.wait(timeout=30.0):
+                raise ValueError("相同的派发请求仍在处理中，请稍后查看成员监控。")
+            if existing["error"] is not None:
+                raise ValueError(str(existing["error"])) from existing["error"]
+            return [self.subagents.get_run(rid, include_steps=False) for rid in existing["run_ids"]], True
 
         try:
             created_runs = creator()
@@ -898,6 +911,7 @@ class SubagentMCP:
                 nodes = [
                     {
                         "node_id": n["node_id"],
+                        "source_kind": n["source_kind"],
                         "name": n["name"],
                         "domain": n.get("domain") or "",
                         "domain_policy": n.get("domain_policy"),

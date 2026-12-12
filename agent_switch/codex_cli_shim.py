@@ -244,9 +244,12 @@ def _build_cmd_shim(cli_home: Path) -> str:
         'SET "_AS_SHIM_DIR=%~dp0"\r\n'
         f'IF NOT DEFINED CODEX_HOME SET "CODEX_HOME={home_str}"\r\n'
         'SET "_AS_TARGET="\r\n'
-        'FOR /F "usebackq delims=" %%I IN (`"%SystemRoot%\\System32\\where.exe" $PATH:codex.exe $PATH:codex.cmd 2^>NUL`) DO (\r\n'
+        'FOR /F "usebackq delims=" %%I IN (`"%SystemRoot%\\System32\\where.exe" $PATH:codex 2^>NUL`) DO (\r\n'
         "  IF NOT DEFINED _AS_TARGET (\r\n"
-        '    IF /I NOT "%%~dpI"=="%_AS_SHIM_DIR%" SET "_AS_TARGET=%%~fI"\r\n'
+        '    IF /I NOT "%%~dpI"=="%_AS_SHIM_DIR%" (\r\n'
+        '      IF /I "%%~xI"==".cmd" SET "_AS_TARGET=%%~fI"\r\n'
+        '      IF /I "%%~xI"==".exe" SET "_AS_TARGET=%%~fI"\r\n'
+        "    )\r\n"
         "  )\r\n"
         ")\r\n"
         "IF NOT DEFINED _AS_TARGET (\r\n"

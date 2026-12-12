@@ -554,6 +554,9 @@ def run_codex_cli_direct(
     runtime_root: Path | None = None,
     codex_command: list[str] | str | None = None,
     host_codex_home: Path | None = None,
+    use_app_login: bool = False,
+    app_windows_sandbox: str = "",
+    app_auth_store: str = "file",
     skill_dirs: list[Path] | None = None,
     on_action=None,
     on_step=None,
@@ -570,7 +573,9 @@ def run_codex_cli_direct(
     if cancel_event.is_set() or closing_check():
         return {"cancelled": True}
     cmd_prefix = find_codex_command(codex_command)
-    norm_effort = normalize_codex_cli_effort(effort)
+    if use_app_login and (not host_codex_home or not Path(host_codex_home).is_dir()):
+        raise ValueError("未找到 Codex App 的登录目录。")
+    norm_effort = effort if use_app_login else normalize_codex_cli_effort(effort)
 
     def _emit_action(text: str):
         if on_action:
@@ -602,21 +607,23 @@ def run_codex_cli_direct(
     skills_root = codex_home / "skills"
     config_path = codex_home / "config.toml"
     try:
-        codex_home.mkdir(parents=True, exist_ok=True)
-        staged_skills = stage_native_skills(skill_dirs, skills_root)
+        staged_skills = []
         if not workspace_dir:
             work_cwd = tmp_root / "empty_workspace"
             work_cwd.mkdir(parents=True, exist_ok=True)
         else:
             work_cwd = Path(workspace_dir)
-        elevated_sb = (
-            permission_mode == "workspace_write"
-            and prepare_windows_elevated_sandbox(codex_home, cmd_prefix, host_codex_home=host_codex_home)
-        )
-        config_text = build_direct_codex_config(
-            base_url, model, norm_effort, workspace=work_cwd, windows_elevated_sandbox=elevated_sb,
-        )
-        config_path.write_text(config_text, encoding="utf-8")
+        if not use_app_login:
+            codex_home.mkdir(parents=True, exist_ok=True)
+            staged_skills = stage_native_skills(skill_dirs, skills_root)
+            elevated_sb = (
+                permission_mode == "workspace_write"
+                and prepare_windows_elevated_sandbox(codex_home, cmd_prefix, host_codex_home=host_codex_home)
+            )
+            config_text = build_direct_codex_config(
+                base_url, model, norm_effort, workspace=work_cwd, windows_elevated_sandbox=elevated_sb,
+            )
+            config_path.write_text(config_text, encoding="utf-8")
         last_msg_path = tmp_root / "last_message.md"
 
         cmd = [
@@ -630,8 +637,17 @@ def run_codex_cli_direct(
             "--disable", "multi_agent",
             "-o", str(last_msg_path),
             "-C", str(work_cwd),
-            "-m", model,
         ]
+        if not use_app_login or model != "app-default":
+            cmd.extend(["-m", model])
+        if use_app_login:
+            # Native exec still authenticates through CODEX_HOME. Never modify the App's
+            # config, mount junctions into it or load its MCP registration recursively.
+            cmd.extend(["--ignore-user-config", "-c", 'approval_policy="never"'])
+            if app_auth_store in {"keyring", "auto"}:
+                cmd.extend(["-c", f"cli_auth_credentials_store={json.dumps(app_auth_store)}"])
+            if permission_mode != "full_access" and app_windows_sandbox in {"elevated", "unelevated"}:
+                cmd.extend(["-c", f"windows.sandbox={json.dumps(app_windows_sandbox)}"])
         if norm_effort:
             cmd.extend(["-c", f"model_reasoning_effort={json.dumps(norm_effort)}"])
         if permission_mode == "full_access":
@@ -643,8 +659,9 @@ def run_codex_cli_direct(
         cmd.append("-")
 
         env = build_cli_env()
-        env[PROVIDER_KEY_ENV] = api_key
-        env["CODEX_HOME"] = str(codex_home)
+        if not use_app_login:
+            env[PROVIDER_KEY_ENV] = api_key
+        env["CODEX_HOME"] = str(host_codex_home if use_app_login else codex_home)
         env["NO_COLOR"] = "1"
         env["PYTHONUTF8"] = "1"
 
@@ -657,7 +674,10 @@ def run_codex_cli_direct(
         _emit_step(
             "model_call",
             "启动 Codex CLI 直连",
-            f"节点：{node_name} · 模型：{model}{effort_note}{skills_note} · 原生重试上限：{CODEX_NATIVE_MAX_RETRIES} 次 · 独立 CODEX_HOME（禁用插件克隆与嵌套子代理，无自定义提示词覆盖）",
+            f"节点：{node_name} · 模型：{model}{effort_note}{skills_note} · " + (
+                "复用 App 登录，使用原生临时会话" if use_app_login else
+                f"原生重试上限：{CODEX_NATIVE_MAX_RETRIES} 次 · 独立 CODEX_HOME（禁用插件克隆与嵌套子代理，无自定义提示词覆盖）"
+            ),
         )
 
         step_budget = max(15, int(timeout_seconds))

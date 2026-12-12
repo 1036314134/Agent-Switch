@@ -221,7 +221,11 @@ class CodexCliSplitTests(unittest.TestCase):
 
         env = os.environ.copy()
         env.pop("CODEX_HOME", None)
-        env["PATH"] = f"{self.shim.shim_dir};{fake_npm};{env.get('PATH', '')}"
+        app_bin = self.root / "app-bin"
+        app_bin.mkdir()
+        (app_bin / "codex.exe").touch()
+        (fake_npm / "codex").touch()
+        env["PATH"] = f"{self.shim.shim_dir};{fake_npm};{app_bin};{env.get('PATH', '')}"
 
         ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         ps_run = subprocess.run(

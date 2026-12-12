@@ -18,12 +18,14 @@ import urllib.request
 import uuid
 
 from .aggregation import MODEL_ID, model_list
+from .agy_runner import run_agy_direct
+from .app_nodes import AGY_MODEL, app_profile, find_app_commands
 from .codex_cli_runner import BLOCKED_SUBAGENT_SKILLS, discover_host_skills, run_codex_cli_direct
 from .codex_terminal_runner import run_codex_terminal_direct
 from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
-from .research_pipeline import ResearchPipelineManager
+from .research_pipeline import ResearchPipelineManager, normalize_node_order
 from .subagent_isolation import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     QUARANTINE_POLICY_NOTICE,
@@ -544,7 +546,8 @@ class SubagentManager:
 
     def __init__(self, store, telemetry, origin: str, *, allow_local_upstream: bool = False,
                  on_notify=None, codex_command=None, gemini_command=None,
-                 codex_home: Path | None = None, gemini_home: Path | None = None):
+                 codex_home: Path | None = None, gemini_home: Path | None = None,
+                 desktop_accounts: bool = False):
         self.store = store
         self.telemetry = telemetry
         self.origin = origin
@@ -554,6 +557,7 @@ class SubagentManager:
         self.gemini_command = gemini_command
         self.codex_home = Path(codex_home) if codex_home is not None else None
         self.gemini_home = Path(gemini_home) if gemini_home is not None else None
+        self.app_commands = find_app_commands() if desktop_accounts else {}
         self.db_path = Path(store.root) / "subagents.sqlite3"
         self.quarantine_root = Path(store.root) / "subagent_quarantine"
         self.opener = urllib.request.build_opener(NoRedirect())
@@ -771,12 +775,46 @@ class SubagentManager:
         return {"settings": updated, "pruned": pruned, "message": msg}
 
     def list_pool(self, *, include_hidden: bool = False) -> list[dict]:
-        """Return candidate nodes (existing Codex/Antigravity providers + standalone endpoints)."""
+        """Return desktop account workers, configured providers and independent endpoints."""
         state = self.store.read()
         rules = self._pool_map(state)
         domain_rules = self._domain_policy_map(state)
         now = time.monotonic()
         nodes = []
+
+        for client, command in self.app_commands.items():
+            home = self.codex_home if client == "codex" else self.gemini_home
+            if not home:
+                continue
+            node_id = "app:" + client
+            cfg = rules.get(node_id) if isinstance(rules.get(node_id), dict) else {}
+            profile = app_profile(client, home, command)
+            max_perm = _resolve_node_max_permission(cfg, new_node=not cfg)
+            use_neon = client == "antigravity" and profile["app_model"] == "app-default" and not cfg
+            override = cfg.get("model_override", "gemini-4-neon" if use_neon else "")
+            effort_override = cfg.get("effort", "high" if use_neon else "")
+            model = override or profile["app_model"]
+            domain = profile["domain"]
+            with self._lock:
+                active = self._active_slots.get(node_id, 0)
+                queued = self._queued_counts.get(node_id, 0)
+                cooldown_rem = max(0, round(self._cooldowns.get(node_id, 0) - now))
+            nodes.append({
+                **profile,
+                "node_id": node_id, "provider_id": node_id, "source_kind": "app", "source_client": client,
+                "base_url": "https://" + domain, "domain_policy": _normalize_domain_policy(domain, domain_rules.get(domain)),
+                "model": model, "model_priority": [model], "available_models": [model],
+                "model_override": override, "effort_override": effort_override,
+                "effort": effort_override or profile["app_effort"],
+                "enabled": bool(cfg.get("enabled") and not profile["unavailable_reason"] and max_perm in PERMISSION_MODES),
+                "configured_enabled": bool(cfg.get("enabled")), "hidden": False,
+                "tags": _clean_tags(cfg.get("tags", [])), "max_concurrency": cfg.get("max_concurrency", 2),
+                "priority": cfg.get("priority", 50), "cooldown_seconds": cfg.get("cooldown_seconds", 60),
+                "reserve_quota_usd": 0.0, "known_balance_usd": None, "reserve_blocked": False,
+                "max_permission_mode": max_perm, "permission_review_required": max_perm not in PERMISSION_MODES,
+                "allow_tools": max_perm in PERMISSION_MODES, "active_runs": active, "queued_runs": queued,
+                "cooldown_remaining": cooldown_rem, "healthy": not profile["unavailable_reason"] and cooldown_rem == 0,
+            })
 
         for prov in state.get("providers", []):
             if prov.get("protocol") not in ("openai", "gemini") or not prov.get("has_key"):
@@ -1083,6 +1121,8 @@ class SubagentManager:
         return next((item for item in self.list_pool(include_hidden=include_hidden) if item["node_id"] == node_id), None)
 
     def _node_api_key(self, node: dict) -> str:
+        if node["source_kind"] == "app":
+            raise ValueError("App 节点由官方客户端管理登录，无法通过 API 密钥查询模型。")
         secret_key = ("provider:" if node["source_kind"] == "provider" else "subagent_endpoint:") + node["provider_id"]
         secret = self.store.get_secret(secret_key) or {}
         api_key = secret.get("api_key")
@@ -1201,7 +1241,19 @@ class SubagentManager:
                 enabled = data.get("enabled", node["enabled"])
                 if not isinstance(enabled, bool):
                     raise ValueError("启用开关必须是布尔值。")
-            api_mode = _cli_api_mode(node["protocol"], data.get("api_mode", node["api_mode"]), validate=True)
+            is_app = node["source_kind"] == "app"
+            if is_app:
+                api_mode = node["api_mode"]
+                if data.get("api_mode", api_mode) != api_mode or "model_priority" in data or "model" in data:
+                    raise ValueError("App 节点使用固定的官方后台工具，请通过模型覆盖选项设置模型。")
+                if enabled and node["unavailable_reason"]:
+                    raise ValueError(node["unavailable_reason"])
+                override = str(data.get("model_override", node["model_override"]) or "").strip()
+                pattern = AGY_MODEL if api_mode == "antigravity_app" else MODEL_ID
+                if override and not pattern.fullmatch(override):
+                    raise ValueError("App 模型 ID 格式无效。")
+            else:
+                api_mode = _cli_api_mode(node["protocol"], data.get("api_mode", node["api_mode"]), validate=True)
             allowed_models = list(node["available_models"])
             if "model_priority" in data:
                 raw_prio = data["model_priority"]
@@ -1229,9 +1281,14 @@ class SubagentManager:
             else:
                 ordered_models = allowed_models
             model = ordered_models[0]
-            effort = str(data.get("effort", node["effort"])).strip()
+            effort = str(data.get("effort", node.get("effort_override", node["effort"]))).strip()
             if effort and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", effort):
                 raise ValueError("思考强度格式无效。")
+            if is_app and api_mode == "antigravity_app" and effort:
+                if effort not in ("none", "low", "medium", "high", "xhigh", "max"):
+                    raise ValueError("Antigravity 思考强度请选 none、low、medium、high、xhigh、max 或留空。")
+                if "orchestrator" in (override or node["app_model"]).lower():
+                    raise ValueError("Orchestrator 模型自行管理思考强度，请清空单独设置的思考强度。")
             try:
                 max_conc = int(data.get("max_concurrency", node["max_concurrency"]))
                 priority = int(data.get("priority", node["priority"]))
@@ -1262,6 +1319,10 @@ class SubagentManager:
                 "max_permission_mode": max_perm,
                 "allow_tools": max_perm != "none",
             }
+            if is_app:
+                entry.pop("model")
+                entry.pop("model_priority")
+                entry["model_override"] = override
             if hidden:
                 entry["hidden"] = True
             self.store.update(lambda s: s["settings"].setdefault("subagent_pool", {}).__setitem__(node_id, entry))
@@ -1423,6 +1484,9 @@ class SubagentManager:
             pool = self.list_pool(include_hidden=False)
             updates: dict[str, dict] = {}
             for node in pool:
+                # Signing into an App is not consent to use its account for background work.
+                if node["source_kind"] == "app":
+                    continue
                 if wanted_ids is not None and node["node_id"] not in wanted_ids:
                     continue
                 if protocol and node["protocol"] != protocol:
@@ -1502,6 +1566,7 @@ class SubagentManager:
         data["allowed_domains"] = _clean_domain_list(routing_obj.get("allowed_domains", []))
         data["skills"] = _clean_skill_names(routing_obj.get("skills", []))
         data["preferred_protocol"] = routing_obj.get("preferred_protocol")
+        data["node_order"] = routing_obj.get("node_order", [])
         verdict = data.get("status") or "pending"
         if verdict == "completed" and isinstance(parsed_iso, dict):
             vr = parsed_iso.get("verification_report") if isinstance(parsed_iso.get("verification_report"), dict) else {}
@@ -1601,7 +1666,7 @@ class SubagentManager:
 
     def retry_run(self, run_id: str) -> dict:
         orig = self.get_run(str(run_id or "").strip(), include_steps=False)
-        node_id = orig.get("node_id")
+        node_id = None if orig.get("node_order") else orig.get("node_id")
         if node_id:
             found = self._find_node(node_id)
             if not found or not found.get("enabled"):
@@ -1623,8 +1688,10 @@ class SubagentManager:
             prompt=orig["prompt"],
             role=orig["role"],
             node_id=node_id,
+            node_order=orig.get("node_order"),
+            preferred_protocol=orig.get("preferred_protocol"),
             model=orig.get("model") if node_id else None,
-            effort=orig.get("effort"),
+            effort=orig.get("effort") if node_id else None,
             task_category=orig.get("task_category"),
             exclude_domains=orig.get("exclude_domains"),
             allowed_domains=orig.get("allowed_domains"),
@@ -1719,14 +1786,20 @@ class SubagentManager:
 
     @staticmethod
     def _resolve_node_model(node: dict, requested_model: str | None, *, explicit_node: bool = False) -> str:
-        """Select model after the site is chosen: use requested_model if synced on this site, else #1 priority model."""
+        """App workers accept native model names. Service nodes use their synced models."""
         req = str(requested_model or "").strip()
+        if req and explicit_node and node.get("source_kind") == "app":
+            pattern = AGY_MODEL if node["api_mode"] == "antigravity_app" else MODEL_ID
+            if not pattern.fullmatch(req):
+                raise ValueError("App 模型 ID 格式无效。")
+            return req
         available = node.get("available_models") or [node["model"]]
         if req and MODEL_ID.fullmatch(req) and req in available:
             return req
         return available[0]
 
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
+                     node_order: list[str] | None = None,
                      exclude: set[str] | None = None,
                      prefer_exclude_nodes: set[str] | list[str] | None = None,
                      preferred_protocol: str | None = None,
@@ -1755,11 +1828,13 @@ class SubagentManager:
             if node["permission_review_required"]:
                 raise ValueError(f"节点「{node['name']}」的旧权限已停用，请重新选择最高允许权限后启用。")
             if not node["enabled"]:
-                raise ValueError(f"节点「{node['name']}」尚未在 Subagent 链接池中勾选启用。")
+                if node.get("unavailable_reason"):
+                    raise ValueError(node["unavailable_reason"])
+                raise ValueError(f"节点「{node['name']}」尚未在 Subagent 节点池中勾选启用。")
             if PERMISSION_RANK.get(node.get("max_permission_mode", "none"), 0) < req_rank:
                 raise ValueError(
                     f"节点「{node['name']}」最高允许权限为 {PERMISSION_LABELS.get(node['max_permission_mode'], node['max_permission_mode'])}，"
-                    f"不足以执行 {PERMISSION_LABELS.get(min_permission, min_permission)} 任务。请在「公益站链接池 → 策略」中调整权限。"
+                    f"不足以执行 {PERMISSION_LABELS.get(min_permission, min_permission)} 任务。请在「节点池 → 策略」中调整权限。"
                 )
             violation = _check_node_domain_compliance(
                 node,
@@ -1776,14 +1851,17 @@ class SubagentManager:
                 raise ValueError(f"节点「{node['name']}」不满足域名限制策略：{violation}。")
             return node
 
-        enabled_pool = [n for n in pool if n["enabled"] and n["node_id"] not in exclude]
+        enabled_pool = [n for n in pool if n["enabled"] and n["node_id"] not in exclude
+                        and (not node_order or n["node_id"] in node_order)]
         if not enabled_pool:
-            raise ValueError("Subagent 链接池中没有已启用的可用节点。请先在「Subagent 调度 → 公益站链接池」勾选至少一个链接。")
+            if node_order:
+                raise ValueError("所选节点均未启用或不可用，已停止派发。")
+            raise ValueError("Subagent 节点池中没有已启用的可用节点。请先在「Subagent 调度 → 节点池」勾选至少一个链接。")
         candidates = [n for n in enabled_pool if PERMISSION_RANK.get(n.get("max_permission_mode", "none"), 0) >= req_rank]
         if not candidates:
             raise ValueError(
                 f"没有已启用的节点满足「{PERMISSION_LABELS.get(min_permission, min_permission)}」权限要求。"
-                "请在「Subagent 调度 → 公益站链接池 → 策略」中调高对应节点的最高允许权限。"
+                "请在「Subagent 调度 → 节点池 → 策略」中调高对应节点的最高允许权限。"
             )
         compliant: list[dict] = []
         skipped_by_domain: dict[str, str] = {}
@@ -1807,14 +1885,14 @@ class SubagentManager:
         if not compliant:
             reasons = "；".join(f"{dom}（{why}）" for dom, why in list(skipped_by_domain.items())[:5])
             cat_note = f"（任务分类：{TASK_CATEGORY_LABELS.get(task_category, task_category)}）" if task_category else ""
-            raise ValueError(f"没有符合当前任务限制策略的可用公益站{cat_note}。已跳过：{reasons}。")
+            raise ValueError(f"没有符合当前任务限制策略的可用节点{cat_note}。已跳过：{reasons}。")
         candidates = compliant
         if prefer_exclude_nodes:
             avoid = set(prefer_exclude_nodes)
             distinct = [n for n in candidates if n["node_id"] not in avoid and n["name"] not in avoid]
             if distinct:
                 candidates = distinct
-        if preferred_protocol in ("openai", "gemini"):
+        if not node_order and preferred_protocol in ("openai", "gemini"):
             proto_matches = [n for n in candidates if n["protocol"] == preferred_protocol]
             if proto_matches:
                 candidates = proto_matches
@@ -1822,7 +1900,7 @@ class SubagentManager:
             mode_matches = [n for n in candidates if n["api_mode"] == api_mode]
             if mode_matches:
                 candidates = mode_matches
-        if tags:
+        if tags and not node_order:
             wanted = {t.lower() for t in tags}
             tagged = [n for n in candidates if wanted & {t.lower() for t in n.get("tags", [])}]
             if tagged:
@@ -1830,25 +1908,29 @@ class SubagentManager:
 
         healthy = [n for n in candidates if n["healthy"]]
         chosen_pool = healthy or candidates
-        chosen_pool.sort(key=lambda n: (
+        return self._best_node(chosen_pool, node_order)
+
+    @staticmethod
+    def _best_node(candidates: list[dict], node_order: list[str] | None) -> dict:
+        ranks = {nid: rank for rank, nid in enumerate(node_order or [])}
+        return min(candidates, key=lambda n: (
             n["active_runs"] >= n["max_concurrency"],
-            n["priority"],
+            ranks.get(n["node_id"], n["priority"]),
             n["queued_runs"],
             n["active_runs"] / max(1, n["max_concurrency"]),
             n["name"].lower(),
         ))
-        return chosen_pool[0]
 
     def _select_failover_node(self, *, exclude: set[str], tags: list[str] | None,
-                              min_permission: str, api_mode: str,
+                              min_permission: str, api_mode: str, node_order: list[str] | None = None,
                               compliance_kwargs: dict | None = None) -> tuple[dict | None, list[str]]:
-        """Pick the next untried compliant site in priority order, preserving the CLI execution mode."""
+        """Only a user-defined order authorizes switching between different CLI modes."""
         req_rank = PERMISSION_RANK.get(min_permission, 0)
         raw_candidates = [
             n for n in self.list_pool()
             if n["enabled"]
             and n["node_id"] not in exclude
-            and n["api_mode"] == api_mode
+            and (n["node_id"] in node_order if node_order else n["api_mode"] == api_mode)
             and PERMISSION_RANK.get(n.get("max_permission_mode", "none"), 0) >= req_rank
         ]
         if not raw_candidates:
@@ -1870,7 +1952,7 @@ class SubagentManager:
             candidates = raw_candidates
         if not candidates:
             return None, skipped_notes
-        if tags:
+        if tags and not node_order:
             wanted = {t.lower() for t in tags}
             tagged = [n for n in candidates if wanted & {t.lower() for t in n.get("tags", [])}]
             if tagged:
@@ -1878,24 +1960,15 @@ class SubagentManager:
         healthy = [n for n in candidates if n["healthy"]]
         if not healthy:
             return None, skipped_notes
-        healthy.sort(key=lambda n: (
-            n["active_runs"] >= n["max_concurrency"],
-            n["priority"],
-            n["queued_runs"],
-            n["active_runs"] / max(1, n["max_concurrency"]),
-            n["name"].lower(),
-        ))
-        return healthy[0], skipped_notes
+        return self._best_node(healthy, node_order), skipped_notes
 
     @staticmethod
     def _workspace_lock_key(workspace_dir: str | None, task_category: str | None,
                             permission_mode: str | None = None) -> str | None:
-        """Serialize potentially mutating tasks targeting the same workspace directory while allowing parallel read-only/research runs."""
-        if not workspace_dir or task_category == "research" or permission_mode == "workspace_read":
+        """Serialize writers by workspace regardless of category. Read-only jobs may run concurrently."""
+        if not workspace_dir or permission_mode == "workspace_read":
             return None
-        if task_category in ("coding", "drawing", "writing", "general"):
-            return os.path.normcase(str(Path(workspace_dir).resolve()))
-        return None
+        return os.path.normcase(str(Path(workspace_dir).resolve()))
 
     def _acquire_slot(
         self,
@@ -1969,6 +2042,7 @@ class SubagentManager:
     # --- Spawn, Wait, Cancel ---
 
     def spawn(self, *, title: str, prompt: str, role: str = "Worker", node_id: str | None = None,
+              node_order: list[str] | None = None,
               model: str | None = None, effort: str | None = None, tags: list[str] | None = None,
               preferred_protocol: str | None = None,
               prefer_exclude_nodes: list[str] | set[str] | None = None,
@@ -2043,6 +2117,9 @@ class SubagentManager:
         paths = to_string_list(allowed_paths)[:64]
 
         explicit_node = bool(node_id and str(node_id).strip())
+        node_order = normalize_node_order([] if node_order is None else node_order)
+        if node_order and explicit_node:
+            raise ValueError("不能同时指定固定节点和节点顺序。")
         cleaned_tags = _clean_tags(tags or [])
         requested_model = str(model).strip() if model and str(model).strip() else None
         requested_effort = str(effort).strip() if effort is not None and str(effort).strip() else None
@@ -2062,6 +2139,7 @@ class SubagentManager:
             raise ValueError("偏好协议仅支持 openai、gemini 或 any。")
         chosen = self._select_node(
             node_id=str(node_id).strip() if explicit_node else None,
+            node_order=node_order,
             tags=cleaned_tags,
             prefer_exclude_nodes=prefer_exclude_nodes,
             preferred_protocol=norm_pref_proto,
@@ -2141,6 +2219,7 @@ class SubagentManager:
         }
 
         routing_payload = {
+            "node_order": node_order,
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
             "skills": resolved_skill_names,
@@ -2196,6 +2275,7 @@ class SubagentManager:
                   resolved_workspace, timeout_seconds, isolation_cfg, cancel_ev, done_ev),
             kwargs=dict(
                 allow_failover=effective_failover,
+                node_order=node_order,
                 requested_model=requested_model,
                 requested_effort=requested_effort,
                 requested_tags=cleaned_tags,
@@ -2222,9 +2302,7 @@ class SubagentManager:
             ).fetchall()
         alive = [r for r in rows if r["status"] in ACTIVE_STATUSES]
         if client_source:
-            scoped = [r["id"] for r in alive if r["client_source"] == client_source]
-            if scoped:
-                return scoped
+            return [r["id"] for r in alive if r["client_source"] == client_source]
         return [r["id"] for r in alive]
 
     def wait_all_active(
@@ -2372,12 +2450,14 @@ class SubagentManager:
                      skill_dirs: list[Path] | None = None) -> dict:
         with self.store.lock:
             node = self._require_execution_node(node, permission_mode)
-            api_key = self._node_api_key(node)
-        validate_upstream(node["base_url"], self.allow_local)
+            api_key = "" if node["source_kind"] == "app" else self._node_api_key(node)
+        if node["source_kind"] != "app":
+            validate_upstream(node["base_url"], self.allow_local)
         _check_isolation_permission(permission_mode, isolation_cfg["verification_commands"], isolation_cfg["custom_quarantine"])
 
         mode = node["api_mode"]
-        cli_label = {"gemini_cli": "Gemini CLI", "codex_terminal": "Codex 可见终端", "codex_cli": "Codex Exec CLI"}[mode]
+        cli_label = {"gemini_cli": "Gemini CLI", "codex_terminal": "Codex 可见终端", "codex_cli": "Codex Exec CLI",
+                     "codex_app": "Codex App 后台任务", "antigravity_app": "Antigravity App 后台任务"}[mode]
         self._update_run(
             run_id, only_if_active=True, status="running",
             current_action=f"启动 {cli_label} 直连 · {node['name']} ({model})",
@@ -2418,8 +2498,6 @@ class SubagentManager:
             return False
 
         common_kwargs = dict(
-            base_url=node["base_url"],
-            api_key=api_key,
             model=model,
             effort=effort,
             prompt=prompt,
@@ -2437,7 +2515,17 @@ class SubagentManager:
             on_usage=on_usage,
             on_side_effect=on_side_effect,
         )
-        if mode == "gemini_cli":
+        if mode != "antigravity_app":
+            common_kwargs.update(base_url=node["base_url"], api_key=api_key)
+        if mode == "antigravity_app":
+            cli_result = run_agy_direct(**common_kwargs, agy_command=self.app_commands["antigravity"])
+        elif mode == "codex_app":
+            cli_result = run_codex_cli_direct(
+                **common_kwargs, codex_command=self.app_commands["codex"], host_codex_home=self.codex_home,
+                use_app_login=True, app_windows_sandbox=node["app_windows_sandbox"],
+                app_auth_store=node["app_auth_store"],
+            )
+        elif mode == "gemini_cli":
             cli_result = run_gemini_cli_direct(**common_kwargs, gemini_command=self.gemini_command)
         else:
             runner = run_codex_terminal_direct if mode == "codex_terminal" else run_codex_cli_direct
@@ -2518,6 +2606,7 @@ class SubagentManager:
                      timeout_seconds: int, isolation_cfg: dict,
                      cancel_event: threading.Event, done_event: threading.Event, *,
                      allow_failover: bool = True,
+                     node_order: list[str] | None = None,
                      requested_model: str | None = None,
                      requested_effort: str | None = None,
                      requested_tags: list[str] | None = None,
@@ -2618,6 +2707,7 @@ class SubagentManager:
                             raise
                         next_node, skipped_domains = self._select_failover_node(
                             exclude=tried_nodes,
+                            node_order=node_order,
                             tags=requested_tags,
                             min_permission=permission_mode,
                             api_mode=current_node["api_mode"],
@@ -2640,7 +2730,7 @@ class SubagentManager:
                         self._add_step(
                             run_id,
                             "failover",
-                            f"切换公益站：{prev_name} → {next_node['name']}",
+                            f"切换节点：{prev_name} → {next_node['name']}",
                             f"原因：{exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
                         )
                         self._update_run(

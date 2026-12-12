@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -164,7 +165,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": False,
         "artifact_file": "08_final_delivery.md",
-        "description": "逐条闭环修复双盲审稿硬伤，编译并核验版面饱满度（每段末行≥50%行宽、写满规定页数），按当日递增版本归档旧稿并清理编译缓存。",
+        "description": "逐条闭环修复双盲审稿硬伤，编译并核验版面饱满度（每段末行≥50%行宽、写满规定页数），按当日递增版本归档旧稿。",
     },
     "custom_task": {
         "id": "custom_task",
@@ -177,7 +178,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "recommended_skills": [],
         "uses_code_workspace": False,
         "artifact_file": "09_custom_output.md",
-        "description": "自由编写提示词、分类、沙盒权限与偏好协议的自定义流水线环节，可插入任意阶段。",
+        "description": "自定义任务说明、分类、沙盒权限和节点顺序，可插入任意阶段。",
     },
 }
 
@@ -444,7 +445,46 @@ def _extract_tagged_json(text: str, tag_name: str) -> dict | None:
         return None
 
 
-def _normalize_step(raw: dict, idx: int) -> dict:
+def _validated_verdict(text: str, tag_name: str, allowed: tuple[str, ...]) -> dict | None:
+    obj = _extract_tagged_json(text, tag_name)
+    if obj is None:
+        return None
+    verdict = str(obj.get("verdict") or "").strip().lower()
+    issues = obj.get("blocking_issues")
+    if verdict not in allowed or not isinstance(issues, list):
+        return None
+    if not all(isinstance(issue, str) and issue.strip() for issue in issues):
+        return None
+    return {"verdict": verdict, "blocking_issues": [issue.strip() for issue in issues]}
+
+
+def normalize_node_order(value) -> list[str]:
+    """An omitted/empty list inherits routing. Invalid input must never broaden it."""
+    if not isinstance(value, list):
+        raise ValueError("节点顺序必须是节点 ID 数组。")
+    order = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("节点顺序不能包含空值或非字符串。")
+        node_id = item.strip()
+        if node_id in order:
+            raise ValueError(f"节点顺序存在重复项「{node_id}」。")
+        order.append(node_id)
+    return order
+
+
+def _validate_routes(stages: list[dict], order: list[str], enabled: set[str] | None = None):
+    for stage in stages:
+        for step in stage["steps"]:
+            subset = step.get("node_order") or []
+            if order and not set(subset).issubset(order):
+                raise ValueError(f"「{step['title']}」选择了流水线范围以外的节点，请调整节点顺序。")
+            selected = subset or order
+            if enabled is not None and selected and enabled.isdisjoint(selected):
+                raise ValueError(f"「{step['title']}」所选节点均未启用或不可用，请检查调度池或调整节点顺序。")
+
+
+def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("流水线步骤配置必须是对象。")
     mod_id = str(raw.get("module_id") or "").strip()
@@ -456,7 +496,7 @@ def _normalize_step(raw: dict, idx: int) -> dict:
     pref_proto = str(raw.get("preferred_protocol") or meta["preferred_protocol"] or "any").strip().lower()
     if pref_proto not in ("any", "openai", "gemini"):
         raise ValueError("步骤偏好协议仅支持 any、openai 或 gemini。")
-    w_mode = str(raw.get("writing_mode") or "serial").strip().lower()
+    w_mode = str(raw.get("writing_mode") or default_writing_mode).strip().lower()
     if w_mode not in WRITING_MODES:
         raise ValueError(f"写作模式仅支持 {', '.join(WRITING_MODES)}。")
     r_mode = str(raw.get("review_mode") or "dual_blind").strip().lower()
@@ -488,6 +528,7 @@ def _normalize_step(raw: dict, idx: int) -> dict:
         "task_category": cat,
         "permission_mode": perm,
         "preferred_protocol": pref_proto,
+        "node_order": normalize_node_order(raw.get("node_order", [])),
         "writing_mode": w_mode,
         "review_mode": r_mode,
         "figure_mode": f_mode,
@@ -500,7 +541,7 @@ def _normalize_step(raw: dict, idx: int) -> dict:
     }
 
 
-def normalize_pipeline_stages(raw_stages: list) -> list[dict]:
+def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial") -> list[dict]:
     if not isinstance(raw_stages, list) or not raw_stages:
         raise ValueError("流水线至少需要包含 1 个阶段（Stage）。")
     if len(raw_stages) > 20:
@@ -521,7 +562,7 @@ def normalize_pipeline_stages(raw_stages: list) -> list[dict]:
             raise ValueError("单个阶段内最多支持 6 个并行步骤。")
         steps = []
         for s_item in raw_steps:
-            steps.append(_normalize_step(s_item, step_counter))
+            steps.append(_normalize_step(s_item, step_counter, default_writing_mode))
             step_counter += 1
         stage_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(st.get("stage_id") or f"stage_{idx + 1}").strip())[:48] or f"stage_{idx + 1}"
         default_title = " + ".join(s["title"] for s in steps[:2]) + (" 等" if len(steps) > 2 else "")
@@ -579,6 +620,7 @@ class ResearchPipelineManager:
         self.subagents = subagents
         self.store = subagents.store
         self._lock = threading.Lock()
+        self._archive_lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
         self._done_events: dict[str, threading.Event] = {}
         self._active_pipelines: set[str] = set()
@@ -640,7 +682,8 @@ class ResearchPipelineManager:
             if not isinstance(raw, dict):
                 continue
             try:
-                stages = normalize_pipeline_stages(raw.get("stages") or [])
+                stages = normalize_pipeline_stages(raw.get("stages") or [], raw.get("default_writing_mode") or "serial")
+                order = normalize_node_order(raw.get("node_order", []))
             except ValueError:
                 continue
             customs.append({
@@ -648,6 +691,7 @@ class ResearchPipelineManager:
                 "name": _clip(str(raw.get("name") or "自定义流水线"), 80),
                 "description": _clip(str(raw.get("description") or ""), 240),
                 "builtin": False,
+                "node_order": order,
                 "default_writing_mode": raw.get("default_writing_mode") if raw.get("default_writing_mode") in WRITING_MODES else "serial",
                 "stages": stages,
                 "updated_at": raw.get("updated_at"),
@@ -681,13 +725,16 @@ class ResearchPipelineManager:
         w_mode = str(data.get("default_writing_mode") or "serial").strip().lower()
         if w_mode not in WRITING_MODES:
             raise ValueError(f"默认写作模式仅支持 {', '.join(WRITING_MODES)}。")
-        stages = normalize_pipeline_stages(data.get("stages") or [])
+        stages = normalize_pipeline_stages(data.get("stages") or [], w_mode)
+        order = normalize_node_order(data.get("node_order", []))
+        _validate_routes(stages, order)
         entry = {
             "id": tid,
             "name": name,
             "description": desc,
             "builtin": False,
             "default_writing_mode": w_mode,
+            "node_order": order,
             "stages": stages,
             "updated_at": utc_now(),
         }
@@ -769,8 +816,8 @@ class ResearchPipelineManager:
                 "enabled_nodes": len(enabled),
                 "enabled_openai": sum(1 for n in enabled if n["protocol"] == "openai"),
                 "enabled_gemini": sum(1 for n in enabled if n["protocol"] == "gemini"),
-                "unenabled_gemini": sum(1 for n in pool if not n["enabled"] and n["protocol"] == "gemini" and not n.get("permission_review_required")),
-                "unenabled_openai": sum(1 for n in pool if not n["enabled"] and n["protocol"] == "openai" and not n.get("permission_review_required")),
+                "unenabled_gemini": sum(1 for n in pool if not n["enabled"] and n["protocol"] == "gemini" and n.get("source_kind") != "app" and not n.get("permission_review_required")),
+                "unenabled_openai": sum(1 for n in pool if not n["enabled"] and n["protocol"] == "openai" and n.get("source_kind") != "app" and not n.get("permission_review_required")),
             },
         }
 
@@ -818,7 +865,7 @@ class ResearchPipelineManager:
             raise ValueError("流水线启动参数无效。")
         enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
         if not enabled_pool:
-            raise ValueError("Subagent 链接池中尚无已启用的公益站节点，请先勾选至少一个可用节点。")
+            raise ValueError("Subagent 调度池中尚无已启用的节点，请先勾选至少一个可用节点。")
 
         topic = str(data.get("topic") or data.get("prompt") or "").strip()
         if not topic:
@@ -832,26 +879,27 @@ class ResearchPipelineManager:
         template_id = str(data.get("template_id") or "").strip() or None
         template_name = "自定义临时流水线"
         default_w_mode = "serial"
+        tpl = {}
         if isinstance(data.get("stages"), list) and data["stages"]:
-            stages_spec = normalize_pipeline_stages(data["stages"])
             if template_id:
-                try:
-                    tpl = self.get_template(template_id)
-                    template_name = tpl["name"]
-                    default_w_mode = tpl.get("default_writing_mode", "serial")
-                except ValueError:
-                    template_id = None
+                tpl = self.get_template(template_id)
+                template_name = tpl["name"]
+                default_w_mode = tpl.get("default_writing_mode", "serial")
+            stages_spec = normalize_pipeline_stages(data["stages"], default_w_mode)
         else:
             tpl = self.get_template(template_id or "preset_exp_to_paper")
             template_id = tpl["id"]
             template_name = tpl["name"]
             default_w_mode = tpl.get("default_writing_mode", "serial")
-            stages_spec = normalize_pipeline_stages(tpl["stages"])
+            stages_spec = normalize_pipeline_stages(tpl["stages"], default_w_mode)
+
+        order = normalize_node_order(data.get("node_order", tpl.get("node_order", [])))
+        _validate_routes(stages_spec, order, {n["node_id"] for n in enabled_pool})
 
         writing_mode = str(data.get("writing_mode") or default_w_mode or "serial").strip().lower()
         if writing_mode not in WRITING_MODES:
             raise ValueError(f"写作模式仅支持 {', '.join(WRITING_MODES)}。")
-        # Propagate top-level writing_mode override to section_writer steps unless step was explicitly overridden in custom inline stages
+        # Only an explicit run-wide override replaces individual step modes.
         if "writing_mode" in data and data.get("writing_mode"):
             for st in stages_spec:
                 for step in st["steps"]:
@@ -895,6 +943,7 @@ class ResearchPipelineManager:
         )
 
         config = {
+            "node_order": order,
             "writing_mode": writing_mode,
             "language": manuscript_lang,
             "manuscript_format": manuscript_format,
@@ -980,6 +1029,7 @@ class ResearchPipelineManager:
         with self._lock:
             if pid in self._active_pipelines:
                 raise ValueError("该流水线正在运行中，请先等待或中止后再执行断点重跑。")
+            previous_done = self._done_events.get(pid)
         pipe = self.get_pipeline(pid)
         stages = pipe["stages"]
         if not stages:
@@ -1004,6 +1054,8 @@ class ResearchPipelineManager:
                 raise ValueError(f"起始阶段编号需在 0 至 {len(stages) - 1} 之间。")
 
         config = dict(pipe["config"] or {})
+        _validate_routes(stages[start_idx:], config.get("node_order") or [],
+                         {n["node_id"] for n in self.subagents.list_pool() if n["enabled"]})
         note = str(steering_note or "").strip()
         if note:
             notes = list(config.get("steering_notes") or [])
@@ -1019,7 +1071,25 @@ class ResearchPipelineManager:
                     if step.get("module_id") == "section_writer":
                         step["writing_mode"] = wm
 
+        artifacts = dict(pipe.get("artifacts") or {})
+        # A rerun must not feed its old review or experiment results into earlier stages.
+        if start_idx and "outputs_after" in stages[start_idx - 1]:
+            artifacts["stage_outputs"] = dict(stages[start_idx - 1]["outputs_after"])
+            artifacts["last_code_node_id"] = stages[start_idx - 1].get("code_node_after")
+        else:
+            earlier = {step["module_id"] for st in stages[:start_idx] for step in st["steps"]}
+            artifacts["stage_outputs"] = {k: v for k, v in artifacts.get("stage_outputs", {}).items() if k in earlier}
+            if "code_experiment" not in earlier:
+                artifacts["last_code_node_id"] = None
+        if any(step["module_id"] == "typeset_archive" for st in stages[start_idx:] for step in st["steps"]):
+            artifacts.pop("versioned_manuscript_path", None)
         for idx in range(start_idx, len(stages)):
+            if stages[idx].get("started_at"):
+                stages[idx]["attempt"] = stages[idx].get("attempt", 1) + 1
+            stages[idx].pop("outputs_after", None)
+            stages[idx].pop("code_node_after", None)
+            stages[idx]["run_ids"] = []
+            stages[idx]["artifacts"] = []
             stages[idx]["status"] = "pending"
             stages[idx]["started_at"] = None
             stages[idx]["finished_at"] = None
@@ -1029,6 +1099,9 @@ class ResearchPipelineManager:
         cancel_ev = threading.Event()
         done_ev = threading.Event()
         with self._lock:
+            # Another resume may have started or even finished during validation.
+            if pid in self._active_pipelines or self._done_events.get(pid) is not previous_done:
+                raise ValueError("该流水线已由另一请求继续执行，请刷新后查看。")
             self._cancel_events[pid] = cancel_ev
             self._done_events[pid] = done_ev
             self._active_pipelines.add(pid)
@@ -1040,6 +1113,7 @@ class ResearchPipelineManager:
             current_stage_idx=start_idx,
             current_action=f"从阶段 {start_idx + 1}/{len(stages)} 继续执行：{stages[start_idx]['title']}",
             config_json=config,
+            artifacts_json=artifacts,
             stages_json=stages,
             error_message=None,
             finished_at=None,
@@ -1129,11 +1203,12 @@ class ResearchPipelineManager:
     def _register_child_run(self, pipeline_id: str, run_id: str):
         with self._lock:
             self._active_child_runs.setdefault(pipeline_id, set()).add(run_id)
-        pipe = self.get_pipeline(pipeline_id)
-        all_ids = list(pipe.get("child_run_ids") or [])
-        if run_id not in all_ids:
-            all_ids.append(run_id)
-            self._save_pipeline_state(pipeline_id, child_run_ids_json=all_ids)
+            # Parallel workers share one persisted list. Keep the entire update atomic.
+            pipe = self.get_pipeline(pipeline_id)
+            all_ids = list(pipe.get("child_run_ids") or [])
+            if run_id not in all_ids:
+                all_ids.append(run_id)
+                self._save_pipeline_state(pipeline_id, child_run_ids_json=all_ids)
 
     def _unregister_child_run(self, pipeline_id: str, run_id: str):
         with self._lock:
@@ -1152,6 +1227,7 @@ class ResearchPipelineManager:
         permission_mode: str,
         workspace_dir: str,
         preferred_protocol: str = "any",
+        node_order: list[str] | None = None,
         prefer_exclude_nodes: list[str] | None = None,
         exclude_domains: list[str] | None = None,
         skills: list[str] | None = None,
@@ -1162,44 +1238,20 @@ class ResearchPipelineManager:
         if cancel_ev.is_set() or self._closing:
             raise PipelineCancelled()
         safe_skills = self._filter_installed_skills(skills or [])
+        spawn = partial(
+            self.subagents.spawn, title=title, prompt=prompt, role=role,
+            node_order=node_order, preferred_protocol=preferred_protocol,
+            prefer_exclude_nodes=prefer_exclude_nodes, task_category=task_category,
+            exclude_domains=exclude_domains, permission_mode=permission_mode,
+            workspace_dir=workspace_dir, parent_id=parent_id, client_source=client_source,
+            timeout_seconds=timeout_seconds, output_isolation=False,
+        )
         try:
-            run = self.subagents.spawn(
-                title=title,
-                prompt=prompt,
-                role=role,
-                preferred_protocol=preferred_protocol,
-                prefer_exclude_nodes=prefer_exclude_nodes,
-                task_category=task_category,
-                exclude_domains=exclude_domains,
-                skills=safe_skills,
-                permission_mode=permission_mode,
-                workspace_dir=workspace_dir,
-                parent_id=parent_id,
-                client_source=client_source,
-                timeout_seconds=timeout_seconds,
-                output_isolation=False,
-            )
+            run = spawn(skills=safe_skills)
         except ValueError as exc:
-            # If a site domain disallows external skills, retry once with skills=[] so strict sites don't block
-            if safe_skills and "Skill" in str(exc):
-                run = self.subagents.spawn(
-                    title=title,
-                    prompt=prompt,
-                    role=role,
-                    preferred_protocol=preferred_protocol,
-                    prefer_exclude_nodes=prefer_exclude_nodes,
-                    task_category=task_category,
-                    exclude_domains=exclude_domains,
-                    skills=[],
-                    permission_mode=permission_mode,
-                    workspace_dir=workspace_dir,
-                    parent_id=parent_id,
-                    client_source=client_source,
-                    timeout_seconds=timeout_seconds,
-                    output_isolation=False,
-                )
-            else:
+            if not safe_skills or "Skill" not in str(exc):
                 raise
+            run = spawn(skills=[])
         rid = run["id"]
         self._register_child_run(pipeline_id, rid)
         try:
@@ -1220,23 +1272,36 @@ class ResearchPipelineManager:
         finally:
             self._unregister_child_run(pipeline_id, rid)
 
+    def _parallel_order(self, order: list[str] | None, index: int) -> list[str]:
+        # A missing first choice must not send both reviewers to the same second choice.
+        # Rotate without dropping any IDs so retries preserve the configured boundary.
+        if not order or not index or len(order) == 1:
+            return order or []
+        available = {n["node_id"] for n in self.subagents.list_pool()
+                     if n["enabled"] and n.get("healthy", True) and not n.get("reserve_blocked")}
+        offsets = [i for i, nid in enumerate(order) if nid in available]
+        offset = offsets[index % len(offsets)] if offsets else 0
+        return order[offset:] + order[:offset]
+
     def _spawn_and_wait_parallel(
         self,
         pipeline_id: str,
         cancel_ev: threading.Event,
         specs: list[dict],
         *,
+        node_order: list[str] | None = None,
         timeout_seconds: int = 900,
     ) -> list[dict]:
         if not specs:
             return []
         if len(specs) == 1:
-            return [self._spawn_and_wait_one(pipeline_id, cancel_ev, timeout_seconds=timeout_seconds, **specs[0])]
+            return [self._spawn_and_wait_one(pipeline_id, cancel_ev, timeout_seconds=timeout_seconds, node_order=node_order, **specs[0])]
         results: list[dict | None] = [None] * len(specs)
         errors: list[BaseException] = []
         with ThreadPoolExecutor(max_workers=min(4, len(specs)), thread_name_prefix="pipe-par") as pool:
             fut_map = {
-                pool.submit(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds, **sp): idx
+                pool.submit(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
+                            node_order=self._parallel_order(node_order, idx), **sp): idx
                 for idx, sp in enumerate(specs)
             }
             for fut in as_completed(fut_map):
@@ -1303,8 +1368,8 @@ class ResearchPipelineManager:
 
     def _find_layout_script(self, config: dict) -> Path | None:
         custom = config.get("layout_script")
-        if custom and Path(custom).is_file():
-            return Path(custom)
+        if custom:
+            return Path(custom) if Path(custom).is_file() else None
         candidates = []
         if self.subagents.codex_home:
             candidates.append(self.subagents.codex_home / "skills" / "paper-workflow" / "04-typesetting" / "scripts" / "check_pdf_layout.py")
@@ -1313,15 +1378,28 @@ class ResearchPipelineManager:
 
     def _run_layout_gate(self, workspace_dir: Path, manuscript_path: Path, config: dict) -> dict:
         pdf_path = manuscript_path.with_suffix(".pdf")
-        if not pdf_path.is_file():
-            # Check newest pdf in workspace root
-            pdfs = sorted(workspace_dir.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
-            pdf_path = pdfs[0] if pdfs else pdf_path
+
+        def unverified(reason: str) -> dict:
+            return {"ran": False, "passed": False, "pdf_path": str(pdf_path), "findings_text": reason}
+
+        try:
+            if not manuscript_path.is_relative_to(workspace_dir) or not manuscript_path.is_file():
+                return unverified(f"未找到工作区内的主稿 {manuscript_path.name}")
+            _reject_linked_ancestors(manuscript_path, stop=workspace_dir)
+            _reject_linked_ancestors(pdf_path, stop=workspace_dir)
+            if not pdf_path.is_file():
+                return unverified(f"未找到主稿对应的 {pdf_path.name}")
+            if pdf_path.stat().st_mtime_ns < manuscript_path.stat().st_mtime_ns:
+                return unverified(f"{pdf_path.name} 早于主稿，请重新编译")
+        except (OSError, ValueError):
+            return unverified("无法确认主稿及同名 PDF 的文件路径和修改时间")
         script = self._find_layout_script(config)
         py_cmd = _find_python_interpreter()
-        if not script or not py_cmd or not pdf_path.is_file():
-            return {"ran": False, "passed": True, "findings_text": ""}
+        if not script or not py_cmd:
+            return unverified("未找到版面检查脚本或 Python 解释器")
         cmd = [*py_cmd, str(script), str(pdf_path), "--json"]
+        if not config.get("layout_script"):
+            cmd.append("--strict")
         if config.get("page_limit"):
             cmd.extend(["--expected-pages", str(config["page_limit"])])
         try:
@@ -1332,22 +1410,43 @@ class ResearchPipelineManager:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                 timeout=45,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except (OSError, subprocess.SubprocessError):
-            return {"ran": False, "passed": True, "findings_text": ""}
-        out = (proc.stdout or proc.stderr or "").strip()
-        passed = proc.returncode == 0
+            return unverified("版面检查脚本运行失败或超时")
+        if proc.returncode not in (0, 1):
+            return unverified(f"版面检查脚本异常退出（退出码 {proc.returncode}）")
         try:
             parsed = json.loads(proc.stdout or "")
-            if isinstance(parsed, dict) and "passed" in parsed:
-                passed = bool(parsed["passed"])
-            elif isinstance(parsed, dict) and "ok" in parsed:
-                passed = bool(parsed["ok"])
+            if not isinstance(parsed, dict):
+                raise ValueError
+            if "pdf" in parsed and (not isinstance(parsed["pdf"], str) or Path(parsed["pdf"]) != pdf_path):
+                return unverified("版面检查报告所指的 PDF 与主稿不符")
+            # The installed checker reports the page quota and counts, not a pass flag.
+            checks = [parsed[key] for key in ("passed", "ok") if key in parsed]
+            if "page_quota_ok" in parsed:
+                quota = parsed["page_quota_ok"]
+                short = parsed.get("short_last_line_count")
+                dashes = parsed.get("em_dash_count", 0)
+                if not isinstance(quota, bool) or any(type(n) is not int or n < 0 for n in (short, dashes)):
+                    raise ValueError
+                checks.append(quota and short == 0 and dashes == 0)
+            if not checks or not all(isinstance(check, bool) for check in checks):
+                raise ValueError
+            passed = all(checks)
+            if "total_pages" in parsed:
+                pages = parsed["total_pages"]
+                if type(pages) is not int or pages < 1:
+                    raise ValueError
+                if config.get("page_limit") and pages != config["page_limit"]:
+                    passed = False
         except ValueError:
-            pass
-        return {"ran": True, "passed": passed, "pdf_path": str(pdf_path), "findings_text": _clip(out, 3000)}
+            return unverified("版面检查脚本未返回有效的 JSON 检查结论")
+        if passed and proc.returncode != 0:
+            return unverified("版面检查报告与脚本退出状态不一致")
+        return {"ran": True, "passed": passed, "pdf_path": str(pdf_path), "findings_text": _clip(proc.stdout, 3000)}
 
     def _archive_manuscript_version(self, workspace_dir: Path, manuscript_path: Path) -> str | None:
         """Archive older dated versions into working/manuscript_backups/ and copy/tag today's vN snapshot."""
@@ -1362,7 +1461,7 @@ class ResearchPipelineManager:
 
         version_re = re.compile(rf"^{re.escape(stem)}_(\d{{8}})_v(\d+){re.escape(ext)}$")
         max_today_v = 0
-        for existing in list(workspace_dir.iterdir()):
+        for existing in [*backup_dir.iterdir(), *workspace_dir.iterdir()]:
             if not existing.is_file() or existing.is_symlink():
                 continue
             m = version_re.match(existing.name)
@@ -1371,26 +1470,24 @@ class ResearchPipelineManager:
             d_part, v_part = m.group(1), int(m.group(2))
             if d_part == today_str:
                 max_today_v = max(max_today_v, v_part)
+            if existing.parent == backup_dir or existing.samefile(manuscript_path):
+                continue
             dest = backup_dir / existing.name
-            if dest.exists():
-                dest = backup_dir / f"{existing.stem}_{int(time.time())}{existing.suffix}"
+            # Keep a draft and its PDF together without replacing either older backup.
+            while os.path.lexists(dest) or os.path.lexists(dest.with_suffix(".pdf")):
+                dest = backup_dir / f"{existing.stem}_{uuid.uuid4().hex[:8]}{existing.suffix}"
             shutil.move(str(existing), str(dest))
             pdf_sibling = existing.with_suffix(".pdf")
             if pdf_sibling.is_file() and not pdf_sibling.is_symlink():
-                shutil.move(str(pdf_sibling), str(backup_dir / pdf_sibling.name))
+                shutil.move(str(pdf_sibling), str(dest.with_suffix(".pdf")))
 
         next_v = max_today_v + 1
         versioned_path = workspace_dir / f"{stem}_{today_str}_v{next_v}{ext}"
-        if versioned_path.resolve() != manuscript_path.resolve():
-            _write_pipeline_file(versioned_path, manuscript_path.read_text(encoding="utf-8", errors="replace"), boundary=workspace_dir)
-        # Clean LaTeX build intermediates in workspace_dir
-        for aux_ext in (".aux", ".log", ".out", ".toc", ".bbl", ".blg", ".synctex.gz", ".fls", ".fdb_latexmk"):
-            for aux in workspace_dir.glob(f"*{aux_ext}"):
-                if aux.is_file() and not aux.is_symlink():
-                    try:
-                        aux.unlink()
-                    except OSError:
-                        pass
+        while os.path.lexists(versioned_path) or os.path.lexists(versioned_path.with_suffix(".pdf")):
+            next_v += 1
+            versioned_path = workspace_dir / f"{stem}_{today_str}_v{next_v}{ext}"
+        _reject_linked_ancestors(versioned_path, stop=workspace_dir)
+        atomic_write(versioned_path, manuscript_path.read_bytes())
         return str(versioned_path)
 
     # --- Context & Module Execution ---
@@ -1427,18 +1524,34 @@ class ResearchPipelineManager:
         self,
         pipe: dict,
         stage_idx: int,
-        step: dict,
+        step_index: int,
         artifacts: dict,
         cancel_ev: threading.Event,
         parent_anchor_id: str | None,
     ) -> dict:
         pid = pipe["id"]
         cfg = pipe["config"]
+        stage = pipe["stages"][stage_idx]
+        step = stage["steps"][step_index]
+        order = step.get("node_order") or cfg.get("node_order") or []
+        if stage.get("parallel") and not step.get("node_order"):
+            inherited_before = sum(not s.get("node_order") for s in stage["steps"][:step_index])
+            order = self._parallel_order(order, inherited_before)
+        dispatch = partial(self._spawn_and_wait_one, pid, cancel_ev, node_order=order)
+        dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, node_order=order)
         ws_dir = Path(pipe["workspace_dir"])
         code_ws_dir = Path(pipe["code_workspace_dir"]) if pipe.get("code_workspace_dir") else ws_dir
         pipeline_dir = Path(cfg["pipeline_dir"])
         mod_id = step["module_id"]
         meta = ATOMIC_MODULES[mod_id]
+        # Preserve the first run's paths for existing consumers. Repeated modules and
+        # reruns need fresh directories so files cannot mask the new agent's response.
+        repeated = any(s["module_id"] == mod_id for st in pipe["stages"][:stage_idx] for s in st["steps"])
+        repeated = repeated or any(s["module_id"] == mod_id for s in stage["steps"][:step_index])
+        if repeated or stage.get("attempt", 1) > 1:
+            pipeline_dir /= f"stage_{stage_idx + 1}_step_{step_index + 1}_run_{stage.get('attempt', 1)}"
+            _reject_linked_ancestors(pipeline_dir, stop=ws_dir)
+            pipeline_dir.mkdir(parents=True, exist_ok=True)
         timeout_sec = int(cfg.get("step_timeout_seconds") or 900)
         client_source = pipe.get("client_source") or "ui"
         shared_ctx = self._build_shared_context(pipe, artifacts)
@@ -1468,8 +1581,7 @@ class ResearchPipelineManager:
                     + (f"【当前已有文稿内容（供改写参考）】\n{existing_draft}\n\n" if existing_draft else "")
                     + shared_ctx + extra_inst
                 )
-                r = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                r = dispatch(
                     title=f"[M5] 连贯主笔撰稿 · {manuscript_path.name}",
                     role="Writer",
                     prompt=prompt,
@@ -1509,8 +1621,7 @@ class ResearchPipelineManager:
                         f"【已完稿前序章节衔接锚点】\n{prior_context}\n\n"
                         + shared_ctx + extra_inst
                     )
-                    r = self._spawn_and_wait_one(
-                        pid, cancel_ev,
+                    r = dispatch(
                         title=f"[M5 串行 {s_idx + 1}/{len(sections)}] {sec['label']}",
                         role="Writer",
                         prompt=sec_prompt,
@@ -1544,8 +1655,7 @@ class ResearchPipelineManager:
                     f"你是论文首席方法主笔（M5 · 骨架先行阶段）。请先撰写核心骨架章节 **{anchor_sec['title']}**（{anchor_sec['guidance']}），锁定全篇统一的数学符号、模块名与形式化表达。\n"
                     f"请将本章正文写入 `{anchor_file}`，并在最终回复中输出本章内容。\n\n" + shared_ctx + extra_inst
                 )
-                r0 = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                r0 = dispatch(
                     title=f"[M5 骨架] {anchor_sec['label']}",
                     role="Writer",
                     prompt=anchor_prompt,
@@ -1590,7 +1700,7 @@ class ResearchPipelineManager:
                             "parent_id": parent_anchor_id,
                             "client_source": client_source,
                         })
-                    par_runs = self._spawn_and_wait_parallel(pid, cancel_ev, par_specs, timeout_seconds=timeout_sec)
+                    par_runs = dispatch_parallel(par_specs, timeout_seconds=timeout_sec)
                     for offset, (msec, pr) in enumerate(zip(middle_secs, par_runs), start=2):
                         step_runs.append(pr["id"])
                         m_text = (pr.get("result_text") or "").strip()
@@ -1606,8 +1716,7 @@ class ResearchPipelineManager:
                         f"你是论文统稿主笔（M5 · 摘要与结论收口）。请统揽已完成各章，撰写 **{tail_sec['title']}**（{tail_sec['guidance']}），写入 `{tail_file}` 并在最终回复中完整输出。\n\n"
                         f"【已完成正文各章摘要】\n{body_preview}\n\n" + shared_ctx + extra_inst
                     )
-                    rt = self._spawn_and_wait_one(
-                        pid, cancel_ev,
+                    rt = dispatch(
                         title=f"[M5 收口] {tail_sec['label']}",
                         role="Writer",
                         prompt=tail_prompt,
@@ -1641,8 +1750,7 @@ class ResearchPipelineManager:
                         f"本地术语红黑榜扫描器在文稿 `{manuscript_path}` 中检测到禁用词命中。请在不改变学术原意与数学符号的前提下，精准替换所有命中项并直接更新 `{manuscript_path}`：\n\n"
                         f"【扫描器命中详情】\n{gate['findings_text']}\n"
                     )
-                    rf = self._spawn_and_wait_one(
-                        pid, cancel_ev,
+                    rf = dispatch(
                         title=f"[M5 红黑榜返修 #{rounds}] {manuscript_path.name}",
                         role="Editor",
                         prompt=fix_prompt,
@@ -1693,8 +1801,7 @@ class ResearchPipelineManager:
                     f"你是科研图表工程专家（M6）。请按「{track_desc}」及风格「{f_style}」，为当前论文规划并编写可复现绘图脚本，在 `{fig_dir}` 下生成最终图件，并将图件清单说明写入 `{artifact_path}`。\n\n"
                     + shared_ctx + extra_inst
                 )
-                r = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                r = dispatch(
                     title="[M6] 学术图表生成与渲染",
                     role="Artist",
                     prompt=p_fig,
@@ -1715,8 +1822,7 @@ class ResearchPipelineManager:
                 design_file = pipeline_dir / "06_01_figure_design.md"
                 script_note_file = pipeline_dir / "06_02_figure_code.md"
                 self._save_pipeline_state(pid, current_action="M6 (1/3 Draft) 规划版式布局与视觉规范…")
-                r1 = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                r1 = dispatch(
                     title="[M6 1/3 Draft] 图表版式与数据映射设计",
                     role="Designer",
                     prompt=(
@@ -1739,8 +1845,7 @@ class ResearchPipelineManager:
                 _write_pipeline_file(design_file, design_text, boundary=ws_dir)
 
                 self._save_pipeline_state(pid, current_action="M6 (2/3 Code) 编写可复现绘图脚本并渲染图件…")
-                r2 = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                r2 = dispatch(
                     title="[M6 2/3 Code] 编写绘图脚本并渲染矢量图",
                     role="PlotCoder",
                     prompt=(
@@ -1761,8 +1866,7 @@ class ResearchPipelineManager:
                 _write_pipeline_file(script_note_file, r2.get("result_text") or "", boundary=ws_dir)
 
                 self._save_pipeline_state(pid, current_action="M6 (3/3 Refine) 视觉复检与排版细节精修…")
-                r3 = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                r3 = dispatch(
                     title="[M6 3/3 Refine] 视觉审图与脚本精修定稿",
                     role="VisualCritic",
                     prompt=(
@@ -1815,8 +1919,7 @@ class ResearchPipelineManager:
             )
             if r_mode == "single":
                 self._save_pipeline_state(pid, current_action="M7 审稿挑刺与硬伤核查中…")
-                ra = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                ra = dispatch(
                     title="[M7] 审稿挑刺与理论核查",
                     role="Reviewer",
                     prompt=prompt_defender,
@@ -1832,8 +1935,7 @@ class ResearchPipelineManager:
                 )
                 step_runs.append(ra["id"])
                 combined_md = ra.get("result_text") or ""
-                parsed_v = _extract_tagged_json(combined_md, "REVIEW_VERDICT_JSON") or {}
-                blocking = list(parsed_v.get("blocking_issues") or [])
+                review_runs = [ra]
             else:
                 self._save_pipeline_state(pid, current_action="M7 跨模型双盲审稿（数理挑刺官 + 顶会叙事审稿官）…")
                 prompt_narrative = (
@@ -1845,10 +1947,10 @@ class ResearchPipelineManager:
                     + shared_ctx + extra_inst
                 )
                 # Check how many compliant enabled nodes exist; if >=2 run concurrently, else run sequentially
-                compliant_count = sum(1 for n in self.subagents.list_pool() if n["enabled"] and n.get("domain") != "agentrouter.org")
+                compliant_count = sum(1 for n in self.subagents.list_pool() if n["enabled"]
+                                      and (not order or n["node_id"] in order) and n.get("domain") != "agentrouter.org")
                 if compliant_count >= 2:
-                    runs_ab = self._spawn_and_wait_parallel(
-                        pid, cancel_ev,
+                    runs_ab = dispatch_parallel(
                         [
                             {
                                 "title": "[M7 盲审 A] 数理逻辑与实验挑刺官",
@@ -1881,8 +1983,7 @@ class ResearchPipelineManager:
                     )
                     ra, rb = runs_ab[0], runs_ab[1]
                 else:
-                    ra = self._spawn_and_wait_one(
-                        pid, cancel_ev,
+                    ra = dispatch(
                         title="[M7 盲审 A] 数理逻辑与实验挑刺官",
                         role="Defender",
                         prompt=prompt_defender,
@@ -1896,8 +1997,7 @@ class ResearchPipelineManager:
                         parent_id=parent_anchor_id,
                         client_source=client_source,
                     )
-                    rb = self._spawn_and_wait_one(
-                        pid, cancel_ev,
+                    rb = dispatch(
                         title="[M7 盲审 B] 顶会叙事与规范审稿官",
                         role="Reviewer",
                         prompt=prompt_narrative,
@@ -1919,25 +2019,39 @@ class ResearchPipelineManager:
                     f"---\n\n"
                     f"## Reviewer B（{rb.get('provider_name')} · {rb.get('model')}）— 叙事与规范审校\n\n{rb.get('result_text', '')}\n"
                 )
-                va = _extract_tagged_json(ra.get("result_text", ""), "REVIEW_VERDICT_JSON") or {}
-                vb = _extract_tagged_json(rb.get("result_text", ""), "REVIEW_VERDICT_JSON") or {}
-                blocking = list(dict.fromkeys([*(va.get("blocking_issues") or []), *(vb.get("blocking_issues") or [])]))
+                review_runs = [ra, rb]
 
             _write_pipeline_file(artifact_path, combined_md, boundary=ws_dir)
+            verdicts = [
+                _validated_verdict(r.get("result_text") or "", "REVIEW_VERDICT_JSON", ("pass", "revise"))
+                for r in review_runs
+            ]
+            invalid_runs = [r["id"] for r, verdict in zip(review_runs, verdicts) if verdict is None]
+            blocking = list(dict.fromkeys(issue for verdict in verdicts if verdict for issue in verdict["blocking_issues"]))
             verdict_file = pipeline_dir / "07_review_verdict.json"
             _write_pipeline_file(
                 verdict_file,
-                json.dumps({"blocking_count": len(blocking), "blocking_issues": blocking}, ensure_ascii=False, indent=2),
+                json.dumps({
+                    "blocking_count": None if invalid_runs else len(blocking),
+                    "blocking_issues": blocking,
+                    "invalid_run_ids": invalid_runs,
+                }, ensure_ascii=False, indent=2),
                 boundary=ws_dir,
             )
             artifacts["stage_outputs"]["cross_review"] = str(artifact_path)
-            gate_notes.append(f"双盲审稿发现 {len(blocking)} 项实质硬伤待精修闭环" if blocking else "双盲审稿未发现阻断性硬伤")
+            if invalid_runs:
+                warnings = True
+                gate_notes.append(f"{len(invalid_runs)} 份审稿报告缺少有效的 REVIEW_VERDICT_JSON 结论，请人工复核原报告。")
+            if blocking:
+                gate_notes.append(f"审稿发现 {len(blocking)} 项实质硬伤待精修闭环")
+            elif not invalid_runs:
+                gate_notes.append("审稿未发现阻断性硬伤")
             return {
                 "artifact_path": str(artifact_path),
                 "run_ids": step_runs,
                 "gate_notes": gate_notes,
-                "warnings": False,
-                "summary": f"已完成跨模型审稿挑刺（共识别 {len(blocking)} 项优先修复问题）。",
+                "warnings": warnings,
+                "summary": gate_notes[0] if invalid_runs else f"已完成审稿（共识别 {len(blocking)} 项优先修复问题）。",
             }
 
         # --- M4: Independent Read-Only Code & Data Audit (+ Optional Auto-Repair Loop with M3) ---
@@ -1953,8 +2067,7 @@ class ResearchPipelineManager:
             rounds = 0
             while True:
                 self._save_pipeline_state(pid, current_action=f"M4 异站只读代码与实验真值审计{'（复审）' if rounds else ''}…")
-                ra = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                ra = dispatch(
                     title=f"[M4] 代码与实验真值只读审计{' #' + str(rounds + 1) if rounds else ''}",
                     role="Auditor",
                     prompt=(
@@ -1977,20 +2090,23 @@ class ResearchPipelineManager:
                 step_runs.append(ra["id"])
                 audit_md = ra.get("result_text") or ""
                 _write_pipeline_file(artifact_path, audit_md, boundary=ws_dir)
-                verdict_obj = _extract_tagged_json(audit_md, "AUDIT_VERDICT_JSON") or {}
-                blocking = list(verdict_obj.get("blocking_issues") or [])
-                failed_audit = str(verdict_obj.get("verdict") or "").lower() == "fail" or bool(blocking)
+                verdict_obj = _validated_verdict(audit_md, "AUDIT_VERDICT_JSON", ("pass", "fail"))
+                if verdict_obj is None:
+                    warnings = True
+                    gate_notes.append("审计报告缺少有效的 AUDIT_VERDICT_JSON 结论，请人工复核原报告。")
+                    break
+                blocking = verdict_obj["blocking_issues"]
+                failed_audit = verdict_obj["verdict"] == "fail" or bool(blocking)
                 if not failed_audit or rounds >= step.get("max_repair_rounds", 0):
                     if failed_audit:
                         warnings = True
-                        gate_notes.append(f"数据审计保留 {len(blocking)} 项待人工裁决问题")
+                        gate_notes.append(f"数据审计保留 {len(blocking)} 项待人工裁决问题" if blocking else "数据审计未通过，请人工复核原报告。")
                     else:
                         gate_notes.append(f"异站只读审计通过（节点：{ra.get('provider_name')}）")
                     break
                 rounds += 1
                 self._save_pipeline_state(pid, current_action=f"M4→M3 自动触发代码返修（第 {rounds} 轮）…")
-                rfix = self._spawn_and_wait_one(
-                    pid, cancel_ev,
+                rfix = dispatch(
                     title=f"[M3 自动返修 #{rounds}] 修复审计发现的代码/实验硬伤",
                     role="Experimenter",
                     prompt=(
@@ -2015,7 +2131,7 @@ class ResearchPipelineManager:
                 "run_ids": step_runs,
                 "gate_notes": gate_notes,
                 "warnings": warnings,
-                "summary": f"已完成代码与实验数据独立审计（共执行 {rounds} 轮自动返修）。",
+                "summary": gate_notes[0] if warnings else f"已完成代码与实验数据独立审计（共执行 {rounds} 轮自动返修）。",
             }
 
         # --- M8: Revision, Typesetting Gate & Versioned Archiving ---
@@ -2030,8 +2146,7 @@ class ResearchPipelineManager:
                 f"3. 交付前确保零禁用词残留，并将本次精修逐条响应记录输出在最终回复中。\n\n"
                 + shared_ctx + extra_inst
             )
-            r = self._spawn_and_wait_one(
-                pid, cancel_ev,
+            r = dispatch(
                 title=f"[M8] 终稿返修与版面收口 · {manuscript_path.name}",
                 role="Finalizer",
                 prompt=p_fin,
@@ -2056,14 +2171,14 @@ class ResearchPipelineManager:
             elif ban_gate.get("ran"):
                 gate_notes.append("终稿术语红黑榜复检通过")
 
+            layout_note = ""
             if step.get("enable_layout_gate", True):
                 l_gate = self._run_layout_gate(ws_dir, manuscript_path, cfg)
                 rounds = 0
                 while l_gate.get("ran") and not l_gate.get("passed") and rounds < step.get("max_repair_rounds", 1):
                     rounds += 1
                     self._save_pipeline_state(pid, current_action=f"M8 版面饱满度自动微调（第 {rounds} 轮）…")
-                    rl = self._spawn_and_wait_one(
-                        pid, cancel_ev,
+                    rl = dispatch(
                         title=f"[M8 版面微调 #{rounds}] 修正页数与段落末行占宽",
                         role="Typesetter",
                         prompt=(
@@ -2082,16 +2197,18 @@ class ResearchPipelineManager:
                     )
                     step_runs.append(rl["id"])
                     l_gate = self._run_layout_gate(ws_dir, manuscript_path, cfg)
-                if l_gate.get("ran"):
-                    if l_gate["passed"]:
-                        gate_notes.append("PDF 版面与末行饱满度检查通过")
-                    else:
-                        warnings = True
-                        gate_notes.append("PDF 版面检查仍有提示项待微调")
+                if not l_gate.get("ran"):
+                    layout_note = f"PDF 版面待人工复核，{l_gate['findings_text']}。"
+                elif not l_gate["passed"]:
+                    layout_note = "PDF 版面检查仍有提示项待微调。"
+                if layout_note:
+                    warnings = True
+                gate_notes.append(layout_note or "PDF 版面与末行饱满度检查通过")
 
             archived_to = None
             if step.get("enable_version_archive", True):
-                archived_to = self._archive_manuscript_version(ws_dir, manuscript_path)
+                with self._archive_lock:
+                    archived_to = self._archive_manuscript_version(ws_dir, manuscript_path)
                 if archived_to:
                     gate_notes.append(f"已按北京日期归档最新版：{Path(archived_to).name}")
 
@@ -2103,7 +2220,7 @@ class ResearchPipelineManager:
                 "run_ids": step_runs,
                 "gate_notes": gate_notes,
                 "warnings": warnings,
-                "summary": f"已完成终稿精修与排版收口" + (f"（生成 {Path(archived_to).name}）" if archived_to else "。"),
+                "summary": (layout_note or "已完成终稿精修与排版收口。") + (f"已生成 {Path(archived_to).name}。" if archived_to else ""),
             }
 
         # --- M1 / M2 / M3 / M9 Standard Single-Module Execution ---
@@ -2117,8 +2234,7 @@ class ResearchPipelineManager:
         role_label, lead_prompt = role_map.get(mod_id, ("Worker", f"请执行模块 {meta['name']}："))
         self._save_pipeline_state(pid, current_action=f"{meta['code']} {step['title']} 执行中…")
         full_prompt = f"{lead_prompt}\n\n{shared_ctx}{extra_inst}"
-        r = self._spawn_and_wait_one(
-            pid, cancel_ev,
+        r = dispatch(
             title=f"[{meta['code']}] {step['title']}",
             role=role_label,
             prompt=full_prompt,
@@ -2133,9 +2249,10 @@ class ResearchPipelineManager:
             client_source=client_source,
         )
         step_runs.append(r["id"])
-        out_text = _read_text_safe(artifact_path, max_chars=200000) or (r.get("result_text") or "").strip()
-        _write_pipeline_file(artifact_path, out_text, boundary=ws_dir)
-        artifacts["stage_outputs"][mod_id] = str(artifact_path)
+        if mod_id != "code_experiment" or not artifact_path.is_file() or not artifact_path.stat().st_size:
+            _write_pipeline_file(artifact_path, (r.get("result_text") or "").strip(), boundary=ws_dir)
+        output_key = f"custom_task_{stage_idx + 1}_{step_index + 1}" if mod_id == "custom_task" and repeated else mod_id
+        artifacts["stage_outputs"][output_key] = str(artifact_path)
         if mod_id == "code_experiment":
             artifacts["last_code_node_id"] = r.get("node_id")
         return {
@@ -2215,10 +2332,10 @@ class ResearchPipelineManager:
         cancel_ev: threading.Event,
         done_ev: threading.Event,
     ):
-        any_warnings = False
         try:
             pipe = self.get_pipeline(pipeline_id)
             stages = pipe["stages"]
+            any_warnings = any(s.get("status") == "completed_with_warnings" for s in stages[:start_stage_idx])
             artifacts = dict(pipe["artifacts"] or {})
             artifacts.setdefault("stage_outputs", {})
             ws_dir = Path(pipe["workspace_dir"])
@@ -2250,8 +2367,8 @@ class ResearchPipelineManager:
                 if stage.get("parallel") and len(steps) > 1:
                     with ThreadPoolExecutor(max_workers=min(4, len(steps)), thread_name_prefix="stage-par") as ex:
                         futs = {
-                            ex.submit(self._execute_step, pipe, idx, st_step, artifacts, cancel_ev, None): s_i
-                            for s_i, st_step in enumerate(steps)
+                            ex.submit(self._execute_step, pipe, idx, s_i, artifacts, cancel_ev, None): s_i
+                            for s_i in range(len(steps))
                         }
                         ordered_res: list[dict | None] = [None] * len(steps)
                         errs: list[BaseException] = []
@@ -2274,8 +2391,8 @@ class ResearchPipelineManager:
                         stage_summaries.append(res["summary"])
                         stage_warn = stage_warn or bool(res.get("warnings"))
                 else:
-                    for st_step in steps:
-                        res = self._execute_step(pipe, idx, st_step, artifacts, cancel_ev, None)
+                    for s_i in range(len(steps)):
+                        res = self._execute_step(pipe, idx, s_i, artifacts, cancel_ev, None)
                         stage_run_ids.extend(res["run_ids"])
                         if res.get("artifact_path"):
                             stage_artifacts.append(res["artifact_path"])
@@ -2288,6 +2405,8 @@ class ResearchPipelineManager:
                 stage["finished_at"] = utc_now()
                 stage["run_ids"] = stage_run_ids
                 stage["artifacts"] = stage_artifacts
+                stage["outputs_after"] = dict(artifacts["stage_outputs"])
+                stage["code_node_after"] = artifacts.get("last_code_node_id")
                 stage["gate_notes"] = stage_gates
                 stage["summary"] = "；".join(stage_summaries)
 

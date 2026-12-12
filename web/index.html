@@ -150,7 +150,7 @@
             <div class="switch-tabs" role="tablist" aria-label="Subagent 调度视图">
               <button role="tab" id="sa-monitor-tab" aria-controls="sa-monitor-pane" aria-selected="true">成员监控</button>
               <button role="tab" id="sa-pipeline-tab" aria-controls="sa-pipeline-pane" aria-selected="false" tabindex="-1">科研流水线 <span id="sa-pipeline-active-badge"></span></button>
-              <button role="tab" id="sa-pool-tab" aria-controls="sa-pool-pane" aria-selected="false" tabindex="-1">公益站链接池 <span id="sa-pool-enabled-badge"></span></button>
+              <button role="tab" id="sa-pool-tab" aria-controls="sa-pool-pane" aria-selected="false" tabindex="-1">节点池 <span id="sa-pool-enabled-badge"></span></button>
               <button role="tab" id="sa-mcp-tab" aria-controls="sa-mcp-pane" aria-selected="false" tabindex="-1">客户端接入 (MCP)</button>
             </div>
             <div class="switch-connection" id="sa-live-status"></div>
@@ -202,14 +202,14 @@
           </div>
           <div role="tabpanel" id="sa-pool-pane" aria-labelledby="sa-pool-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar">
-              <h2>可选公益站与服务商链接 <span id="sa-pool-count"></span></h2>
+              <h2>App 账号与服务商节点 <span id="sa-pool-count"></span></h2>
               <div class="heading-actions">
                 <button class="button" id="sa-pool-enable-gemini-button" hidden>一键启用 Gemini 服务商</button>
                 <button class="button" id="sa-domain-policy-button">域名限制策略 <span id="sa-domain-policy-badge"></span></button>
                 <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
               </div>
             </div>
-            <div class="notice">OpenAI 节点可选择后台运行 <code>codex exec</code>，或打开可见终端运行 <code>codex</code> 并自动带入任务。Gemini 节点使用 <code>gemini</code>。可按公益站域名配置准入策略，主 Agent 派发任务时会先筛选适合该任务的站点，再按优先级调度。保存设置或勾选节点不会向公益站发起请求。</div>
+            <div class="notice">App 节点通过官方 <code>codex exec</code> 或 <code>agy</code> 在后台独立运行，使用当前登录账号的额度。请逐个勾选，在「策略」里核对模型、并发数和权限。批量启用只作用于服务商节点。科研流水线可以单独指定节点及其顺序。</div>
             <div class="switch-list" id="sa-pool-list"></div>
             <div id="sa-pool-hidden"></div>
           </div>
@@ -218,7 +218,7 @@
               <h2>通过本地 MCP 接入主力 Agent</h2>
               <button class="button" id="sa-mcp-rotate-button">重置本地 MCP 密钥</button>
             </div>
-            <div class="notice">Antigravity 和 Codex 均原生支持本地 Streamable HTTP MCP。启用后，主 Agent 可将调研、审查、代码修改或命令执行子任务异步派发给已勾选的公益站（免审批直通，受各节点最高允许权限约束），任务结束后还会触发桌面完成通知；运行期间需保持 Agent Switch 运行。</div>
+            <div class="notice">主 Agent 可通过本地 MCP 将调研、审查和代码任务派发给已勾选的 App 或服务商节点。后台任务受各节点最高允许权限约束。运行期间请保持 Agent Switch 开启。</div>
             <div class="two-columns sa-mcp-grid" id="sa-mcp-clients"></div>
             <div class="panel sa-mcp-guide" id="sa-mcp-guide"></div>
           </div>
