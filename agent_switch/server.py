@@ -561,6 +561,8 @@ class Application:
                 from_stage=data.get('from_stage'),
                 steering_note=str(data.get('steering_note') or ''),
                 writing_mode=data.get('writing_mode') or None,
+                handoff_id=data.get('handoff_id'),
+                auto_continue=data.get('auto_continue'),
                 client_source='ui',
             )
             return {'pipeline': pipe, 'research_pipelines': self.subagents.pipelines.snapshot(), 'message': f'已从阶段 {pipe["current_stage_idx"] + 1} 继续执行「{pipe["title"]}」。'}

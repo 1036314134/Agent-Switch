@@ -25,7 +25,7 @@ from .codex_terminal_runner import run_codex_terminal_direct
 from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
-from .research_pipeline import ResearchPipelineManager, normalize_node_order
+from .research_pipeline import ResearchPipelineManager, normalize_node_models, normalize_node_order
 from .subagent_isolation import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     QUARANTINE_POLICY_NOTICE,
@@ -432,6 +432,11 @@ def _cli_api_mode(protocol: str, mode, *, validate: bool = False) -> str:
 
 def _default_concurrency(_api_mode: str = "") -> int:
     return 1
+
+
+def _can_run_commands(node: dict, permission_mode: str) -> bool:
+    # agy denies command(*) in both workspace modes, regardless of the node's permission ceiling.
+    return node["api_mode"] != "antigravity_app" or permission_mode == "full_access"
 
 
 def _normalize_endpoint_url(url: str, protocol: str, allow_local: bool) -> str:
@@ -1567,6 +1572,8 @@ class SubagentManager:
         data["skills"] = _clean_skill_names(routing_obj.get("skills", []))
         data["preferred_protocol"] = routing_obj.get("preferred_protocol")
         data["node_order"] = routing_obj.get("node_order", [])
+        data["node_models"] = routing_obj.get("node_models", {})
+        data["requires_commands"] = routing_obj.get("requires_commands", False)
         verdict = data.get("status") or "pending"
         if verdict == "completed" and isinstance(parsed_iso, dict):
             vr = parsed_iso.get("verification_report") if isinstance(parsed_iso.get("verification_report"), dict) else {}
@@ -1689,6 +1696,8 @@ class SubagentManager:
             role=orig["role"],
             node_id=node_id,
             node_order=orig.get("node_order"),
+            node_models=orig.get("node_models"),
+            requires_commands=orig["requires_commands"],
             preferred_protocol=orig.get("preferred_protocol"),
             model=orig.get("model") if node_id else None,
             effort=orig.get("effort") if node_id else None,
@@ -1785,10 +1794,12 @@ class SubagentManager:
     # --- Node Selection & Concurrency Slot Control ---
 
     @staticmethod
-    def _resolve_node_model(node: dict, requested_model: str | None, *, explicit_node: bool = False) -> str:
-        """App workers accept native model names. Service nodes use their synced models."""
-        req = str(requested_model or "").strip()
-        if req and explicit_node and node.get("source_kind") == "app":
+    def _resolve_node_model(node: dict, requested_model: str | None, *, explicit_node: bool = False,
+                            node_models: dict[str, str] | None = None) -> str:
+        """Per-node pins are exact. A legacy model preference may use the site's default."""
+        pinned = node_models.get(node["node_id"]) if node_models else None
+        req = pinned or str(requested_model or "").strip()
+        if req and (explicit_node or pinned) and node.get("source_kind") == "app":
             pattern = AGY_MODEL if node["api_mode"] == "antigravity_app" else MODEL_ID
             if not pattern.fullmatch(req):
                 raise ValueError("App 模型 ID 格式无效。")
@@ -1796,6 +1807,8 @@ class SubagentManager:
         available = node.get("available_models") or [node["model"]]
         if req and MODEL_ID.fullmatch(req) and req in available:
             return req
+        if pinned:
+            raise ValueError(f"节点「{node['name']}」的指定模型「{pinned}」不在该节点已同步的模型列表中。")
         return available[0]
 
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
@@ -1804,6 +1817,7 @@ class SubagentManager:
                      prefer_exclude_nodes: set[str] | list[str] | None = None,
                      preferred_protocol: str | None = None,
                      min_permission: str = "workspace_write",
+                     requires_commands: bool = False,
                      api_mode: str | None = None,
                      task_category: str | None = None,
                      has_workspace: bool = False,
@@ -1836,6 +1850,8 @@ class SubagentManager:
                     f"节点「{node['name']}」最高允许权限为 {PERMISSION_LABELS.get(node['max_permission_mode'], node['max_permission_mode'])}，"
                     f"不足以执行 {PERMISSION_LABELS.get(min_permission, min_permission)} 任务。请在「节点池 → 策略」中调整权限。"
                 )
+            if requires_commands and not _can_run_commands(node, min_permission):
+                raise ValueError(f"节点「{node['name']}」在本任务权限下无法执行命令，请改选支持命令的节点。")
             violation = _check_node_domain_compliance(
                 node,
                 task_category=task_category,
@@ -1863,6 +1879,10 @@ class SubagentManager:
                 f"没有已启用的节点满足「{PERMISSION_LABELS.get(min_permission, min_permission)}」权限要求。"
                 "请在「Subagent 调度 → 节点池 → 策略」中调高对应节点的最高允许权限。"
             )
+        if requires_commands:
+            candidates = [n for n in candidates if _can_run_commands(n, min_permission)]
+            if not candidates:
+                raise ValueError("本任务需要执行命令，Antigravity App 在工作区权限下无法执行命令，请改选支持命令的节点。")
         compliant: list[dict] = []
         skipped_by_domain: dict[str, str] = {}
         for cand in candidates:
@@ -1923,6 +1943,7 @@ class SubagentManager:
 
     def _select_failover_node(self, *, exclude: set[str], tags: list[str] | None,
                               min_permission: str, api_mode: str, node_order: list[str] | None = None,
+                              requires_commands: bool = False,
                               compliance_kwargs: dict | None = None) -> tuple[dict | None, list[str]]:
         """Only a user-defined order authorizes switching between different CLI modes."""
         req_rank = PERMISSION_RANK.get(min_permission, 0)
@@ -1932,6 +1953,7 @@ class SubagentManager:
             and n["node_id"] not in exclude
             and (n["node_id"] in node_order if node_order else n["api_mode"] == api_mode)
             and PERMISSION_RANK.get(n.get("max_permission_mode", "none"), 0) >= req_rank
+            and (not requires_commands or _can_run_commands(n, min_permission))
         ]
         if not raw_candidates:
             return None, []
@@ -2043,6 +2065,8 @@ class SubagentManager:
 
     def spawn(self, *, title: str, prompt: str, role: str = "Worker", node_id: str | None = None,
               node_order: list[str] | None = None,
+              node_models: dict[str, str] | None = None,
+              requires_commands: bool = False,
               model: str | None = None, effort: str | None = None, tags: list[str] | None = None,
               preferred_protocol: str | None = None,
               prefer_exclude_nodes: list[str] | set[str] | None = None,
@@ -2118,10 +2142,15 @@ class SubagentManager:
 
         explicit_node = bool(node_id and str(node_id).strip())
         node_order = normalize_node_order([] if node_order is None else node_order)
+        node_models = normalize_node_models({} if node_models is None else node_models, node_order)
+        if not isinstance(requires_commands, bool):
+            raise ValueError("requires_commands 必须为布尔值。")
         if node_order and explicit_node:
             raise ValueError("不能同时指定固定节点和节点顺序。")
         cleaned_tags = _clean_tags(tags or [])
         requested_model = str(model).strip() if model and str(model).strip() else None
+        if node_models and requested_model:
+            raise ValueError("不能同时指定统一模型和各节点的模型。")
         requested_effort = str(effort).strip() if effort is not None and str(effort).strip() else None
         compliance_kwargs = {
             "task_category": norm_category,
@@ -2144,9 +2173,11 @@ class SubagentManager:
             prefer_exclude_nodes=prefer_exclude_nodes,
             preferred_protocol=norm_pref_proto,
             min_permission=permission_mode,
+            requires_commands=requires_commands,
             **compliance_kwargs,
         )
-        chosen_model = self._resolve_node_model(chosen, requested_model, explicit_node=explicit_node)
+        chosen_model = self._resolve_node_model(chosen, requested_model, explicit_node=explicit_node,
+                                                node_models=node_models)
         chosen_effort = requested_effort if requested_effort else chosen.get("effort", "")
         effective_failover = (chosen["api_mode"] != "codex_terminal") if allow_failover is None else bool(allow_failover)
 
@@ -2220,6 +2251,8 @@ class SubagentManager:
 
         routing_payload = {
             "node_order": node_order,
+            "node_models": node_models,
+            "requires_commands": requires_commands,
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
             "skills": resolved_skill_names,
@@ -2276,6 +2309,8 @@ class SubagentManager:
             kwargs=dict(
                 allow_failover=effective_failover,
                 node_order=node_order,
+                node_models=node_models,
+                requires_commands=requires_commands,
                 requested_model=requested_model,
                 requested_effort=requested_effort,
                 requested_tags=cleaned_tags,
@@ -2447,9 +2482,12 @@ class SubagentManager:
                      permission_mode: str, workspace_dir: str | None,
                      timeout_seconds: int, cancel_event: threading.Event,
                      acc_usage: dict, exec_state: dict, isolation_cfg: dict, *,
-                     skill_dirs: list[Path] | None = None) -> dict:
+                     skill_dirs: list[Path] | None = None, model_pinned: bool = False) -> dict:
         with self.store.lock:
             node = self._require_execution_node(node, permission_mode)
+            # A queued job may outlive a change to the provider's synced model list.
+            if model_pinned and node["source_kind"] != "app" and model not in node["available_models"]:
+                raise ValueError(f"节点「{node['name']}」的指定模型「{model}」已移除，已停止派发。")
             api_key = "" if node["source_kind"] == "app" else self._node_api_key(node)
         if node["source_kind"] != "app":
             validate_upstream(node["base_url"], self.allow_local)
@@ -2607,6 +2645,8 @@ class SubagentManager:
                      cancel_event: threading.Event, done_event: threading.Event, *,
                      allow_failover: bool = True,
                      node_order: list[str] | None = None,
+                     node_models: dict[str, str] | None = None,
+                     requires_commands: bool = False,
                      requested_model: str | None = None,
                      requested_effort: str | None = None,
                      requested_tags: list[str] | None = None,
@@ -2697,7 +2737,7 @@ class SubagentManager:
                         result = self._run_on_node(
                             run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
                             workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
-                            skill_dirs=skill_dirs,
+                            skill_dirs=skill_dirs, model_pinned=bool(node_models and acquired_node_id in node_models),
                         )
                         break
                     except UpstreamCallError as exc:
@@ -2711,6 +2751,7 @@ class SubagentManager:
                             tags=requested_tags,
                             min_permission=permission_mode,
                             api_mode=current_node["api_mode"],
+                            requires_commands=requires_commands,
                             compliance_kwargs=compliance_kwargs,
                         )
                         if next_node is None:
@@ -2725,7 +2766,7 @@ class SubagentManager:
                         prev_name = current_node["name"]
                         failover_source = failover_source or origin_node_name
                         tried_nodes.add(next_node["node_id"])
-                        next_model = self._resolve_node_model(next_node, requested_model, explicit_node=False)
+                        next_model = self._resolve_node_model(next_node, requested_model, node_models=node_models)
                         next_effort = requested_effort if requested_effort else next_node.get("effort", "")
                         self._add_step(
                             run_id,

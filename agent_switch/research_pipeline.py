@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ import threading
 import time
 import uuid
 
+from . import method_paper
+from .research_git import ResearchGit
 from .storage import atomic_write
 from .subagent_isolation import safe_file_token
 from .telemetry import utc_now
@@ -182,185 +185,6 @@ ATOMIC_MODULES: dict[str, dict] = {
     },
 }
 
-BUILTIN_TEMPLATES: list[dict] = [
-    {
-        "id": "preset_full_paper",
-        "name": "从零到完整论文全自动流水线",
-        "description": "文献调研 → 全文蓝图与符号表 → 代码实验 → 异站数据审计 → 串行/并发分章撰稿 → 学术制图 → 双盲挑刺 → 返修排版归档",
-        "builtin": True,
-        "default_writing_mode": "serial",
-        "stages": [
-            {
-                "stage_id": "s1_lit",
-                "title": "选题文献调研与对比矩阵",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m1", "module_id": "lit_survey", "preferred_protocol": "any", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s2_blueprint",
-                "title": "创新方案构思与全文符号蓝图",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m2", "module_id": "blueprint_spec", "preferred_protocol": "openai", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s3_exp",
-                "title": "算法代码实现与实验跑数",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m3", "module_id": "code_experiment", "preferred_protocol": "openai", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s4_audit",
-                "title": "异站只读代码与实验真值审计",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m4", "module_id": "data_audit", "preferred_protocol": "any", "max_repair_rounds": 1}],
-            },
-            {
-                "stage_id": "s5_write",
-                "title": "分章节主笔撰稿（含术语红黑榜门禁）",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m5", "module_id": "section_writer", "preferred_protocol": "any", "writing_mode": "serial", "enable_banlist_gate": True, "max_repair_rounds": 1}],
-            },
-            {
-                "stage_id": "s6_fig",
-                "title": "双轨学术制图闭环",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m6", "module_id": "figure_builder", "preferred_protocol": "gemini", "figure_mode": "three_stage", "figure_track": "data_eps", "max_repair_rounds": 1}],
-            },
-            {
-                "stage_id": "s7_review",
-                "title": "跨模型双盲审稿与理论挑刺",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m7", "module_id": "cross_review", "preferred_protocol": "any", "review_mode": "dual_blind", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s8_finalize",
-                "title": "返修定稿与满页排版归档",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m8", "module_id": "typeset_archive", "preferred_protocol": "any", "enable_layout_gate": True, "enable_version_archive": True, "max_repair_rounds": 1}],
-            },
-        ],
-    },
-    {
-        "id": "preset_exp_to_paper",
-        "name": "已有实验 → 自动成文与排版流水线",
-        "description": "适合代码与实验数据已就绪：提炼蓝图与符号表 → 核对实验真值 → 串行(可切并发)分章撰稿 → 制图 → 双盲挑刺 → 返修归档",
-        "builtin": True,
-        "default_writing_mode": "serial",
-        "stages": [
-            {
-                "stage_id": "s1_blueprint",
-                "title": "提炼全文蓝图与统一数学符号表",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m2", "module_id": "blueprint_spec", "preferred_protocol": "openai", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s2_audit",
-                "title": "核对现有代码与实验结果真值",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m4", "module_id": "data_audit", "preferred_protocol": "any", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s3_write",
-                "title": "分章节主笔撰稿（默认串行逐章精写）",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m5", "module_id": "section_writer", "preferred_protocol": "any", "writing_mode": "serial", "enable_banlist_gate": True, "max_repair_rounds": 1}],
-            },
-            {
-                "stage_id": "s4_fig",
-                "title": "实验统计图与方法插图制作",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m6", "module_id": "figure_builder", "preferred_protocol": "gemini", "figure_mode": "three_stage", "figure_track": "data_eps", "max_repair_rounds": 1}],
-            },
-            {
-                "stage_id": "s5_review",
-                "title": "跨模型双盲审稿挑刺",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m7", "module_id": "cross_review", "preferred_protocol": "any", "review_mode": "dual_blind", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s6_finalize",
-                "title": "返修收口与满页版本归档",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m8", "module_id": "typeset_archive", "preferred_protocol": "any", "enable_layout_gate": True, "enable_version_archive": True, "max_repair_rounds": 1}],
-            },
-        ],
-    },
-    {
-        "id": "preset_draft_polish",
-        "name": "论文初稿双盲挑刺与精修排版流水线",
-        "description": "适合已有初稿或审稿返修：跨模型双盲挑刺 → 定向改写与术语红黑榜清理 → 满页排版核验与按日版本归档",
-        "builtin": True,
-        "default_writing_mode": "single_pass",
-        "stages": [
-            {
-                "stage_id": "s1_review",
-                "title": "跨模型双盲审稿与理论漏洞挑刺",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m7", "module_id": "cross_review", "preferred_protocol": "any", "review_mode": "dual_blind", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s2_rewrite",
-                "title": "定向改写与术语红黑榜清零",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m5", "module_id": "section_writer", "preferred_protocol": "any", "writing_mode": "single_pass", "enable_banlist_gate": True, "max_repair_rounds": 1}],
-            },
-            {
-                "stage_id": "s3_finalize",
-                "title": "版面饱满度收口与版本归档",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m8", "module_id": "typeset_archive", "preferred_protocol": "any", "enable_layout_gate": True, "enable_version_archive": True, "max_repair_rounds": 1}],
-            },
-        ],
-    },
-    {
-        "id": "preset_code_audit",
-        "name": "实验攻坚与异站独立审计闭环",
-        "description": "实验与指标方案设计 → 编程公益站（如 AgentRouter）代码实现与跑数 → 异站只读审计（发现硬伤自动回修闭环）",
-        "builtin": True,
-        "default_writing_mode": "serial",
-        "stages": [
-            {
-                "stage_id": "s1_plan",
-                "title": "实验协议、基线与评测指标设计",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m2", "module_id": "blueprint_spec", "preferred_protocol": "openai", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s2_code",
-                "title": "算法实现与实验脚本执行",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m3", "module_id": "code_experiment", "preferred_protocol": "openai", "max_repair_rounds": 0}],
-            },
-            {
-                "stage_id": "s3_audit",
-                "title": "异站只读审计与自动返修闭环",
-                "parallel": False,
-                "checkpoint_after": False,
-                "steps": [{"step_id": "step_m4", "module_id": "data_audit", "preferred_protocol": "any", "max_repair_rounds": 1}],
-            },
-        ],
-    },
-]
-
 
 class PipelineCancelled(RuntimeError):
     pass
@@ -473,6 +297,19 @@ def normalize_node_order(value) -> list[str]:
     return order
 
 
+def normalize_node_models(value, node_order: list[str]) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("节点模型必须是节点 ID 到模型名称的映射。")
+    models = {}
+    for node_id, model in value.items():
+        if node_id not in node_order:
+            raise ValueError("指定模型的节点必须在本步骤的节点顺序中。")
+        if not isinstance(model, str) or not model.strip() or len(model) > 200:
+            raise ValueError("节点模型名称必须为 1 至 200 个字符。")
+        models[node_id] = model.strip()
+    return models
+
+
 def _validate_routes(stages: list[dict], order: list[str], enabled: set[str] | None = None):
     for stage in stages:
         for step in stage["steps"]:
@@ -519,6 +356,7 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
     if cat not in ("coding", "research", "writing", "drawing", "general"):
         cat = meta["task_category"]
     custom_instructions = str(raw.get("custom_instructions") or "").strip()[:8000]
+    order = normalize_node_order(raw.get("node_order", []))
     return {
         "step_id": step_id,
         "module_id": mod_id,
@@ -528,7 +366,8 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
         "task_category": cat,
         "permission_mode": perm,
         "preferred_protocol": pref_proto,
-        "node_order": normalize_node_order(raw.get("node_order", [])),
+        "node_order": order,
+        "node_models": normalize_node_models(raw.get("node_models", {}), order),
         "writing_mode": w_mode,
         "review_mode": r_mode,
         "figure_mode": f_mode,
@@ -541,7 +380,7 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
     }
 
 
-def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial") -> list[dict]:
+def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial", *, workflow=None) -> list[dict]:
     if not isinstance(raw_stages, list) or not raw_stages:
         raise ValueError("流水线至少需要包含 1 个阶段（Stage）。")
     if len(raw_stages) > 20:
@@ -562,7 +401,12 @@ def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "ser
             raise ValueError("单个阶段内最多支持 6 个并行步骤。")
         steps = []
         for s_item in raw_steps:
-            steps.append(_normalize_step(s_item, step_counter, default_writing_mode))
+            step = _normalize_step(s_item, step_counter, default_writing_mode)
+            # Some generic modules default to full access. Never infer it in a method-paper run.
+            if (workflow == method_paper.ID and step["permission_mode"] == "full_access"
+                    and s_item.get("permission_mode") != "full_access"):
+                raise ValueError(f"「{step['title']}」必须明确指定阶段权限，不能默认使用完全访问。")
+            steps.append(step)
             step_counter += 1
         stage_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(st.get("stage_id") or f"stage_{idx + 1}").strip())[:48] or f"stage_{idx + 1}"
         default_title = " + ".join(s["title"] for s in steps[:2]) + (" 等" if len(steps) > 2 else "")
@@ -670,23 +514,35 @@ class ResearchPipelineManager:
     def list_modules(self) -> list[dict]:
         return [dict(v) for v in ATOMIC_MODULES.values()]
 
+    @staticmethod
+    def _method_template() -> dict:
+        tpl = method_paper.template()
+        tpl["stages"] = normalize_pipeline_stages(tpl["stages"], workflow=tpl["workflow"])
+        return tpl
+
     def _custom_templates_map(self) -> dict[str, dict]:
-        raw = self.store.read().get("settings", {}).get("research_pipeline_templates")
-        return raw if isinstance(raw, dict) else {}
+        settings = self.store.read().get("settings", {})
+        raw = settings.get("research_pipeline_templates")
+        templates = dict(raw) if isinstance(raw, dict) else {}
+        if not settings.get("method_paper_removed") and method_paper.ID not in templates:
+            templates[method_paper.ID] = self._method_template()
+        return templates
 
     def list_templates(self) -> list[dict]:
-        builtins = [json.loads(json.dumps(t)) for t in BUILTIN_TEMPLATES]
         custom_map = self._custom_templates_map()
         customs: list[dict] = []
         for tid, raw in custom_map.items():
             if not isinstance(raw, dict):
                 continue
             try:
-                stages = normalize_pipeline_stages(raw.get("stages") or [], raw.get("default_writing_mode") or "serial")
+                stages = normalize_pipeline_stages(raw.get("stages") or [], raw.get("default_writing_mode") or "serial",
+                                                   workflow=raw.get("workflow"))
                 order = normalize_node_order(raw.get("node_order", []))
+                options = method_paper.options(raw, stages)
             except ValueError:
                 continue
             customs.append({
+                **options,
                 "id": tid,
                 "name": _clip(str(raw.get("name") or "自定义流水线"), 80),
                 "description": _clip(str(raw.get("description") or ""), 240),
@@ -697,7 +553,8 @@ class ResearchPipelineManager:
                 "updated_at": raw.get("updated_at"),
             })
         customs.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
-        return builtins + customs
+        customs.sort(key=lambda x: x["id"] != method_paper.ID)
+        return customs
 
     def get_template(self, template_id: str) -> dict:
         tid = str(template_id or "").strip()
@@ -710,11 +567,7 @@ class ResearchPipelineManager:
         if not isinstance(data, dict):
             raise ValueError("模板数据格式无效。")
         raw_id = str(data.get("id") or "").strip()
-        builtin_ids = {t["id"] for t in BUILTIN_TEMPLATES}
-        if raw_id in builtin_ids:
-            # Saving changes to a built-in template creates a custom copy automatically unless new id given
-            tid = "custom_" + uuid.uuid4().hex[:10]
-        elif raw_id:
+        if raw_id:
             tid = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_id)[:48]
         else:
             tid = "custom_" + uuid.uuid4().hex[:10]
@@ -725,10 +578,14 @@ class ResearchPipelineManager:
         w_mode = str(data.get("default_writing_mode") or "serial").strip().lower()
         if w_mode not in WRITING_MODES:
             raise ValueError(f"默认写作模式仅支持 {', '.join(WRITING_MODES)}。")
-        stages = normalize_pipeline_stages(data.get("stages") or [], w_mode)
+        stages = normalize_pipeline_stages(data.get("stages") or [], w_mode, workflow=data.get("workflow"))
         order = normalize_node_order(data.get("node_order", []))
         _validate_routes(stages, order)
+        opts = method_paper.options(data, stages)
+        if tid == method_paper.ID and not opts:
+            raise ValueError("方法论文模板必须保留 workflow=method_paper。")
         entry = {
+            **opts,
             "id": tid,
             "name": name,
             "description": desc,
@@ -751,14 +608,19 @@ class ResearchPipelineManager:
         tid = str(template_id or "").strip()
         if not tid:
             raise ValueError("缺少模板 ID。")
-        if any(t["id"] == tid for t in BUILTIN_TEMPLATES):
-            raise ValueError("内置预设模板不可删除；可基于它新建自定义模板。")
+
+        def remove(state):
+            settings = state["settings"]
+            settings.get("research_pipeline_templates", {}).pop(tid, None)
+            if tid == method_paper.ID:
+                settings["method_paper_removed"] = True
+
         with self.store.lock:
             customs = self._custom_templates_map()
             if tid not in customs:
                 raise ValueError("指定的自定义模板不存在。")
             name = customs[tid].get("name", tid)
-            self.store.update(lambda s: s["settings"].get("research_pipeline_templates", {}).pop(tid, None))
+            self.store.update(remove)
         self.subagents._broadcast("pipeline_templates_updated", {"template_id": tid, "deleted": True})
         return {
             "deleted": True,
@@ -809,6 +671,7 @@ class ResearchPipelineManager:
         enabled = [n for n in pool if n["enabled"]]
         return {
             "modules": self.list_modules(),
+            "method_paper_template": self._method_template(),
             "templates": self.list_templates(),
             "pipelines": self.list_pipelines(limit=40),
             "pool_summary": {
@@ -885,16 +748,27 @@ class ResearchPipelineManager:
                 tpl = self.get_template(template_id)
                 template_name = tpl["name"]
                 default_w_mode = tpl.get("default_writing_mode", "serial")
-            stages_spec = normalize_pipeline_stages(data["stages"], default_w_mode)
+            raw_stages = data["stages"]
         else:
-            tpl = self.get_template(template_id or "preset_exp_to_paper")
+            tpl = self.get_template(template_id or method_paper.ID)
             template_id = tpl["id"]
             template_name = tpl["name"]
             default_w_mode = tpl.get("default_writing_mode", "serial")
-            stages_spec = normalize_pipeline_stages(tpl["stages"], default_w_mode)
+            raw_stages = tpl["stages"]
 
+        if tpl and "workflow" in data and data["workflow"] != tpl.get("workflow"):
+            raise ValueError("运行模式与所选模板不一致。")
+        definition = {**tpl, **data}
+        stages_spec = normalize_pipeline_stages(raw_stages, default_w_mode, workflow=definition.get("workflow"))
         order = normalize_node_order(data.get("node_order", tpl.get("node_order", [])))
         _validate_routes(stages_spec, order, {n["node_id"] for n in enabled_pool})
+        options = method_paper.options(definition, stages_spec)
+        if options:
+            auto = data.get("auto_continue", client_source == "ui")
+            if not isinstance(auto, bool):
+                raise ValueError("auto_continue 必须为布尔值。")
+            options["auto_continue"] = auto
+            method_paper.validate_command_nodes(stages_spec, order, enabled_pool)
 
         writing_mode = str(data.get("writing_mode") or default_w_mode or "serial").strip().lower()
         if writing_mode not in WRITING_MODES:
@@ -917,6 +791,8 @@ class ResearchPipelineManager:
         manuscript_file = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(manuscript_file).name) or f"paper_main{ext}"
         if not manuscript_file.endswith((".tex", ".md")):
             manuscript_file += ext
+        if options and not manuscript_file.endswith(ext):
+            raise ValueError("主稿文件名的扩展名必须与所选文稿格式一致。")
 
         try:
             page_limit = int(data["page_limit"]) if data.get("page_limit") not in (None, "", 0, "0") else None
@@ -936,6 +812,8 @@ class ResearchPipelineManager:
         pipeline_id = uuid.uuid4().hex[:14]
         title = _clip(str(data.get("title") or "").strip() or f"{template_name} · {_clip(topic.splitlines()[0], 42)}", 140)
         pipeline_dir = ws_path / "working" / "pipelines" / safe_file_token(pipeline_id)
+        if options.get("git_commit"):
+            ResearchGit(ws_path, code_ws_path or ws_path, pipeline_dir)
         _write_pipeline_file(
             pipeline_dir / "00_request.json",
             json.dumps({"pipeline_id": pipeline_id, "title": title, "topic": topic, "created_at": utc_now()}, ensure_ascii=False, indent=2),
@@ -943,6 +821,7 @@ class ResearchPipelineManager:
         )
 
         config = {
+            **options,
             "node_order": order,
             "writing_mode": writing_mode,
             "language": manuscript_lang,
@@ -954,7 +833,7 @@ class ResearchPipelineManager:
             "sections": sections,
             "step_timeout_seconds": step_timeout,
             "pipeline_dir": str(pipeline_dir),
-            "banlist_script": str(data.get("banlist_script") or "").strip() or None,
+            "banlist_script": None if options else str(data.get("banlist_script") or "").strip() or None,
             "layout_script": str(data.get("layout_script") or "").strip() or None,
             "steering_notes": [],
         }
@@ -978,6 +857,8 @@ class ResearchPipelineManager:
             "stage_outputs": {},
             "last_code_node_id": None,
         }
+        if options:
+            artifacts["research"] = method_paper.initial_state()
         now = utc_now()
         with self._connect() as db:
             db.execute(
@@ -1024,6 +905,8 @@ class ResearchPipelineManager:
         steering_note: str = "",
         writing_mode: str | None = None,
         client_source: str | None = None,
+        handoff_id: str | None = None,
+        auto_continue: bool | None = None,
     ) -> dict:
         pid = str(pipeline_id or "").strip()
         with self._lock:
@@ -1035,7 +918,28 @@ class ResearchPipelineManager:
         if not stages:
             raise ValueError("该流水线没有可执行的阶段。")
 
-        if from_stage is None:
+        config = dict(pipe["config"] or {})
+        is_method = config.get("workflow") == method_paper.ID
+        if is_method:
+            if pipe["status"] not in ("awaiting_agent", "failed", "cancelled"):
+                raise ValueError("方法论文仅可继续待派发或中断的任务。")
+            state = pipe["artifacts"]["research"]
+            if state.get("limit_reached"):
+                raise ValueError("本次运行已达到轮数上限。请按需调整预算后另行启动。")
+            if pipe["status"] == "awaiting_agent":
+                if not handoff_id or handoff_id != state.get("handoff_id"):
+                    raise ValueError("请使用最新的 handoff_id 继续派发，避免重复执行。")
+            elif handoff_id:
+                raise ValueError("当前没有待派发的交接任务。")
+            start_idx = pipe["current_stage_idx"]
+            if from_stage is not None and from_stage != start_idx:
+                raise ValueError("方法论文只能从当前阶段继续，不能跳过实验或审稿。")
+            if auto_continue is not None:
+                if not isinstance(auto_continue, bool):
+                    raise ValueError("auto_continue 必须为布尔值。")
+                config["auto_continue"] = auto_continue
+            state.pop("handoff_id", None)
+        elif from_stage is None:
             if pipe["status"] == "waiting_confirm":
                 start_idx = min(int(pipe["current_stage_idx"]), len(stages) - 1)
             else:
@@ -1053,9 +957,13 @@ class ResearchPipelineManager:
             if not (0 <= start_idx < len(stages)):
                 raise ValueError(f"起始阶段编号需在 0 至 {len(stages) - 1} 之间。")
 
-        config = dict(pipe["config"] or {})
-        _validate_routes(stages[start_idx:], config.get("node_order") or [],
-                         {n["node_id"] for n in self.subagents.list_pool() if n["enabled"]})
+        enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
+        order = config.get("node_order") or []
+        _validate_routes(stages[start_idx:], order, {n["node_id"] for n in enabled_pool})
+        if is_method:
+            method_paper.options(config, stages)
+            if not state.get("experiment_pending"):
+                method_paper.validate_command_nodes([stages[start_idx]], order, enabled_pool)
         note = str(steering_note or "").strip()
         if note:
             notes = list(config.get("steering_notes") or [])
@@ -1073,28 +981,8 @@ class ResearchPipelineManager:
 
         artifacts = dict(pipe.get("artifacts") or {})
         # A rerun must not feed its old review or experiment results into earlier stages.
-        if start_idx and "outputs_after" in stages[start_idx - 1]:
-            artifacts["stage_outputs"] = dict(stages[start_idx - 1]["outputs_after"])
-            artifacts["last_code_node_id"] = stages[start_idx - 1].get("code_node_after")
-        else:
-            earlier = {step["module_id"] for st in stages[:start_idx] for step in st["steps"]}
-            artifacts["stage_outputs"] = {k: v for k, v in artifacts.get("stage_outputs", {}).items() if k in earlier}
-            if "code_experiment" not in earlier:
-                artifacts["last_code_node_id"] = None
-        if any(step["module_id"] == "typeset_archive" for st in stages[start_idx:] for step in st["steps"]):
-            artifacts.pop("versioned_manuscript_path", None)
-        for idx in range(start_idx, len(stages)):
-            if stages[idx].get("started_at"):
-                stages[idx]["attempt"] = stages[idx].get("attempt", 1) + 1
-            stages[idx].pop("outputs_after", None)
-            stages[idx].pop("code_node_after", None)
-            stages[idx]["run_ids"] = []
-            stages[idx]["artifacts"] = []
-            stages[idx]["status"] = "pending"
-            stages[idx]["started_at"] = None
-            stages[idx]["finished_at"] = None
-            stages[idx]["summary"] = ""
-            stages[idx]["gate_notes"] = []
+        if not is_method:
+            self._reset_linear_stages(stages, artifacts, start_idx)
 
         cancel_ev = threading.Event()
         done_ev = threading.Event()
@@ -1128,10 +1016,35 @@ class ResearchPipelineManager:
         worker.start()
         return self.get_pipeline(pid)
 
+    @staticmethod
+    def _reset_linear_stages(stages, artifacts, start_idx):
+        if start_idx and "outputs_after" in stages[start_idx - 1]:
+            artifacts["stage_outputs"] = dict(stages[start_idx - 1]["outputs_after"])
+            artifacts["last_code_node_id"] = stages[start_idx - 1].get("code_node_after")
+        else:
+            earlier = {step["module_id"] for st in stages[:start_idx] for step in st["steps"]}
+            artifacts["stage_outputs"] = {k: v for k, v in artifacts.get("stage_outputs", {}).items() if k in earlier}
+            if "code_experiment" not in earlier:
+                artifacts["last_code_node_id"] = None
+        if any(step["module_id"] == "typeset_archive" for st in stages[start_idx:] for step in st["steps"]):
+            artifacts.pop("versioned_manuscript_path", None)
+        for idx in range(start_idx, len(stages)):
+            if stages[idx].get("started_at"):
+                stages[idx]["attempt"] = stages[idx].get("attempt", 1) + 1
+            stages[idx].pop("outputs_after", None)
+            stages[idx].pop("code_node_after", None)
+            stages[idx]["run_ids"] = []
+            stages[idx]["artifacts"] = []
+            stages[idx]["status"] = "pending"
+            stages[idx]["started_at"] = None
+            stages[idx]["finished_at"] = None
+            stages[idx]["summary"] = ""
+            stages[idx]["gate_notes"] = []
+
     def wait_pipeline(self, pipeline_id: str, *, timeout_seconds: int = 1800) -> dict:
         pid = str(pipeline_id or "").strip()
         pipe = self.get_pipeline(pid)
-        if pipe["status"] not in PIPELINE_ACTIVE_STATUSES:
+        if pipe["status"] not in (*PIPELINE_ACTIVE_STATUSES, "awaiting_agent"):
             return pipe
         with self._lock:
             ev = self._done_events.get(pid)
@@ -1153,7 +1066,7 @@ class ResearchPipelineManager:
                 self.subagents.cancel(rid)
             except Exception:
                 pass
-        if ev is None and pipe["status"] in ("waiting_confirm", "pending", "running", "cancelling"):
+        if ev is None and pipe["status"] in ("awaiting_agent", "waiting_confirm", "pending", "running", "cancelling"):
             self._save_pipeline_state(pid, status="cancelled", current_action="已中止", finished_at=utc_now())
         return self.get_pipeline(pid)
 
@@ -1228,6 +1141,8 @@ class ResearchPipelineManager:
         workspace_dir: str,
         preferred_protocol: str = "any",
         node_order: list[str] | None = None,
+        node_models: dict[str, str] | None = None,
+        requires_commands: bool = False,
         prefer_exclude_nodes: list[str] | None = None,
         exclude_domains: list[str] | None = None,
         skills: list[str] | None = None,
@@ -1240,11 +1155,11 @@ class ResearchPipelineManager:
         safe_skills = self._filter_installed_skills(skills or [])
         spawn = partial(
             self.subagents.spawn, title=title, prompt=prompt, role=role,
-            node_order=node_order, preferred_protocol=preferred_protocol,
+            node_order=node_order, node_models=node_models, preferred_protocol=preferred_protocol,
             prefer_exclude_nodes=prefer_exclude_nodes, task_category=task_category,
             exclude_domains=exclude_domains, permission_mode=permission_mode,
             workspace_dir=workspace_dir, parent_id=parent_id, client_source=client_source,
-            timeout_seconds=timeout_seconds, output_isolation=False,
+            timeout_seconds=timeout_seconds, output_isolation=False, requires_commands=requires_commands,
         )
         try:
             run = spawn(skills=safe_skills)
@@ -1290,18 +1205,20 @@ class ResearchPipelineManager:
         specs: list[dict],
         *,
         node_order: list[str] | None = None,
+        node_models: dict[str, str] | None = None,
         timeout_seconds: int = 900,
     ) -> list[dict]:
         if not specs:
             return []
         if len(specs) == 1:
-            return [self._spawn_and_wait_one(pipeline_id, cancel_ev, timeout_seconds=timeout_seconds, node_order=node_order, **specs[0])]
+            return [self._spawn_and_wait_one(pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
+                                             node_order=node_order, node_models=node_models, **specs[0])]
         results: list[dict | None] = [None] * len(specs)
         errors: list[BaseException] = []
         with ThreadPoolExecutor(max_workers=min(4, len(specs)), thread_name_prefix="pipe-par") as pool:
             fut_map = {
                 pool.submit(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
-                            node_order=self._parallel_order(node_order, idx), **sp): idx
+                            node_order=self._parallel_order(node_order, idx), node_models=node_models, **sp): idx
                 for idx, sp in enumerate(specs)
             }
             for fut in as_completed(fut_map):
@@ -1355,6 +1272,12 @@ class ResearchPipelineManager:
         try:
             parsed = json.loads(raw_out)
             if isinstance(parsed, dict):
+                counts = parsed.get("counts")
+                if isinstance(counts, dict) and "strict" in counts:
+                    passed = (proc.returncode == parsed.get("exit_code") == 0
+                              and counts["strict"] == counts.get("incomplete") == 0
+                              and type(counts.get("scanned")) is int and counts["scanned"] > 0)
+                    return {"ran": True, "passed": passed, "findings_text": _clip(raw_out, 3000)}
                 hits = parsed.get("findings") or parsed.get("matches") or parsed.get("violations") or []
                 total = parsed.get("total_hits", parsed.get("count", len(hits) if isinstance(hits, list) else 0))
                 passed = bool(total == 0 and proc.returncode == 0)
@@ -1537,8 +1460,9 @@ class ResearchPipelineManager:
         if stage.get("parallel") and not step.get("node_order"):
             inherited_before = sum(not s.get("node_order") for s in stage["steps"][:step_index])
             order = self._parallel_order(order, inherited_before)
-        dispatch = partial(self._spawn_and_wait_one, pid, cancel_ev, node_order=order)
-        dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, node_order=order)
+        routing = {"node_order": order, "node_models": step.get("node_models")}
+        dispatch = partial(self._spawn_and_wait_one, pid, cancel_ev, **routing)
+        dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, **routing)
         ws_dir = Path(pipe["workspace_dir"])
         code_ws_dir = Path(pipe["code_workspace_dir"]) if pipe.get("code_workspace_dir") else ws_dir
         pipeline_dir = Path(cfg["pipeline_dir"])
@@ -2325,6 +2249,255 @@ class ResearchPipelineManager:
             )
         return body + "\n"
 
+    @staticmethod
+    def _research_json(path: Path, root: Path) -> dict:
+        _reject_linked_ancestors(path, stop=root)
+        if not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise ValueError(f"未找到有效的实验凭据或超过 1 MiB：{path}")
+        with path.open("rb") as stream:
+            data = json.loads(stream.read(1024 * 1024 + 1).decode("utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError(f"实验凭据须为 JSON 对象：{path}")
+        return data
+
+    def _await_experiment(self, pipe, code, cancel_ev):
+        cfg, state = pipe["config"], pipe["artifacts"]["research"]
+        folder = method_paper.experiment_dir(code, state)
+        event = folder / "event.json"
+        latest = folder / "latest.json"
+        # Only read the external supervisor's receipts. Never run probe_argv from the workspace.
+        while state["experiment_pending"] == "monitor":
+            if cancel_ev.is_set() or self._closing:
+                raise PipelineCancelled()
+            _reject_linked_ancestors(folder, stop=code)
+            if event.exists():
+                evidence = self._research_json(event, code)
+                if evidence.get("run_id") != state["run_id"] or not evidence.get("event_id"):
+                    raise ValueError("监督事件缺少事件标识或与本轮运行标识不符。")
+                if not evidence.get("acknowledged"):
+                    if evidence.get("state") != "complete":
+                        raise ValueError(f"实验监督报告 {evidence.get('state')}，请核对作业后恢复监督。")
+                    state["event_id"] = evidence["event_id"]
+                    break
+            snapshot = self._research_json(latest, code)
+            if snapshot.get("run_id") != state["run_id"]:
+                raise ValueError("监督快照不属于本轮实验。")
+            if time.time() - latest.stat().st_mtime > cfg["monitor_minutes"] * 60 * 3 + 180:
+                raise ValueError("实验监督快照已连续三个检查周期未更新，请核对监视器后续接。")
+            # The supervisor performs the actual probe at monitor_minutes intervals.
+            cancel_ev.wait(5)
+        path = folder / "scores.json"
+        scores = self._research_json(path, code)
+        state.update(rank=method_paper.rank_scores(scores, state), scores_path=str(path),
+                     scores_sha256=method_paper.scores_digest(scores))
+        state.pop("experiment_pending")
+        state["history"][-1]["decision"] = "ready"
+        state["history"][-1]["rank"] = state["rank"]
+        state["history"][-1]["summary"] += f" 验证集综合排名第 {state['rank']}。"
+        pipe["stages"][1]["artifacts"].append(str(path))
+
+    def _check_paper_files(self, pipe, result, idx):
+        workspace = Path(pipe["workspace_dir"])
+        manuscript = Path(pipe["artifacts"]["manuscript_path"])
+        _reject_linked_ancestors(manuscript, stop=workspace)
+        if not manuscript.is_file() or not _read_text_safe(manuscript, 512).strip():
+            raise ValueError(f"未找到有效主稿：{manuscript}")
+        figures = result.get("figures")
+        if not isinstance(figures, list) or not figures:
+            raise ValueError("请提供论文实际使用的图文件清单 figures。")
+        verified = []
+        for name in figures:
+            if not isinstance(name, str) or not name.strip() or Path(name).anchor or ".." in Path(name).parts:
+                raise ValueError("图文件必须使用论文工作区内的相对路径。")
+            target = workspace / name
+            _reject_linked_ancestors(target, stop=workspace)
+            if (target.suffix.lower() not in (".eps", ".pdf", ".png", ".svg", ".jpg", ".jpeg", ".webp", ".tif", ".tiff")
+                    or target == manuscript.with_suffix(".pdf") or not target.is_file() or not target.stat().st_size):
+                raise ValueError(f"未找到有效的论文图文件：{target}")
+            verified.append(str(target))
+        pipe["artifacts"]["figures"] = verified
+        if idx == 6:
+            gate = self._run_banlist_gate(manuscript, pipe["config"])
+            if not gate.get("ran"):
+                raise ValueError("未能执行定稿术语检查，请检查 paper-workflow 和本机 Python。")
+            if not gate.get("passed"):
+                raise ValueError("定稿术语检查未通过。" + gate.get("findings_text", "")[:300])
+            if manuscript.suffix.lower() == ".tex":
+                pdf = manuscript.with_suffix(".pdf")
+                _reject_linked_ancestors(pdf, stop=workspace)
+                if not pdf.is_file() or not pdf.stat().st_size or pdf.stat().st_mtime_ns < manuscript.stat().st_mtime_ns:
+                    raise ValueError("定稿缺少与主稿一致的最新 PDF。")
+                pipe["artifacts"]["pdf_path"] = str(pdf)
+
+    def _method_task(self, pipe, idx, code, cancel_ev):
+        cfg, artifacts = pipe["config"], pipe["artifacts"]
+        state, stage = artifacts["research"], pipe["stages"][idx]
+        step, ws = stage["steps"][0], Path(pipe["workspace_dir"])
+        pid = pipe["id"]
+        git = None
+        if cfg["git_commit"] and step["permission_mode"] != "workspace_read":
+            git = ResearchGit(ws, code, Path(cfg["pipeline_dir"]), baseline=state.get("git_baseline"))
+            if "git_baseline" not in state:
+                state["git_baseline"] = git.baseline()
+                self._save_pipeline_state(pid, artifacts_json=artifacts)
+        if idx >= 2:
+            scores = self._research_json(Path(state["scores_path"]), code)
+            if method_paper.scores_digest(scores) != state["scores_sha256"]:
+                raise ValueError("本轮实验结果在验收后发生变化，请核对原始结果。")
+        if idx >= 4 and state.get("writing_stage") != idx:
+            manuscript = Path(artifacts["manuscript_path"])
+            _reject_linked_ancestors(manuscript, stop=ws)
+            if hashlib.sha256(manuscript.read_bytes()).hexdigest() != state["paper_sha256"]:
+                raise ValueError("主稿在两次任务间被修改，请核对已审核版本。")
+        if idx in (5, 6):
+            state["writing_stage"] = idx
+            self._save_pipeline_state(pid, artifacts_json=artifacts)
+        skills = ["paper-workflow"]
+        if idx in (0, 4):
+            skills.append("academic-research-suite")
+        if idx in (3, 5, 6):
+            skills.append("scientific-visualization")
+        order = step["node_order"] or cfg["node_order"]
+        avoid = []
+        if not order and idx in (2, 4):
+            avoid = [state["history"][-1].get("node_id")]
+        run = self._spawn_and_wait_one(
+            pid, cancel_ev, title=f"科研 {idx + 1}/7 · {stage['title']}", role=stage["stage_id"],
+            prompt=method_paper.task_prompt(pipe, idx), task_category=step["task_category"],
+            permission_mode=step["permission_mode"], workspace_dir=str(code if idx in (1, 2) else ws),
+            preferred_protocol=step["preferred_protocol"], node_order=order, prefer_exclude_nodes=avoid,
+            requires_commands=idx in (1, 3, 5, 6),
+            exclude_domains=ATOMIC_MODULES[step["module_id"]]["auto_exclude_domains"],
+            node_models=step["node_models"], skills=skills, timeout_seconds=cfg["step_timeout_seconds"],
+            client_source=pipe["client_source"],
+        )
+        if cancel_ev.is_set() or self._closing:
+            raise PipelineCancelled()
+        raw = run.get("result_text") or ""
+        result = _extract_tagged_json(raw, "RESEARCH_RESULT")
+        decision, summary, files = method_paper.decode_result(result, idx)
+        if idx == 0:
+            state["protocol"] = result["protocol"]
+        if idx == 2:
+            scores = self._research_json(Path(state["scores_path"]), code)
+            rank = method_paper.rank_scores(scores, state)
+            if (method_paper.scores_digest(scores) != state["scores_sha256"]
+                    or type(result.get("rank")) is not int or result["rank"] != rank or state["rank"] != rank
+                    or (decision == "first") != (rank == 1)):
+                raise ValueError("评估结论与实际综合排名不一致。")
+        if idx in (3, 6):
+            self._check_paper_files(pipe, result, idx)
+        if idx >= 3:
+            scores = self._research_json(Path(state["scores_path"]), code)
+            if method_paper.scores_digest(scores) != state["scores_sha256"]:
+                raise ValueError("任务执行期间实验结果发生变化，请核对原始结果。")
+            manuscript = Path(artifacts["manuscript_path"])
+            _reject_linked_ancestors(manuscript, stop=ws)
+            digest = hashlib.sha256(manuscript.read_bytes()).hexdigest()
+            if idx == 4 and digest != state["paper_sha256"]:
+                raise ValueError("审稿期间主稿发生变化，请重新核对版本。")
+            if idx == 5 and (files or digest != state["paper_sha256"]):
+                state["accepted"] = False
+            state["paper_sha256"] = digest
+        round_no = method_paper.round_number(idx, state)
+        sequence = len(state["history"]) + 1
+        path = Path(cfg["pipeline_dir"]) / f"{sequence:03d}_{stage['stage_id']}_{uuid.uuid4().hex[:8]}.md"
+        _write_pipeline_file(path, raw, boundary=ws)
+        title = f"research: {method_paper.STAGES[idx][1]} · 第 {round_no} 轮 ({pid})"
+        commits = git.commit(title, files) if git else []
+        state.pop("git_baseline", None)
+        state.pop("writing_stage", None)
+        stage["run_ids"].append(run["id"])
+        stage["artifacts"].append(str(path))
+        state["history"].append({
+            "stage": idx + 1, "round": round_no, "sequence": sequence, "decision": decision,
+            "summary": summary, "path": str(path), "commits": commits, "run_id": run["id"],
+            "node_id": run.get("node_id"), "model": run.get("model"),
+        })
+        if idx == 1:
+            state["experiment_pending"] = decision
+            if decision == "monitor":
+                state["phase"] = f"实验第 {round_no} 轮 · 静默监督，每 {cfg['monitor_minutes']} 分钟检查"
+            self._save_pipeline_state(pid, stages_json=pipe["stages"], artifacts_json=artifacts,
+                                      current_action=state["phase"])
+
+    def _run_method_paper(self, pipe, idx, cancel_ev):
+        pid, cfg, stages = pipe["id"], pipe["config"], pipe["stages"]
+        artifacts = pipe["artifacts"]
+        state = artifacts["research"]
+        ws = Path(pipe["workspace_dir"])
+        code = Path(pipe["code_workspace_dir"] or ws)
+        while True:
+            if cancel_ev.is_set() or self._closing:
+                raise PipelineCancelled()
+            stage = stages[idx]
+            if state.get("active_stage") != idx:
+                if idx in (1, 4):
+                    kind = "experiment" if idx == 1 else "review"
+                    count = state[f"{kind}_round"]
+                    state[f"{kind}_round"] += 1
+                    if idx == 1:
+                        state["run_id"] = f"{pid}_exp_{count + 1}"
+                        state.pop("event_id", None)
+                state["active_stage"] = idx
+            if not state.get("experiment_pending"):
+                state["phase"] = stage["title"]
+            stage.update(status="running", started_at=utc_now(), finished_at=None, summary="")
+            self._save_pipeline_state(pid, current_stage_idx=idx, current_action=state["phase"],
+                                      stages_json=stages, artifacts_json=artifacts)
+            if not state.get("experiment_pending"):
+                self._method_task(pipe, idx, code, cancel_ev)
+            if idx == 1:
+                self._await_experiment(pipe, code, cancel_ev)
+            last = state["history"][-1]
+            stage.update(status="completed", finished_at=utc_now(), summary=last["summary"])
+            state.pop("active_stage", None)
+            following = method_paper.next_stage(idx, last["decision"], state)
+            done = following is None
+            if not done:
+                idx = following
+                stages[idx].update(status="pending", summary="", started_at=None, finished_at=None)
+            state["phase"] = "已定稿" if done else stages[idx]["title"]
+            action = state["phase"]
+            status = "completed" if done else "running"
+            error = None
+            if not done and idx in (1, 4):
+                kind, label = ("experiment", "实验") if idx == 1 else ("review", "审稿")
+                count = state[f"{kind}_round"]
+                if count >= cfg[f"max_{kind}_rounds"]:
+                    state["limit_reached"] = True
+                    status = "failed"
+                    action = state["phase"] = f"已达到 {count} 轮{label}上限"
+                    error = f"{action}，保留已有成果，未定稿。调整预算后可另行启动。"
+            if status == "running" and not cfg["auto_continue"]:
+                state["handoff_id"] = uuid.uuid4().hex
+                status = "awaiting_agent"
+                action = f"等待主 Agent 派发第 {idx + 1} 阶段 · {state['phase']}"
+            if cancel_ev.is_set() or self._closing:
+                # Persist a completed task before honouring cancellation at the dispatch boundary.
+                state.pop("handoff_id", None)
+                self._save_pipeline_state(pid, current_stage_idx=idx, stages_json=stages, artifacts_json=artifacts)
+                raise PipelineCancelled()
+            _write_pipeline_file(
+                Path(cfg["pipeline_dir"]) / "pipeline_manifest.json",
+                json.dumps({"pipeline_id": pid, "updated_at": utc_now(), "artifacts": artifacts,
+                            "stages": stages}, ensure_ascii=False, indent=2), boundary=ws,
+            )
+            self._save_pipeline_state(pid, status=status, current_action=action, current_stage_idx=idx,
+                                      stages_json=stages, artifacts_json=artifacts, error_message=error,
+                                      finished_at=utc_now() if done or error else None)
+            if done:
+                self._notify_complete(pipe)
+            if status != "running":
+                return
+
+    def _notify_complete(self, pipe):
+        if self.subagents.get_settings().get("notify_on_complete") and callable(self.subagents._on_notify):
+            try:
+                self.subagents._on_notify("科研流水线已完成", f"「{pipe['title']}」已完成全部 {len(pipe['stages'])} 个阶段。")
+            except Exception:
+                pass
+
     def _run_pipeline_worker(
         self,
         pipeline_id: str,
@@ -2334,6 +2507,9 @@ class ResearchPipelineManager:
     ):
         try:
             pipe = self.get_pipeline(pipeline_id)
+            if pipe["config"].get("workflow") == method_paper.ID:
+                self._run_method_paper(pipe, start_stage_idx, cancel_ev)
+                return
             stages = pipe["stages"]
             any_warnings = any(s.get("status") == "completed_with_warnings" for s in stages[:start_stage_idx])
             artifacts = dict(pipe["artifacts"] or {})
@@ -2457,11 +2633,7 @@ class ResearchPipelineManager:
                 artifacts_json=artifacts,
                 finished_at=utc_now(),
             )
-            if self.subagents.get_settings().get("notify_on_complete") and callable(self.subagents._on_notify):
-                try:
-                    self.subagents._on_notify("科研流水线已完成", f"「{pipe['title']}」已完成全部 {len(stages)} 个阶段。")
-                except Exception:
-                    pass
+            self._notify_complete(pipe)
 
         except PipelineCancelled:
             pipe_now = self.get_pipeline(pipeline_id)

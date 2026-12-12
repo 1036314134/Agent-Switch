@@ -20,12 +20,12 @@ Agent Switch 使用 pywebview 的 Windows 原生窗口和 WebView2 渲染中文�
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-desktop.txt
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 2.1.0"
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 2.2.1"
 # 同时生成可分发的 ZIP
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 2.1.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 2.2.1" -Zip
 ```
 
-依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，此版本输出为 `dist\Agent Switch 2.1.0\Agent Switch.exe`；ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 2.1.0.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
+依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，此版本输出为 `dist\Agent Switch 2.2.1\Agent Switch.exe`；ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 2.2.1.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
 
 目录版保留明确的资源位置和依赖文件，便于检查和更新。PyInstaller 将 Python 解释器一同打包。界面从 `web/index.html`、`web/app.js`、`web/style.css`、`web/browser-connect.html`、`web/browser-connect.js` 与两个图标文件收集，不扫描仓库中的运行数据。构建脚本将整个 `browser-extension/agentrouter` 复制到便携包根目录的同名位置，供 Chrome 加载连接组件。构建发布步骤拒绝含 `state.json`、`auth.json`、DPAPI 文件或用量数据库的产物。依赖随附的许可文本收集在 `_internal/third_party_licenses` 中；项目图标由 `scripts/make-icon.py` 按双箭头几何生成。[PyInstaller spec 文件说明](https://pyinstaller.org/en/stable/spec-files.html)。
 

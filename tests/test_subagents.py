@@ -1026,6 +1026,121 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(done_fb["failover_from"], "AnyrouterSite")
         self.assertFalse(self.app.subagents._find_node(any_nid)["healthy"])
 
+    def test_pipeline_step_model_pins_survive_failover_retry_and_template_reload(self):
+        manager = self.app.subagents
+        order = []
+        for name, protocol in (("First", "openai"), ("Second", "gemini")):
+            ep = manager.save_endpoint({
+                "name": name, "protocol": protocol, "base_url": self.upstream.origin, "api_key": "test",
+                "model": "default", "extra_models": [name + "-pinned"], "max_permission_mode": "workspace_read",
+            })["endpoint"]
+            order.append("endpoint:" + ep["id"])
+        pins = dict(zip(order, ["First-pinned", "Second-pinned"]))
+        tpl = manager.pipelines.save_template({"name": "pinned", "stages": [{
+            "module_id": "custom_task", "permission_mode": "workspace_read",
+            "node_order": order, "node_models": pins,
+        }]})["template"]
+        self.assertEqual(manager.pipelines.get_template(tpl["id"])["stages"][0]["steps"][0]["node_models"], pins)
+        with (patch("agent_switch.subagents.run_codex_cli_direct") as first,
+              patch("agent_switch.subagents.run_gemini_cli_direct") as second):
+            first.return_value = {"failed": True, "http_status": 502, "error_message": "temporary failure"}
+            second.return_value = {"text": "ok", "http_status": 200}
+            pipe = manager.pipelines.start_pipeline({
+                "topic": "test", "workspace_dir": str(self.workspace), "template_id": tpl["id"],
+            })
+            done = manager.pipelines.wait_pipeline(pipe["id"], timeout_seconds=10)
+            self.assertEqual(done["status"], "completed", done.get("error_message"))
+            run = manager.get_run(done["child_run_ids"][0])
+            self.assertEqual(run["node_models"], pins)
+            self.assertEqual(run["node_id"], order[1])
+            self.assertEqual(first.call_args.kwargs["model"], pins[order[0]])
+            self.assertEqual(second.call_args.kwargs["model"], pins[order[1]])
+            manager.clear_cooldown(order[0])
+            first.return_value = {"text": "ok", "http_status": 200}
+            retry = manager.retry_run(run["id"])["run"]
+            self.assertEqual(manager.wait([retry["id"]], timeout_seconds=10)[0]["status"], "completed")
+            self.assertEqual(first.call_count, 2)
+            self.assertEqual(first.call_args.kwargs["model"], pins[order[0]])
+            self.assertEqual(manager._find_node(order[0])["model"], "default")
+
+    def test_node_model_pins_reject_invalid_or_removed_models_without_substitution(self):
+        manager = self.app.subagents
+        ep = manager.save_endpoint({
+            "name": "Pinned", "base_url": self.upstream.origin, "api_key": "test",
+            "model": "default", "extra_models": ["pinned"], "max_permission_mode": "workspace_read",
+        })["endpoint"]
+        nid = "endpoint:" + ep["id"]
+        args = dict(title="test", prompt="test", permission_mode="workspace_read", node_order=[nid])
+        with patch("agent_switch.subagents.run_codex_cli_direct") as cli:
+            for pins in ([nid], {"outside": "default"}, {nid: ""}, {nid: 123}, {nid: "unlisted"}):
+                with self.subTest(pins=pins), self.assertRaises(ValueError):
+                    manager.spawn(**args, node_models=pins)
+            with self.assertRaises(ValueError):
+                manager.spawn(**args, node_models={nid: "pinned"}, model="default")
+            with manager._sched_cond:
+                manager._cooldowns[nid] = time.monotonic() + 60
+            run = manager.spawn(**args, node_models={nid: "pinned"})
+            manager.save_endpoint({"id": ep["id"], "extra_models": []})
+            manager.clear_cooldown(nid)
+            done = manager.wait([run["id"]], timeout_seconds=10)[0]
+            self.assertEqual(done["status"], "failed")
+            self.assertIn("pinned", done["error_message"])
+            with self.assertRaisesRegex(ValueError, "pinned"):
+                manager.retry_run(run["id"])
+            cli.assert_not_called()
+
+    def test_command_tasks_skip_restricted_app_through_failover_and_retry(self):
+        manager = self.app.subagents
+        manager.app_commands = {"antigravity": [sys.executable]}
+        app = "app:antigravity"
+        manager.update_pool_node({"node_id": app, "enabled": True, "max_permission_mode": "full_access"})
+        args = dict(title="test", prompt="test", requires_commands=True, workspace_dir=str(self.workspace))
+        with (patch("agent_switch.subagents.run_agy_direct", return_value={"text": "ok"}) as agy,
+              patch("agent_switch.subagents.run_codex_cli_direct") as cli):
+            for mode in ("workspace_read", "workspace_write"):
+                for route in ({"node_id": app}, {"node_order": [app]}, {}):
+                    with self.subTest(mode=mode, route=route), self.assertRaisesRegex(ValueError, "执行命令"):
+                        manager.spawn(**args, permission_mode=mode, **route)
+            order = [app]
+            for name in ("first", "second"):
+                ep = manager.save_endpoint({
+                    "name": name, "base_url": self.upstream.origin, "api_key": "test",
+                    "model": "default", "max_permission_mode": "workspace_write",
+                })["endpoint"]
+                order.append("endpoint:" + ep["id"])
+            cli.side_effect = [{"failed": True, "http_status": 502}, {"text": "ok"}, {"text": "ok"}]
+            original = manager.spawn(**args, permission_mode="workspace_write", node_order=order)
+            self.assertEqual(original["node_id"], order[1])
+            done = manager.wait([original["id"]], timeout_seconds=10)[0]
+            self.assertEqual(done["status"], "completed", done.get("error_message"))
+            self.assertEqual(done["node_id"], order[2])
+            self.assertEqual(done["node_order"], order)
+            manager.clear_cooldown(order[1])
+            retry = manager.retry_run(original["id"])["run"]
+            self.assertTrue(retry["requires_commands"])
+            self.assertEqual(retry["node_id"], order[1])
+            self.assertEqual(manager.wait([retry["id"]], timeout_seconds=10)[0]["status"], "completed")
+            agy.assert_not_called()
+            self.assertTrue(all(c.kwargs["permission_mode"] == "workspace_write" for c in cli.call_args_list))
+            full = manager.spawn(**args, permission_mode="full_access", node_order=order)
+            self.assertEqual(manager.wait([full["id"]], timeout_seconds=10)[0]["status"], "completed")
+            agy.assert_called_once()
+
+    def test_ordered_app_accepts_a_native_model_pin_without_changing_defaults(self):
+        manager = self.app.subagents
+        manager.app_commands = {"antigravity": [sys.executable]}
+        nid = "app:antigravity"
+        manager.update_pool_node({"node_id": nid, "enabled": True, "max_permission_mode": "workspace_read"})
+        default = manager._find_node(nid)["model"]
+        args = dict(title="test", prompt="test", permission_mode="workspace_read", node_order=[nid])
+        with patch("agent_switch.subagents.run_agy_direct", return_value={"text": "ok"}) as cli:
+            with self.assertRaisesRegex(ValueError, "模型"):
+                manager.spawn(**args, node_models={nid: "unexpected\nargument"})
+            run = manager.spawn(**args, node_models={nid: "Test Model (High)"})
+            self.assertEqual(manager.wait([run["id"]], timeout_seconds=10)[0]["status"], "completed")
+            self.assertEqual(cli.call_args.kwargs["model"], "Test Model (High)")
+            self.assertEqual(manager._find_node(nid)["model"], default)
+
     def test_domain_restriction_policies_suitability_routing_mcp_injection_and_failover_guard(self):
         from agent_switch.subagents import UpstreamCallError
 

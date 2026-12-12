@@ -177,11 +177,11 @@
           <div role="tabpanel" id="sa-pipeline-pane" aria-labelledby="sa-pipeline-tab" tabindex="0" hidden>
             <div class="switch-pane-toolbar">
               <div>
-                <h2>模块化科研与自动成文流水线</h2>
-                <p class="muted" id="sa-pipeline-pool-banner">基于八大原子科研模块（文献、蓝图、实验、异站审计、串/并行撰稿、双轨制图、双盲挑刺、满页排版归档）自由拼装。</p>
+                <h2>科研流水线</h2>
+                <p class="muted" id="sa-pipeline-pool-banner">为每个阶段分配节点、模型和优先顺序。</p>
               </div>
               <div class="heading-actions">
-                <button class="button" id="sa-pipeline-enable-gemini-button" hidden>一键启用 Gemini 节点</button>
+                <button class="button" id="sa-pipeline-new-method-button" hidden>＋ 新建方法论文流水线</button>
                 <button class="button" id="sa-pipeline-new-tpl-button">＋ 新建自定义流水线</button>
                 <button class="button primary" id="sa-pipeline-start-button">▶ 启动科研流水线</button>
               </div>
@@ -204,12 +204,11 @@
             <div class="switch-pane-toolbar">
               <h2>App 账号与服务商节点 <span id="sa-pool-count"></span></h2>
               <div class="heading-actions">
-                <button class="button" id="sa-pool-enable-gemini-button" hidden>一键启用 Gemini 服务商</button>
                 <button class="button" id="sa-domain-policy-button">域名限制策略 <span id="sa-domain-policy-badge"></span></button>
                 <button class="button" id="sa-pool-add-button">＋ 添加独立公益站</button>
               </div>
             </div>
-            <div class="notice">App 节点通过官方 <code>codex exec</code> 或 <code>agy</code> 在后台独立运行，使用当前登录账号的额度。请逐个勾选，在「策略」里核对模型、并发数和权限。批量启用只作用于服务商节点。科研流水线可以单独指定节点及其顺序。</div>
+            <div class="notice">App 节点通过官方 <code>codex exec</code> 或 <code>agy</code> 在后台独立运行，使用当前登录账号的额度。请逐个勾选，在「策略」里核对模型、并发数和权限。科研流水线可以为每个步骤指定节点、模型和优先顺序。</div>
             <div class="switch-list" id="sa-pool-list"></div>
             <div id="sa-pool-hidden"></div>
           </div>

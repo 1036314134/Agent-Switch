@@ -400,7 +400,7 @@ class ResearchPipelineTests(unittest.TestCase):
         self.assertEqual(resumed["completed_stages"], 3)
         self.assertTrue((self.paper_ws / "paper_main.tex").is_file())
 
-    def test_template_crud_protection_and_arbitrary_stage_rerun(self):
+    def test_template_crud_and_arbitrary_stage_rerun(self):
         self.app.subagents.save_endpoint({
             "name": "FastNode", "protocol": "openai", "api_mode": "codex_cli",
             "base_url": self.upstream.origin, "model": "gpt-6.1-sol", "api_key": "sk-fast",
@@ -409,11 +409,18 @@ class ResearchPipelineTests(unittest.TestCase):
         plist, is_err = self._mcp_tool("pipeline_list", {})
         self.assertFalse(is_err)
         self.assertGreaterEqual(len(plist["modules"]), 8)
-        self.assertGreaterEqual(len(plist["templates"]), 4)
-
-        # Built-in template cannot be deleted
-        with self.assertRaisesRegex(ValueError, "内置预设模板不可删除"):
-            self.app.subagents.pipelines.delete_template("preset_full_paper")
+        self.assertEqual([t["id"] for t in plist["templates"]], ["method_paper"])
+        method = plist["templates"][0]
+        self.assertFalse(method["builtin"])
+        self.assertEqual(len(method["stages"]), 7)
+        pm = self.app.subagents.pipelines
+        saved = pm.save_template({**method, "name": "改名", "max_review_rounds": 4})
+        self.assertEqual(saved["template"]["id"], "method_paper")
+        self.assertEqual(pm.get_template("method_paper")["max_review_rounds"], 4)
+        self.assertEqual(pm.delete_template("method_paper")["templates"], [])
+        self.assertEqual(pm.list_templates(), [])
+        with self.assertRaisesRegex(ValueError, "未找到"):
+            pm.get_template("preset_full_paper")
 
         # Save & delete custom template via HTTP API
         code, saved = self._api("/api/subagents/pipelines/template/save", {
@@ -426,6 +433,9 @@ class ResearchPipelineTests(unittest.TestCase):
         })
         self.assertEqual(code, 200)
         cid = saved["template"]["id"]
+        self.assertEqual([t["id"] for t in pm.list_templates()], [cid])
+        pm.save_template(plist["method_paper_template"])
+        self.assertEqual([t["id"] for t in pm.list_templates()], ["method_paper", cid])
 
         code, started = self._api("/api/subagents/pipelines/start", {
             "template_id": cid,

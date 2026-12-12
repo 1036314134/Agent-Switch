@@ -67,6 +67,8 @@ emit("step_update", step_update={"step_type": "agent_response", "state": "ACTIVE
 if mode == "exit":
     sys.exit(0)
 tool = "write_to_file" if mode == "write" else "view_file"
+if mode == "write" and Path.cwd().is_relative_to(root.resolve()):
+    Path("paper.md").write_text("Revised", encoding="utf-8")
 info = {"name": tool, "output": "private tool transcript"}
 if mode == "deny":
     info["error"] = {"type": "PERMISSION_DENIED", "message": "access blocked"}
@@ -157,11 +159,16 @@ class AgyRunnerTests(unittest.TestCase):
 
     def test_permissions_and_explicit_model_effort(self):
         effects = []
+        manuscript = self.workspace / "paper.md"
+        manuscript.write_text("Draft", encoding="utf-8")
         result = self.run_cli("write", permission_mode="workspace_write", model="gemini-4-neon", effort="high",
                               on_side_effect=lambda: effects.append(True))
         self.assertFalse(result["failed"], result)
         self.assertEqual(effects, [True])
         rec = self.capture("write")
+        self.assertEqual(Path(rec["cwd"]), self.workspace.resolve())
+        self.assertFalse(Path(rec["home"]).exists())
+        self.assertEqual(manuscript.read_text(encoding="utf-8"), "Revised")
         denied = rec["settings"]["permissions"]["deny"]
         self.assertNotIn("write_file(*)", denied)
         self.assertIn("command(*)", denied)

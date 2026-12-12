@@ -49,15 +49,33 @@ def _mcp_tools(subagents=None) -> list[dict]:
             "Ordered node IDs from subagent_list_pool, e.g. ['app:codex', 'app:antigravity']. "
             "If nonempty, only these nodes may receive work or failover. Parallel siblings start on "
             "successive nodes. Omit to inherit the template order, or use [] for automatic routing. "
-            "Each stages[].steps[] may set node_order to an ordered subset."
+            "Each stages[].steps[] may set node_order to an ordered subset and node_models "
+            "to a map from selected node IDs to exact model IDs. Unpinned nodes use pool defaults."
         ),
     }
+    method_options = {
+        "workflow": {
+            "type": "string", "enum": ["method_paper"],
+            "description": (
+                "Preserve when cloning method_paper. Stages 1, 3, 5 are read-only. Stages 2, 4, 6, 7 require commands "
+                "and default to workspace_write. Only with explicit user authorization for that stage, set its step "
+                "permission_mode to full_access and node_order to ['app:antigravity'] for exclusive Antigravity execution. "
+                "The node must already allow full_access. Saved permissions apply to future runs of that template."
+            ),
+        },
+        "max_experiment_rounds": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Includes supplemental runs. Default 5."},
+        "max_review_rounds": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 3."},
+        "monitor_minutes": {"type": "integer", "minimum": 1, "maximum": 1440, "description": "Local experiment supervisor interval, default 30."},
+        "git_commit": {"type": "boolean", "description": "Commit declared code and text changes locally after each successful writing task. Default true for method_paper. Requires authorization and Git workspaces. Never pushes."},
+    }
+    auto_continue = {"type": "boolean", "description": "method_paper only. Set true to delegate further dispatch to Agent Switch locally. Default false for MCP, returning to you after each task."}
     permission = {
         "type": "string",
         "enum": ["workspace_read", "workspace_write", "full_access"],
         "description": (
             "workspace_read runs native CLI read-only sandbox (Codex `-s read-only`, Gemini `--approval-mode plan`) for safe parallel review/audit. "
-            "workspace_write requires workspace_dir (Codex workspace-write sandbox; Gemini auto_edit). "
+            "workspace_write edits real files in workspace_dir without copying the repository or rolling back on failure. "
+            "Antigravity App cannot run commands in either workspace mode. "
             "full_access executes commands and accesses files with the current user's permissions without interactive approval."
         ),
     }
@@ -166,7 +184,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "wait": {"type": "boolean", "description": "If true (default), silently wait at 0 token cost until completion and return result immediately. Set false ONLY when dispatching multiple tasks before a single subagent_wait barrier."},
                     "timeout_seconds": {"type": "integer", "description": "Per-step execution timeout in seconds (15-3600, default 600)."},
                     "allow_failover": {"type": "boolean", "description": "Switch to the next healthy compliant site if the chosen site's model fails (default true for background CLI modes)."},
-                    "output_isolation": {"type": "boolean", "description": "Enable output summary contract & local quarantine (set false when full text response is needed directly)."},
+                    "output_isolation": {"type": "boolean", "description": "Summarize outputs and quarantine logs locally. This does not isolate workspace edits. Set false to return the full response."},
                     "baseline_assumptions": {"type": "array", "items": {"type": "string"}, "description": "Baseline assumptions/invariants the subagent must preserve or explicitly report in assumption_changes."},
                     "allowed_paths": {"type": "array", "items": {"type": "string"}, "description": "Expected paths relative to workspace_dir for the Git change audit."},
                     "verification_commands": {"type": "array", "items": {"type": "string"}, "description": "Local commands to run after completion, with output saved on disk. Both permission_mode and the node's max_permission_mode must be full_access."},
@@ -281,8 +299,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
             "description": (
                 "List the 9 modular Research & Paper Automation building blocks (M1 lit_survey, M2 blueprint_spec, "
                 "M3 code_experiment, M4 data_audit, M5 section_writer [supports serial / parallel / single_pass], "
-                "M6 figure_builder, M7 cross_review, M8 typeset_archive, M9 custom_task), all built-in and custom pipeline templates, "
-                "and current OpenAI/Gemini pool readiness."
+                "M6 figure_builder, M7 cross_review, M8 typeset_archive, M9 custom_task), editable templates, "
+                "the method_paper_template factory (use pipeline_save_template to restore if deleted), and node readiness."
             ),
             "inputSchema": {"type": "object", "properties": {}, "required": []},
         },
@@ -293,6 +311,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Optional template ID when updating a custom template."},
+                    **method_options,
                     "name": {"type": "string", "description": "Template display name."},
                     "node_order": node_order,
                     "description": {"type": "string", "description": "Short description of the workflow."},
@@ -305,21 +324,25 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "pipeline_run",
             "description": (
-                "Start an end-to-end or custom modular research/paper pipeline across enabled App and site nodes. "
-                "Supports `writing_mode='serial'` (default, sequential chapter drafting suitable even for 1 writing node), "
-                "`'parallel'` (skeleton-first then multi-site concurrent chapter drafting), or `'single_pass'`. "
-                "Keep `wait=true` (default) to silently suspend at 0 main-agent token cost until the pipeline finishes or hits a user checkpoint."
+                "Launch method_paper after agreeing on a research direction, or use custom stages. "
+                "For method_paper, you are the lead. Keep wait=true. On awaiting_agent inspect last_result and dispatch "
+                "the proposed next stage via pipeline_resume with handoff_id and steering_note, without waiting for a human. "
+                "If still running, use pipeline_status(wait=true). The workflow iterates experiments until first overall, "
+                "then drafts figures and paper, reviews, revises (including more experiments) and finalizes. "
+                "Method templates default to local Git commits. Use git_commit=false if not authorized."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Optional pipeline run title."},
                     "node_order": node_order,
-                    "template_id": {"type": "string", "description": "Preset or custom template ID (e.g. 'preset_exp_to_paper', 'preset_full_paper', 'preset_draft_polish', 'preset_code_audit')."},
+                    **method_options,
+                    "auto_continue": auto_continue,
+                    "template_id": {"type": "string", "description": "Template ID from pipeline_list. Defaults to method_paper when no stages supplied."},
                     "stages": {"type": "array", "items": {"type": "object"}, "description": "Optional inline custom stages overriding template_id."},
                     "topic": {"type": "string", "description": "Core research question, paper topic, key claims, and specific requirements."},
-                    "workspace_dir": {"type": "string", "description": "Absolute path to the outer paper workspace directory."},
-                    "code_workspace_dir": {"type": "string", "description": "Optional absolute path to the inner Git code/experiment repository."},
+                    "workspace_dir": {"type": "string", "description": "Absolute path to the paper workspace. Changes are made directly in the supplied directories even with git_commit=false."},
+                    "code_workspace_dir": {"type": "string", "description": "Optional absolute path to the code/experiment repository. Defaults to workspace_dir."},
                     "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Section drafting mode for M5 ('serial' by default)."},
                     "language": {"type": "string", "enum": ["en", "zh", "bilingual"], "description": "Target manuscript language (default 'en')."},
                     "manuscript_format": {"type": "string", "enum": ["latex", "markdown"], "description": "Target manuscript format (default 'latex')."},
@@ -337,7 +360,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
         },
         {
             "name": "pipeline_status",
-            "description": "Inspect one pipeline (`pipeline_id`) or recent pipelines. Set `wait=true` with `pipeline_id` to continue zero-token silent waiting on an active pipeline.",
+            "description": "Inspect one or recent pipelines. Set wait=true with pipeline_id to suspend until the next handoff or completion. On awaiting_agent continue with pipeline_resume.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -350,11 +373,13 @@ def _mcp_tools(subagents=None) -> list[dict]:
         },
         {
             "name": "pipeline_resume",
-            "description": "Resume a checkpoint-paused, failed, or completed pipeline from its paused stage or any specified `from_stage` (0-based index), reusing all earlier stage artifacts.",
+            "description": "Dispatch the next method_paper task using the latest handoff_id and your steering_note. Keep wait=true, repeat on awaiting_agent. Method papers resume at the current stage only. Custom linear workflows may also restart from a chosen stage.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "pipeline_id": {"type": "string", "description": "Pipeline ID to resume."},
+                    "handoff_id": {"type": "string", "description": "Required for awaiting_agent. Use the latest handoff ID exactly once."},
+                    "auto_continue": auto_continue,
                     "from_stage": {"type": "integer", "description": "Optional 0-based stage index to restart from."},
                     "steering_note": {"type": "string", "description": "Optional author feedback or adjustment instructions for downstream stages."},
                     "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Optional override for M5 writing mode on remaining stages."},
@@ -844,6 +869,11 @@ class SubagentMCP:
 
     def _dedup_or_create_runs(self, client_source: str, tool_name: str, args: dict, creator) -> tuple[list[dict], bool]:
         """Prevent duplicate subagent creation when an MCP HTTP client retries an in-flight spawn/batch POST."""
+        def lookup(rid):
+            if tool_name == "pipeline_run":
+                return self.subagents.pipelines.get_pipeline(rid)
+            return self.subagents.get_run(rid, include_steps=False)
+
         fp = self._spawn_fingerprint(client_source, tool_name, args)
         now_mono = time.monotonic()
         wait_inflight: threading.Event | None = None
@@ -862,12 +892,12 @@ class SubagentMCP:
                     live_runs: list[dict] = []
                     for rid in existing["run_ids"]:
                         try:
-                            live_runs.append(self.subagents.get_run(rid, include_steps=False))
+                            live_runs.append(lookup(rid))
                         except ValueError:
                             live_runs = []
                             break
                     any_active = any(
-                        r["status"] in ("pending", "queued", "running", "waiting", "cancelling")
+                        r["status"] in ("pending", "queued", "running", "waiting", "cancelling", "awaiting_agent")
                         for r in live_runs
                     )
                     recently_created = (now_mono - existing["created_mono"]) < SPAWN_DEDUP_RECENT_WINDOW_SEC
@@ -886,7 +916,7 @@ class SubagentMCP:
                 raise ValueError("相同的派发请求仍在处理中，请稍后查看成员监控。")
             if existing["error"] is not None:
                 raise ValueError(str(existing["error"])) from existing["error"]
-            return [self.subagents.get_run(rid, include_steps=False) for rid in existing["run_ids"]], True
+            return [lookup(rid) for rid in existing["run_ids"]], True
 
         try:
             created_runs = creator()
@@ -903,6 +933,34 @@ class SubagentMCP:
             slot["ready"] = True
             slot["event"].set()
         return created_runs, False
+
+    @staticmethod
+    def _pipeline_reply(pipe: dict) -> dict:
+        """Use compact handoffs so long waits do not replay the whole project into the lead's context."""
+        active = pipe["status"] in ("pending", "running", "cancelling")
+        pid = pipe["id"]
+        if pipe["config"].get("workflow") == "method_paper":
+            state = pipe["artifacts"]["research"]
+            out = {k: pipe[k] for k in ("id", "status", "current_action", "current_stage_idx",
+                                        "completed_stages", "stage_count", "error_message")}
+            out.update({k: state[k] for k in ("experiment_round", "review_round", "rank", "scores_path", "handoff_id")
+                        if k in state})
+            out["artifacts"] = {k: pipe["artifacts"][k] for k in ("pipeline_dir", "manuscript_path", "pdf_path", "figures")
+                                if k in pipe["artifacts"]}
+            if state["history"] and not active:
+                out["last_result"] = state["history"][-1]
+            if pipe["status"] == "awaiting_agent":
+                out["next_stage"] = pipe["stages"][pipe["current_stage_idx"]]["title"]
+                out["resume_hint"] = (
+                    f"Review last_result and assign next_stage without waiting for a human. Call pipeline_resume("
+                    f"pipeline_id='{pid}', handoff_id='{state['handoff_id']}', steering_note='...', wait=true)."
+                )
+        else:
+            out = dict(pipe)
+        out["all_done"] = not active and pipe["status"] != "awaiting_agent"
+        if active:
+            out["resume_hint"] = f"Still running. Continue silent waiting via pipeline_status(pipeline_id='{pid}', wait=true)."
+        return out
 
     def _dispatch_tool(self, name: str, args: dict, client_source: str) -> tuple[dict, bool]:
         args = args if isinstance(args, dict) else {}
@@ -1130,7 +1188,9 @@ class SubagentMCP:
                 return _compact_run(run, include_result=False), False
 
             if name == "pipeline_list":
-                return self.subagents.pipelines.snapshot(), False
+                listing = self.subagents.pipelines.snapshot()
+                listing["pipelines"] = [self._pipeline_reply(p) for p in listing["pipelines"]]
+                return listing, False
 
             if name == "pipeline_save_template":
                 res = self.subagents.pipelines.save_template(args)
@@ -1138,15 +1198,15 @@ class SubagentMCP:
 
             if name == "pipeline_run":
                 wait = args.get("wait", True)
-                pipe = self.subagents.pipelines.start_pipeline(args, client_source=client_source)
+                created, _ = self._dedup_or_create_runs(
+                    client_source, name, args,
+                    lambda: [self.subagents.pipelines.start_pipeline(args, client_source=client_source)],
+                )
+                pipe = created[0]
                 if wait:
                     wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
                     pipe = self.subagents.pipelines.wait_pipeline(pipe["id"], timeout_seconds=wait_sec)
-                done = pipe["status"] not in ("pending", "running", "cancelling")
-                out_p = {**pipe, "all_done": done}
-                if not done:
-                    out_p["resume_hint"] = f"Pipeline is running in background; call pipeline_status(pipeline_id='{pipe['id']}', wait=true) to continue silent waiting."
-                return out_p, pipe["status"] == "failed"
+                return self._pipeline_reply(pipe), pipe["status"] == "failed"
 
             if name == "pipeline_status":
                 pid = str(args.get("pipeline_id") or "").strip()
@@ -1156,14 +1216,10 @@ class SubagentMCP:
                         pipe = self.subagents.pipelines.wait_pipeline(pid, timeout_seconds=wait_sec)
                     else:
                         pipe = self.subagents.pipelines.get_pipeline(pid)
-                    done = pipe["status"] not in ("pending", "running", "cancelling")
-                    out_ps = {**pipe, "all_done": done}
-                    if not done and args.get("wait", False):
-                        out_ps["resume_hint"] = f"Pipeline still running; call pipeline_status(pipeline_id='{pid}', wait=true) again to continue silent wait."
-                    return out_ps, False
+                    return self._pipeline_reply(pipe), False
                 pipes = self.subagents.pipelines.list_pipelines(limit=20)
                 active_n = sum(1 for p in pipes if p["status"] in ("pending", "running", "cancelling"))
-                return {"active_count": active_n, "pipelines": pipes}, False
+                return {"active_count": active_n, "pipelines": [self._pipeline_reply(p) for p in pipes]}, False
 
             if name == "pipeline_resume":
                 pid = str(args.get("pipeline_id") or "").strip()
@@ -1173,20 +1229,18 @@ class SubagentMCP:
                     from_stage=args.get("from_stage"),
                     steering_note=str(args.get("steering_note") or ""),
                     writing_mode=args.get("writing_mode"),
+                    handoff_id=args.get("handoff_id"),
+                    auto_continue=args.get("auto_continue"),
                     client_source=client_source,
                 )
                 if wait:
                     wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
                     pipe = self.subagents.pipelines.wait_pipeline(pid, timeout_seconds=wait_sec)
-                done = pipe["status"] not in ("pending", "running", "cancelling")
-                out_pr = {**pipe, "all_done": done}
-                if not done:
-                    out_pr["resume_hint"] = f"Pipeline is running; call pipeline_status(pipeline_id='{pid}', wait=true) to continue silent waiting."
-                return out_pr, pipe["status"] == "failed"
+                return self._pipeline_reply(pipe), pipe["status"] == "failed"
 
             if name == "pipeline_cancel":
                 pipe = self.subagents.pipelines.cancel_pipeline(str(args.get("pipeline_id") or ""))
-                return pipe, False
+                return self._pipeline_reply(pipe), False
 
             return {"error": f"Unknown tool: {name}"}, True
         except Exception as exc:

@@ -78,7 +78,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $projectRoot 'requirements-desktop.txt') -Destination (Join-Path $bundle 'requirements-desktop.txt')
     $bundleDocs = Assert-WorkspacePath (Join-Path $bundle 'docs')
     New-Item -ItemType Directory -Path $bundleDocs -Force | Out-Null
-    foreach ($document in @('desktop.md', 'research.md', 'version-control.md')) {
+    foreach ($document in @('desktop.md', 'research.md', 'version-control.md', 'method-paper.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot ('docs\' + $document)) -Destination (Join-Path $bundleDocs $document)
     }
 
