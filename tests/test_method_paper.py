@@ -22,6 +22,22 @@ PROTOCOL = {"method": "new", "benchmark": "fixture", "metric": "error",
 AGY = "app:antigravity"
 
 
+def run_method_stages(manager, request, *, first_only=False):
+    """Act as the lead in workflow tests. Every additional stage requires a fresh handoff."""
+    pid = manager.start_pipeline(request)["id"]
+    seen = set()
+    for _ in range(24):
+        pipe = manager.wait_pipeline(pid, timeout_seconds=30)
+        if pipe["status"] != "awaiting_agent" or first_only:
+            return pipe
+        handoff = pipe["artifacts"]["research"]["handoff_id"]
+        if handoff in seen:
+            raise AssertionError("repeated handoff")
+        seen.add(handoff)
+        manager.resume_pipeline(pid, handoff_id=handoff)
+    raise AssertionError("unexpected number of stages")
+
+
 class MethodPaperTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -74,7 +90,9 @@ class MethodPaperTests(unittest.TestCase):
             self.folder = folder
             self.run_id = run
             self.write_scores(3 if self.decisions and self.decisions[0] == "improve" else self.score)
-            (folder / "latest.json").write_text(json.dumps({"run_id": run}), "utf-8")
+            (folder / "latest.json").write_text(json.dumps({"run_id": run, "snapshot": {
+                "state": "running", "stage": "evaluation", "counts": {"done": 7, "total": 10},
+                "detail": "Checking", "unrelated": "private"}}), "utf-8")
             if self.event:
                 self.write_event(self.event)
         if stage == 3:
@@ -100,9 +118,8 @@ class MethodPaperTests(unittest.TestCase):
             "run_id": self.run_id, "event_id": "event1", "state": value,
         }), encoding="utf-8")
 
-    def execute(self, **overrides):
-        start = self.pm.start_pipeline({**self.request, **overrides})
-        return self.pm.wait_pipeline(start["id"], timeout_seconds=30)
+    def execute(self, *, first_only=False, **overrides):
+        return run_method_stages(self.pm, {**self.request, **overrides}, first_only=first_only)
 
     def _enable_antigravity(self, limit="full_access"):
         self.agents.app_commands = {"antigravity": [sys.executable]}
@@ -161,7 +178,7 @@ class MethodPaperTests(unittest.TestCase):
             self.pm.start_pipeline({**self.request, "stages": stages})
         self.agents.update_pool_node({"node_id": AGY, "max_permission_mode": "full_access"})
         self.decisions = ["feasible"]
-        pipe = self.execute(stages=stages, node_order=[AGY, self.node], auto_continue=False)
+        pipe = self.execute(stages=stages, node_order=[AGY, self.node], first_only=True)
         self.assertEqual(pipe["status"], "awaiting_agent", pipe["error_message"])
         handoff = pipe["artifacts"]["research"]["handoff_id"]
         self.agents.update_pool_node({"node_id": AGY, "max_permission_mode": "workspace_write"})
@@ -197,8 +214,11 @@ class MethodPaperTests(unittest.TestCase):
         self.assertTrue(all(Path(h["path"]).is_file() for h in state["history"]))
         self.pm._run_banlist_gate.assert_called_once()
 
-    def test_mcp_wait_handoff_replay_guard_and_local_takeover(self):
+    def test_mcp_wait_handoff_replay_guard_and_lead_only_resume(self):
         self.decisions = ["feasible", "ready", "first", "draft", "accept", "revised", "final"]
+        opened = self.pm.research.open({**self.request, "goal": "Verify"}, "codex")
+        credentials = {k: opened[k] for k in ("task_id", "lead_key")}
+        self.request.update(credentials)
         plan, err = self.mcp._dispatch_tool("pipeline_run", self.request, "codex")
         self.assertFalse(err, plan)
         self.assertEqual(plan["status"], "awaiting_agent")
@@ -207,7 +227,7 @@ class MethodPaperTests(unittest.TestCase):
         self.assertEqual(self.calls, [1])
         duplicate, _ = self.mcp._dispatch_tool("pipeline_run", self.request, "codex")
         self.assertEqual(plan["id"], duplicate["id"])
-        resume = {"pipeline_id": plan["id"], "handoff_id": plan["handoff_id"], "steering_note": "reuse seed 57"}
+        resume = {**credentials, "pipeline_id": plan["id"], "handoff_id": plan["handoff_id"], "steering_note": "reuse seed 57"}
         _, error = self.mcp._dispatch_tool("pipeline_resume", {**resume, "from_stage": 6}, "codex")
         self.assertTrue(error)
         next_task, err = self.mcp._dispatch_tool("pipeline_resume", resume, "codex")
@@ -221,7 +241,13 @@ class MethodPaperTests(unittest.TestCase):
         done, err = self.mcp._dispatch_tool("pipeline_resume", {
             **resume, "handoff_id": next_task["handoff_id"], "auto_continue": True,
         }, "codex")
-        self.assertFalse(err, done)
+        self.assertTrue(err)
+        done = next_task
+        for _ in range(5):
+            done, err = self.mcp._dispatch_tool("pipeline_resume", {
+                **resume, "handoff_id": done["handoff_id"],
+            }, "codex")
+            self.assertFalse(err, done)
         self.assertTrue(done["all_done"])
         self.assertEqual(done["status"], "completed")
         self.assertEqual(self.calls, list(range(1, 8)))
@@ -247,7 +273,7 @@ class MethodPaperTests(unittest.TestCase):
         self.assertIn("interrupted", result["error_message"])
         self.assertEqual(self.calls, [1, 2])
         self.write_event("complete")
-        self.pm.resume_pipeline(result["id"], auto_continue=False)
+        self.pm.resume_pipeline(result["id"])
         done = self.pm.wait_pipeline(result["id"], timeout_seconds=10)
         self.assertEqual(done["status"], "awaiting_agent", done["error_message"])
         self.assertEqual(done["artifacts"]["research"]["experiment_round"], 1)
@@ -261,13 +287,19 @@ class MethodPaperTests(unittest.TestCase):
     def test_cancellation_during_silent_supervision(self):
         self.event = None
         self.decisions = ["feasible", "monitor"]
-        pid = self.pm.start_pipeline(self.request)["id"]
+        pid = self.execute(first_only=True)["id"]
+        handoff = self.pm.get_pipeline(pid)["artifacts"]["research"]["handoff_id"]
+        self.pm.resume_pipeline(pid, handoff_id=handoff)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if self.pm.get_pipeline(pid)["artifacts"]["research"].get("experiment_pending"):
+            if self.pm.get_pipeline(pid)["artifacts"]["research"].get("monitor"):
                 break
             time.sleep(.05)
-        self.assertEqual(self.pm.get_pipeline(pid)["artifacts"]["research"]["experiment_pending"], "monitor")
+        state = self.pm.get_pipeline(pid)["artifacts"]["research"]
+        self.assertEqual(state["experiment_pending"], "monitor")
+        self.assertEqual(state["monitor"]["counts"], {"done": 7, "total": 10})
+        self.assertEqual(state["monitor"]["stage"], "evaluation")
+        self.assertNotIn("unrelated", state["monitor"])
         self.pm.cancel_pipeline(pid)
         self.assertEqual(self.pm.wait_pipeline(pid, timeout_seconds=10)["status"], "cancelled")
         self.assertEqual(self.calls, [1, 2])
@@ -297,7 +329,7 @@ class MethodPaperTests(unittest.TestCase):
                 method_paper.rank_scores({**obj, **changes}, state)
 
     def test_settings_and_workflow_boundaries(self):
-        for data in ({"max_review_rounds": 0}, {"git_commit": "false"}, {"monitor_minutes": -1},
+        for data in ({"auto_continue": True}, {"max_review_rounds": 0}, {"git_commit": "false"}, {"monitor_minutes": -1},
                      {"workflow": "custom"}, {"stages": [{"module_id": "custom_task"}]},
                      {"max_experiment_rounds": 101}, {"git_commit": True}):
             with self.subTest(data=data), self.assertRaises(ValueError):

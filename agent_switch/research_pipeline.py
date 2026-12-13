@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from . import method_paper, paper_assets
+from . import method_paper, paper_assets, research_tasks
 from .research_git import ResearchGit
 from .storage import atomic_write
 from .subagent_isolation import safe_file_token
@@ -349,10 +349,13 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
         repair_rounds = max(0, min(3, int(raw.get("max_repair_rounds", 0))))
     except (TypeError, ValueError):
         raise ValueError("自动返修轮数必须是 0 至 3 的整数。") from None
-    perm = str(raw.get("permission_mode") or meta["default_permission"]).strip()
-    if perm not in ("workspace_read", "workspace_write", "full_access"):
-        perm = meta["default_permission"]
-    cat = str(raw.get("task_category") or meta["task_category"]).strip().lower()
+    assignment = research_tasks.task_type(mod_id, raw.get("task_type"))
+    _, category, permission = research_tasks.TYPES[assignment]
+    typed = mod_id == "custom_task" and raw.get("task_type")
+    perm = str(raw.get("permission_mode", permission if typed else meta["default_permission"])).strip()
+    if perm not in research_tasks.PERMISSIONS:
+        raise ValueError("请检查步骤权限，须为工作区只读、工作区修改或完全访问。")
+    cat = str(raw.get("task_category") or (category if typed else meta["task_category"])).strip().lower()
     if cat not in ("coding", "research", "writing", "drawing", "general"):
         cat = meta["task_category"]
     custom_instructions = str(raw.get("custom_instructions") or "").strip()[:8000]
@@ -360,6 +363,7 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
     return {
         "step_id": step_id,
         "module_id": mod_id,
+        "task_type": assignment,
         "module_code": meta["code"],
         "module_name": meta["name"],
         "title": title,
@@ -471,6 +475,7 @@ class ResearchPipelineManager:
         self._active_child_runs: dict[str, set[str]] = {}
         self._closing = False
         self._init_db()
+        self.research = research_tasks.ResearchTasks(self)
 
     def _connect(self) -> sqlite3.Connection:
         return self.subagents._connect()
@@ -503,7 +508,7 @@ class ResearchPipelineManager:
             """)
             db.execute(
                 """UPDATE pipelines SET status='failed', current_action='进程已重启，流水线中止（可从当前阶段断点续跑）',
-                   error_message=COALESCE(error_message, '本地服务已重启，流水线已暂停，可点击断点重跑继续。'),
+                   error_message=COALESCE(error_message, '本地服务已重启，请由主 Agent 核对已完成的工作后接续。'),
                    finished_at=COALESCE(finished_at, ?)
                    WHERE status IN ('pending', 'running', 'cancelling')""",
                 (utc_now(),),
@@ -666,6 +671,20 @@ class ResearchPipelineManager:
             rows = db.execute("SELECT * FROM pipelines ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [self._row_to_pipeline(r) for r in rows]
 
+    def summaries(self, task_id=None):
+        # Keep the dashboard independent of the last-40 detailed pipeline cache.
+        query = """SELECT id, title, status, current_action, current_stage_idx, created_at, finished_at,
+                   error_message, client_source, json_extract(config_json, '$.task_id') AS task_id,
+                   json_array_length(stages_json) AS stage_count,
+                   json_extract(artifacts_json, '$.research.experiment_pending') AS experiment_pending
+                   FROM pipelines WHERE json_valid(config_json) AND json_valid(stages_json)
+                   AND json_valid(artifacts_json)"""
+        if task_id:
+            query += " AND json_extract(config_json, '$.task_id')=?"
+        with self._connect() as db:
+            rows = db.execute(query + " ORDER BY created_at DESC, rowid DESC", (task_id,) if task_id else ()).fetchall()
+        return [dict(row) for row in rows]
+
     def snapshot(self) -> dict:
         pool = self.subagents.list_pool(include_hidden=False)
         enabled = [n for n in pool if n["enabled"]]
@@ -674,6 +693,8 @@ class ResearchPipelineManager:
             "method_paper_template": self._method_template(),
             "templates": self.list_templates(),
             "pipelines": self.list_pipelines(limit=40),
+            "research": self.research.snapshot(),
+            "summaries": self.summaries(),
             "pool_summary": {
                 "total_nodes": len(pool),
                 "enabled_nodes": len(enabled),
@@ -684,7 +705,7 @@ class ResearchPipelineManager:
             },
         }
 
-    def _save_pipeline_state(self, pipeline_id: str, **fields):
+    def _save_pipeline_state(self, pipeline_id: str, *, only_busy=False, **fields):
         if not fields:
             return
         serialized = {}
@@ -695,11 +716,13 @@ class ResearchPipelineManager:
                 serialized[k] = v
         cols = ", ".join(f"{k}=?" for k in serialized)
         vals = list(serialized.values()) + [pipeline_id]
+        guard = " AND status IN ('pending','running','cancelling')" if only_busy else ""
         with self._connect() as db:
-            db.execute(f"UPDATE pipelines SET {cols} WHERE id=?", vals)
+            db.execute(f"UPDATE pipelines SET {cols} WHERE id=?{guard}", vals)
             row = db.execute("SELECT * FROM pipelines WHERE id=?", (pipeline_id,)).fetchone()
         if row:
             self.subagents._broadcast("pipeline_updated", self._row_to_pipeline(row))
+            self.research.signal()
 
     def _validate_workspace_path(self, raw_path: str | None, *, required: bool, label: str) -> Path | None:
         text = str(raw_path or "").strip()
@@ -723,9 +746,15 @@ class ResearchPipelineManager:
 
     # --- Start, Resume, Wait, Cancel, Delete ---
 
-    def start_pipeline(self, data: dict, *, client_source: str = "ui") -> dict:
+    def start_pipeline(self, data: dict, *, client_source: str = "internal") -> dict:
+        if client_source == "ui":
+            raise ValueError("科研流水线仅由主 Agent 发起。")
         if not isinstance(data, dict):
             raise ValueError("流水线启动参数无效。")
+        if "stages" in data and (not isinstance(data["stages"], list) or not data["stages"]):
+            raise ValueError("自定义流水线必须提供非空阶段列表。")
+        if data.get("auto_continue"):
+            raise ValueError("本地自动推进已停用，请由主 Agent 逐次交接。")
         enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
         if not enabled_pool:
             raise ValueError("Subagent 调度池中尚无已启用的节点，请先勾选至少一个可用节点。")
@@ -761,9 +790,23 @@ class ResearchPipelineManager:
         definition = {**tpl, **data}
         stages_spec = normalize_pipeline_stages(raw_stages, default_w_mode, workflow=definition.get("workflow"))
         order = normalize_node_order(data.get("node_order", tpl.get("node_order", [])))
+        template_order = tpl.get("node_order") or []
+        if template_order:
+            if not order or not set(order).issubset(template_order):
+                raise ValueError("本次节点必须在模板允许的范围内。")
+        if tpl and data.get("stages") and data.get("task_id"):
+            raise ValueError("请使用保存的模板或单独提供临时阶段，不可覆盖模板步骤。")
         options = method_paper.options(definition, stages_spec)
         options.update(method_paper.launch_options(data, bool(options)))
         existing = options.get("start_mode") == "existing"
+        for index, stage in enumerate(stages_spec):
+            if existing and index in (1, 2) and not method_paper.can_experiment(options):
+                continue
+            for step in stage["steps"]:
+                if definition.get("workflow") == method_paper.ID and index == 5:
+                    step["task_type"] = "writing"
+                policy = self.research.policy(step["task_type"])
+                research_tasks.route(step, order, policy, inherited=bool(tpl and data.get("task_id")))
         required = stages_spec
         if existing:
             for stage, title in zip(stages_spec, method_paper.TAKEOVER_TITLES):
@@ -776,10 +819,6 @@ class ResearchPipelineManager:
                     _validate_routes(stages_spec[1:3], order)
         _validate_routes(required, order, {n["node_id"] for n in enabled_pool})
         if options:
-            auto = data.get("auto_continue", client_source == "ui")
-            if not isinstance(auto, bool):
-                raise ValueError("auto_continue 必须为布尔值。")
-            options["auto_continue"] = auto
             method_paper.validate_command_nodes(required, order, enabled_pool)
 
         writing_mode = str(data.get("writing_mode") or default_w_mode or "serial").strip().lower()
@@ -845,6 +884,7 @@ class ResearchPipelineManager:
         config = {
             **options,
             "node_order": order,
+            "task_id": data.get("task_id"),
             "writing_mode": writing_mode,
             "language": manuscript_lang,
             "manuscript_format": manuscript_format,
@@ -917,6 +957,7 @@ class ResearchPipelineManager:
 
         pipe_obj = self.get_pipeline(pipeline_id)
         self.subagents._broadcast("pipeline_updated", pipe_obj)
+        self.research.signal()
         worker = threading.Thread(
             target=self._run_pipeline_worker,
             args=(pipeline_id, 0, cancel_ev, done_ev),
@@ -935,8 +976,9 @@ class ResearchPipelineManager:
         writing_mode: str | None = None,
         client_source: str | None = None,
         handoff_id: str | None = None,
-        auto_continue: bool | None = None,
     ) -> dict:
+        if client_source == "ui":
+            raise ValueError("科研流水线仅由主 Agent 接续。")
         pid = str(pipeline_id or "").strip()
         with self._lock:
             if pid in self._active_pipelines:
@@ -963,11 +1005,14 @@ class ResearchPipelineManager:
             start_idx = pipe["current_stage_idx"]
             if from_stage is not None and from_stage != start_idx:
                 raise ValueError("方法论文只能从当前阶段继续，不能跳过实验或审稿。")
-            if auto_continue is not None:
-                if not isinstance(auto_continue, bool):
-                    raise ValueError("auto_continue 必须为布尔值。")
-                config["auto_continue"] = auto_continue
             state.pop("handoff_id", None)
+        elif pipe["status"] == "awaiting_agent":
+            if not handoff_id or handoff_id != pipe["artifacts"].get("handoff_id") or from_stage is not None:
+                raise ValueError("请使用最新 handoff_id 接续当前阶段，不能跳过交接。")
+            pipe["artifacts"].pop("handoff_id", None)
+            start_idx = pipe["current_stage_idx"]
+        elif handoff_id:
+            raise ValueError("当前没有待派发的交接任务。")
         elif from_stage is None:
             if pipe["status"] == "waiting_confirm":
                 start_idx = min(int(pipe["current_stage_idx"]), len(stages) - 1)
@@ -989,6 +1034,9 @@ class ResearchPipelineManager:
         enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
         order = config.get("node_order") or []
         pending = [stages[start_idx]] if config.get("start_mode") == "existing" else stages[start_idx:]
+        for stage in pending:
+            for step in stage["steps"]:
+                research_tasks.route(step, order, self.research.policy(step.get("task_type")))
         _validate_routes(pending, order, {n["node_id"] for n in enabled_pool})
         if is_method:
             method_paper.options(config, stages)
@@ -1071,11 +1119,12 @@ class ResearchPipelineManager:
             stages[idx]["summary"] = ""
             stages[idx]["gate_notes"] = []
 
+    def worker_active(self, pipeline_id: str) -> bool:
+        with self._lock:
+            return pipeline_id in self._active_pipelines
+
     def wait_pipeline(self, pipeline_id: str, *, timeout_seconds: int = 1800) -> dict:
         pid = str(pipeline_id or "").strip()
-        pipe = self.get_pipeline(pid)
-        if pipe["status"] not in (*PIPELINE_ACTIVE_STATUSES, "awaiting_agent"):
-            return pipe
         with self._lock:
             ev = self._done_events.get(pid)
         if ev is not None:
@@ -1084,20 +1133,21 @@ class ResearchPipelineManager:
 
     def cancel_pipeline(self, pipeline_id: str) -> dict:
         pid = str(pipeline_id or "").strip()
-        pipe = self.get_pipeline(pid)
         with self._lock:
+            pipe = self.get_pipeline(pid)
             ev = self._cancel_events.get(pid)
             child_ids = list(self._active_child_runs.get(pid, ()))
-        if ev is not None:
-            ev.set()
-            self._save_pipeline_state(pid, status="cancelling", current_action="正在中止当前阶段与子代理任务…")
+            if ev is not None:
+                ev.set()
+            if pipe["status"] in research_tasks.HANDOFF or (ev is None and pipe["status"] in research_tasks.BUSY):
+                self._save_pipeline_state(pid, status="cancelled", current_action="已中止", finished_at=utc_now())
+            elif ev is not None and pipe["status"] in research_tasks.BUSY:
+                self._save_pipeline_state(pid, only_busy=True, status="cancelling", current_action="正在中止当前阶段与子代理任务…")
         for rid in child_ids:
             try:
                 self.subagents.cancel(rid)
             except Exception:
                 pass
-        if ev is None and pipe["status"] in ("awaiting_agent", "waiting_confirm", "pending", "running", "cancelling"):
-            self._save_pipeline_state(pid, status="cancelled", current_action="已中止", finished_at=utc_now())
         return self.get_pipeline(pid)
 
     def delete_pipeline(self, pipeline_id: str) -> dict:
@@ -1106,6 +1156,10 @@ class ResearchPipelineManager:
             if pid in self._active_pipelines:
                 raise ValueError("流水线正在运行中，请先中止后再删除。")
         pipe = self.get_pipeline(pid)
+        if pipe["status"] in (*research_tasks.BUSY, *research_tasks.HANDOFF):
+            raise ValueError("请先结束正在执行或等待交接的流水线。")
+        if pipe["config"].get("task_id") and self.research.get(pipe["config"]["task_id"])["status"] not in research_tasks.TERMINAL:
+            raise ValueError("科研任务尚未结束，保留本轮记录供主 Agent 接续。")
         with self._connect() as db:
             db.execute("DELETE FROM pipelines WHERE id=?", (pid,))
         with self._lock:
@@ -1120,9 +1174,10 @@ class ResearchPipelineManager:
             active_ids = set(self._active_pipelines)
         with self._connect() as db:
             rows = db.execute(
-                "SELECT id FROM pipelines WHERE status IN ('completed', 'completed_with_warnings', 'failed', 'cancelled')"
+                "SELECT id, json_extract(config_json, '$.task_id') FROM pipelines WHERE status IN ('completed', 'completed_with_warnings', 'failed', 'cancelled')"
             ).fetchall()
-            to_del = [r[0] for r in rows if r[0] not in active_ids]
+            to_del = [r[0] for r in rows if r[0] not in active_ids and
+                      (not r[1] or self.research.get(r[1])["status"] in research_tasks.TERMINAL)]
             if to_del:
                 placeholders = ",".join("?" for _ in to_del)
                 db.execute(f"DELETE FROM pipelines WHERE id IN ({placeholders})", to_del)
@@ -1137,6 +1192,7 @@ class ResearchPipelineManager:
             dones = list(self._done_events.values())
         for ev in evs:
             ev.set()
+        self.research.signal()
         deadline = time.monotonic() + 10
         for d in dones:
             d.wait(max(0.0, deadline - time.monotonic()))
@@ -1158,13 +1214,32 @@ class ResearchPipelineManager:
             if pipeline_id in self._active_child_runs:
                 self._active_child_runs[pipeline_id].discard(run_id)
 
-    def _spawn_and_wait_one(
+    def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", **options):
+        with self.research.slot(task_type, cancel_ev) as policy:
+            pipe = self.get_pipeline(pipeline_id)
+            task_id = pipe["config"].get("task_id")
+            if policy:
+                # Recheck the policy on later stages and queued children, including repairs.
+                research_tasks.route(options, [], policy)
+                options["effort"] = policy.get("effort") or None
+            if task_id:
+                task = self.research.get(task_id)
+                if task["status"] == "cancelled":
+                    raise PipelineCancelled()
+                project = self.research.data["projects"][task["project_id"]]
+                notes = [self.research.data["preferences"], project.get("conventions"), project.get("experiment_protocol"),
+                         task.get("resources"), task.get("focus"), policy.get("instructions")]
+                options["prompt"] += "\n\n你是本次科研子任务的执行者。仅完成指定范围，不再派发任务，不操作 Git。\n" + "\n".join(filter(None, notes))
+            return self._run_child(pipeline_id, cancel_ev, **options)
+
+    def _run_child(
         self,
         pipeline_id: str,
         cancel_ev: threading.Event,
         *,
         title: str,
         role: str,
+        effort: str | None = None,
         prompt: str,
         task_category: str,
         permission_mode: str,
@@ -1184,7 +1259,7 @@ class ResearchPipelineManager:
             raise PipelineCancelled()
         safe_skills = self._filter_installed_skills(skills or [])
         spawn = partial(
-            self.subagents.spawn, title=title, prompt=prompt, role=role,
+            self.subagents.spawn, title=title, prompt=prompt, role=role, effort=effort, pipeline_id=pipeline_id,
             node_order=node_order, node_models=node_models, preferred_protocol=preferred_protocol,
             prefer_exclude_nodes=prefer_exclude_nodes, task_category=task_category,
             exclude_domains=exclude_domains, permission_mode=permission_mode,
@@ -1234,6 +1309,7 @@ class ResearchPipelineManager:
         cancel_ev: threading.Event,
         specs: list[dict],
         *,
+        task_type: str = "custom",
         node_order: list[str] | None = None,
         node_models: dict[str, str] | None = None,
         timeout_seconds: int = 900,
@@ -1242,13 +1318,13 @@ class ResearchPipelineManager:
             return []
         if len(specs) == 1:
             return [self._spawn_and_wait_one(pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
-                                             node_order=node_order, node_models=node_models, **specs[0])]
+                                             task_type=task_type, node_order=node_order, node_models=node_models, **specs[0])]
         results: list[dict | None] = [None] * len(specs)
         errors: list[BaseException] = []
         with ThreadPoolExecutor(max_workers=min(4, len(specs)), thread_name_prefix="pipe-par") as pool:
             fut_map = {
                 pool.submit(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
-                            node_order=self._parallel_order(node_order, idx), node_models=node_models, **sp): idx
+                            task_type=task_type, node_order=self._parallel_order(node_order, idx), node_models=node_models, **sp): idx
                 for idx, sp in enumerate(specs)
             }
             for fut in as_completed(fut_map):
@@ -1447,11 +1523,18 @@ class ResearchPipelineManager:
 
     def _build_shared_context(self, pipe: dict, artifacts: dict, *, max_each: int = 8000) -> str:
         cfg = pipe["config"]
+        manuscript = cfg.get("manuscript_filename")
+        manuscript_format = cfg.get("manuscript_format", "latex")
+        if cfg.get("task_id") and not cfg.get("workflow"):
+            project = self.research.get(cfg["task_id"]).get("project", {})
+            if project.get("manuscript_filename"):
+                manuscript = project["manuscript_filename"]
+                manuscript_format = "markdown" if manuscript.lower().endswith(".md") else "latex"
         parts = [
             f"【全局研究主题与目标】\n{pipe['topic']}",
             f"【工作区配置】\n- 论文外层目录：{pipe['workspace_dir']}\n"
             + (f"- 内层代码仓库：{pipe['code_workspace_dir']}\n" if pipe.get("code_workspace_dir") else "")
-            + f"- 目标语种：{cfg.get('language', 'en')} · 格式：{cfg.get('manuscript_format', 'latex')} · 主稿文件名：{cfg.get('manuscript_filename')}"
+            + f"- 目标语种：{cfg.get('language', 'en')} · 格式：{manuscript_format} · 主稿文件名：{manuscript}"
             + (f" · 目标会议/期刊：{cfg['venue']}" if cfg.get("venue") else "")
             + (f" · 页数上限：{cfg['page_limit']} 页" if cfg.get("page_limit") else ""),
         ]
@@ -1460,6 +1543,9 @@ class ResearchPipelineManager:
             latest_notes = "\n".join(f"- [{n.get('at', '')}] {n.get('note', '')}" for n in notes[-3:])
             parts.append(f"【用户最新指导修正意见（最高优先级）】\n{latest_notes}")
         stage_outs = artifacts.get("stage_outputs") or {}
+        custom_paths = [path for key, path in stage_outs.items() if key.startswith("custom_task") and path]
+        if custom_paths:
+            parts.append("【前序自定义步骤的结果文件，按需核对】\n" + "\n".join(custom_paths))
         for mod_key, label in (
             ("lit_survey", "前期文献调研摘要（M1）"),
             ("blueprint_spec", "全文统一蓝图与数学符号表（M2，必须严格遵守其中的符号与术语约定）"),
@@ -1490,7 +1576,8 @@ class ResearchPipelineManager:
         if stage.get("parallel") and not step.get("node_order"):
             inherited_before = sum(not s.get("node_order") for s in stage["steps"][:step_index])
             order = self._parallel_order(order, inherited_before)
-        routing = {"node_order": order, "node_models": step.get("node_models")}
+        routing = {"node_order": order, "node_models": step.get("node_models"),
+                   "task_type": step.get("task_type", research_tasks.MODULE_TYPES[step["module_id"]])}
         dispatch = partial(self._spawn_and_wait_one, pid, cancel_ev, **routing)
         dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, **routing)
         ws_dir = Path(pipe["workspace_dir"])
@@ -2178,7 +2265,7 @@ class ResearchPipelineManager:
             }
 
         # --- M1 / M2 / M3 / M9 Standard Single-Module Execution ---
-        target_ws = code_ws_dir if meta.get("uses_code_workspace") else ws_dir
+        target_ws = code_ws_dir if meta.get("uses_code_workspace") or step.get("task_type") in ("coding", "experiment") else ws_dir
         role_map = {
             "lit_survey": ("Researcher", "你是高水平学术文献调研专家（M1）。请围绕研究主题检索并梳理顶会/顶刊正式发表文献（优先目标会议自身论文，非必要不引 arXiv 预印本），构建研究空白对比矩阵与经过核验的候选 BibTeX，输出完整调研报告。"),
             "blueprint_spec": ("Architect", "你是论文总设计师（M2）。请结合研究目标与工作区现有资产，制定《全文蓝图与统一数学符号表》：包含 1) 精确科学问题与核心贡献列表；2) 全篇强制统一的数学符号表（Notation Table）与方法模块标准命名；3) 各章节篇幅与逻辑承接蓝图；4) 计划图表与实验对照表。"),
@@ -2195,6 +2282,7 @@ class ResearchPipelineManager:
             task_category=step["task_category"],
             permission_mode=step["permission_mode"],
             workspace_dir=str(target_ws),
+            requires_commands=step.get("task_type") in ("coding", "experiment"),
             preferred_protocol=step["preferred_protocol"],
             exclude_domains=meta["auto_exclude_domains"],
             skills=meta["recommended_skills"],
@@ -2290,6 +2378,22 @@ class ResearchPipelineManager:
             raise ValueError(f"实验凭据须为 JSON 对象：{path}")
         return data
 
+    @staticmethod
+    def _experiment_monitor(receipt, modified):
+        # The supervisor nests probe data in "snapshot". Expose only short progress fields.
+        snapshot = receipt.get("snapshot") or receipt
+        if not isinstance(snapshot, dict) or snapshot.get("run_id", receipt["run_id"]) != receipt["run_id"]:
+            raise ValueError("监督快照不属于本轮实验。")
+        out = {"updated_at": datetime.fromtimestamp(modified, timezone.utc).isoformat()}
+        for key in ("state", "stage", "detail", "progress", "summary"):
+            value = snapshot.get(key)
+            if isinstance(value, (str, int, float)):
+                out[key] = str(value)[:240]
+        counts = snapshot.get("counts")
+        if isinstance(counts, dict):
+            out["counts"] = {k[:48]: v for k, v in list(counts.items())[:10] if type(v) is int and v >= 0}
+        return out
+
     def _await_experiment(self, pipe, code, cancel_ev):
         cfg, state = pipe["config"], pipe["artifacts"]["research"]
         folder = method_paper.experiment_dir(code, state)
@@ -2308,12 +2412,18 @@ class ResearchPipelineManager:
                     if evidence.get("state") != "complete":
                         raise ValueError(f"实验监督报告 {evidence.get('state')}，请核对作业后恢复监督。")
                     state["event_id"] = evidence["event_id"]
+                    state["monitor"] = self._experiment_monitor(evidence, event.stat().st_mtime)
                     break
             snapshot = self._research_json(latest, code)
             if snapshot.get("run_id") != state["run_id"]:
                 raise ValueError("监督快照不属于本轮实验。")
-            if time.time() - latest.stat().st_mtime > cfg["monitor_minutes"] * 60 * 3 + 180:
+            modified = latest.stat().st_mtime
+            if time.time() - modified > cfg["monitor_minutes"] * 60 * 3 + 180:
                 raise ValueError("实验监督快照已连续三个检查周期未更新，请核对监视器后续接。")
+            monitor = self._experiment_monitor(snapshot, modified)
+            if state.get("monitor") != monitor:
+                state["monitor"] = monitor
+                self._save_pipeline_state(pipe["id"], artifacts_json=pipe["artifacts"])
             # The supervisor performs the actual probe at monitor_minutes intervals.
             cancel_ev.wait(5)
         path = folder / "scores.json"
@@ -2461,6 +2571,7 @@ class ResearchPipelineManager:
             avoid = [state["history"][-1].get("node_id")]
         run = self._spawn_and_wait_one(
             pid, cancel_ev, title=f"科研 {idx + 1}/7 · {stage['title']}", role=stage["stage_id"],
+            task_type=step.get("task_type", research_tasks.MODULE_TYPES[step["module_id"]]),
             prompt=method_paper.task_prompt(pipe, idx), task_category=step["task_category"],
             permission_mode=step["permission_mode"], workspace_dir=str(code if idx in (1, 2) else ws),
             preferred_protocol=step["preferred_protocol"], node_order=order, prefer_exclude_nodes=avoid,
@@ -2547,69 +2658,67 @@ class ResearchPipelineManager:
         state = artifacts["research"]
         ws = Path(pipe["workspace_dir"])
         code = Path(pipe["code_workspace_dir"] or ws)
-        while True:
-            if cancel_ev.is_set() or self._closing:
-                raise PipelineCancelled()
-            stage = stages[idx]
-            if state.get("active_stage") != idx:
-                if idx in (1, 4):
-                    kind = "experiment" if idx == 1 else "review"
-                    count = state[f"{kind}_round"]
-                    state[f"{kind}_round"] += 1
-                    if idx == 1:
-                        state["run_id"] = f"{pid}_exp_{count + 1}"
-                        state.pop("event_id", None)
-                state["active_stage"] = idx
-            if not state.get("experiment_pending"):
-                state["phase"] = stage["title"]
-            stage.update(status="running", started_at=utc_now(), finished_at=None, summary="")
-            self._save_pipeline_state(pid, current_stage_idx=idx, current_action=state["phase"],
-                                      stages_json=stages, artifacts_json=artifacts)
-            if not state.get("experiment_pending"):
-                self._method_task(pipe, idx, code, cancel_ev)
-            if idx == 1:
-                self._await_experiment(pipe, code, cancel_ev)
-            last = state["history"][-1]
-            stage.update(status="completed", finished_at=utc_now(), summary=last["summary"])
-            state.pop("active_stage", None)
-            following = method_paper.next_stage(idx, last["decision"], state)
-            done = following is None
-            if not done:
-                idx = following
-                stages[idx].update(status="pending", summary="", started_at=None, finished_at=None)
-            state["phase"] = "已定稿" if done else stages[idx]["title"]
-            action = state["phase"]
-            status = "completed" if done else "running"
-            error = None
-            if not done and idx in (1, 4):
-                kind, label = ("experiment", "实验") if idx == 1 else ("review", "审稿")
+        if cancel_ev.is_set() or self._closing:
+            raise PipelineCancelled()
+        stage = stages[idx]
+        if state.get("active_stage") != idx:
+            if idx in (1, 4):
+                kind = "experiment" if idx == 1 else "review"
                 count = state[f"{kind}_round"]
-                if count >= cfg[f"max_{kind}_rounds"]:
-                    state["limit_reached"] = True
-                    status = "failed"
-                    action = state["phase"] = f"已达到 {count} 轮{label}上限"
-                    error = f"{action}，保留已有成果，未定稿。调整预算后可另行启动。"
-            if status == "running" and not cfg["auto_continue"]:
-                state["handoff_id"] = uuid.uuid4().hex
-                status = "awaiting_agent"
-                action = f"等待主 Agent 派发第 {idx + 1} 阶段 · {state['phase']}"
-            if cancel_ev.is_set() or self._closing:
-                # Persist a completed task before honouring cancellation at the dispatch boundary.
-                state.pop("handoff_id", None)
-                self._save_pipeline_state(pid, current_stage_idx=idx, stages_json=stages, artifacts_json=artifacts)
-                raise PipelineCancelled()
-            _write_pipeline_file(
-                Path(cfg["pipeline_dir"]) / "pipeline_manifest.json",
-                json.dumps({"pipeline_id": pid, "updated_at": utc_now(), "artifacts": artifacts,
-                            "stages": stages}, ensure_ascii=False, indent=2), boundary=ws,
-            )
-            self._save_pipeline_state(pid, status=status, current_action=action, current_stage_idx=idx,
-                                      stages_json=stages, artifacts_json=artifacts, error_message=error,
-                                      finished_at=utc_now() if done or error else None)
-            if done:
-                self._notify_complete(pipe)
-            if status != "running":
-                return
+                state[f"{kind}_round"] += 1
+                if idx == 1:
+                    state["run_id"] = f"{pid}_exp_{count + 1}"
+                    state.pop("event_id", None)
+                    state.pop("monitor", None)
+            state["active_stage"] = idx
+        if not state.get("experiment_pending"):
+            state["phase"] = stage["title"]
+        stage.update(status="running", started_at=utc_now(), finished_at=None, summary="")
+        self._save_pipeline_state(pid, current_stage_idx=idx, current_action=state["phase"],
+                                  stages_json=stages, artifacts_json=artifacts)
+        if not state.get("experiment_pending"):
+            self._method_task(pipe, idx, code, cancel_ev)
+        if idx == 1:
+            self._await_experiment(pipe, code, cancel_ev)
+        last = state["history"][-1]
+        stage.update(status="completed", finished_at=utc_now(), summary=last["summary"])
+        state.pop("active_stage", None)
+        following = method_paper.next_stage(idx, last["decision"], state)
+        done = following is None
+        if not done:
+            idx = following
+            stages[idx].update(status="pending", summary="", started_at=None, finished_at=None)
+        state["phase"] = "已定稿" if done else stages[idx]["title"]
+        action = state["phase"]
+        status = "completed" if done else "running"
+        error = None
+        if not done and idx in (1, 4):
+            kind, label = ("experiment", "实验") if idx == 1 else ("review", "审稿")
+            count = state[f"{kind}_round"]
+            if count >= cfg[f"max_{kind}_rounds"]:
+                state["limit_reached"] = True
+                status = "failed"
+                action = state["phase"] = f"已达到 {count} 轮{label}上限"
+                error = f"{action}，保留已有成果，未定稿。调整预算后可另行启动。"
+        if status == "running":
+            state["handoff_id"] = uuid.uuid4().hex
+            status = "awaiting_agent"
+            action = f"等待主 Agent 派发第 {idx + 1} 阶段 · {state['phase']}"
+        if cancel_ev.is_set() or self._closing:
+            # Persist a completed task before honouring cancellation at the dispatch boundary.
+            state.pop("handoff_id", None)
+            self._save_pipeline_state(pid, current_stage_idx=idx, stages_json=stages, artifacts_json=artifacts)
+            raise PipelineCancelled()
+        _write_pipeline_file(
+            Path(cfg["pipeline_dir"]) / "pipeline_manifest.json",
+            json.dumps({"pipeline_id": pid, "updated_at": utc_now(), "artifacts": artifacts,
+                        "stages": stages}, ensure_ascii=False, indent=2), boundary=ws,
+        )
+        self._save_pipeline_state(pid, status=status, current_action=action, current_stage_idx=idx,
+                                  stages_json=stages, artifacts_json=artifacts, error_message=error,
+                                  finished_at=utc_now() if done or error else None)
+        if done:
+            self._notify_complete(pipe)
 
     def _notify_complete(self, pipe):
         if self.subagents.get_settings().get("notify_on_complete") and callable(self.subagents._on_notify):
@@ -2723,13 +2832,16 @@ class ResearchPipelineManager:
                     boundary=ws_dir,
                 )
 
-                # Human confirmation checkpoint if configured and not the final stage
+                # Old unbound records keep their stored status. New handoffs belong to the lead.
                 if stage.get("checkpoint_after") and idx + 1 < len(stages):
+                    managed = pipe["config"].get("task_id")
+                    if managed:
+                        artifacts["handoff_id"] = uuid.uuid4().hex
                     self._save_pipeline_state(
                         pipeline_id,
-                        status="waiting_confirm",
+                        status="awaiting_agent" if managed else "waiting_confirm",
                         current_stage_idx=idx + 1,
-                        current_action=f"已完成「{stage['title']}」，停在人工确认检查点（确认后继续执行阶段 {idx + 2}：{stages[idx + 1]['title']}）",
+                        current_action=f"已完成「{stage['title']}」，等待主 Agent 核对并派发（下一阶段 {idx + 2}：{stages[idx + 1]['title']}）",
                         stages_json=stages,
                         artifacts_json=artifacts,
                     )
@@ -2765,7 +2877,7 @@ class ResearchPipelineManager:
             self._save_pipeline_state(
                 pipeline_id,
                 status="cancelled",
-                current_action="已中止（可随时从中断阶段断点续跑）",
+                current_action="已中止",
                 stages_json=stages_now,
                 finished_at=utc_now(),
             )
@@ -2791,4 +2903,8 @@ class ResearchPipelineManager:
                 self._active_pipelines.discard(pipeline_id)
                 self._cancel_events.pop(pipeline_id, None)
                 self._active_child_runs.pop(pipeline_id, None)
+                # A stop can arrive while the worker is publishing a handoff.
+                if cancel_ev.is_set() and self.get_pipeline(pipeline_id)["status"] in research_tasks.HANDOFF:
+                    self._save_pipeline_state(pipeline_id, status="cancelled", current_action="已中止", finished_at=utc_now())
             done_ev.set()
+            self.research.signal()

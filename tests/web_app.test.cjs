@@ -222,7 +222,6 @@ test('a save from a cancelled form leaves the replacement modal intact', { timeo
 
 test('research pipeline studio keeps custom writing modes and removes both Gemini shortcuts', { timeout: 15000 }, async t => {
   const savedTemplates = [];
-  const startedPayloads = [];
   const basePool = [
     {
       node_id: 'provider:c1', source_kind: 'provider', source_client: 'codex', provider_id: 'c1',
@@ -272,22 +271,11 @@ test('research pipeline studio keeps custom writing modes and removes both Gemin
       templates.push({ ...body, id: 'custom_1', builtin: false });
       return { template: templates.at(-1), templates, message: '模板已保存。' };
     },
-    '/api/subagents/pipelines/start': async req => {
-      const body = req.postDataJSON();
-      startedPayloads.push(body);
-      const pipe = {
-        id: 'pipe123', title: body.title || '测试流水线', status: 'running',
-        current_stage_idx: 0, completed_stages: 0, stage_count: 2,
-        current_action: 'M2 执行中', workspace_dir: body.workspace_dir, topic: body.topic,
-        config: { writing_mode: body.writing_mode, language: body.language, manuscript_format: body.manuscript_format },
-        stages: templates[0].stages, artifacts: {},
-      };
-      return { pipeline: pipe, research_pipelines: { modules: [], templates, pipelines: [pipe], pool_summary: { enabled_openai: 1, enabled_gemini: 1, unenabled_gemini: 0 } }, message: '已启动。' };
-    },
   });
 
   await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
   await page.locator('#sa-pipeline-tab').click();
+  await page.locator('[data-research-view=templates]').click();
 
   assert.equal(await page.locator('#sa-pipeline-enable-gemini-button, #sa-pool-enable-gemini-button').count(), 0);
 
@@ -300,16 +288,7 @@ test('research pipeline studio keeps custom writing modes and removes both Gemin
   assert.equal(savedTemplates.length, 1);
   assert.equal(savedTemplates[0].default_writing_mode, 'serial');
 
-  // Start pipeline and verify default serial writing mode & switching to parallel works
-  await page.locator('#sa-pipeline-start-button').click();
-  assert.equal(await modal.locator('select[name=writing_mode]').inputValue(), 'serial');
-  await modal.locator('input[name=workspace_dir]').fill('E:\\Papers\\Demo');
-  await modal.locator('textarea[name=topic]').fill('研究高效流式图异常检测方法');
-  await modal.getByRole('button', { name: '启动流水线' }).click();
-  await modal.waitFor({ state: 'hidden' });
-  assert.equal(startedPayloads.length, 1);
-  assert.equal(startedPayloads[0].writing_mode, 'serial');
-  assert.equal(startedPayloads[0].workspace_dir, 'E:\\Papers\\Demo');
+  assert.equal(await page.locator('#sa-pipeline-start-button').count(), 0);
 });
 
 function methodFixture() {
@@ -336,9 +315,9 @@ function methodFixture() {
   return { pool, factory, rp };
 }
 
-test('method paper pipeline preserves stage contracts, edits models and rounds, resumes handoffs and allows recreation', { timeout: 26000 }, async t => {
+test('method paper pipeline preserves stage contracts, edits models and rounds and allows recreation', { timeout: 26000 }, async t => {
   const { pool, factory, rp } = methodFixture();
-  const writes = [], starts = [], resumes = [];
+  const writes = [];
   const page = await dashboard(t, {
     '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: rp }),
     '/api/subagents/pipelines/template/save': req => {
@@ -351,27 +330,10 @@ test('method paper pipeline preserves stage contracts, edits models and rounds, 
       rp.templates = rp.templates.filter(t => t.id !== req.postDataJSON().id);
       return { templates: rp.templates };
     },
-    '/api/subagents/pipelines/start': req => {
-      const body = req.postDataJSON();
-      starts.push(body);
-      const pipeline = {
-        id: 'demo', title: '实验进度', status: 'awaiting_agent', current_stage_idx: 1, config: body, stages: body.stages,
-        artifacts: { research: { phase: '继续实验', experiment_round: 1, review_round: 0, handoff_id: 'handoff',
-          protocol: { method: 'A', benchmark: 'data', metric: 'MAE', aggregation: 'mean', direction: 'min', baselines: ['B'] },
-          rank: 2, history: [{ stage: 2, round: 1, decision: 'ready', summary: '首轮实验完成', model: 'special', node_id: 'provider:c1', rank: 2, commits: ['1234567890ab'] },
-            { stage: 3, round: 1, decision: 'improve', summary: '优化计算方法', commits: [] }] } },
-      };
-      rp.pipelines = [pipeline];
-      return { pipeline, research_pipelines: rp };
-    },
-    '/api/subagents/pipelines/resume': req => {
-      resumes.push(req.postDataJSON());
-      rp.pipelines[0].status = 'completed';
-      return { research_pipelines: rp };
-    },
   });
   await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
   await page.locator('#sa-pipeline-tab').click();
+  await page.locator('[data-research-view=templates]').click();
   const card = page.locator('#sa-pipeline-templates article').first();
   const modal = page.locator('#modal');
   const button = (scope, name) => scope.getByRole('button', { name, exact: true });
@@ -381,7 +343,7 @@ test('method paper pipeline preserves stage contracts, edits models and rounds, 
   };
   await card.getByText(/综合第一/).waitFor();
   assert.equal(await card.locator('.sa-method-flow li').count(), 7);
-  await button(card, '编辑编排').click();
+  await button(card, '编辑模板').click();
   assert.equal(await modal.locator('.sa-builder-stage').count(), 0);
   assert.equal(await modal.locator('[name=git_commit]').isChecked(), true);
   const stages = modal.locator('.sa-dispatch-iso .sa-pipe-nodes');
@@ -428,49 +390,7 @@ test('method paper pipeline preserves stage contracts, edits models and rounds, 
   assert.deepEqual(writes[0].stages[3].steps[0].node_models, { 'app:antigravity': 'gemini-draft' });
   await card.getByText(/第 4 阶段由 Antigravity/).waitFor();
   assert.equal(writes[0].stages[1].steps[0].custom_instructions, '复用现有基准');
-  await button(card, '▶ 以此启动').click();
-  await modal.getByText(/选择正式仓库就会修改该仓库/).waitFor();
-  await modal.getByText(/第 4 阶段由 Antigravity/).waitFor();
-  const final = stages.nth(6);
-  await final.locator('summary').click();
-  await final.getByLabel('执行方式').selectOption('full_access');
-  await modal.locator('.sa-dispatch-iso > summary').first().click();
-  await modal.getByText(/第 4、7 阶段由 Antigravity/).waitFor();
-  await modal.locator('.sa-dispatch-iso > summary').first().click();
-  assert.equal(await modal.locator('[name=writing_mode]').isVisible(), false);
-  assert.equal(await modal.locator('[name=monitor_minutes]').inputValue(), '45');
-  await modal.locator('[name=workspace_dir]').fill('D:\\Papers\\Demo');
-  await modal.locator('[name=topic]').fill('方法论文');
-  await modal.locator('[name=git_commit]').uncheck();
-  await modal.locator('[name=max_review_rounds]').fill('2');
-  await step.locator('summary').click();
-  await step.locator('textarea').fill('按验证集平均排名');
-  await submit('启动流水线');
-  assert.equal(starts[0].git_commit, false);
-  assert.equal(starts[0].start_mode, 'new');
-  assert.equal(starts[0].takeover_scopes, undefined);
-  assert.equal(starts[0].review_feedback, undefined);
-  assert.equal(starts[0].max_review_rounds, 2);
-  assert.equal(starts[0].writing_mode, undefined);
-  assert.equal(starts[0].stages[6].steps[0].permission_mode, 'full_access');
-  assert.deepEqual(starts[0].stages[6].steps[0].node_order, ['app:antigravity']);
-  assert.equal(writes[0].stages[6].steps[0].permission_mode, 'workspace_write');
-  assert.equal(starts[0].stages[1].steps[0].custom_instructions, '按验证集平均排名');
-  assert.equal(writes[0].stages[1].steps[0].custom_instructions, '复用现有基准');
-  const detail = page.locator('#sa-pipeline-detail');
-  await detail.getByText('等待主 Agent 派工').waitFor();
-  await detail.getByText('Git 1234567890').waitFor();
-  await detail.getByText('第 2 名 · 共 2 种方法').waitFor();
-  await detail.locator('.sa-method-history').getByText('Core · special').waitFor();
-  await detail.getByText('继续改进').waitFor();
-  await button(detail, '继续执行').click();
-  await modal.getByText(/第 4、7 阶段由 Antigravity/).waitFor();
-  assert.equal(await modal.locator('[name=from_stage]').count(), 0);
-  assert.equal(await modal.locator('[name=auto_continue]').inputValue(), '');
-  await modal.locator('[name=auto_continue]').selectOption('yes');
-  await submit('继续执行');
-  assert.deepEqual(resumes[0], { id: 'demo', handoff_id: 'handoff', steering_note: '', auto_continue: true });
-  assert.equal(await detail.getByRole('button', { name: /继续执行|重跑/ }).count(), 0);
+  assert.equal(await card.getByRole('button', { name: /启动/ }).count(), 0);
   await button(card, '删除').click();
   await submit('删除模板');
   assert.equal(await card.count(), 0);
@@ -484,202 +404,163 @@ test('method paper pipeline preserves stage contracts, edits models and rounds, 
   assert.equal(writes[2].workflow, 'method_paper');
 });
 
-test('method stages respect Antigravity permission caps and pipeline node selection', async t => {
+function researchFixture() {
   const { pool, factory, rp } = methodFixture();
-  const stage = factory.stages[1].steps[0];
-  stage.permission_mode = 'full_access';
-  stage.node_order = ['app:antigravity'];
-  pool[1].max_permission_mode = 'workspace_write';
-  const starts = [];
-  const page = await dashboard(t, {
-    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: rp }),
-    '/api/subagents/pipelines/start': req => {
-      starts.push(req.postDataJSON());
-      return {};
-    },
-  });
-  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
-  const open = async () => {
-    await page.locator('#sa-pipeline-tab').click();
-    await page.getByRole('button', { name: '▶ 以此启动' }).click();
+  const types = ['文献调研','研究方案与理论推导','代码实现','实验运行','实验结果核验','论文撰写与润色','论文制图','独立模拟审稿','排版与最终核验','其他科研任务'];
+  const ids = ['literature','theory','coding','experiment','audit','writing','figures','review','final','custom'];
+  rp.research = {
+    projects: [
+      { id: 'a', name: '工业时序分类', workspace_dir: 'D:/Demo/paper', venue: 'TII', conventions: '双语 LaTeX 同步' },
+      { id: 'b', name: '时序数据综述', workspace_dir: 'D:/Survey', venue: 'TKDE' },
+      { id: 'c', name: '缺失值重建', workspace_dir: 'D:/Impute', venue: 'VLDB' },
+    ],
+    tasks: [
+      { id: 'a2', project_id: 'a', status: 'lead', client: 'codex', goal: '复核工业应用结论与跨数据集实验', version: 'v7',
+        issues: ['核验消融实验'], action: '正在修订双语稿的实验分析', resources: '仅 CPU', created_at: '2030-01-03T01:20:10Z',
+        updated_at: '2030-01-03T02:20:10Z', deadline: '2099-01-04T05:00:00+08:00' },
+      { id: 'b1', project_id: 'b', status: 'lead', client: 'antigravity', goal: '核对文献与实证研究', action: '独立核查综述引用' },
+      { id: 'c1', project_id: 'c', status: 'waiting_user', client: 'devin', goal: '复现实验', action: '是否允许使用 GPU？' },
+      { id: 'a1', project_id: 'a', status: 'completed', client: 'codex', goal: '历史任务', action: '已交付', created_at: '2030-01-01T01:20:10Z' },
+    ],
+    types: types.map((name, i) => ({ name, id: ids[i], permission_mode: [2,3,5,6,8].includes(i) ? 'workspace_write' : 'workspace_read' })),
+    policies: { literature: { node_order: ['app:antigravity', 'provider:c1'], effort: 'high', max_parallel: 2, permission_mode: 'workspace_read' } },
   };
-  await open();
-  const modal = page.locator('#modal');
-  const step = modal.locator('.sa-dispatch-iso .sa-pipe-nodes').nth(1);
-  const mode = step.getByLabel('执行方式');
-  await modal.locator('[name=workspace_dir]').fill('D:\\Papers\\Demo');
-  await modal.locator('[name=topic]').fill('方法论文');
-  await modal.getByRole('button', { name: '启动流水线' }).click();
-  await modal.locator('.modal-error').getByText(/最高允许权限/).waitFor();
-  assert.equal(starts.length, 0);
-  await step.locator('summary').click();
-  assert.equal(await mode.inputValue(), 'full_access');
-  await mode.selectOption('workspace_write');
-  assert.equal(await mode.isDisabled(), true);
-  await modal.getByRole('button', { name: '启动流水线' }).click();
-  await modal.waitFor({ state: 'hidden' });
-  assert.deepEqual(starts[0].stages[1].steps[0].node_order, []);
-  assert.equal(starts[0].stages[1].steps[0].permission_mode, 'workspace_write');
+  const body = { ...factory, task_id: 'a2', start_mode: 'existing', takeover_scopes: ['text', 'figures'], language: 'bilingual',
+    manuscript_filename: 'main.tex', venue: 'TII', git_commit: false };
+  const stages = factory.stages.map((s, i) => ({ ...s, title: ['现稿评估', '实验复现', '实验核验', '原稿提升', '独立审稿', '返修', '终审'][i], status: i < 3 ? 'completed' : 'pending' }));
+  rp.pipelines = [
+    { id: 'pa', title: '实验结论交叉核验', config: body, workspace_dir: 'D:/Demo/paper', current_action: '等待主 Agent 核对核验结果',
+      created_at: '2030-01-03T02:18:07Z', status: 'awaiting_agent', current_stage_idx: 3, completed_stages: 3, stages,
+      artifacts: { original_manuscript_path: 'original/draft.md', research: { actions: ['text'], phase: '原稿提升', experiment_round: 1, review_round: 0,
+        protocol: { method: 'A', benchmark: '公开数据集', metric: 'MAE', aggregation: 'mean', direction: 'min', baselines: ['B'] },
+        rank: 2, history: [{ stage: 2, round: 1, decision: 'ready', summary: '首轮实验完成', model: 'special', node_id: 'provider:c1', rank: 2, commits: ['1234567890ab'] },
+          { stage: 3, round: 1, decision: 'improve', summary: '优化计算方法', commits: [] }] } } },
+    { id: 'pb', title: '迁移实验核验', status: 'running', current_stage_idx: 3, config: { ...body, task_id: 'b1' }, stages, current_action: '核查实证数据与论文引用',
+      artifacts: { research: { actions: ['experiments'], protocol: { objective: '验证泛化', checks: ['迁移误差', '训练耗时'] }, history: [{ stage: 3, decision: 'verified' }] } } },
+    { id: 'pc', title: '独立审稿', status: 'completed', config: { task_id: 'a2' }, stages: [stages[0]], current_action: '审稿意见已交回', created_at: '2030-01-03T01:20:07Z' },
+  ];
+  return { pool, rp };
+}
 
-  pool[1].max_permission_mode = 'full_access';
-  stage.node_order = [];
-  stage.permission_mode = 'workspace_write';
-  factory.node_order = ['provider:c1'];
-  await page.reload();
-  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
-  await open();
-  await step.locator('summary').click();
-  assert.equal(await mode.isDisabled(), true);
-  await step.getByText(/请先在「流水线节点」/).waitFor();
-});
-
-test('existing papers use the original draft, exclude unrequested experiments and keep review notes local to one run', async t => {
-  const { pool, factory, rp } = methodFixture();
-  Object.assign(factory.stages[1].steps[0], { permission_mode: 'full_access', node_order: ['app:antigravity'] });
-  pool[1].max_permission_mode = 'workspace_write';
-  const starts = [];
-  const page = await dashboard(t, {
-    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: rp }),
-    '/api/subagents/pipelines/start': req => {
-      const body = req.postDataJSON();
-      starts.push(body);
-      const pipeline = {
-        id: 'takeover', title: '已有论文', status: 'awaiting_agent', current_stage_idx: 4, config: body,
-        stages: body.stages.map((s, i) => ({ ...s, status: [1, 2].includes(i) ? 'skipped' : 'pending' })),
-        artifacts: { original_manuscript_path: 'original/draft.md', research: {
-          actions: body.takeover_scopes, handoff_id: 'handoff',
-          history: [{ stage: 1, decision: 'assessed' }, { stage: 4, decision: 'updated' }],
-        } },
-      };
-      rp.pipelines = [pipeline];
-      return { pipeline, research_pipelines: rp };
-    },
-  });
+async function researchPage(t, state, handlers = {}) {
+  const page = await dashboard(t, { '/api/subagents/state': () => ({ pool: state.pool, runs: [], research_pipelines: state.rp }), ...handlers });
   await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
   await page.locator('#sa-pipeline-tab').click();
-  const modal = page.locator('#modal');
-  const scope = name => modal.getByRole('checkbox', { name, exact: true });
-  const start = modal.getByRole('button', { name: '启动流水线' });
-  const open = () => page.getByRole('button', { name: '▶ 以此启动' }).click();
-  const existing = modal.getByRole('radio', { name: '接手已有论文' });
-  const manuscript = modal.locator('[name=existing_manuscript]');
-  await open();
-  assert.equal(await modal.getByRole('radio', { name: '从零开始' }).isChecked(), true);
-  await existing.check();
-  assert.equal(await scope('智能接手').isChecked(), true);
-  await modal.getByText(/可能补做实验/).waitFor();
-  await modal.getByText(/现稿评估.*工作区只读/).waitFor();
-  await modal.getByText(/原稿提升.*工作区修改/).waitFor();
-  await modal.locator('[name=workspace_dir]').fill('D:\\Paper');
-  await modal.locator('[name=topic]').fill('按意见修订摘要，保持数据不变');
-  await modal.locator('[name=max_review_rounds]').fill('6');
-  await start.click();
-  assert.equal(await manuscript.evaluate(e => e.validity.valueMissing), true);
-  await manuscript.fill('../draft.md');
-  await start.click();
-  await modal.locator('.modal-error').getByText(/相对路径/).waitFor();
-  await manuscript.fill('manuscript/draft.md');
-  await scope('图片提升').check();
-  assert.equal(await scope('智能接手').isChecked(), false);
-  await modal.getByText(/保留主稿内容/).waitFor();
-  await scope('图片提升').uncheck();
-  await start.click();
-  await modal.locator('.modal-error').getByText(/至少选择一项/).waitFor();
-  await scope('文字精修').check();
-  await modal.getByText(/保留图文件/).waitFor();
-  await scope('审稿返修').check();
-  await modal.locator('[name=review_feedback]').fill('请精简摘要。');
-  await scope('实验增强').check();
-  await modal.getByText(/第 2 阶段由 Antigravity/).waitFor();
-  await start.click();
-  await modal.locator('.modal-error').getByText(/最高允许权限/).waitFor();
-  assert.equal(starts.length, 0);
-  await scope('实验增强').uncheck();
-  assert.equal(await modal.locator('.sa-method-access').isVisible(), false);
-  assert.equal(await modal.locator('[name=monitor_minutes]').isVisible(), false);
-  assert.equal(await modal.getByText(/本次跳过/).count(), 2);
-  await start.click();
-  await modal.waitFor({ state: 'hidden' });
-  assert.equal(starts[0].start_mode, 'existing');
-  assert.deepEqual(starts[0].takeover_scopes, ['text', 'review']);
-  assert.equal(starts[0].review_feedback, '请精简摘要。');
-  assert.equal(starts[0].max_review_rounds, 6);
-  assert.equal(starts[0].manuscript_filename, 'manuscript/draft.md');
-  assert.equal(starts[0].manuscript_format, 'markdown');
-  assert.equal(starts[0].stages.length, 7);
-  assert.equal(starts[0].monitor_minutes, undefined);
+  return page;
+}
+
+test('projects isolate pipelines, show handoffs, revision changes, prior work and targeted verification', async t => {
+  const state = researchFixture();
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/task': () => ({ task: { reports: [
+      { version: 'v6', issues: ['核对动机图'] }, { version: 'v7', issues: ['核验消融实验'], artifacts: ['paper/main.tex'] },
+    ] } }),
+  });
   const detail = page.locator('#sa-pipeline-detail');
+  await detail.getByText('待主 Agent 决策').waitFor();
+  assert.equal(await page.locator('#sa-dispatch-button').isVisible(), false);
   await detail.getByText('original/draft.md').waitFor();
-  await detail.getByText('现稿已评估').waitFor();
-  await detail.getByText('原稿已改进').waitFor();
-  assert.equal(await detail.locator('.sa-pipe-stage-card').getByText('已跳过').count(), 2);
-  assert.equal(await detail.getByText('完全访问').count(), 0);
-  await detail.getByRole('button', { name: '继续执行' }).click();
-  assert.equal(await modal.locator('.sa-method-access').isVisible(), false);
-  await modal.getByRole('button', { name: '取消' }).click();
-  await open();
-  assert.equal(await modal.getByRole('radio', { name: '从零开始' }).isChecked(), true);
-  await existing.check();
-  assert.equal(await manuscript.inputValue(), '');
-  assert.equal(await modal.locator('[name=review_feedback]').inputValue(), '');
-  await manuscript.fill('draft.md');
-  await scope('审稿返修').check();
-  await modal.locator('[name=review_feedback]').fill('仅属于旧稿的意见');
-  await modal.getByRole('radio', { name: '从零开始' }).check();
-  await modal.locator('[name=workspace_dir]').fill('D:\\Next');
-  await modal.locator('[name=topic]').fill('新项目');
-  await modal.locator('.sa-dispatch-iso .sa-pipe-nodes').nth(1).locator('summary').click();
-  await modal.locator('.sa-dispatch-iso .sa-pipe-nodes').nth(1).getByLabel('执行方式').selectOption('workspace_write');
-  await start.click();
-  await modal.waitFor({ state: 'hidden' });
-  assert.equal(starts[1].start_mode, 'new');
-  assert.equal(starts[1].review_feedback, undefined);
-  assert.equal(starts[1].takeover_scopes, undefined);
-  assert.equal(starts[1].manuscript_filename, undefined);
-});
-
-test('automatic takeover defers optional experiment nodes and displays targeted verification without a leaderboard', async t => {
-  const { pool, factory, rp } = methodFixture();
-  factory.stages[1].steps[0].node_order = ['offline'];
-  const starts = [];
-  const page = await dashboard(t, {
-    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: rp }),
-    '/api/subagents/pipelines/start': req => {
-      const body = req.postDataJSON();
-      starts.push(body);
-      const pipeline = {
-        id: 'auto', title: '自动评估', status: 'running', current_stage_idx: 3, config: body, stages: body.stages,
-        artifacts: { research: { actions: ['experiments'], protocol: { objective: '验证泛化', checks: ['迁移误差', '训练耗时'] },
-          history: [{ stage: 3, decision: 'verified' }] } },
-      };
-      rp.pipelines = [pipeline];
-      return { pipeline, research_pipelines: rp };
-    },
-  });
-  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
-  await page.locator('#sa-pipeline-tab').click();
-  await page.getByRole('button', { name: '▶ 以此启动' }).click();
-  const modal = page.locator('#modal');
-  await modal.getByRole('radio', { name: '接手已有论文' }).check();
-  await modal.locator('[name=existing_manuscript]').fill('tex\\main.tex');
-  await modal.locator('[name=workspace_dir]').fill('D:\\Paper');
-  await modal.locator('[name=topic]').fill('只补缺失证据');
-  await modal.getByRole('checkbox', { name: '文字精修' }).check();
-  await modal.getByRole('checkbox', { name: '图片提升' }).check();
-  await modal.getByRole('checkbox', { name: '智能接手' }).check();
-  assert.equal(await modal.locator('[name=takeover_scopes]:checked').count(), 1);
-  await modal.getByRole('button', { name: '启动流水线' }).click();
-  await modal.waitFor({ state: 'hidden' });
-  assert.deepEqual(starts[0].takeover_scopes, ['auto']);
-  assert.equal(starts[0].manuscript_format, 'latex');
-  assert.equal(starts[0].manuscript_filename, 'tex\\main.tex');
-  const detail = page.locator('#sa-pipeline-detail');
+  await detail.getByText('Git 1234567890').waitFor();
+  await detail.getByText('第 2 名 · 共 2 种方法').waitFor();
+  await detail.locator('.sa-method-history').getByText('Core · special').waitFor();
+  await detail.getByText('继续改进').waitFor();
+  assert.equal(await page.locator('.sa-pipe-item').count(), 2);
+  assert.equal(await page.locator('#sa-pipeline-pane').getByRole('button', { name: /启动|继续执行|确认检查点|重跑/ }).count(), 0);
+  await page.getByRole('button', { name: '版本与审稿意见' }).click();
+  await page.getByText('移出待办 · 核对动机图').waitFor();
+  await page.getByText('paper/main.tex').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByLabel('切换科研任务').selectOption('a1');
+  await page.locator('.rs-task').getByRole('heading', { name: '历史任务' }).waitFor();
+  assert.equal(await page.locator('#rs-pipelines').isVisible(), false);
+  await page.locator('.rs-project').filter({ hasText: '时序数据综述' }).click();
   await detail.getByText('迁移误差、训练耗时').waitFor();
   await detail.getByText('实验已核验').waitFor();
-  assert.equal(await detail.getByText(/排名|undefined/).count(), 0);
+  assert.equal(await detail.getByText('第 2 名 · 共 2 种方法').count(), 0);
+  assert.equal(await page.locator('.sa-pipe-item').count(), 1);
+  await page.locator('.rs-project').filter({ hasText: '缺失值重建' }).click();
+  await page.getByText('请回到主会话处理授权。').waitFor();
 });
 
-test('pipeline node order is scoped to the template, run and step', { timeout: 22000 }, async t => {
+test('research policy persists order, model, permission, effort, capacity and instructions independent of templates', async t => {
+  const state = researchFixture(), saved = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const body = req.postDataJSON();
+      saved.push(body);
+      if (body.task_type) state.rp.research.policies[body.task_type] = body.policy;
+      return { research: state.rp.research };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  await page.getByRole('button', { name: '配置独立模拟审稿' }).click();
+  const dialog = page.locator('#modal');
+  await dialog.getByRole('checkbox', { name: 'Core' }).check();
+  await dialog.getByRole('checkbox', { name: 'Antigravity App' }).check();
+  await dialog.getByRole('button', { name: '上移 Antigravity App' }).click();
+  await dialog.getByLabel('Core 的模型').selectOption('special');
+  await dialog.locator('[name=effort]').selectOption('high');
+  await dialog.locator('[name=max_parallel]').fill('2');
+  await dialog.locator('[name=instructions]').fill('只读核验');
+  await dialog.getByRole('button', { name: '保存设置' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(saved[0], { task_type: 'review', policy: {
+    node_order: ['app:antigravity','provider:c1'], node_models: { 'provider:c1': 'special' },
+    effort: 'high', max_parallel: 2, permission_mode: 'workspace_read', instructions: '只读核验',
+  } });
+  await page.getByText('Antigravity App → Core · special').waitFor();
+  await page.getByRole('button', { name: '协作偏好' }).click();
+  await dialog.locator('[name=preferences]').fill('核对现有证据');
+  await dialog.getByRole('button', { name: '保存设置' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(saved[1], { preferences: '核对现有证据' });
+  await page.getByRole('button', { name: '配置独立模拟审稿' }).click();
+  await dialog.getByRole('button', { name: '恢复默认' }).click();
+  await dialog.getByText(/取消这一类型的节点/).waitFor();
+  await dialog.getByRole('button', { name: '恢复默认' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(saved[2], { task_type: 'review', policy: null });
+});
+
+test('research monitoring distinguishes the supervisor snapshot and CPU policy from lead updates', async t => {
+  const state = researchFixture();
+  state.rp.research.tasks[0].cpu_only = true;
+  const pipe = state.rp.pipelines[0];
+  pipe.status = 'running';
+  pipe.artifacts.research.experiment_pending = 'monitor';
+  pipe.artifacts.research.monitor = {state: 'running', stage: '数据核验', counts: {完成: 7, 总计: 9}, updated_at: '2030-01-03T03:00:00Z'};
+  const page = await researchPage(t, state);
+  await page.locator('.rs-task').getByText('实验监督中').waitFor();
+  await page.getByText('运行中 · 数据核验 · 完成 7 · 总计 9').waitFor();
+  await page.getByText('项目约定与本次限制').click();
+  await page.getByText(/隐藏 CUDA 和 ROCm/).waitFor();
+});
+
+test('older pipeline details load on demand and emergency stop requires an explicit click', async t => {
+  const state = researchFixture(), stop = [];
+  state.rp.summaries = [{ id: 'archived', task_id: 'a2', title: '旧核验', status: 'completed' }];
+  const page = await researchPage(t, state, {
+    '/api/subagents/pipeline': () => ({ pipeline: { ...state.rp.summaries[0], config: {task_id: 'a2'}, topic: '旧版数据核验摘要', stages: [] } }),
+    '/api/subagents/research/stop': req => {
+      stop.push(req.postDataJSON());
+      state.rp.research.tasks[0].status = 'cancelled';
+      return { research_pipelines: state.rp, message: 'ok' };
+    },
+  });
+  await page.getByText('旧版数据核验摘要').waitFor();
+  await page.locator('#rs-projects .rs-task button.danger').click();
+  assert.equal(stop.length, 0);
+  await page.locator('#modal button[type=submit]').click();
+  await page.locator('#modal').waitFor({ state: 'hidden' });
+  assert.deepEqual(stop, [{ task_id: 'a2' }]);
+  await page.locator('.rs-task').getByText('已中止').waitFor();
+  for (const width of [1280, 980, 820]) {
+    await page.setViewportSize({width, height: 860});
+    assert.equal(await page.locator('#sa-pipeline-pane').evaluate(e => e.scrollWidth <= e.clientWidth + 2), true);
+  }
+});
+
+test('pipeline node order is scoped to the template and step', { timeout: 22000 }, async t => {
   const pool = [
     { node_id: 'app:codex', name: 'Codex App', source_kind: 'app', protocol: 'openai', enabled: true },
     { node_id: 'app:antigravity', name: 'Antigravity App', source_kind: 'app', protocol: 'gemini', enabled: true },
@@ -692,7 +573,7 @@ test('pipeline node order is scoped to the template, run and step', { timeout: 2
       stages: [{ title: '提纲', steps: [{ module_id: 'blueprint_spec', preferred_protocol: 'gemini' }] }] },
     { id: 'stale', name: '旧节点', node_order: ['provider:gone'], stages: [{ title: '提纲', steps: [{ module_id: 'blueprint_spec' }] }] },
   ];
-  const writes = [], starts = [];
+  const writes = [];
   const page = await dashboard(t, {
     '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: { templates, pipelines: [] } }),
     '/api/subagents/pipelines/template/save': req => {
@@ -701,15 +582,10 @@ test('pipeline node order is scoped to the template, run and step', { timeout: 2
       templates.push({ ...body, id: 'custom_1', builtin: false });
       return { templates };
     },
-    '/api/subagents/pipelines/start': req => {
-      const body = req.postDataJSON();
-      starts.push(body);
-      const pipeline = { id: 'run1', title: 'Demo', status: 'running', config: { node_order: body.node_order }, stages: body.stages };
-      return { pipeline, research_pipelines: { templates, pipelines: [pipeline] } };
-    },
   });
   await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
   await page.locator('#sa-pipeline-tab').click();
+  await page.locator('[data-research-view=templates]').click();
   await page.locator('#sa-pipeline-templates button', { hasText: '复制' }).first().click();
   const modal = page.locator('#modal');
   const order = modal.locator('.sa-pipe-nodes').first();
@@ -734,39 +610,6 @@ test('pipeline node order is scoped to the template, run and step', { timeout: 2
   assert.deepEqual(writes[0].stages[0].steps[0].node_models, { 'app:codex': 'app-model' });
   assert.equal(writes[0].stages[0].steps[0].preferred_protocol, 'gemini');
 
-  await page.locator('#sa-pipeline-start-button').click();
-  const template = modal.locator('select[name=template_id]');
-  assert.equal(await order.getByRole('checkbox', { checked: true }).count(), 0);
-  await choose(order, 'Other');
-  await template.selectOption('stale');
-  await order.getByRole('checkbox', { name: 'provider:gone', checked: true }).waitFor();
-  await modal.locator('input[name=workspace_dir]').fill('E:\\Papers\\Demo');
-  await modal.locator('textarea[name=topic]').fill('Demo');
-  const submit = modal.getByRole('button', { name: '启动流水线' });
-  await submit.click();
-  await modal.locator('.modal-error').filter({ hasText: '均不可用' }).waitFor();
-  assert.equal(starts.length, 0);
-  await template.selectOption('custom_1');
-  assert.equal(await modal.locator('select[name=writing_mode]').inputValue(), 'by_step');
-  assert.deepEqual(await order.locator('.is-selected strong').allTextContents(), ['Antigravity App', 'Codex App']);
-  await choose(order, 'Codex App');
-  await submit.click();
-  await modal.locator('.modal-error').filter({ hasText: '未勾选' }).waitFor();
-  assert.equal(starts.length, 0);
-  await choose(order, 'Codex App');
-  await order.getByRole('button', { name: '下移 Antigravity App' }).click();
-  const runStep = modal.locator('.sa-dispatch-iso .sa-pipe-nodes').first();
-  await runStep.locator('summary').click();
-  await choose(runStep, 'Antigravity App');
-  await runStep.getByLabel('Antigravity App 的模型').fill('Gemini custom');
-  await choose(runStep, 'Codex App');
-  await submit.click();
-  await modal.waitFor({ state: 'hidden' });
-  assert.deepEqual(starts[0].node_order, ['app:codex', 'app:antigravity']);
-  assert.deepEqual(starts[0].stages[0].steps[0].node_order, ['app:antigravity']);
-  assert.deepEqual(starts[0].stages[0].steps[0].node_models, { 'app:antigravity': 'Gemini custom' });
-  assert.equal(Object.hasOwn(starts[0], 'writing_mode'), false);
-  await page.locator('#sa-pipeline-detail .sa-detail-facts').getByText('Codex App → Antigravity App').waitFor();
   await page.locator('#sa-pipeline-templates').getByText('节点优先顺序 · Antigravity App → Codex App').waitFor();
 });
 
@@ -788,7 +631,8 @@ test('editing a normalized pipeline step applies the new module defaults and kee
   });
   await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
   await page.locator('#sa-pipeline-tab').click();
-  await page.getByRole('button', { name: '编辑编排' }).click();
+  await page.locator('[data-research-view=templates]').click();
+  await page.getByRole('button', { name: '编辑模板' }).click();
   const modal = page.locator('#modal');
   await modal.locator('.sa-builder-step select').first().selectOption('section_writer');
   await modal.locator('.sa-builder-steps summary').filter({ hasText: '工作区修改' }).waitFor();

@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本为 2.3.0。
+当前版本为 3.0.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 2.3.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 3.0.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 2.3.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 3.0.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -48,7 +48,8 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | Antigravity CLI 第三方 | 使用官方 Gemini API 模式、每服务商独立配置目录、仅子进程环境变量；需要已安装 `agy` CLI |
 | Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
 | Subagent 调度（公益站池 + MCP） | 通过本机官方 CLI 直连已启用的 OpenAI（Codex CLI）/ Gemini（Gemini CLI）服务商，支持原生只读/修改/完全访问三档沙盒、站点保底保留额度、阻塞等待与 SSE 保活、按域名配置准入限制与纯原生直通、按需原生挂载本机 Skill、单模型失败即停并跨站切换、同目录写保护与输出隔离 |
-| [方法论文自主科研](docs/method-paper.md) | 确定方向后由主 Agent 逐步派工，或在本机连续调度。支持综合排名评估、静默监督、撰稿制图、独立审稿与补实验、定稿和按任务本地提交。七个阶段可分别设置节点、模型和顺序，模板可编辑、复制或删除 |
+| [科研流水线](docs/research-iteration.md) | 主 Agent 登记项目、按需派工并完成多轮论文迭代。按任务类型和模板约束节点，查看多项目进度、实验监督、版本与审稿问题 |
+| [方法论文自主科研](docs/method-paper.md) | 七阶段可选模板，支持已有论文接手、实验排名与核验、撰稿制图、独立审稿与补实验、定稿和获授权的本地提交 |
 | 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
 | 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、模型、供应商、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
 | 估价 | 内置可溯源的模型参考价，支持自定义报价。按输入、缓存读取、可核对的缓存写入及输出用量计算，调用详情显示估价依据 |
@@ -59,11 +60,11 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 
 在节点「策略」中设置后台模型、思考强度、并发上限和权限。Codex 默认读取 App 配置。Antigravity 配置只有内部编号时，首次使用预填 `gemini-4-neon` 和 `high`，可改为账号支持的其他模型和档位。清空模型后优先读取可识别的客户端默认模型，缺少时使用官方后台默认值。设置仅影响之后派发的子任务，不会改动桌面主会话，也不会跟随某个对话临时切换的模型。
 
-在「Subagent 调度 → 科研流水线」打开「方法论文自主科研」，或自行组合模块。主 Agent 通过 MCP 启动时，每个任务完成后会收到下一步派工提示。直接从界面启动时，Agent Switch 会在本地连续调度。可在启动窗口调整轮数、监督间隔和本地 Git 提交。详见[七阶段流程与接入示例](docs/method-paper.md)。
+**从 2.x 升级后请重新连接 MCP，让主会话获取新版工具。** 在「Subagent 调度 → 科研流水线」设置协作偏好、节点策略和流程模板，再在原工作区告诉主 Agent 目标。例如“继续打磨这篇论文，优先处理上轮审稿意见，只用 CPU，明早 5 点收尾”。主 Agent 可以自己处理，也可以按需派工。启动和接续仅由持有本次任务凭据的主 Agent 通过 MCP 完成。软件提供进度、版本对照和中止操作。
 
-**接手已有论文**时，填写论文工作区内现有的 `.tex` 或 `.md` 主稿相对路径。选择智能评估，或组合文字精修、图片提升、实验增强、审稿返修。手动模式未选实验增强时跳过实验和排名。程序先备份主稿，随后在原目录修改，沿用已配置的各阶段节点与模型。用 Codex 发起时请指定 `start_mode="existing"`，参见[接手范围、原稿保护及 MCP 示例](docs/method-paper.md#接手已有论文)。
+主 Agent 可用 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。可以派发一次只读复审、自定义多步骤流程，或使用[七阶段模板接手已有论文](docs/method-paper.md#接手已有论文)。压缩包附带供主客户端选用的 `skills/research-iteration`。
 
-在科研流水线的模板中勾选节点并上下排序。启动时可以临时调整，单个步骤可继承流水线设置或从中再选一部分。并行步骤按顺序轮流分配起始节点，同一工作目录的写任务排队执行。故障切换和重跑始终遵守已选范围，全部不可用时停止派发。未勾选节点的流水线使用自动调度。通过 MCP 创建模板或启动时，可用 `node_order` 传入有序节点 ID 列表，例如 `["app:codex", "app:antigravity"]`。
+按任务类型、模板和步骤勾选节点并上下排序。临时派工和模板运行都受类型策略限制。主 Agent 可用 `node_order` 在允许范围内缩小候选集合。并行步骤轮流分配起始节点，同一工作目录的写任务排队。故障切换与重跑遵守原有范围，全部不可用时停止派发。未指定范围时由节点池调度。
 
 子代理任务有三档权限，均受节点的最高允许权限约束。
 

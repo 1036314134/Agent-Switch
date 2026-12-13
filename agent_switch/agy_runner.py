@@ -75,6 +75,7 @@ def run_agy_direct(
     node_name: str,
     quarantine_dir: Path | None = None,
     runtime_root: Path | None = None,
+    cpu_only: bool = False,
     skill_dirs: list[Path] | None = None,
     on_action=None,
     on_step=None,
@@ -132,7 +133,7 @@ def run_agy_direct(
                     f"{node_name} · {label} · 独立会话" + (f" · Skill：{', '.join(staged)}" if staged else ""))
             if cancel_event.is_set() or closing_check():
                 return {"cancelled": True}
-            env = build_cli_env()
+            env = build_cli_env(cpu_only=cpu_only)
             env.update(NO_COLOR="1", PYTHONUTF8="1")
             try:
                 proc = subprocess.Popen(

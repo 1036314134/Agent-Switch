@@ -76,9 +76,15 @@ try {
 
     Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $bundle 'README.md')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'requirements-desktop.txt') -Destination (Join-Path $bundle 'requirements-desktop.txt')
+    $skillSource = Assert-WorkspacePath (Join-Path $projectRoot 'agent_switch\skills\research-iteration')
+    $skillTarget = Assert-WorkspacePath (Join-Path $bundle 'skills\research-iteration')
+    New-Item -ItemType Directory -Path (Join-Path $skillTarget 'agents') -Force | Out-Null
+    foreach ($entry in @('SKILL.md', 'agents\openai.yaml')) {
+        Copy-Item -LiteralPath (Assert-WorkspacePath (Join-Path $skillSource $entry)) -Destination (Join-Path $skillTarget $entry)
+    }
     $bundleDocs = Assert-WorkspacePath (Join-Path $bundle 'docs')
     New-Item -ItemType Directory -Path $bundleDocs -Force | Out-Null
-    foreach ($document in @('desktop.md', 'research.md', 'version-control.md', 'method-paper.md')) {
+    foreach ($document in @('desktop.md', 'research.md', 'version-control.md', 'method-paper.md', 'research-iteration.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot ('docs\' + $document)) -Destination (Join-Path $bundleDocs $document)
     }
 
@@ -87,7 +93,7 @@ try {
     $reparse = $allItems | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
     if ($reparse) { throw 'Symlink or junction found in the bundle; publication stopped.' }
     $unexpected = $allItems | Where-Object { -not $_.PSIsContainer } | Where-Object {
-        $_.Name -in @('state.json', 'auth.json', 'usage.sqlite3', 'subagents.sqlite3', 'mcp_config.json', 'config.toml') -or
+        $_.Name -in @('state.json', 'research-tasks.json', 'auth.json', 'usage.sqlite3', 'subagents.sqlite3', 'mcp_config.json', 'config.toml') -or
         $_.Extension -in @('.dpapi', '.sqlite3', '.db', '.bak', '.key', '.pem') -or
         $_.Name -like '.env*' -or
         $_.FullName -match '[\\/](?:\.runtime|backups)[\\/]'

@@ -220,6 +220,15 @@ class ResearchPipelineTests(unittest.TestCase):
             return resp.status, json.loads(resp.read())
 
     def _mcp_tool(self, name: str, arguments: dict):
+        if name in ("pipeline_run", "pipeline_resume", "research_update"):
+            if not hasattr(self, "lead"):
+                opened, err = self._mcp_tool("research_open", {"workspace_dir": str(self.paper_ws),
+                    "code_workspace_dir": str(self.code_ws), "goal": "Synthetic paper"})
+                self.assertFalse(err, opened)
+                self.lead = {k: opened[k] for k in ("task_id", "lead_key")}
+            arguments = {**self.lead, **arguments}
+            if name in ("pipeline_run", "pipeline_resume"):
+                arguments["detail"] = True
         payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
         req = urllib.request.Request(
             self.app.mcp.endpoint_url(),
@@ -384,13 +393,14 @@ class ResearchPipelineTests(unittest.TestCase):
         })
         self.assertFalse(is_err)
         # Paused cleanly at checkpoint after Stage 2 (audit failed once -> triggered M3 fix -> re-audited pass!)
-        self.assertEqual(run1["status"], "waiting_confirm")
+        self.assertEqual(run1["status"], "awaiting_agent")
+        self.assertFalse(run1["all_done"])
         self.assertEqual(run1["current_stage_idx"], 2)
         self.assertEqual(len(run1["stages"][1]["run_ids"]), 3)  # audit #1 + M3 fix #1 + audit #2
 
         # Resume from checkpoint with a steering note -> completes parallel M5 + 3-stage M6!
         resumed, is_err = self._mcp_tool("pipeline_resume", {
-            "pipeline_id": run1["id"],
+            "pipeline_id": run1["id"], "handoff_id": run1["handoff_id"],
             "steering_note": "Emphasize streaming throughput in Section 4.",
             "wait": True,
             "timeout_seconds": 60,
@@ -437,7 +447,11 @@ class ResearchPipelineTests(unittest.TestCase):
         pm.save_template(plist["method_paper_template"])
         self.assertEqual([t["id"] for t in pm.list_templates()], ["method_paper", cid])
 
-        code, started = self._api("/api/subagents/pipelines/start", {
+        for endpoint in ("start", "resume"):
+            with self.assertRaises(urllib.error.HTTPError) as exc:
+                self._api("/api/subagents/pipelines/" + endpoint, {})
+            self.assertEqual(exc.exception.code, 400)
+        started, err = self._mcp_tool("pipeline_run", {
             "template_id": cid,
             "topic": "Single-pass compact draft test",
             "workspace_dir": str(self.paper_ws),
@@ -445,23 +459,27 @@ class ResearchPipelineTests(unittest.TestCase):
             "manuscript_format": "markdown",
             "manuscript_filename": "draft.md",
         })
-        self.assertEqual(code, 200)
-        pid = started["pipeline"]["id"]
+        self.assertFalse(err, started)
+        pid = started["id"]
         done = self.app.subagents.pipelines.wait_pipeline(pid, timeout_seconds=30)
         self.assertEqual(done["status"], "completed")
         self.assertTrue((self.paper_ws / "draft.md").is_file())
 
         # Re-run from stage 1 (index 1, reusing stage 0 blueprint without re-running stage 0!)
-        code, rerun_res = self._api("/api/subagents/pipelines/resume", {
-            "id": pid,
+        rerun_res, err = self._mcp_tool("pipeline_resume", {
+            "pipeline_id": pid,
             "from_stage": 1,
             "steering_note": "Add complexity comparison table.",
         })
-        self.assertEqual(code, 200)
+        self.assertFalse(err, rerun_res)
         done2 = self.app.subagents.pipelines.wait_pipeline(pid, timeout_seconds=30)
         self.assertEqual(done2["status"], "completed")
         self.assertEqual(len(done2["config"]["steering_notes"]), 1)
 
+        code, result = self._api("/api/subagents/research/task?id=" + self.lead["task_id"])
+        self.assertEqual(result["pipelines"][0]["id"], pid)
+        _, err = self._mcp_tool("research_update", {"status": "completed", "summary": "verified"})
+        self.assertFalse(err)
         # Clean up pipeline & custom template
         code, del_p = self._api("/api/subagents/pipelines/delete", {"id": pid})
         self.assertEqual(code, 200)

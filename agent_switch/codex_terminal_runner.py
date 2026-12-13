@@ -103,6 +103,7 @@ def run_codex_terminal_direct(
     permission_mode: str, workspace_dir: str | None, timeout_seconds: int,
     cancel_event: threading.Event, closing_check, node_name: str,
     quarantine_dir: Path | None = None, runtime_root: Path | None = None,
+    cpu_only: bool = False,
     codex_command: list[str] | str | None = None, host_codex_home: Path | None = None,
     skill_dirs: list[Path] | None = None,
     on_action=None, on_step=None, on_usage=None, on_side_effect=None,
@@ -146,7 +147,7 @@ def run_codex_terminal_direct(
         config = "check_for_update_on_startup = false\n" + config
         config += "\n[features]\ndaemon_auto_start = false\ndaemon_updates = false\n"
         (home / "config.toml").write_text(config, encoding="utf-8")
-        env = build_cli_env()
+        env = build_cli_env(cpu_only=cpu_only)
         env["CODEX_HOME"] = str(home)
         no_daemon = _supports_no_daemon(prefix, home, env)
         env[PROVIDER_KEY_ENV] = api_key

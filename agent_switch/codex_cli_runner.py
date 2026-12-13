@@ -49,6 +49,7 @@ _SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BLOCKED_SUBAGENT_SKILLS = frozenset({
     "chatgpt-app-delegate",
     "agent-switch-subagents",
+    "research-iteration",
     "devin-cli",
     "upload-secrets",
     "hi-i-m-devin",
@@ -261,9 +262,11 @@ def find_codex_command(explicit: list[str] | str | None = None) -> list[str]:
     raise ValueError("未找到本机 Codex CLI（codex）。请先安装官方 Codex CLI 并加入 PATH。")
 
 
-def build_cli_env() -> dict[str, str]:
+def build_cli_env(*, cpu_only: bool = False) -> dict[str, str]:
     """Build sanitized child environment with Windows system proxy fallback and loopback bypass."""
     env = {k: v for k, v in os.environ.items() if k.upper() in _CLI_ENV}
+    if cpu_only:
+        env.update(CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1", ROCR_VISIBLE_DEVICES="-1")
     upper_keys = {k.upper() for k in env}
     if not (upper_keys & {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}):
         try:
@@ -552,6 +555,7 @@ def run_codex_cli_direct(
     node_name: str,
     quarantine_dir: Path | None = None,
     runtime_root: Path | None = None,
+    cpu_only: bool = False,
     codex_command: list[str] | str | None = None,
     host_codex_home: Path | None = None,
     use_app_login: bool = False,
@@ -658,7 +662,7 @@ def run_codex_cli_direct(
             cmd.extend(["-s", "workspace-write"])
         cmd.append("-")
 
-        env = build_cli_env()
+        env = build_cli_env(cpu_only=cpu_only)
         if not use_app_login:
             env[PROVIDER_KEY_ENV] = api_key
         env["CODEX_HOME"] = str(host_codex_home if use_app_login else codex_home)

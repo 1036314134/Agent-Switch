@@ -24,7 +24,7 @@ class PrivacyRulesTests(unittest.TestCase):
                 self.assertTrue(privacy.scan_blob(folder + '/sample.json', b'{}'))
 
     def test_common_private_files_are_blocked(self):
-        for name in ('auth.json', 'state.json', 'credentials.json', 'Cookies',
+        for name in ('auth.json', 'state.json', 'research-tasks.json', 'credentials.json', 'Cookies',
                      'usage.sqlite3', 'usage.sqlite3-wal', 'session.jsonl.zst',
                      'saved.dpapi', '.env', '.env.local', 'private.key'):
             with self.subTest(name=name):

@@ -1573,6 +1573,7 @@ class SubagentManager:
         data["preferred_protocol"] = routing_obj.get("preferred_protocol")
         data["node_order"] = routing_obj.get("node_order", [])
         data["node_models"] = routing_obj.get("node_models", {})
+        data["pipeline_id"] = routing_obj.get("pipeline_id")
         data["requires_commands"] = routing_obj.get("requires_commands", False)
         verdict = data.get("status") or "pending"
         if verdict == "completed" and isinstance(parsed_iso, dict):
@@ -2075,7 +2076,7 @@ class SubagentManager:
               allowed_domains: list[str] | str | None = None,
               skills: list[str] | str | None = None,
               permission_mode: str | None = None, workspace_dir: str | None = None,
-              parent_id: str | None = None, client_source: str = "ui",
+              parent_id: str | None = None, client_source: str = "ui", pipeline_id: str | None = None,
               max_turns: int | None = None, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
               allow_failover: bool | None = None,
               output_isolation: bool | None = None,
@@ -2250,6 +2251,7 @@ class SubagentManager:
         }
 
         routing_payload = {
+            "pipeline_id": pipeline_id,
             "node_order": node_order,
             "node_models": node_models,
             "requires_commands": requires_commands,
@@ -2311,6 +2313,7 @@ class SubagentManager:
                 node_order=node_order,
                 node_models=node_models,
                 requires_commands=requires_commands,
+                pipeline_id=pipeline_id,
                 requested_model=requested_model,
                 requested_effort=requested_effort,
                 requested_tags=cleaned_tags,
@@ -2553,6 +2556,16 @@ class SubagentManager:
             on_usage=on_usage,
             on_side_effect=on_side_effect,
         )
+        if exec_state.get("pipeline_id"):
+            # Read again after waiting for a node. Scope device visibility to this process only.
+            task_id = self.pipelines.get_pipeline(exec_state["pipeline_id"])["config"].get("task_id")
+            if task_id:
+                task = self.pipelines.research.get(task_id)
+                if task["status"] == "cancelled":
+                    raise RunCancelled()
+                if task.get("cpu_only"):
+                    common_kwargs["cpu_only"] = True
+                    common_kwargs["prompt"] += "\n本次任务仅允许 CPU。请勿启用显卡或提交 GPU 作业。"
         if mode != "antigravity_app":
             common_kwargs.update(base_url=node["base_url"], api_key=api_key)
         if mode == "antigravity_app":
@@ -2647,6 +2660,7 @@ class SubagentManager:
                      node_order: list[str] | None = None,
                      node_models: dict[str, str] | None = None,
                      requires_commands: bool = False,
+                     pipeline_id: str | None = None,
                      requested_model: str | None = None,
                      requested_effort: str | None = None,
                      requested_tags: list[str] | None = None,
@@ -2688,7 +2702,7 @@ class SubagentManager:
                     self._cooldowns[target_node["node_id"]] = time.monotonic() + target_node["cooldown_seconds"]
                 self._broadcast("pool_updated", {"node_id": target_node["node_id"]})
 
-        exec_state = {"side_effect": False}
+        exec_state = {"side_effect": False, "pipeline_id": pipeline_id}
         current_node = node
         current_model = model
         current_effort = effort

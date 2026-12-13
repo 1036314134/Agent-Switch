@@ -1,0 +1,336 @@
+"""Exercise complete research sessions without workspaces or model accounts from the host."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from agent_switch.mcp_server import SubagentMCP, _mcp_tools
+from agent_switch.research_tasks import BEIJING, ResearchTasks, parse_deadline
+from agent_switch.storage import Store
+from agent_switch.subagents import SubagentManager
+from tests.test_subagents import MemoryCipher
+
+
+class ResearchTaskTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.paper = self.root / "paper"
+        self.code = self.root / "code"
+        self.other = self.root / "other"
+        for folder in (self.paper, self.code, self.other):
+            folder.mkdir()
+        store = Store(self.root / "data", cipher=MemoryCipher())
+        home = {"codex_home": self.root / "codex", "gemini_home": self.root / "gemini"}
+        origin = "http://127.0.0.1:0"
+        self.agents = SubagentManager(store, Mock(), origin, allow_local_upstream=True, **home)
+        self.addCleanup(self.agents.close)
+        self.pm = self.agents.pipelines
+        self.mcp = SubagentMCP(store, self.agents, origin, **home, devin_home=self.root / "devin")
+        self.calls = []
+        self.runner = self.enterContext(patch("agent_switch.subagents.run_codex_cli_direct", side_effect=self.worker))
+        self.nodes = []
+        for i in range(3):
+            ep = self.agents.save_endpoint({
+                "name": "Worker" + str(i), "priority": 10 + i, "protocol": "openai", "api_mode": "codex_cli",
+                "base_url": "http://127.0.0.1:" + str(8900 + i), "api_key": "test", "model": "test",
+                "max_permission_mode": "workspace_write", "extra_models": ["pinned"], "enabled": True,
+            })["endpoint"]
+            self.nodes.append("endpoint:" + ep["id"])
+        self.lead = self.open(venue="TII", language="bilingual", conventions="Bilingual drafts",
+                              manuscript_filename="paper/manuscript.md", experiment_protocol="Validation only",
+                              resources="CPU only", code_workspace_dir=str(self.code))
+
+    def worker(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"text": "review complete", "http_status": 200}
+
+    def call(self, tool, args=None, *, source="codex", fails=False):
+        result, err = self.mcp._dispatch_tool(tool, args or {}, source)
+        self.assertEqual(err, fails, result.get("error") or result.get("error_message"))
+        return result
+
+    def open(self, **fields):
+        result = self.call("research_open", {"goal": "Review", "workspace_dir": str(self.paper), **fields})
+        return {k: result[k] for k in ("task_id", "lead_key")}
+
+    def start(self, topic="Review evidence", *, fails=False, lead=None, **options):
+        return self.call("pipeline_run", {**(lead or self.lead), "task_type": "review", "topic": topic, **options}, fails=fails)
+
+    def check(self, **kwargs):
+        return self.call("research_status", {"task_id": self.lead["task_id"], **kwargs})
+
+    def checkpoint(self):
+        return self.call("pipeline_run", {**self.lead, "topic": "verify", "stages": [
+            {"module_id": "custom_task", "title": "Audit", "task_type": "audit",
+             "permission_mode": "workspace_read", "checkpoint_after": True},
+            {"module_id": "custom_task", "title": "Review", "task_type": "review",
+             "permission_mode": "workspace_read"}]})
+
+    def test_schema_and_embedded_guide(self):
+        tools = {v["name"]: v["inputSchema"] for v in _mcp_tools(self.agents)}
+        for tool in ("pipeline_run", "pipeline_resume", "pipeline_cancel", "research_update", "research_wait"):
+            self.assertTrue({"task_id", "lead_key"}.issubset(tools[tool]["required"]))
+            self.assertNotIn("auto_continue", tools[tool]["properties"])
+        self.assertIn("research_open", self.call("research_guide")["skill"])
+        self.assertEqual(len(tools["pipeline_run"]["properties"]["task_type"]["enum"]), 10)
+
+    def test_no_dispatch_side_effect_on_open_or_duplicate_project(self):
+        self.assertEqual(self.check()["pipelines"], [])
+        self.call("research_open", {"goal": "Duplicate", "workspace_dir": str(self.paper)}, fails=True)
+        self.assertFalse((self.paper / "working").exists())
+        self.assertFalse(self.calls)
+        self.call("pipeline_run", {"workspace_dir": str(self.paper), "topic": "no owner"}, fails=True)
+        self.call("research_update", {**self.lead, "action": "wrong client"}, source="devin", fails=True)
+        self.start(fails=True, lead_key="another session")
+        self.start(fails=True, git_commit=True)
+        self.start(fails=True, workspace_dir=str(self.other))
+        self.start(fails=True, code_workspace_dir=str(self.other))
+        self.start(fails=True, auto_continue=True)
+        self.assertEqual(self.check()["pipelines"], [])
+
+    def test_lead_credentials_never_in_dashboard_manifests_or_children(self):
+        q = self.agents.subscribe()
+        pipe = self.start(detail=True)
+        self.agents.unsubscribe(q)
+        captures = [json.dumps(x, default=str) for x in (
+            self.check(), self.agents.snapshot(), self.call("pipeline_list"), self.call("pipeline_status"),
+            self.call("pipeline_status", {"pipeline_id": pipe["id"]}), pipe, list(q.queue), self.calls,
+        )]
+        captures.extend(p.read_text(encoding="utf-8") for p in self.paper.rglob("*.json"))
+        self.assertNotIn(self.lead["lead_key"], "".join(captures) + self.pm.research.path.read_text(encoding="utf-8"))
+        self.assertNotIn(self.pm.research.get(self.lead["task_id"])["owner"], "".join(captures))
+        self.assertEqual(pipe["config"]["language"], "bilingual")
+        self.assertEqual(pipe["config"]["venue"], "TII")
+        self.assertIn("CPU only", self.calls[0]["prompt"])
+        self.assertTrue(self.calls[0]["cpu_only"])
+        self.assertEqual(self.calls[0]["permission_mode"], "workspace_read")
+        self.assertIn("Bilingual drafts", self.calls[0]["prompt"])
+        self.assertIn("Validation only", self.calls[0]["prompt"])
+        self.assertIn("paper/manuscript.md", self.calls[0]["prompt"])
+        self.assertIn("markdown", self.calls[0]["prompt"])
+        self.assertIn("Review evidence", pipe["title"])
+
+    def test_compact_handoff_and_typed_defaults(self):
+        self.start(fails=True, permission_mode="invalid")
+        self.call("research_status", {"workspace_dir": "."}, fails=True)
+        pipe = self.call("pipeline_run", {**self.lead, "topic": "Verify", "stages": [
+            {"module_id": "custom_task", "task_type": "review", "title": "Verify", "checkpoint_after": True},
+            {"module_id": "custom_task", "task_type": "writing", "title": "Write"}]})
+        self.assertNotIn("config", pipe)
+        self.assertNotIn("stages", pipe)
+        self.assertEqual(pipe["last_result"]["title"], "Verify")
+        self.assertTrue(pipe["last_result"]["artifacts"])
+        self.assertEqual(self.calls[0]["permission_mode"], "workspace_read")
+        full = self.call("pipeline_status", {"pipeline_id": pipe["id"], "detail": True})
+        self.assertEqual(full["stages"][1]["steps"][0]["permission_mode"], "workspace_write")
+        self.assertEqual(pipe["next_stage"], "Write")
+        self.assertEqual(full["handoff_id"], pipe["handoff_id"])
+
+    def test_previous_handoffs_survive_more_than_forty_runs(self):
+        first = self.checkpoint()
+        for i in range(41):
+            self.start("Revision " + str(i))
+        view = self.pm.snapshot()
+        self.assertEqual(len(view["pipelines"]), 40)
+        self.assertEqual(len(view["summaries"]), 42)
+        self.assertEqual(len(self.check()["pipelines"]), 42)
+        self.assertIn(first["id"], [p["id"] for p in self.call("pipeline_status")["pipelines"]])
+        event = self.call("research_wait", {**self.lead, "pipeline_ids": [first["id"]]})["events"][0]
+        self.assertFalse(event["all_done"])
+        self.assertTrue(event["last_result"]["artifacts"])
+        done = self.call("pipeline_resume", {**self.lead, "pipeline_id": first["id"], "handoff_id": event["handoff_id"]})
+        self.assertTrue(done["all_done"])
+
+    def test_checkpoint_replay_foreign_session_and_task_closure(self):
+        pipe = self.checkpoint()
+        self.assertIn("handoff_id", pipe)
+        self.assertFalse(pipe["all_done"])
+        self.assertEqual(pipe["status"], "awaiting_agent")
+        resume = {"pipeline_id": pipe["id"], "handoff_id": pipe["handoff_id"]}
+        other = self.open(workspace_dir=str(self.other))
+        self.call("pipeline_resume", {**resume, **other}, fails=True)
+        self.call("pipeline_cancel", {**resume, **other}, fails=True)
+        self.call("research_wait", {**other, "pipeline_ids": [pipe["id"]]}, fails=True)
+        self.call("research_update", {**self.lead, "status": "completed", "summary": "premature"}, fails=True)
+        self.call("pipeline_resume", {**resume, **self.lead, "from_stage": 0}, fails=True)
+        done = self.call("pipeline_resume", {**self.lead, **resume})
+        self.assertTrue(done["all_done"])
+        self.call("pipeline_resume", {**self.lead, **resume}, fails=True)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn(pipe["last_result"]["artifacts"][0], self.calls[1]["prompt"])
+        self.assertEqual(self.check()["task"]["status"], "lead")
+        self.start("Next review")
+        self.assertEqual(len(self.check()["pipelines"]), 2)
+
+    def test_scope_refresh_and_history_on_restart(self):
+        pipe = self.start()
+        report = {**self.lead, "pipeline_id": pipe["id"], "version": "v1", "summary": "Audit",
+                  "artifacts": ["draft.tex"], "issues": ["check figure", "check figure"]}
+        self.call("research_update", report)
+        self.call("research_update", {**self.lead, "version": "v2", "issues": [], "summary": "Checked"})
+        self.pm.research = ResearchTasks(self.pm)
+        restored = self.check()["task"]
+        self.assertEqual(restored["reports"][0]["issues"], ["check figure"])
+        self.assertEqual(restored["reports"][1]["issues"], [])
+        self.assertEqual(restored["reports"][0]["pipeline_id"], pipe["id"])
+        self.call("research_update", {**self.lead, "status": "completed", "summary": "Delivered"})
+        self.start(fails=True)
+        new = self.open()
+        current = self.check(task_id=new["task_id"])
+        self.assertFalse(current["task"]["allow_git_commit"])
+        self.assertNotIn("resources", current["task"])
+        self.assertFalse(current["task"]["cpu_only"])
+        self.assertNotIn("deadline", current["task"])
+        self.assertEqual(current["project"]["venue"], "TII")
+        self.assertEqual(current["project"]["code_workspace_dir"], str(self.code))
+        self.assertEqual(len(self.call("research_status", {"workspace_dir": str(self.paper)})["tasks"]), 2)
+        self.assertEqual(self.call("research_status", {"workspace_dir": str(self.other)})["tasks"], [])
+
+    def test_owner_can_pause_for_user_and_revise_focus(self):
+        self.call("research_update", {**self.lead, "status": "waiting_user", "action": "Authorize?"})
+        self.start(fails=True)
+        self.call("research_update", {**self.lead, "status": "lead", "resources": "GPU allowed", "cpu_only": False, "focus": "New focus"})
+        self.start(task_type="coding")
+        child = self.calls[-1]
+        self.assertEqual(Path(child["workspace_dir"]), self.code)
+        self.assertEqual(child["permission_mode"], "workspace_write")
+        self.assertIn("GPU allowed", child["prompt"])
+        self.assertIn("New focus", child["prompt"])
+        self.assertNotIn("CPU only", child["prompt"])
+        self.assertFalse(child.get("cpu_only"))
+
+    def test_policy_model_effort_permissions_and_failover(self):
+        self.pm.research.configure({"task_type": "review", "preferences": "Keep sources", "policy": {
+            "node_order": self.nodes[1:], "node_models": {self.nodes[2]: "pinned"},
+            "permission_mode": "workspace_read", "effort": "high", "instructions": "No editing",
+        }})
+        self.start(fails=True, node_order=[self.nodes[0]])
+        self.start(fails=True, permission_mode="workspace_write")
+        def failure(**kwargs):
+            if kwargs["node_name"] == "Worker1":
+                return {"failed": True, "http_status": 502, "error_message": "synthetic error"}
+            return self.worker(**kwargs)
+        self.runner.side_effect = failure
+        pipe = self.start()
+        self.assertEqual([c.kwargs["node_name"] for c in self.runner.call_args_list], ["Worker1", "Worker2"])
+        run = self.agents.get_run(pipe["child_run_ids"][0], include_steps=False)
+        self.assertEqual(run["node_order"], self.nodes[1:])
+        self.assertEqual(run["model"], "pinned")
+        self.assertEqual(run["effort"], "high")
+        self.assertEqual(run["pipeline_id"], pipe["id"])
+        self.assertIn("No editing", self.calls[0]["prompt"])
+        self.assertIn("Keep sources", self.calls[0]["prompt"])
+
+    def test_short_assignment_defaults_are_bounded_and_the_lead_skill_is_private(self):
+        self.pm.research.configure({"task_type": "writing", "policy": {"permission_mode": "workspace_read"}})
+        self.start("Suggest revisions", task_type="writing")
+        self.assertEqual(self.calls[-1]["permission_mode"], "workspace_read")
+        self.start("Write", task_type="writing", permission_mode="workspace_write", fails=True)
+        self.pm.research.configure({"task_type": "writing", "policy": None})
+        self.start("Revise", task_type="writing")
+        self.assertEqual(self.calls[-1]["permission_mode"], "workspace_write")
+        with self.assertRaisesRegex(ValueError, "主代理"):
+            self.agents._resolve_requested_skills(["research-iteration"])
+        self.call("pipeline_run", {**self.lead, "topic": "No default on invalid stages", "stages": []}, fails=True)
+        self.call("research_open", {"goal": "bad path", "workspace_dir": str(self.other),
+                                    "manuscript_filename": "../other.md"}, fails=True)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_project_changes_do_not_rewrite_past_tasks(self):
+        self.call("research_update", {**self.lead, "status": "completed", "summary": "Delivered"})
+        new = self.open(venue="New journal", manuscript_filename="new.tex")
+        self.assertEqual(self.check()["project"]["venue"], "TII")
+        self.assertEqual(self.check(task_id=new["task_id"])["project"]["venue"], "New journal")
+
+    def test_policy_revocation_before_handoff(self):
+        pipe = self.checkpoint()
+        self.pm.research.configure({"task_type": "review", "policy": {"node_order": ["missing"]}})
+        resume = {**self.lead, "pipeline_id": pipe["id"], "handoff_id": pipe["handoff_id"]}
+        self.call("pipeline_resume", resume, fails=True)
+        self.assertEqual(len(self.calls), 1)
+        self.pm.research.configure({"task_type": "review", "policy": {"node_order": self.nodes[2:]}})
+        self.call("pipeline_resume", resume)
+        self.assertEqual(self.calls[-1]["node_name"], "Worker2")
+
+    def test_cutoff_allows_exact_handoff_but_no_new_runs_or_reruns(self):
+        pipe = self.checkpoint()
+        self.call("research_update", {**self.lead, "deadline": "2001-01-01T03:00:00+08:00"})
+        self.start("blocked", fails=True)
+        resume = {**self.lead, "pipeline_id": pipe["id"], "handoff_id": pipe["handoff_id"]}
+        self.call("pipeline_resume", {**resume, "from_stage": 0}, fails=True)
+        self.assertTrue(self.check()["task"]["expired"])
+        self.call("pipeline_resume", resume)
+        self.call("pipeline_resume", {**self.lead, "pipeline_id": pipe["id"]}, fails=True)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_chinese_deadlines_cross_month_and_validate(self):
+        now = datetime(2030, 12, 31, 22, 30, tzinfo=BEIJING)
+        for phrase in ("明早5点", "明天早上五点", "北京时间明天 05：00", "2031-01-01 05:00", "2030-12-31T21:00Z"):
+            self.assertEqual(parse_deadline(phrase, now), "2031-01-01T05:00:00+08:00")
+        self.assertEqual(parse_deadline("后天下午三点半", now), "2031-01-02T15:30:00+08:00")
+        for invalid in ("明天25点", "今天5:61", "2030-01-01", "未来某天"):
+            with self.assertRaises(ValueError):
+                parse_deadline(invalid, now)
+
+    def test_wait_any_can_drain_and_wakes_on_deadline(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        def wait_worker(**kwargs):
+            if "slow task" in kwargs["prompt"]:
+                gate.wait(8)
+            return self.worker(**kwargs)
+        self.runner.side_effect = wait_worker
+        slow = self.start("slow task", wait=False, node_order=self.nodes[:1])
+        fast = self.start("fast task", wait=False, node_order=self.nodes[1:])
+        wait = {**self.lead, "pipeline_ids": [slow["id"], fast["id"]], "timeout_seconds": 5}
+        result = self.call("research_wait", wait)
+        self.assertEqual([e["id"] for e in result["events"]], [fast["id"]])
+        wait["pipeline_ids"] = [slow["id"]]
+        deadline = datetime.now(BEIJING) + timedelta(seconds=0.3)
+        self.call("research_update", {**self.lead, "deadline": deadline.isoformat()})
+        result = self.call("research_wait", wait)
+        self.assertEqual(result["events"], [])
+        self.assertTrue(result["task"]["expired"])
+        self.assertFalse(result["timed_out"])
+        gate.set()
+        result = self.call("research_wait", {**wait, "drain": True})
+        self.assertEqual(result["events"][0]["status"], "completed")
+
+    def test_emergency_stop_rejects_further_work_and_wakes_waiters(self):
+        pipe = self.checkpoint()
+        self.pm.research.update({"task_id": self.lead["task_id"]}, "ui", emergency=True)
+        self.assertEqual(self.check()["task"]["status"], "cancelled")
+        self.assertEqual(self.pm.get_pipeline(pipe["id"])["status"], "cancelled")
+        self.start(fails=True)
+        self.call("pipeline_resume", {**self.lead, "pipeline_id": pipe["id"]}, fails=True)
+        self.call("research_update", {**self.lead, "status": "lead"}, fails=True)
+
+    def test_cross_project_concurrency_limit_and_task_isolation(self):
+        self.pm.research.configure({"task_type": "review", "policy": {"max_parallel": 1}})
+        other = self.open(workspace_dir=str(self.other))
+        entered = threading.Event()
+        release = threading.Event()
+        def block(**kwargs):
+            entered.set()
+            release.wait(8)
+            return self.worker(**kwargs)
+        self.runner.side_effect = block
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            a = executor.submit(self.start, "project A", node_order=self.nodes[:1])
+            self.assertTrue(entered.wait(4))
+            b = executor.submit(self.start, "project B", lead=other, node_order=self.nodes[1:])
+            try:
+                time.sleep(0.3)
+                self.assertEqual(self.runner.call_count, 1)
+            finally:
+                release.set()
+            self.assertNotEqual(a.result()["id"], b.result()["id"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.check()["pipelines"]), 1)

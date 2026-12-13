@@ -175,23 +175,34 @@
             </div>
           </div>
           <div role="tabpanel" id="sa-pipeline-pane" aria-labelledby="sa-pipeline-tab" tabindex="0" hidden>
-            <div class="switch-pane-toolbar">
-              <div>
-                <h2>科研流水线</h2>
-                <p class="muted" id="sa-pipeline-pool-banner">为每个阶段分配节点、模型和优先顺序。</p>
+            <div class="rs-toolbar">
+              <div class="rs-nav" role="group" aria-label="科研流水线视图">
+                <button type="button" data-research-view="projects" aria-pressed="true">项目进展</button>
+                <button type="button" data-research-view="policies" aria-pressed="false">节点策略</button>
+                <button type="button" data-research-view="templates" aria-pressed="false">流程模板</button>
               </div>
               <div class="heading-actions">
-                <button class="button" id="sa-pipeline-new-method-button" hidden>＋ 新建方法论文流水线</button>
-                <button class="button" id="sa-pipeline-new-tpl-button">＋ 新建自定义流水线</button>
-                <button class="button primary" id="sa-pipeline-start-button">▶ 启动科研流水线</button>
+                <button type="button" class="button compact" id="rs-preferences">协作偏好</button>
+                <button type="button" class="button compact" id="rs-guide">使用说明</button>
               </div>
             </div>
-            <div class="sa-tpl-grid" id="sa-pipeline-templates"></div>
-            <div class="sa-pipeline-grid">
+            <section id="rs-policies" hidden aria-label="按任务类型配置节点"></section>
+            <section id="rs-templates" hidden aria-label="流程模板">
+              <div class="switch-pane-toolbar">
+                <p class="muted" id="sa-pipeline-pool-banner"></p>
+                <div class="heading-actions">
+                  <button class="button" id="sa-pipeline-new-method-button" hidden>＋ 新建方法论文流水线</button>
+                  <button class="button" id="sa-pipeline-new-tpl-button">＋ 新建流程模板</button>
+                </div>
+              </div>
+              <div class="sa-tpl-grid" id="sa-pipeline-templates"></div>
+            </section>
+            <section id="rs-projects" aria-label="科研项目进展"></section>
+            <div class="sa-pipeline-grid" id="rs-pipelines">
               <aside class="panel sa-pipe-list-panel" aria-label="科研流水线运行列表">
                 <div class="sa-pipe-list-head">
                   <h3>流水线运行记录</h3>
-                  <button type="button" class="button subtle compact" id="sa-pipeline-clear-button">清理已结束</button>
+                  <button type="button" class="button subtle compact" id="sa-pipeline-clear-button">清理记录</button>
                 </div>
                 <div class="sa-pipe-list" id="sa-pipeline-list"></div>
               </aside>

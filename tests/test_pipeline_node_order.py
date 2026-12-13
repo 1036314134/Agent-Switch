@@ -34,6 +34,8 @@ class PipelineNodeOrderTests(unittest.TestCase):
         self.pipelines = self.agents.pipelines
         self.mcp = SubagentMCP(store, self.agents, origin, codex_home=root / "codex",
                                gemini_home=root / "gemini", devin_home=root / "devin")
+        opened = self.pipelines.research.open({**self.request, "goal": "Routing"}, "codex")
+        self.request.update({k: opened[k] for k in ("task_id", "lead_key")})
         # The globally preferred endpoint must never receive tasks with a narrower order.
         self.outside = self._node("Outside", "openai", 1)
         self.codex = self._node("Codex", "openai", 50)
@@ -61,7 +63,7 @@ class PipelineNodeOrderTests(unittest.TestCase):
         return {"text": text, "http_status": 200}
 
     def _start(self, **kwargs):
-        pipe, error = self.mcp._dispatch_tool("pipeline_run", {**self.request, **kwargs, "timeout_seconds": 30}, "codex")
+        pipe, error = self.mcp._dispatch_tool("pipeline_run", {**self.request, **kwargs, "timeout_seconds": 30, "detail": True}, "codex")
         self.assertFalse(error, pipe.get("error") or pipe.get("error_message"))
         self.assertEqual(pipe["status"], "completed")
         self.assertTrue(self.pipelines._done_events[pipe["id"]].wait(5))

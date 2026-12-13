@@ -1,0 +1,4 @@
+interface:
+  display_name: "论文持续迭代"
+  short_description: "由主 Agent 组织论文迭代、跨轮次审稿、实验核验与截止收尾"
+  default_prompt: "请用 $research-iteration 接手当前论文，按已有项目约定持续迭代。"

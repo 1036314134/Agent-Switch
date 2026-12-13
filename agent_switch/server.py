@@ -12,7 +12,7 @@ import secrets
 import subprocess
 import os
 import threading
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 import uuid
 
 from . import __version__
@@ -543,6 +543,8 @@ class Application:
         if path == '/api/subagents/delete':
             return self.subagents.delete_run(str(data.get('id') or ''))
         if path == '/api/subagents/retry':
+            if self.subagents.get_run(str(data.get('id') or ''), include_steps=False).get('pipeline_id'):
+                raise ValueError('科研子任务由主 Agent 统一处理重试。')
             return self.subagents.retry_run(str(data.get('id') or ''))
         if path == '/api/subagents/settings/save':
             return self.subagents.save_settings(data)
@@ -552,20 +554,13 @@ class Application:
             return self.subagents.pipelines.save_template(data)
         if path == '/api/subagents/pipelines/template/delete':
             return self.subagents.pipelines.delete_template(str(data.get('id') or ''))
-        if path == '/api/subagents/pipelines/start':
-            pipe = self.subagents.pipelines.start_pipeline(data, client_source='ui')
-            return {'pipeline': pipe, 'research_pipelines': self.subagents.pipelines.snapshot(), 'message': f'已启动科研流水线「{pipe["title"]}」。'}
-        if path == '/api/subagents/pipelines/resume':
-            pipe = self.subagents.pipelines.resume_pipeline(
-                str(data.get('id') or ''),
-                from_stage=data.get('from_stage'),
-                steering_note=str(data.get('steering_note') or ''),
-                writing_mode=data.get('writing_mode') or None,
-                handoff_id=data.get('handoff_id'),
-                auto_continue=data.get('auto_continue'),
-                client_source='ui',
-            )
-            return {'pipeline': pipe, 'research_pipelines': self.subagents.pipelines.snapshot(), 'message': f'已从阶段 {pipe["current_stage_idx"] + 1} 继续执行「{pipe["title"]}」。'}
+        if path in ('/api/subagents/pipelines/start', '/api/subagents/pipelines/resume'):
+            raise ValueError('科研流水线仅由主 Agent 通过 MCP 启动和接续。')
+        if path == '/api/subagents/research/settings':
+            return self.subagents.pipelines.research.configure(data)
+        if path == '/api/subagents/research/stop':
+            self.subagents.pipelines.research.update({'task_id': data.get('task_id')}, 'ui', emergency=True)
+            return {'research_pipelines': self.subagents.pipelines.snapshot(), 'message': '已停止派工并请求中止关联流水线。'}
         if path == '/api/subagents/pipelines/cancel':
             pipe = self.subagents.pipelines.cancel_pipeline(str(data.get('id') or ''))
             return {'pipeline': pipe, 'research_pipelines': self.subagents.pipelines.snapshot(), 'message': '已请求中止该科研流水线。'}
@@ -764,11 +759,12 @@ def handler_class(app):
                     elif path == '/api/subagents/state':
                         self.json(200, {**app.subagents.snapshot(), 'mcp': app.mcp.integration_status()})
                     elif path == '/api/subagents/run':
-                        from urllib.parse import parse_qs
                         rid = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
                         self.json(200, {'run': app.subagents.get_run(rid, include_steps=True)})
+                    elif path == '/api/subagents/research/task':
+                        task_id = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
+                        self.json(200, app.subagents.pipelines.research.status({'task_id': task_id}))
                     elif path == '/api/subagents/pipeline':
-                        from urllib.parse import parse_qs
                         pid = parse_qs(urlsplit(self.path).query).get('id', [''])[0]
                         self.json(200, {'pipeline': app.subagents.pipelines.get_pipeline(pid)})
                     elif path == '/api/subagents/stream':

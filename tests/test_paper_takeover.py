@@ -16,6 +16,7 @@ from agent_switch.mcp_server import SubagentMCP
 from agent_switch.storage import Store
 from agent_switch.subagents import SubagentManager
 from tests.test_subagents import MemoryCipher
+from tests.test_method_paper import run_method_stages
 
 
 FOCUSED = {"objective": "Measure the ablation effect", "checks": ["ablation"]}
@@ -129,24 +130,28 @@ class PaperTakeoverTests(unittest.TestCase):
             json.dumps({"run_id": run_id, "event_id": "done", "state": "complete"}), "utf-8")
 
     def execute(self, *, expected="completed", **overrides):
-        pipe = self.pm.start_pipeline({**self.request, **overrides})
-        done = self.pm.wait_pipeline(pipe["id"], timeout_seconds=30)
+        done = run_method_stages(self.pm, {**self.request, **overrides}, first_only=expected == "awaiting_agent")
         self.assertEqual(done["status"], expected, done["error_message"])
         return done
 
     def test_auto_mcp_handoff_skips_ranking_and_preserves_nested_original(self):
         self.figures = []
+        opened = self.pm.research.open({**self.request, "goal": "Take over"}, "codex")
+        credentials = {k: opened[k] for k in ("task_id", "lead_key")}
+        self.request.update(credentials)
         first, err = self.mcp._dispatch_tool("pipeline_run", self.request, "codex")
         self.assertFalse(err, first)
         self.assertEqual(first["status"], "awaiting_agent")
         self.assertEqual(first["current_stage_idx"], 3)
         self.assertEqual(self.calls, [1])
         self.assertEqual(self.main.read_bytes(), self.original)
-        reply, err = self.mcp._dispatch_tool("pipeline_resume", {
-            "pipeline_id": first["id"], "handoff_id": first["handoff_id"], "auto_continue": True,
-            "steering_note": "Keep the abstract",
-        }, "codex")
-        self.assertFalse(err, reply)
+        reply = first
+        for _ in range(4):
+            reply, err = self.mcp._dispatch_tool("pipeline_resume", {
+                **credentials, "pipeline_id": first["id"], "handoff_id": reply["handoff_id"],
+                "steering_note": "Keep the abstract",
+            }, "codex")
+            self.assertFalse(err, reply)
         self.assertEqual(reply["status"], "completed")
         self.assertEqual(self.calls, [1, 4, 5, 6, 7])
         self.assertIn("Keep the abstract", self.prompts[1])
@@ -160,6 +165,7 @@ class PaperTakeoverTests(unittest.TestCase):
         self.pm._run_banlist_gate.assert_called_once()
 
     def test_figure_only_ignores_unavailable_experiment_routes_and_preserves_text(self):
+        self.pm.research.configure({"task_type": "experiment", "policy": {"permission_mode": "workspace_read"}})
         self.actions = ["figures"]
         stages = self.pm.get_template("method_paper")["stages"]
         stages[1]["steps"][0].update(permission_mode="full_access", node_order=["app:antigravity"])
@@ -247,7 +253,7 @@ class PaperTakeoverTests(unittest.TestCase):
         self.assertIn("复审", failed["error_message"])
 
     def test_changed_original_backup_blocks_the_next_dispatch(self):
-        first = self.execute(expected="awaiting_agent", auto_continue=False)
+        first = self.execute(expected="awaiting_agent")
         backup = Path(first["artifacts"]["original_manuscript_path"])
         backup.write_bytes(b"not the original")
         self.pm.resume_pipeline(first["id"], handoff_id=first["artifacts"]["research"]["handoff_id"])

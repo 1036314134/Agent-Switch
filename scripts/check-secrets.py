@@ -18,7 +18,7 @@ PRIVATE_DIRECTORIES = {
     'browser-profiles', 'user-data',
 }
 PRIVATE_FILENAMES = {
-    'auth.json', 'state.json', 'credentials.json', 'accounts.json',
+    'auth.json', 'state.json', 'research-tasks.json', 'credentials.json', 'accounts.json',
     '.instance.lock', 'local state', 'login data', 'cookies', 'history', 'web data',
 }
 PRIVATE_SUFFIXES = {

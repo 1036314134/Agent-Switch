@@ -12,6 +12,7 @@ browser-profiles/
 user-data/
 auth.json
 state.json
+research-tasks.json
 credentials.json
 accounts.json
 .instance.lock

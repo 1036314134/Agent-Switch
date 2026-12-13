@@ -58,6 +58,7 @@ secret = os.environ[cfg["model_providers"]["custom"]["env_key"]]
 record = {
     "args": args,
     "cwd": os.getcwd(),
+    "device_limits": [os.environ.get(k) for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")],
     "prompt": prompt,
     "codex_home": str(codex_home),
     "config": cfg,
@@ -201,6 +202,16 @@ class CodexCliRunnerTests(unittest.TestCase):
             runtime_root=self.root / "runs", codex_command=[sys.executable, str(self.fake_cli)],
         )
         return run_codex_cli_direct(**(kwargs | overrides))
+
+    def test_cpu_only_is_scoped_to_the_requested_worker(self):
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2"}):
+            self._run_cli(cpu_only=True)
+            limited = json.loads(self.capture_path.read_text(encoding="utf-8"))
+            self.assertEqual(limited["device_limits"], ["-1"] * 3)
+            self._run_cli()
+            standard = json.loads(self.capture_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(standard["device_limits"], limited["device_limits"])
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "2")
 
     def test_build_direct_codex_config_has_no_catalog_or_prompt_override(self):
         text = build_direct_codex_config("https://strict.example/v1", "gpt-6.2-sol", "medium")
