@@ -25,6 +25,7 @@ import urllib.request
 
 import tomlkit
 
+from .app_nodes import find_codex_app_command
 from .storage import atomic_write
 from .subagent_isolation import write_quarantine_file
 from .telemetry import count
@@ -576,6 +577,8 @@ def run_codex_cli_direct(
         raise ValueError("使用工作区修改模式必须提供有效的 workspace_dir。")
     if cancel_event.is_set() or closing_check():
         return {"cancelled": True}
+    if use_app_login and not codex_command:
+        raise ValueError("未找到 Codex App 自带的 codex 执行程序。")
     cmd_prefix = find_codex_command(codex_command)
     if use_app_login and (not host_codex_home or not Path(host_codex_home).is_dir()):
         raise ValueError("未找到 Codex App 的登录目录。")
@@ -631,7 +634,6 @@ def run_codex_cli_direct(
         last_msg_path = tmp_root / "last_message.md"
 
         cmd = [
-            *cmd_prefix,
             "exec",
             "--json",
             "--color", "never",
@@ -688,21 +690,29 @@ def run_codex_cli_direct(
         started_mono = time.monotonic()
         hard_deadline = started_mono + (step_budget if step_budget < 60 else min(3600, step_budget * 3))
         deadline_box = [started_mono + step_budget]
-        if cancel_event.is_set() or closing_check():
-            return {"cancelled": True}
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(work_cwd),
-                env=env,
-                creationflags=creationflags,
-                start_new_session=os.name != "nt",
-            )
-        except OSError as exc:
-            raise RuntimeError(f"无法启动本机 Codex CLI：{_redact_secret(str(exc), api_key)}") from None
+        for attempt in range(2):
+            if cancel_event.is_set() or closing_check():
+                return {"cancelled": True}
+            try:
+                proc = subprocess.Popen(
+                    [*cmd_prefix, *cmd],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(work_cwd),
+                    env=env,
+                    creationflags=creationflags,
+                    start_new_session=os.name != "nt",
+                )
+                break
+            except OSError as exc:
+                # Only retry a missing App binary before any child process has started.
+                if use_app_login and attempt == 0 and isinstance(exc, FileNotFoundError):
+                    replacement = find_codex_app_command()
+                    if replacement and replacement != cmd_prefix:
+                        cmd_prefix = replacement
+                        continue
+                raise RuntimeError(f"无法启动本机 Codex CLI：{_redact_secret(str(exc), api_key)}") from None
 
         state = {
             "thread_id": None,

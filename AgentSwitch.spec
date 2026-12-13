@@ -54,12 +54,17 @@ datas += [
 for distribution in metadata.distributions():
     distribution_name = distribution.metadata.get('Name', 'dependency')
     for entry in distribution.files or ():
-        if '.dist-info/' not in str(entry).replace('\\', '/'):
+        metadata_dir = next((part for part in entry.parts[:-1] if part.endswith('.dist-info')), None)
+        if not metadata_dir:
             continue
         if entry.name.lower().startswith(('license', 'copying', 'notice')):
             source = distribution.locate_file(entry)
             if source.is_file():
-                datas.append((str(source), 'third_party_licenses/' + distribution_name))
+                target = 'third_party_licenses/' + distribution_name
+                # Vendored distributions often each ship a file named LICENSE.
+                if metadata_dir != entry.parts[0]:
+                    target += '/' + metadata_dir.removesuffix('.dist-info')
+                datas.append((str(source), target))
 
 # pywebview 6.2.1 supplies its own hook for webview/lib and webview/js.
 # Contributed clr/clr_loader hooks collect Python.Runtime.dll and CLR loaders.

@@ -16,15 +16,26 @@ APP_NAMES = {"codex": "Codex App", "antigravity": "Antigravity App"}
 AGY_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/ ()+-]{0,159}")
 
 
-def find_app_commands() -> dict[str, list[str]]:
+def find_codex_app_command() -> list[str]:
     """Prefer the desktop Codex binary over the separate, user-configured CLI shim."""
     local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     codex_bin = local / "OpenAI" / "Codex" / "bin"
-    try:
-        binaries = sorted(codex_bin.glob("*/codex.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
-    except OSError:
-        binaries = []
+    versions = []
+    for path in codex_bin.glob("*/codex.exe"):
+        try:
+            versions.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            # The updater may remove one version while we inspect the others.
+            continue
+    binaries = [path for _, path in sorted(versions, reverse=True)]
     binaries.append(codex_bin / "codex.exe")
+    if os.name != "nt" and (native := shutil.which("codex")):
+        binaries.append(Path(native))
+    return next(([str(p)] for p in binaries if p.is_file()), [])
+
+
+def find_app_commands() -> dict[str, list[str]]:
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
     dist = root.parent if getattr(sys, "frozen", False) else root / "dist"
     agy = [root / "tools" / "agy.exe", local / "agy" / "bin" / "agy.exe",
@@ -32,10 +43,8 @@ def find_app_commands() -> dict[str, list[str]]:
     found = shutil.which("agy.exe" if os.name == "nt" else "agy")
     if found:
         agy.append(Path(found))
-    if os.name != "nt" and (native := shutil.which("codex")):
-        binaries.append(Path(native))
-    return {name: next(([str(p)] for p in paths if p.is_file()), [])
-            for name, paths in (("codex", binaries), ("antigravity", agy))}
+    return {"codex": find_codex_app_command(),
+            "antigravity": next(([str(p)] for p in agy if p.is_file()), [])}
 
 
 def app_profile(client: str, home: Path, command: list[str]) -> dict:

@@ -97,6 +97,8 @@ class Application:
         }
 
     def state(self):
+        # The desktop already polls this endpoint while visible, even when the pool is idle.
+        self.subagents.refresh_codex_app_command()
         s = self.store.read()
         pmap = self._provider_name_map(s)
         pending_logins = [

@@ -1,10 +1,12 @@
 """Offline desktop account workers using real scheduler threads and local stand-in executables."""
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent_switch.app_nodes import app_profile
 from agent_switch.mcp_server import _mcp_tools
@@ -60,6 +62,79 @@ class AppNodeTests(unittest.TestCase):
                                        codex_home=self.home, gemini_home=self.root / "gemini")
         self.manager.app_commands = self.commands
         self.addCleanup(self.manager.close)
+
+    def desktop_manager(self):
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=str(self.root)))
+        self.enterContext(patch("agent_switch.app_nodes.shutil.which", return_value=None))
+        manager = SubagentManager(Store(self.root / "desktop", cipher=MemoryCipher()), Mock(),
+                                  "http://127.0.0.1:0", codex_home=self.home, desktop_accounts=True)
+        self.addCleanup(manager.close)
+        return manager
+
+    def codex_binary(self, version):
+        binary = self.root / "OpenAI" / "Codex" / "bin" / version / "codex.exe"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.touch()
+        return binary
+
+    def test_codex_recovers_after_update_without_restarting_or_changing_policy(self):
+        manager = self.desktop_manager()
+        self.assertIn("未找到", manager._find_node("app:codex")["unavailable_reason"])
+        old = self.codex_binary("old")
+        self.assertFalse(manager._find_node("app:codex")["enabled"])
+        manager.update_pool_node({"node_id": "app:codex", "enabled": True,
+                                  "max_permission_mode": "workspace_read", "model_override": "gpt-test-2"})
+        events = manager.subscribe()
+        old.unlink()
+        missing = manager._find_node("app:codex")
+        self.assertFalse(missing["enabled"])
+        self.assertTrue(missing["configured_enabled"])
+        self.assertEqual(events.get_nowait()["type"], "pool_updated")
+        new = self.codex_binary("new")
+        live = manager._find_node("app:codex")
+        self.assertTrue(live["enabled"])
+        self.assertEqual(live["model"], "gpt-test-2")
+        self.assertEqual(live["max_permission_mode"], "workspace_read")
+        self.assertEqual(manager.app_commands["codex"], [str(new)])
+        self.assertEqual(events.get_nowait()["data"], {"node_id": "app:codex"})
+        manager.list_pool()
+        self.assertTrue(events.empty())
+        (self.home / "config.toml").write_text('model_provider="custom"', encoding="utf-8")
+        self.assertIn("第三方", manager._find_node("app:codex")["unavailable_reason"])
+
+    def test_discovery_prefers_new_version_even_if_previous_binary_remains(self):
+        old = self.codex_binary("old")
+        os.utime(old, (1000000000, 1000000000))
+        manager = self.desktop_manager()
+        self.assertEqual(manager.app_commands["codex"], [str(old)])
+        new = self.codex_binary("new")
+        manager.list_pool()
+        self.assertEqual(manager.app_commands["codex"], [str(new)])
+
+    def test_update_between_selection_and_process_creation_launches_new_worker_once(self):
+        old = self.codex_binary("old")
+        manager = self.desktop_manager()
+        manager.update_pool_node({"node_id": "app:codex", "enabled": True})
+        launch = subprocess.Popen
+        attempts = []
+
+        def replace_binary(cmd, **kwargs):
+            if Path(cmd[0]).name != "codex.exe":
+                return launch(cmd, **kwargs)
+            attempts.append(cmd[0])
+            if len(attempts) == 1:
+                old.unlink()
+                self.codex_binary("new")
+                raise FileNotFoundError()
+            return launch([*self.commands["codex"], *cmd[1:]], **kwargs)
+
+        with patch("agent_switch.codex_cli_runner.subprocess.Popen", side_effect=replace_binary):
+            run = manager.spawn(title="update", prompt="test", node_id="app:codex",
+                                workspace_dir=str(self.work), permission_mode="workspace_read")
+            done = manager.wait([run["id"]], timeout_seconds=10)[0]
+        self.assertEqual(done["status"], "completed", done.get("error_message"))
+        self.assertEqual(done["result_text"], "Codex output")
+        self.assertEqual(attempts, [str(old), str(old.parents[1] / "new" / "codex.exe")])
 
     def test_off_by_default_and_switching_to_third_party_disables_official_login(self):
         self.assertEqual(self.manager.batch_enable_pool_nodes({"protocol": "all"})["enabled_count"], 0)

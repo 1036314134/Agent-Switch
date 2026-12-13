@@ -19,7 +19,7 @@ import uuid
 
 from .aggregation import MODEL_ID, model_list
 from .agy_runner import run_agy_direct
-from .app_nodes import AGY_MODEL, app_profile, find_app_commands
+from .app_nodes import AGY_MODEL, app_profile, find_app_commands, find_codex_app_command
 from .codex_cli_runner import BLOCKED_SUBAGENT_SKILLS, discover_host_skills, run_codex_cli_direct
 from .codex_terminal_runner import run_codex_terminal_direct
 from .gemini_cli_runner import run_gemini_cli_direct
@@ -563,6 +563,7 @@ class SubagentManager:
         self.codex_home = Path(codex_home) if codex_home is not None else None
         self.gemini_home = Path(gemini_home) if gemini_home is not None else None
         self.app_commands = find_app_commands() if desktop_accounts else {}
+        self._discover_codex = desktop_accounts and "codex" in self.app_commands
         self.db_path = Path(store.root) / "subagents.sqlite3"
         self.quarantine_root = Path(store.root) / "subagent_quarantine"
         self.opener = urllib.request.build_opener(NoRedirect())
@@ -779,6 +780,19 @@ class SubagentManager:
         msg = "Subagent 全局策略已保存。" + (f" 已自动清理 {pruned} 条过期历史记录。" if pruned else "")
         return {"settings": updated, "pruned": pruned, "message": msg}
 
+    def refresh_codex_app_command(self) -> list[str]:
+        """Follow Codex desktop updates without changing the user's node settings."""
+        with self._lock:
+            current = self.app_commands.get("codex", [])
+            if not self._discover_codex:
+                return current
+            command = find_codex_app_command()
+            if command == current:
+                return current
+            self.app_commands["codex"] = command
+        self._broadcast("pool_updated", {"node_id": "app:codex"})
+        return command
+
     def list_pool(self, *, include_hidden: bool = False) -> list[dict]:
         """Return desktop account workers, configured providers and independent endpoints."""
         state = self.store.read()
@@ -793,6 +807,8 @@ class SubagentManager:
                 continue
             node_id = "app:" + client
             cfg = rules.get(node_id) if isinstance(rules.get(node_id), dict) else {}
+            if client == "codex":
+                command = self.refresh_codex_app_command()
             profile = app_profile(client, home, command)
             max_perm = _resolve_node_max_permission(cfg, new_node=not cfg)
             use_neon = client == "antigravity" and profile["app_model"] == "app-default" and not cfg
@@ -2572,7 +2588,7 @@ class SubagentManager:
             cli_result = run_agy_direct(**common_kwargs, agy_command=self.app_commands["antigravity"])
         elif mode == "codex_app":
             cli_result = run_codex_cli_direct(
-                **common_kwargs, codex_command=self.app_commands["codex"], host_codex_home=self.codex_home,
+                **common_kwargs, codex_command=self.refresh_codex_app_command(), host_codex_home=self.codex_home,
                 use_app_login=True, app_windows_sandbox=node["app_windows_sandbox"],
                 app_auth_store=node["app_auth_store"],
             )
