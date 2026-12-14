@@ -158,7 +158,7 @@ class CheckinDialogTest(unittest.TestCase):
                     if adapter == "chatflows":
                         self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), "chrome")
                         self.assertEqual(js("document.querySelector('#modal [name=base_url]').value"), "https://ai.chatflowsai.com")
-                        self.assertTrue(js("document.querySelector('#modal [name=base_url]').readOnly"))
+                        self.assertFalse(js("document.querySelector('#modal [name=base_url]').readOnly"))
                         for field in ("user_id", "checkin_path", "timezone", "username", "password", "credential"):
                             self.assertTrue(js(f"document.querySelector('#modal [name={field}]').disabled"))
                         self.assertTrue(js("document.querySelector('#modal .notice').textContent.includes('Linux DO')"))

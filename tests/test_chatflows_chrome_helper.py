@@ -40,6 +40,18 @@ $outer = @{name = '每日签到 - ChatflowsAI'; link = $url}
 if (!(Get-OwnedDocument $outer $url)) { throw 'missing marked document' }
 $outer.link = $SiteOrigin + '/custom/daily-checkin#another-window'
 if (Get-OwnedDocument $outer $url) { throw 'another window accepted' }
+$Format = 'check_in'
+$SiteOrigin = 'https://gogo.aiqingxiang.xyz'
+$url = $SiteOrigin + '/check-in#agent-switch-fixture'
+$outer = @{name = '签到'; link = $url}
+function Find-Document($root, $title) { if (!$title) { return $root } }
+if (!(Get-OwnedDocument $outer $url) -or !(Get-SignInFrame $outer)) { throw 'daily page missing' }
+foreach ($caption in '立即签到','Check in now') {
+    if (!(Test-ClaimCaption $caption)) { throw 'daily claim action missing' }
+}
+foreach ($caption in '补签','今日已签到','领取今日奖励','付费签到','补签 · 立即签到','签到中') {
+    if (Test-ClaimCaption $caption) { throw 'wrong daily action accepted' }
+}
 """
         encoded = base64.b64encode(command.encode('utf-16-le')).decode('ascii')
         subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', encoded],

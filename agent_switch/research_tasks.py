@@ -26,11 +26,16 @@ TYPES = {
     "coding": ("代码实现", "coding", "workspace_write"),
     "experiment": ("实验运行", "coding", "workspace_write"),
     "audit": ("实验结果核验", "research", "workspace_read"),
-    "writing": ("论文撰写与润色", "writing", "workspace_write"),
+    "writing": ("论文撰写与重写", "writing", "workspace_write"),
+    "polish": ("论文语言润色", "writing", "workspace_write"),
     "figures": ("论文制图", "drawing", "workspace_write"),
     "review": ("独立模拟审稿", "research", "workspace_read"),
     "final": ("排版与最终核验", "writing", "workspace_write"),
     "custom": ("其他科研任务", "general", "workspace_read"),
+}
+TYPE_PURPOSES = {
+    "writing": "撰写新内容、大段改写、调整结构或重组论证。",
+    "polish": "在保留原意、论据、数据和结论范围的前提下，改善语言、语法和行文衔接。",
 }
 MODULE_TYPES = {
     "lit_survey": "literature", "blueprint_spec": "theory", "code_experiment": "experiment",
@@ -126,9 +131,9 @@ def _view(task, history=False):
     return result
 
 
-def task_type(module, explicit=None):
+def task_type(module, explicit=None, types=None):
     name = explicit or MODULE_TYPES[module]
-    if name not in TYPES:
+    if not isinstance(name, str) or name not in (types or TYPES):
         raise ValueError(f"未知科研任务类型 {name}。")
     if module != "custom_task" and name != MODULE_TYPES[module]:
         raise ValueError("内置模块的任务类型固定。临时派工请使用 custom_task。")
@@ -149,8 +154,46 @@ def route(step, order, policy, *, inherited=False):
     if selected or limits:
         step["node_order"] = allowed
     step["node_models"] = {n: pins[n] for n in allowed if n in pins}
-    if policy and PERMISSIONS.index(step["permission_mode"]) > PERMISSIONS.index(policy["permission_mode"]):
+    if (policy and not policy.get("inherit_permissions")
+            and PERMISSIONS.index(step["permission_mode"]) > PERMISSIONS.index(policy["permission_mode"])):
         raise ValueError(f"「{step['title']}」超出任务类型的权限上限。")
+
+
+def normalize_node_choices(value):
+    if not isinstance(value, list) or not value:
+        raise ValueError("节点与模型的优先级列表不能为空。")
+    rows, seen = [], set()
+    for row in value:
+        if (not isinstance(row, dict) or not isinstance(row.get("node_id"), str)
+                or not row["node_id"].strip() or not isinstance(row.get("model", ""), str)):
+            raise ValueError("请为每条候选指定节点及有效的模型名称。")
+        node_id, model = row["node_id"].strip(), row.get("model", "").strip()
+        if len(model) > 200 or (node_id, model) in seen:
+            raise ValueError("请为同一节点选择不同的模型，模型名称最多 200 个字符。")
+        if (node_id, "") in seen or not model and any(n == node_id for n, _ in seen):
+            raise ValueError("同一节点有多条候选时，请分别指定具体模型。")
+        seen.add((node_id, model))
+        rows.append({"node_id": node_id, "model": model})
+    return rows
+
+
+def policy_choices(policy):
+    """Read legacy single-model rules and ordered node/model pairs through one interface."""
+    if policy.get("node_choices"):
+        return policy["node_choices"]
+    pins = policy.get("node_models", {})
+    return [{"node_id": n, "model": pins.get(n, "")} for n in policy.get("node_order", [])]
+
+
+def dispatch_choices(policy, options):
+    order = options["node_order"]
+    pins = options.get("node_models") or {}
+    choices = [dict(c, model=c["model"] or pins.get(c["node_id"], ""))
+               for c in policy_choices(policy) if c["node_id"] in order]
+    # Preserve interleaving (A1, B, A2) unless the lead or parallel stage changed node priority.
+    if list(dict.fromkeys(c["node_id"] for c in choices)) != order:
+        choices.sort(key=lambda c: order.index(c["node_id"]))
+    return choices
 
 
 class ResearchTasks:
@@ -162,9 +205,13 @@ class ResearchTasks:
         self.capacity = threading.Condition()
         self.occupied = {}
         self.generation = 0
-        self.data = {"projects": {}, "tasks": {}, "policies": {}, "preferences": ""}
+        self.data = {"projects": {}, "tasks": {}, "policies": {}, "preferences": "", "type_overrides": {}}
         if self.path.exists():
-            self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            self.data.update(saved)
+            # The former writing policy covered both tasks. Do not widen it on upgrade.
+            if "type_overrides" not in saved and "writing" in self.data["policies"]:
+                self.data["policies"].setdefault("polish", deepcopy(self.data["policies"]["writing"]))
 
     def signal(self):
         with self.changed:
@@ -177,6 +224,48 @@ class ResearchTasks:
         self.signal()
         self.pipelines.subagents._broadcast("research_updated", self.snapshot())
 
+    def types(self):
+        types = TYPES.copy()
+        for key, entry in self.data["type_overrides"].items():
+            types[key] = (entry["name"], entry["category"], entry["permission_mode"])
+        return types
+
+    def purpose(self, key):
+        return self.data["type_overrides"].get(key, {}).get("purpose", TYPE_PURPOSES.get(key, ""))
+
+    def type_list(self):
+        with self.lock:
+            return [{"id": key, "name": name, "category": category, "permission_mode": permission,
+                     "purpose": self.purpose(key), "builtin": key in TYPES}
+                    for key, (name, category, permission) in self.types().items()]
+
+    def _edit_type(self, data, entry):
+        if not isinstance(entry, dict):
+            raise ValueError("请提供任务类型设置。")
+        types = self.types()
+        key = _text(entry, "id", 60)
+        source = _text(entry, "copy_from", 60)
+        if (key and source) or (key or source) and (key or source) not in types:
+            raise ValueError("请选择已有的科研任务类型。")
+        name = _text(entry, "name", 60, required=True)
+        if any(k != key and t[0].casefold() == name.casefold() for k, t in types.items()):
+            raise ValueError("已有同名任务类型，请换一个名称。")
+        if key or source:
+            _, category, permission = types[key or source]
+        else:
+            category = entry.get("category", "general")
+            permission = entry.get("permission_mode", "workspace_read")
+            if category not in ("research", "coding", "writing", "drawing", "general") or permission not in PERMISSIONS[:2]:
+                raise ValueError("请检查站点任务类别及默认工作区权限。")
+        key = key or "task_" + uuid.uuid4().hex[:12]
+        data["type_overrides"][key] = {
+            "name": name, "category": category, "permission_mode": permission,
+            "purpose": _text(entry, "purpose", 600),
+        }
+        if source and source in data["policies"]:
+            data["policies"][key] = deepcopy(data["policies"][source])
+        return key
+
     def snapshot(self, workspace=None, *, history=False):
         with self.lock:
             projects = [deepcopy(p) for p in self.data["projects"].values()
@@ -186,26 +275,94 @@ class ResearchTasks:
                 "projects": projects,
                 "tasks": [_view(t, history) for t in reversed(list(self.data["tasks"].values()))
                           if t["project_id"] in ids],
-                "types": [{"id": k, "name": v[0], "permission_mode": v[2]} for k, v in TYPES.items()],
+                "types": self.type_list(),
                 "policies": deepcopy(self.data["policies"]), "preferences": self.data["preferences"],
             }
 
-    def configure(self, args):
+    def _policy_routes(self, policy, old):
         from .research_pipeline import normalize_node_models, normalize_node_order
+        if "node_choices" in policy:
+            choices = normalize_node_choices(policy["node_choices"])
+            order = list(dict.fromkeys(c["node_id"] for c in choices))
+            pins = {}
+            for row in choices:
+                if row["model"]:
+                    pins.setdefault(row["node_id"], row["model"])
+            if policy.get("node_order", order) != order or policy.get("node_models", pins) != pins:
+                raise ValueError("候选顺序或模型与配置的节点列表不一致。")
+        else:
+            order = normalize_node_order(policy.get("node_order", []))
+            pins = normalize_node_models(policy.get("node_models", {}), order)
+            choices = policy_choices({"node_order": order, "node_models": pins})
+        prior = {(c["node_id"], c["model"]) for c in policy_choices(old)}
+        agents = self.pipelines.subagents
+        nodes = {n["node_id"]: n for n in agents.list_pool() if n["enabled"]} if order else {}
+        for row in choices:
+            node_id, model = row["node_id"], row["model"]
+            if (node_id, model) in prior:
+                continue  # Preserve stale restrictions until the user removes them.
+            if node_id not in nodes:
+                raise ValueError("候选节点已停用或移出，请刷新节点池后重新选择。")
+            agents._resolve_node_model(nodes[node_id], None, node_models={node_id: model})
+        result = {"node_order": order, "node_models": pins}
+        if len(choices) > len(order):
+            result["node_choices"] = choices
+        return result
+
+    def _batch_routes(self, data, args):
+        names = args.get("task_types")
+        types = self.types()
+        if (not isinstance(names, list) or not names
+                or any(not isinstance(name, str) or name not in types for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError("请勾选有效且不重复的任务类型。")
+        if set(args) == {"task_types", "node_choices"}:
+            # Validate against the current pool once. Stale entries must not spread to new tasks.
+            routes = self._policy_routes({"node_choices": args["node_choices"]}, {})
+        elif set(args) == {"task_types", "use_pool"} and args["use_pool"] is True:
+            routes = {"node_order": [], "node_models": {}}
+        else:
+            raise ValueError("批量设置只支持指定节点与模型顺序，或明确选择沿用节点池。")
+
+        policies = data["policies"]
+        for name in names:
+            policy = policies.get(name)
+            if policy is None:
+                if not routes["node_order"]:
+                    continue
+                # Without a type policy, short tasks use the type default and templates keep step permissions.
+                policy = {"permission_mode": types[name][2], "inherit_permissions": True}
+            policy.pop("node_choices", None)
+            policy.update(deepcopy(routes))
+            policies[name] = policy
+            if (not routes["node_order"] and policy.get("inherit_permissions")
+                    and not any(policy.get(k) for k in ("instructions", "effort", "max_parallel"))):
+                policies.pop(name)
+        self._commit(data)
+        return {"research": self.snapshot(), "message": f"已更新 {len(names)} 类任务的节点与模型顺序。"}
+
+    def configure(self, args):
         with self.lock:
             data = deepcopy(self.data)
+            if "task_types" in args or "node_choices" in args or "use_pool" in args:
+                return self._batch_routes(data, args)
+            if "type_definition" in args:
+                key = self._edit_type(data, args["type_definition"])
+                self._commit(data)
+                return {"research": self.snapshot(), "task_type": key, "message": "任务类型已保存。"}
             if "preferences" in args:
                 data["preferences"] = _text(args, "preferences", 4000)
             name = args.get("task_type")
             if name is not None:
-                if name not in TYPES:
+                types = self.types()
+                if not isinstance(name, str) or name not in types:
                     raise ValueError("未知科研任务类型。")
                 policy = args.get("policy")
                 if policy is None:
                     data["policies"].pop(name, None)
                 elif isinstance(policy, dict):
-                    order = normalize_node_order(policy.get("node_order", []))
-                    permission = policy.get("permission_mode", TYPES[name][2])
+                    old = data["policies"].get(name, {})
+                    permission = policy.get("permission_mode", types[name][2])
                     effort = policy.get("effort", "")
                     limit = policy.get("max_parallel", 0)
                     if permission not in PERMISSIONS or effort not in ("", "none", "low", "medium", "high", "xhigh", "max"):
@@ -213,10 +370,12 @@ class ResearchTasks:
                     if type(limit) is not int or not 0 <= limit <= 16:
                         raise ValueError("类型并发上限应为 0 至 16。")
                     data["policies"][name] = {
-                        "node_order": order, "node_models": normalize_node_models(policy.get("node_models", {}), order),
+                        **self._policy_routes(policy, old),
                         "permission_mode": permission, "effort": effort, "max_parallel": limit,
                         "instructions": _text(policy, "instructions", 4000),
                     }
+                    if old.get("inherit_permissions") and "permission_mode" not in policy:
+                        data["policies"][name]["inherit_permissions"] = True
                 else:
                     raise ValueError("任务策略需要对象。")
             self._commit(data)
@@ -224,6 +383,26 @@ class ResearchTasks:
 
     def policy(self, name):
         return self.data["policies"].get(name, {})
+
+    def set_project_deleted(self, project_id, deleted):
+        """Remove a finished project from the dashboard without discarding its history."""
+        with self.lock:
+            data = deepcopy(self.data)
+            project = data["projects"].get(project_id)
+            if not project or type(deleted) is not bool:
+                raise ValueError("请指定有效的科研项目和操作。")
+            if deleted:
+                tasks = [t for t in data["tasks"].values() if t["project_id"] == project_id]
+                if not tasks or any(t["status"] not in TERMINAL for t in tasks):
+                    raise ValueError("请先结束此项目的所有科研任务。")
+                ids = {t["id"] for t in tasks}
+                if any(p["task_id"] in ids and p["status"] in (*BUSY, *HANDOFF)
+                       for p in self.pipelines.summaries()):
+                    raise ValueError("项目仍有运行中或待交接的流水线，请在结束后再删除。")
+                project["deleted_at"] = utc_now()
+            else:
+                project.pop("deleted_at", None)
+            self._commit(data)
 
     @contextmanager
     def slot(self, name, cancel):
@@ -280,6 +459,7 @@ class ResearchTasks:
             if not project:
                 project = {"id": uuid.uuid4().hex[:16], "workspace_dir": str(workspace), "name": workspace.name}
                 data["projects"][project["id"]] = project
+            project.pop("deleted_at", None)
             for old in data["tasks"].values():
                 if old["project_id"] == project["id"] and old["status"] not in TERMINAL:
                     raise ValueError(f"此项目已有进行中的任务 {old['id']}，请接续原任务或先中止，避免重复派工。")
@@ -320,7 +500,8 @@ class ResearchTasks:
             if args.get("task_id"):
                 task = self.get(args["task_id"])
                 return {"task": _view(task, True), "project": deepcopy(task.get("project") or self.data["projects"][task["project_id"]]),
-                        "pipelines": self.pipelines.summaries(task["id"]), "preferences": self.data["preferences"]}
+                        "pipelines": self.pipelines.summaries(task["id"]), "preferences": self.data["preferences"],
+                        "types": self.type_list()}
             return self.snapshot(self._workspace(args["workspace_dir"]) if args.get("workspace_dir") else None)
 
     def update(self, args, source, *, emergency=False):
@@ -407,9 +588,10 @@ class ResearchTasks:
             raise ValueError("permission_mode 仅用于短任务。模板和自定义阶段请逐步指定权限。")
         if "task_type" in args:
             name = args["task_type"]
-            if name not in TYPES or any(args.get(k) for k in ("stages", "template_id", "workflow", "start_mode")):
+            types = self.types()
+            if not isinstance(name, str) or name not in types or any(args.get(k) for k in ("stages", "template_id", "workflow", "start_mode")):
                 raise ValueError("短任务请单独指定有效的 task_type，不可搭配模板、接手或自定义阶段。")
-            label, category, permission = TYPES[name]
+            label, category, permission = types[name]
             cap = self.policy(name).get("permission_mode", permission)
             permission = min(permission, cap, key=PERMISSIONS.index)
             if args.get("permission_mode", permission) not in PERMISSIONS:

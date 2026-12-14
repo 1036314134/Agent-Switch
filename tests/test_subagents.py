@@ -657,6 +657,30 @@ class SubagentTests(unittest.TestCase):
         code, _ = self._mcp("ping", {})
         self.assertEqual(code, 200)
 
+    def test_provider_groups_keep_clients_credentials_and_permissions_separate(self):
+        nodes = []
+        for client, protocol, model in (("codex", "openai", "gpt-test"), ("antigravity", "gemini", "gemini-test")):
+            provider = self.app.save_provider(dict(client=client, protocol=protocol, model=model, name="Relay",
+                                                   base_url=self.upstream.origin, api_key="fixture-" + client))["provider"]
+            nodes.append("provider:" + provider["id"])
+        self._api("/api/subagents/pool/update", {"node_id": nodes[0], "enabled": True})
+        before = self.app.subagents.list_pool()
+        path = "/api/subagents/pool/group"
+        _, result = self._api(path, {"name": "Both", "node_ids": nodes})
+        key = next(iter(result["provider_groups"]))
+        self.assertEqual(self.app.subagents.list_pool(), before)
+        self.assertEqual([self.store.get_secret(n)["api_key"] for n in nodes], ["fixture-codex", "fixture-antigravity"])
+        for invalid in (nodes[:1], nodes, nodes[:1] * 2, [nodes[0], "app:codex"], [nodes[0], "missing"]):
+            with self.assertRaises(ValueError):
+                self.app.subagents.save_provider_group(dict(name="invalid", node_ids=invalid))
+        _, result = self._api(path, {"id": key, "split": True})
+        self.assertFalse(result["provider_groups"])
+        self.assertEqual(self.app.subagents.list_pool(), before)
+        self._api(path, {"name": "Both", "node_ids": nodes})
+        self.app.delete_provider(nodes[0].split(":")[1], "codex")
+        self.assertFalse(self.store.read()["settings"]["provider_groups"])
+        self.assertFalse(self.app.subagents._find_node(nodes[1])["enabled"])
+
     def test_hide_and_restore_provider_in_subagent_pool(self):
         codex_prov = self.app.save_provider({
             "client": "codex", "name": "AgentRouterOnlyCodex", "protocol": "openai",

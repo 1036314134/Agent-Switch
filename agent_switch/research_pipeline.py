@@ -321,7 +321,7 @@ def _validate_routes(stages: list[dict], order: list[str], enabled: set[str] | N
                 raise ValueError(f"「{step['title']}」所选节点均未启用或不可用，请检查调度池或调整节点顺序。")
 
 
-def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
+def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("流水线步骤配置必须是对象。")
     mod_id = str(raw.get("module_id") or "").strip()
@@ -349,13 +349,16 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
         repair_rounds = max(0, min(3, int(raw.get("max_repair_rounds", 0))))
     except (TypeError, ValueError):
         raise ValueError("自动返修轮数必须是 0 至 3 的整数。") from None
-    assignment = research_tasks.task_type(mod_id, raw.get("task_type"))
-    _, category, permission = research_tasks.TYPES[assignment]
+    types = types or research_tasks.TYPES
+    assignment = research_tasks.task_type(mod_id, raw.get("task_type"), types)
+    _, category, permission = types[assignment]
     typed = mod_id == "custom_task" and raw.get("task_type")
     perm = str(raw.get("permission_mode", permission if typed else meta["default_permission"])).strip()
     if perm not in research_tasks.PERMISSIONS:
         raise ValueError("请检查步骤权限，须为工作区只读、工作区修改或完全访问。")
     cat = str(raw.get("task_category") or (category if typed else meta["task_category"])).strip().lower()
+    if typed and assignment != "custom" and cat != category:
+        raise ValueError("步骤分类与所选任务类型不一致。")
     if cat not in ("coding", "research", "writing", "drawing", "general"):
         cat = meta["task_category"]
     custom_instructions = str(raw.get("custom_instructions") or "").strip()[:8000]
@@ -384,7 +387,7 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str) -> dict:
     }
 
 
-def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial", *, workflow=None) -> list[dict]:
+def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial", *, workflow=None, types=None) -> list[dict]:
     if not isinstance(raw_stages, list) or not raw_stages:
         raise ValueError("流水线至少需要包含 1 个阶段（Stage）。")
     if len(raw_stages) > 20:
@@ -405,7 +408,7 @@ def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "ser
             raise ValueError("单个阶段内最多支持 6 个并行步骤。")
         steps = []
         for s_item in raw_steps:
-            step = _normalize_step(s_item, step_counter, default_writing_mode)
+            step = _normalize_step(s_item, step_counter, default_writing_mode, types)
             # Some generic modules default to full access. Never infer it in a method-paper run.
             if (workflow == method_paper.ID and step["permission_mode"] == "full_access"
                     and s_item.get("permission_mode") != "full_access"):
@@ -541,7 +544,7 @@ class ResearchPipelineManager:
                 continue
             try:
                 stages = normalize_pipeline_stages(raw.get("stages") or [], raw.get("default_writing_mode") or "serial",
-                                                   workflow=raw.get("workflow"))
+                                                   workflow=raw.get("workflow"), types=self.research.types())
                 order = normalize_node_order(raw.get("node_order", []))
                 options = method_paper.options(raw, stages)
             except ValueError:
@@ -583,7 +586,8 @@ class ResearchPipelineManager:
         w_mode = str(data.get("default_writing_mode") or "serial").strip().lower()
         if w_mode not in WRITING_MODES:
             raise ValueError(f"默认写作模式仅支持 {', '.join(WRITING_MODES)}。")
-        stages = normalize_pipeline_stages(data.get("stages") or [], w_mode, workflow=data.get("workflow"))
+        stages = normalize_pipeline_stages(data.get("stages") or [], w_mode, workflow=data.get("workflow"),
+                                           types=self.research.types())
         order = normalize_node_order(data.get("node_order", []))
         _validate_routes(stages, order)
         opts = method_paper.options(data, stages)
@@ -788,7 +792,8 @@ class ResearchPipelineManager:
         if tpl and "workflow" in data and data["workflow"] != tpl.get("workflow"):
             raise ValueError("运行模式与所选模板不一致。")
         definition = {**tpl, **data}
-        stages_spec = normalize_pipeline_stages(raw_stages, default_w_mode, workflow=definition.get("workflow"))
+        stages_spec = normalize_pipeline_stages(raw_stages, default_w_mode, workflow=definition.get("workflow"),
+                                                types=self.research.types())
         order = normalize_node_order(data.get("node_order", tpl.get("node_order", [])))
         template_order = tpl.get("node_order") or []
         if template_order:
@@ -1221,6 +1226,8 @@ class ResearchPipelineManager:
             if policy:
                 # Recheck the policy on later stages and queued children, including repairs.
                 research_tasks.route(options, [], policy)
+                if policy.get("node_order"):
+                    options["node_choices"] = research_tasks.dispatch_choices(policy, options)
                 options["effort"] = policy.get("effort") or None
             if task_id:
                 task = self.research.get(task_id)
@@ -1228,7 +1235,7 @@ class ResearchPipelineManager:
                     raise PipelineCancelled()
                 project = self.research.data["projects"][task["project_id"]]
                 notes = [self.research.data["preferences"], project.get("conventions"), project.get("experiment_protocol"),
-                         task.get("resources"), task.get("focus"), policy.get("instructions")]
+                         task.get("resources"), task.get("focus"), self.research.purpose(task_type), policy.get("instructions")]
                 options["prompt"] += "\n\n你是本次科研子任务的执行者。仅完成指定范围，不再派发任务，不操作 Git。\n" + "\n".join(filter(None, notes))
             return self._run_child(pipeline_id, cancel_ev, **options)
 
@@ -1247,6 +1254,7 @@ class ResearchPipelineManager:
         preferred_protocol: str = "any",
         node_order: list[str] | None = None,
         node_models: dict[str, str] | None = None,
+        node_choices: list[dict] | None = None,
         requires_commands: bool = False,
         prefer_exclude_nodes: list[str] | None = None,
         exclude_domains: list[str] | None = None,
@@ -1260,7 +1268,7 @@ class ResearchPipelineManager:
         safe_skills = self._filter_installed_skills(skills or [])
         spawn = partial(
             self.subagents.spawn, title=title, prompt=prompt, role=role, effort=effort, pipeline_id=pipeline_id,
-            node_order=node_order, node_models=node_models, preferred_protocol=preferred_protocol,
+            node_order=node_order, node_models=node_models, node_choices=node_choices, preferred_protocol=preferred_protocol,
             prefer_exclude_nodes=prefer_exclude_nodes, task_category=task_category,
             exclude_domains=exclude_domains, permission_mode=permission_mode,
             workspace_dir=workspace_dir, parent_id=parent_id, client_source=client_source,

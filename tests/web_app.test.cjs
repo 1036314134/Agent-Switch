@@ -90,6 +90,134 @@ test('App nodes require individual opt-in and retain editable model and effort s
   assert.match(await pane.innerText(), /gemini-4-hydrogen · medium/);
 });
 
+test('site presets allow an editable address, isolate credentials, and recognize the two status formats', async t => {
+  const saved = [];
+  const page = await dashboard(t, {
+    '/api/state': () => ({ sites: [], providers: [], settings: {} }),
+    '/api/sites/save': req => { saved.push(req.postDataJSON()); return {}; },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('checkin'));
+  const dialog = page.locator('#modal');
+  const input = name => dialog.locator('[name=' + name + ']');
+  const preset = name => dialog.locator('[data-preset=' + name + ']');
+  await page.locator('#site-add-button').click();
+  await preset('chatflows').click();
+  assert.equal(await input('base_url').isEditable(), true);
+  assert.equal(await input('auth_mode').inputValue(), 'chrome');
+  await input('auth_mode').selectOption('bearer');
+  await input('credential').fill('fixture-only');
+  await input('base_url').fill('https://example.test');
+  assert.equal(await input('credential').inputValue(), '');
+  assert.equal(await input('name').inputValue(), '');
+  assert.equal(await input('status_path').inputValue(), '/api/checkin/status');
+  assert.equal(await input('reset_time').inputValue(), '12:00');
+  await input('name').fill('轻享 · 账号一');
+  await input('base_url').fill('https://gogo.aiqingxiang.xyz/');
+  assert.equal(await input('name').inputValue(), '轻享 · 账号一');
+  assert.equal(await input('adapter').inputValue(), 'check_in');
+  assert.equal(await preset('check_in').getAttribute('aria-pressed'), 'true');
+  assert.equal(await input('auth_mode').inputValue(), 'chrome');
+  assert.equal(await input('page_path').inputValue(), '/check-in');
+  assert.equal(await input('reset_time').inputValue(), '00:00');
+  await input('auth_mode').selectOption('bearer');
+  assert.equal(await input('status_path').inputValue(), '/api/v1/check-in/status');
+  assert.equal(await input('checkin_path').inputValue(), '/api/v1/check-in');
+  await input('credential').fill('new-fixture');
+  await dialog.getByRole('button', { name: '保存站点账号' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(saved[0].credential, 'new-fixture');
+  assert.equal(saved[0].base_url, 'https://gogo.aiqingxiang.xyz');
+  assert.equal(saved[0].adapter, 'check_in');
+  assert.equal(saved[0].status_path, '/api/v1/check-in/status');
+  assert.equal(saved[0].checkin_path, '/api/v1/check-in');
+  await page.locator('#site-add-button').click();
+  await input('base_url').fill('https://gogo.aiqingxiang.xyz');
+  assert.equal(await input('adapter').inputValue(), 'check_in');
+  assert.equal(await input('name').inputValue(), '轻享 AI');
+  await preset('custom').click();
+  await input('base_url').fill('https://example.test');
+  await input('adapter').selectOption('sign_in');
+  assert.equal(await input('base_url').inputValue(), 'https://example.test');
+  assert.equal(await input('checkin_path').inputValue(), '/api/user/sign_in');
+  assert.equal(await input('status_path').isDisabled(), true);
+  await preset('agentrouter').click();
+  assert.equal(await input('base_url').isEditable(), false);
+  assert.equal(await input('auth_mode').inputValue(), 'oauth');
+});
+
+test('display sorting is persistent per client and groups sites using matching hosts', async t => {
+  const settings = { list_sort: {} };
+  const providers = ['Zeta', 'Alpha10', 'Alpha2'].map((name, i) => ({
+    id: 'p' + i, name, client: 'codex', protocol: 'openai', base_url: 'https://' + i + '.test/v1',
+    has_key: true, model: ['gemini-pro', 'gpt-a', 'gpt-b'][i],
+  }));
+  const pool = providers.map(p => ({ ...p, node_id: 'provider:' + p.id, available_models: [p.model], enabled: true, tags: [] }));
+  const sites = ['未知', '安', '白'].map((name, i) => ({
+    id: i.toString(), name, base_url: 'https://' + (i - 1) + '.test', adapter: 'newapi', timezone: 'UTC',
+  }));
+  const page = await dashboard(t, {
+    '/api/state': () => ({ settings, providers, sites }),
+    '/api/subagents/state': () => ({ pool, runs: [] }),
+    '/api/settings/save': req => {
+      const { scope, mode } = req.postDataJSON().list_sort;
+      settings.list_sort[scope] = mode;
+      return {};
+    },
+  });
+  const names = selector => page.locator(selector + ' article h3').allTextContents();
+  const sort = async (key, mode) => {
+    await page.locator('#sort-' + key).selectOption(mode);
+    await page.locator('#sort-' + key + ':enabled').waitFor();
+  };
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('codex'));
+  await sort('codex', 'name');
+  assert.deepEqual(await names('#codex-providers'), ['Alpha2', 'Alpha10', 'Zeta']);
+  assert.deepEqual(await names('#codex-cli-providers'), ['Zeta', 'Alpha10', 'Alpha2']);
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('checkin'));
+  await sort('sites', 'model');
+  assert.deepEqual(await names('#checkin-sites'), ['安', '白', '未知']);
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pool-tab').click();
+  await sort('pool', 'model');
+  assert.deepEqual(await names('#sa-pool-list'), ['Zeta', 'Alpha2', 'Alpha10']);
+  await page.reload();
+  await page.locator('#connection:not(.connecting):not(.error)').waitFor();
+  assert.equal(await page.locator('#sort-codex').inputValue(), 'name');
+  assert.deepEqual(settings.list_sort, { codex: 'name', sites: 'model', pool: 'model' });
+});
+
+test('merge and split cross-client routes without enabling either model', async t => {
+  const pool = ['codex', 'antigravity'].map((client, i) => ({ name: 'Router ' + client, node_id: 'provider:' + i,
+    source_kind: 'provider', source_client: client, protocol: i ? 'gemini' : 'openai', domain: 'relay.test',
+    model: i ? 'gemini-pro' : 'gpt-mini', enabled: false, healthy: true, tags: [] }));
+  const writes = [];
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool, runs: [] }),
+    '/api/subagents/pool/group': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      return { provider_groups: body.split ? {} : { relay: { name: body.name, node_ids: body.node_ids } } };
+    },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pool-tab').click();
+  await page.locator('#sa-pool-merge-button').click();
+  const modal = page.locator('#modal');
+  await modal.getByRole('checkbox', { name: /Router codex/ }).check();
+  await modal.getByRole('checkbox', { name: /Router antigravity/ }).check();
+  await modal.locator('[name=name]').fill('AnyRouter');
+  await modal.getByRole('button', { name: '合并服务商' }).click();
+  const group = page.locator('#sa-pool-list .provider-group');
+  await group.getByText('AnyRouter').click();
+  await group.getByText('Router antigravity').waitFor();
+  assert.equal(await group.locator('input:checked').count(), 0);
+  await group.getByText('管理合并').click();
+  await modal.getByText('拆分服务商').click();
+  await group.waitFor({ state: 'detached' });
+  assert.equal(await page.locator('#sa-pool-list > article').count(), 2);
+  assert.deepEqual(writes, [{ id: '', name: 'AnyRouter', node_ids: pool.map(n => n.node_id) }, { id: 'relay', split: true }]);
+});
+
 test('model changes queue per provider and use the preceding save result', { timeout: 12000 }, async t => {
   let provider = { id: 'fixture', name: 'Fixture', client: 'codex', protocol: 'openai',
     base_url: 'https://example.test/v1', has_key: true, model: 'base', extra_models: ['existing'] };
@@ -406,8 +534,8 @@ test('method paper pipeline preserves stage contracts, edits models and rounds a
 
 function researchFixture() {
   const { pool, factory, rp } = methodFixture();
-  const types = ['文献调研','研究方案与理论推导','代码实现','实验运行','实验结果核验','论文撰写与润色','论文制图','独立模拟审稿','排版与最终核验','其他科研任务'];
-  const ids = ['literature','theory','coding','experiment','audit','writing','figures','review','final','custom'];
+  const types = ['文献调研','研究方案与理论推导','代码实现','实验运行','实验结果核验','论文撰写与重写','论文语言润色','论文制图','独立模拟审稿','排版与最终核验','其他科研任务'];
+  const ids = ['literature','theory','coding','experiment','audit','writing','polish','figures','review','final','custom'];
   rp.research = {
     projects: [
       { id: 'a', name: '工业时序分类', workspace_dir: 'D:/Demo/paper', venue: 'TII', conventions: '双语 LaTeX 同步' },
@@ -422,7 +550,7 @@ function researchFixture() {
       { id: 'c1', project_id: 'c', status: 'waiting_user', client: 'devin', goal: '复现实验', action: '是否允许使用 GPU？' },
       { id: 'a1', project_id: 'a', status: 'completed', client: 'codex', goal: '历史任务', action: '已交付', created_at: '2030-01-01T01:20:10Z' },
     ],
-    types: types.map((name, i) => ({ name, id: ids[i], permission_mode: [2,3,5,6,8].includes(i) ? 'workspace_write' : 'workspace_read' })),
+    types: types.map((name, i) => ({ name, id: ids[i], permission_mode: ['coding','experiment','writing','polish','figures','final'].includes(ids[i]) ? 'workspace_write' : 'workspace_read' })),
     policies: { literature: { node_order: ['app:antigravity', 'provider:c1'], effort: 'high', max_parallel: 2, permission_mode: 'workspace_read' } },
   };
   const body = { ...factory, task_id: 'a2', start_mode: 'existing', takeover_scopes: ['text', 'figures'], language: 'bilingual',
@@ -480,6 +608,229 @@ test('projects isolate pipelines, show handoffs, revision changes, prior work an
   assert.equal(await page.locator('.sa-pipe-item').count(), 1);
   await page.locator('.rs-project').filter({ hasText: '缺失值重建' }).click();
   await page.getByText('请回到主会话处理授权。').waitFor();
+});
+
+test('only finished projects can be removed and recovered from project progress', async t => {
+  const state = researchFixture();
+  state.rp.research.tasks[2].status = 'completed';
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/project': req => {
+      const data = req.postDataJSON();
+      assert.equal(data.project_id, 'c');
+      state.rp.research.projects[2].deleted_at = data.deleted ? '2030-01-05T01:20:10Z' : null;
+      return { research_pipelines: state.rp };
+    },
+  });
+  await page.getByLabel('切换科研任务').selectOption('a1');
+  assert.equal(await page.getByText('删除项目').count(), 0);
+  await page.locator('.rs-project').filter({ hasText: '缺失值重建' }).click();
+  await page.locator('.rs-task').getByText('删除项目').click();
+  await page.locator('#modal').getByRole('button', { name: '删除项目' }).click();
+  await page.getByText('已删除项目 (1)').click();
+  assert.equal(await page.locator('.rs-project').count(), 2);
+  await page.locator('#modal').getByRole('button', { name: '恢复' }).click();
+  await page.locator('.rs-task h3').getByText('复现实验').waitFor();
+  assert.equal(await page.locator('.rs-project').count(), 3);
+});
+
+test('a disabled route cannot be added to a policy and remains visible only as an existing restriction', async t => {
+  const state = researchFixture();
+  state.pool[1].enabled = false;
+  const page = await researchPage(t, state);
+  const modal = page.locator('#modal');
+  await page.locator('[data-research-view=policies]').click();
+  await page.getByRole('button', { name: '配置独立模拟审稿' }).click();
+  assert.equal(await modal.getByRole('checkbox', { name: 'Antigravity App' }).count(), 0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '配置文献调研' }).click();
+  await modal.getByText('移除失效项').waitFor();
+  assert.equal(await modal.getByRole('checkbox', { name: 'Antigravity App' }).count(), 0);
+  assert.equal(await modal.getByRole('checkbox', { name: 'Core' }).isChecked(), true);
+});
+
+test('copying a policy row chooses another model and preserves its own priority after reopening', async t => {
+  const state = researchFixture(), writes = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      state.rp.research.policies.review = body.policy;
+      return { research: state.rp.research };
+    },
+  });
+  const modal = page.locator('#modal');
+  await page.locator('[data-research-view=policies]').click();
+  const open = page.getByRole('button', { name: '配置独立模拟审稿' });
+  await open.click();
+  await modal.getByRole('checkbox', { name: 'Core' }).check();
+  await modal.getByRole('button', { name: '复制 Core' }).click();
+  await modal.getByRole('button', { name: '上移 Core' }).last().click();
+  await modal.getByRole('button', { name: '保存设置' }).click();
+  await page.getByText('Core · special → Core · default').waitFor();
+  assert.deepEqual(writes[0].policy.node_choices, [{ node_id: 'provider:c1', model: 'special' },
+    { node_id: 'provider:c1', model: 'default' }]);
+  await open.click();
+  await modal.getByRole('checkbox', { name: 'Core' }).first().click();
+  assert.equal(await modal.getByLabel('Core 的模型').inputValue(), 'default');
+});
+
+test('batch editor copies an ordered model list to selected task types in one request', async t => {
+  const state = researchFixture(), writes = [], research = state.rp.research;
+  const modelRows = [{ node_id: 'provider:c1', model: 'special' }, { node_id: 'app:antigravity', model: '' },
+    { node_id: 'provider:c1', model: 'default' }];
+  research.types.push({ id: 'task_x', name: '校对摘要', permission_mode: 'workspace_read', builtin: false });
+  research.policies.writing = { node_choices: modelRows, instructions: '重写', permission_mode: 'workspace_write' };
+  research.policies.coding = { node_choices: modelRows, permission_mode: 'workspace_read', effort: 'high' };
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      for (const key of body.task_types) {
+        research.policies[key] = { ...research.policies[key], node_choices: body.node_choices };
+      }
+      return { research };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const modal = page.locator('#modal');
+  const open = page.getByRole('button', { name: '批量设置节点' });
+  const target = name => modal.getByRole('checkbox', { name, exact: true });
+  await open.click();
+  assert.equal(await modal.locator('[type=submit]').isDisabled(), true);
+  await modal.getByLabel('顺序来源').selectOption('writing');
+  assert.deepEqual(await modal.getByLabel('Core 的模型').evaluateAll(els => els.map(e => e.value)), ['special', 'default']);
+  assert.equal(await target('论文撰写与重写').isChecked(), false);
+  await modal.getByText('勾选同顺序的任务').click();
+  assert.equal(await target('论文撰写与重写').isChecked(), true);
+  assert.equal(await target('代码实现').isChecked(), true);
+  assert.equal(await target('文献调研').isChecked(), false);
+  await target('论文撰写与重写').uncheck();
+  await target('校对摘要').check();
+  await modal.locator('.rs-batch-feedback').getByText('代码实现、校对摘要').waitFor();
+  await modal.getByRole('button', { name: '上移 Core' }).last().click();
+  await modal.getByRole('button', { name: '应用到 2 类任务' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(writes, [{ task_types: ['coding', 'task_x'], node_choices: [modelRows[0], modelRows[2], modelRows[1]] }]);
+  assert.equal(await page.getByText('Core · special → Core · default → Antigravity App').count(), 2);
+  await page.getByText('Core · special → Antigravity App → Core · default').waitFor();
+  await page.getByRole('button', { name: '配置代码实现' }).click();
+  assert.equal(await modal.locator('[name=permission_mode]').inputValue(), 'workspace_read');
+  assert.equal(await modal.locator('[name=effort]').inputValue(), 'high');
+  await page.keyboard.press('Escape');
+  await open.click();
+  assert.equal(await modal.locator('[type=submit]').isDisabled(), true);
+  await modal.getByLabel('顺序来源').selectOption('literature');
+  await target('全选').check();
+  assert.equal(await modal.locator('.rs-batch-targets :checked').count(), research.types.length);
+  await target('全选').uncheck();
+  assert.equal(await modal.locator('.rs-batch-targets :checked').count(), 0);
+  await modal.getByRole('button', { name: '取消' }).click();
+  assert.equal(writes.length, 1);
+});
+
+test('batch editor requires valid distinct choices or an explicit return to pool routing', async t => {
+  const state = researchFixture(), writes = [];
+  state.pool[1].enabled = false;
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      writes.push(req.postDataJSON());
+      return { research: state.rp.research };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const modal = page.locator('#modal'), submit = modal.locator('[type=submit]');
+  const open = page.getByRole('button', { name: '批量设置节点' });
+  await open.click();
+  await modal.getByRole('checkbox', { name: '文献调研' }).check();
+  assert.equal(await submit.isDisabled(), true);
+  await modal.getByLabel('顺序来源').selectOption('literature');
+  assert.equal(await modal.getByRole('checkbox', { name: 'Antigravity App' }).count(), 0);
+  assert.equal(await submit.isDisabled(), true);
+  await modal.getByRole('button', { name: '移除失效项' }).click();
+  assert.equal(await submit.isEnabled(), true);
+  await modal.getByRole('button', { name: '复制 Core' }).click();
+  await modal.getByLabel('Core 的模型').last().selectOption('default');
+  assert.equal(await submit.isDisabled(), true);
+  await modal.getByLabel('Core 的模型').last().selectOption('special');
+  assert.equal(await submit.isEnabled(), true);
+  await modal.getByRole('checkbox', { name: 'Core' }).first().click();
+  await modal.getByRole('checkbox', { name: 'Core' }).click();
+  assert.equal(await submit.isDisabled(), true);
+  await modal.getByLabel('顺序来源').selectOption('pool');
+  await modal.getByText(/将清除所选任务/).waitFor();
+  await submit.click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(writes, [{ task_types: ['literature'], use_pool: true }]);
+});
+
+test('manually prepared batch survives a rejected save and preserves inherited permissions on later edits', async t => {
+  const state = researchFixture(), writes = [], research = state.rp.research;
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      if (writes.length === 1) return { error: '候选模型已移除，请重新选择。' };
+      for (const key of body.task_types || []) {
+        research.policies[key] = { node_order: ['provider:c1'], node_models: { 'provider:c1': 'special' },
+          inherit_permissions: true, permission_mode: 'workspace_write' };
+      }
+      return { research };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const modal = page.locator('#modal');
+  await page.getByRole('button', { name: '批量设置节点' }).click();
+  for (const name of ['论文撰写与重写', '论文语言润色', 'Core']) {
+    await modal.getByRole('checkbox', { name, exact: true }).check();
+  }
+  await modal.getByRole('button', { name: '应用到 2 类任务' }).click();
+  await modal.getByRole('alert').filter({ hasText: /候选模型已移除/ }).waitFor();
+  assert.equal(await modal.locator('.rs-batch-targets :checked').count(), 2);
+  assert.equal(await modal.getByRole('checkbox', { name: 'Core' }).isChecked(), true);
+  await modal.getByLabel('Core 的模型').selectOption('special');
+  assert.equal(await modal.getByRole('alert').count(), 0);
+  await modal.getByRole('button', { name: '应用到 2 类任务' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(writes[1], { task_types: ['writing', 'polish'], node_choices: [{ node_id: 'provider:c1', model: 'special' }] });
+  await page.getByRole('button', { name: '配置论文语言润色' }).click();
+  assert.equal(await modal.locator('[name=permission_mode]').inputValue(), '');
+  await modal.locator('[name=instructions]').fill('保持原义');
+  await modal.getByRole('button', { name: '保存设置' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(writes[2].task_type, 'polish');
+  assert.equal(writes[2].policy.instructions, '保持原义');
+  assert.ok(!('permission_mode' in writes[2].policy));
+});
+
+test('task types can be added, edited and copied with their own node rules', async t => {
+  const state = researchFixture(), research = state.rp.research;
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const { type_definition: def } = req.postDataJSON();
+      const id = def.id || 'task_' + research.types.length;
+      if (def.id) Object.assign(research.types.find(t => t.id === def.id), def);
+      else research.types.push({ id, permission_mode: 'workspace_read', ...def });
+      if (def.copy_from) research.policies[id] = research.policies[def.copy_from];
+      return { task_type: id, research };
+    },
+  });
+  const modal = page.locator('#modal');
+  await page.locator('[data-research-view=policies]').click();
+  await page.getByText('＋ 新增任务类型').click();
+  await modal.locator('[name=name]').fill('摘要校对');
+  await modal.locator('[name=category]').selectOption('writing');
+  await modal.locator('[name=purpose]').fill('保留原意');
+  await modal.getByRole('button', { name: '保存类型' }).click();
+  await modal.getByText('摘要校对 · 节点策略').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '编辑类型 摘要校对' }).click();
+  await modal.locator('[name=name]').fill('英文摘要校对');
+  await modal.getByRole('button', { name: '保存类型' }).click();
+  await page.getByRole('button', { name: '配置英文摘要校对' }).waitFor();
+  await page.getByRole('button', { name: '复制类型 文献调研' }).click();
+  await modal.getByRole('button', { name: '保存类型' }).click();
+  await modal.getByText('文献调研（副本） · 节点策略').waitFor();
+  assert.equal(await modal.getByRole('checkbox', { name: 'Core' }).isChecked(), true);
 });
 
 test('research policy persists order, model, permission, effort, capacity and instructions independent of templates', async t => {

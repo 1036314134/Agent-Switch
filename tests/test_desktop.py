@@ -169,6 +169,9 @@ class DesktopTests(unittest.TestCase):
         sites = [{'id': 'account', 'adapter': 'anyrouter', 'base_url': 'https://anyrouter.top'},
                  {'id': 'oauth', 'adapter': 'agentrouter', 'base_url': 'https://agentrouter.org'},
                  {'id': 'chatflows', 'adapter': 'chatflows', 'base_url': 'https://ai.chatflowsai.com'},
+                 {'id': 'light', 'adapter': 'check_in', 'base_url': 'https://gogo.aiqingxiang.xyz'},
+                 {'id': 'another', 'adapter': 'chatflows', 'base_url': 'https://another.test', 'page_path': '/account/daily'},
+                 {'id': 'bad_path', 'adapter': 'check_in', 'base_url': 'https://another.test', 'page_path': '//other.test'},
                  {'id': 'invalid', 'adapter': 'newapi', 'base_url': 'file:///tmp/other'}]
         with patch.object(self.store, 'read', return_value={'sites': sites}, create=True), \
                 patch.object(desktop.os, 'startfile', create=True) as open_url:
@@ -178,10 +181,14 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(open_url.call_args.args, ('https://agentrouter.org/login',))
             self.assertTrue(self.host.bridge.open_checkin_site('chatflows'))
             self.assertEqual(open_url.call_args.args, ('https://ai.chatflowsai.com/custom/daily-checkin',))
-            for invalid in ('invalid', 'https://unknown.example/'):
+            self.assertTrue(self.host.bridge.open_checkin_site('light'))
+            self.assertEqual(open_url.call_args.args, ('https://gogo.aiqingxiang.xyz/check-in',))
+            self.assertTrue(self.host.bridge.open_checkin_site('another'))
+            self.assertEqual(open_url.call_args.args, ('https://another.test/account/daily',))
+            for invalid in ('invalid', 'bad_path', 'https://unknown.example/'):
                 with self.assertRaises(ValueError):
                     self.host.bridge.open_checkin_site(invalid)
-            self.assertEqual(open_url.call_count, 3)
+            self.assertEqual(open_url.call_count, 5)
 
     def test_path_dialog_is_bounded_cancellable_and_not_reentrant(self):
         self.assertIsNone(self.host.bridge.choose_path('codex_log'))

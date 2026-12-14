@@ -26,7 +26,7 @@ description: 在 Agent Switch 中作为主 Agent 持续迭代论文、接手已�
 ## 派工与等待
 
 - 每次派工、接续、取消、上报和多任务等待都带 `task_id`、`lead_key`。优先省略节点与模型，继承软件策略。可用 `pipeline_list` 检查策略和模板。不要为了临时任务改写用户模板或扩大候选范围。
-- 单个问题用 `pipeline_run(task_type="review", topic="独立核对当前版本的核心主张和表格，给出原文位置和证据", ...)`。其他类型为 `literature, theory, coding, experiment, audit, writing, figures, final, custom`。独立复审和交叉核验优先只读。限制只读时传 `permission_mode="workspace_read"`。只给执行者必要材料与范围，不让其操作 Git 或再次派工。
+- 单个问题用 `pipeline_run(task_type="review", topic="独立核对当前版本的核心主张和表格，给出原文位置和证据", ...)`。查看 `research_guide` 或 `research_status` 返回的 `types`，按用户设定的名称和用途选择任务 ID。论文撰写、大段重写使用 `writing`，保留原意的语言润色使用 `polish`。自定义模板可在 `custom_task` 步骤指定同一任务 ID。独立复审和交叉核验优先只读。限制只读时传 `permission_mode="workspace_read"`。只给执行者必要材料与范围，不让其操作 Git 或再次派工。
 - 多个步骤可传 `stages`，例如 `[{"module_id":"custom_task","task_type":"audit","title":"代码复核","permission_mode":"workspace_read","checkpoint_after":true},{"module_id":"custom_task","task_type":"review","title":"独立复审","permission_mode":"workspace_read"}]`。需要根据第一步意见改稿时，在交接处整合修改后再派第二步。仅并行互不干扰的工作。
 - 需要完整方法论文流程时指定 `template_id="method_paper"`。接手原稿传 `start_mode="existing"`、相对主稿路径和明确的 `takeover_scopes`。未获准实验时只选 `text, figures, review` 中需要的项，不能选 `auto`。未获提交授权时保持 `git_commit=false`。
 - 单条任务用 `wait=true`，超时若仍运行就用同一 ID 的 `pipeline_status(wait=true)` 续等。有其他工作可做时异步派发，空闲后用 `research_wait(pipeline_ids=[...])` 等任一交接或结束，移出已处理的 ID。长实验保留原作业标识并使用本地监督。无需决策时静默等待。

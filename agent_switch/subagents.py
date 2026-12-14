@@ -26,6 +26,7 @@ from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
 from .research_pipeline import ResearchPipelineManager, normalize_node_models, normalize_node_order
+from .research_tasks import normalize_node_choices
 from .subagent_isolation import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     QUARANTINE_POLICY_NOTICE,
@@ -409,12 +410,10 @@ def _resolve_ordered_models(source_models: list[str], cfg: dict) -> list[str]:
 
 
 def _can_try_next_model_on_site(http_status: int | None, err_text: str) -> bool:
-    if http_status in (401, 403):
+    if http_status in (401, 402, 403) or _TRANSPORT_FAILURE_RE.search(err_text or ""):
         return False
     if http_status in MODEL_FALLBACK_HTTP_CODES:
         return True
-    if _TRANSPORT_FAILURE_RE.search(err_text or ""):
-        return False
     return bool(_MODEL_FALLBACK_RE.search(err_text or ""))
 
 
@@ -1138,6 +1137,49 @@ class SubagentManager:
         """Return reused providers currently hidden from the Subagent pool."""
         return [item for item in self.list_pool(include_hidden=True) if item.get("hidden")]
 
+    def provider_changed(self):
+        self._broadcast("pool_updated", {"providers_changed": True})
+
+    @staticmethod
+    def remove_group_member(state, node_id):
+        groups = state["settings"].get("provider_groups", {})
+        for key, group in list(groups.items()):
+            if node_id in group["node_ids"]:
+                group["node_ids"].remove(node_id)
+                if len(group["node_ids"]) < 2:
+                    groups.pop(key)
+
+    def save_provider_group(self, data: dict) -> dict:
+        """Group provider cards only. Authorization, credentials and quotas stay on real nodes."""
+        key = str(data.get("id") or "")
+        name = str(data.get("name") or "").strip()
+        members = data.get("node_ids")
+        split = data.get("split") is True
+
+        def mutate(state):
+            groups = state["settings"].setdefault("provider_groups", {})
+            if (key or split) and key not in groups:
+                raise ValueError("合并的服务商已不存在，请刷新节点池。")
+            if split:
+                groups.pop(key)
+                return
+            if not name or len(name) > 80:
+                raise ValueError("请填写不超过 80 个字的合并名称。")
+            available = {"provider:" + p["id"] for p in state["providers"] if p.get("has_key")}
+            available.update("endpoint:" + e["id"] for e in state["subagent_endpoints"] if e.get("has_key"))
+            if (not isinstance(members, list) or len(members) < 2
+                    or any(not isinstance(n, str) or n not in available for n in members)
+                    or len(set(members)) != len(members)):
+                raise ValueError("请至少选择两条不同的第三方服务商线路。")
+            for other, group in groups.items():
+                if other != key and set(group["node_ids"]).intersection(members):
+                    raise ValueError("所选线路已经合并到其他服务商，请先拆分。")
+            groups[key or uuid.uuid4().hex] = {"name": name, "node_ids": members}
+
+        groups = self.store.update(mutate)["settings"]["provider_groups"]
+        self._broadcast("pool_updated", {"provider_groups": groups})
+        return {"provider_groups": groups, "message": "已拆分服务商。" if split else "已保存合并设置。"}
+
     def _find_node(self, node_id: str, *, include_hidden: bool = False) -> dict | None:
         return next((item for item in self.list_pool(include_hidden=include_hidden) if item["node_id"] == node_id), None)
 
@@ -1464,6 +1506,7 @@ class SubagentManager:
             def mutate(s):
                 s["subagent_endpoints"] = [e for e in s.get("subagent_endpoints", []) if e["id"] != eid]
                 s["settings"].get("subagent_pool", {}).pop(node_id, None)
+                self.remove_group_member(s, node_id)
 
             self.store.update(mutate)
             try:
@@ -1589,6 +1632,7 @@ class SubagentManager:
         data["preferred_protocol"] = routing_obj.get("preferred_protocol")
         data["node_order"] = routing_obj.get("node_order", [])
         data["node_models"] = routing_obj.get("node_models", {})
+        data["node_choices"] = routing_obj.get("node_choices")
         data["pipeline_id"] = routing_obj.get("pipeline_id")
         data["requires_commands"] = routing_obj.get("requires_commands", False)
         verdict = data.get("status") or "pending"
@@ -1714,6 +1758,7 @@ class SubagentManager:
             node_id=node_id,
             node_order=orig.get("node_order"),
             node_models=orig.get("node_models"),
+            node_choices=orig.get("node_choices"),
             requires_commands=orig["requires_commands"],
             preferred_protocol=orig.get("preferred_protocol"),
             model=orig.get("model") if node_id else None,
@@ -1800,6 +1845,7 @@ class SubagentManager:
         return {
             "pool": pool,
             "hidden_pool": hidden_pool,
+            "provider_groups": self.store.read()["settings"].get("provider_groups", {}),
             "domain_policies": self.list_domain_policies(),
             "available_skills": self.list_available_skills(),
             "runs": runs_data["runs"],
@@ -1827,6 +1873,20 @@ class SubagentManager:
         if pinned:
             raise ValueError(f"节点「{node['name']}」的指定模型「{pinned}」不在该节点已同步的模型列表中。")
         return available[0]
+
+    def _remaining_choices(self, choices, tried):
+        """Return the first still eligible model per physical node in pair priority order."""
+        nodes = {n["node_id"]: n for n in self.list_pool() if n["enabled"]}
+        remaining = {}
+        for choice in choices:
+            nid, model = choice["node_id"], choice["model"]
+            node = nodes.get(nid)
+            if not node or nid in remaining or (nid, model or node["model"]) in tried:
+                continue
+            if model and node["source_kind"] != "app" and model not in node["available_models"]:
+                continue
+            remaining[nid] = model
+        return list(remaining), {n: m for n, m in remaining.items() if m}
 
     def _select_node(self, *, node_id: str | None = None, tags: list[str] | None = None,
                      node_order: list[str] | None = None,
@@ -1961,6 +2021,7 @@ class SubagentManager:
     def _select_failover_node(self, *, exclude: set[str], tags: list[str] | None,
                               min_permission: str, api_mode: str, node_order: list[str] | None = None,
                               requires_commands: bool = False,
+                              releasing_id: str | None = None,
                               compliance_kwargs: dict | None = None) -> tuple[dict | None, list[str]]:
         """Only a user-defined order authorizes switching between different CLI modes."""
         req_rank = PERMISSION_RANK.get(min_permission, 0)
@@ -1999,6 +2060,10 @@ class SubagentManager:
         healthy = [n for n in candidates if n["healthy"]]
         if not healthy:
             return None, skipped_notes
+        for node in healthy:
+            if node["node_id"] == releasing_id:
+                # The current attempt releases this slot before the next one acquires it.
+                node["active_runs"] = max(0, node["active_runs"] - 1)
         return self._best_node(healthy, node_order), skipped_notes
 
     @staticmethod
@@ -2083,6 +2148,7 @@ class SubagentManager:
     def spawn(self, *, title: str, prompt: str, role: str = "Worker", node_id: str | None = None,
               node_order: list[str] | None = None,
               node_models: dict[str, str] | None = None,
+              node_choices: list[dict] | None = None,
               requires_commands: bool = False,
               model: str | None = None, effort: str | None = None, tags: list[str] | None = None,
               preferred_protocol: str | None = None,
@@ -2166,8 +2232,16 @@ class SubagentManager:
             raise ValueError("不能同时指定固定节点和节点顺序。")
         cleaned_tags = _clean_tags(tags or [])
         requested_model = str(model).strip() if model and str(model).strip() else None
-        if node_models and requested_model:
+        if (node_models or node_choices) and requested_model:
             raise ValueError("不能同时指定统一模型和各节点的模型。")
+        live_order, live_pins = node_order, node_models
+        if node_choices is not None:
+            node_choices = normalize_node_choices(node_choices)
+            if list(dict.fromkeys(c["node_id"] for c in node_choices)) != node_order:
+                raise ValueError("候选模型必须符合本次节点顺序。")
+            live_order, live_pins = self._remaining_choices(node_choices, set())
+            if not live_order:
+                raise ValueError("所选节点或模型均不可用，已停止派发。")
         requested_effort = str(effort).strip() if effort is not None and str(effort).strip() else None
         compliance_kwargs = {
             "task_category": norm_category,
@@ -2185,7 +2259,7 @@ class SubagentManager:
             raise ValueError("偏好协议仅支持 openai、gemini 或 any。")
         chosen = self._select_node(
             node_id=str(node_id).strip() if explicit_node else None,
-            node_order=node_order,
+            node_order=live_order,
             tags=cleaned_tags,
             prefer_exclude_nodes=prefer_exclude_nodes,
             preferred_protocol=norm_pref_proto,
@@ -2194,7 +2268,7 @@ class SubagentManager:
             **compliance_kwargs,
         )
         chosen_model = self._resolve_node_model(chosen, requested_model, explicit_node=explicit_node,
-                                                node_models=node_models)
+                                                node_models=live_pins)
         chosen_effort = requested_effort if requested_effort else chosen.get("effort", "")
         effective_failover = (chosen["api_mode"] != "codex_terminal") if allow_failover is None else bool(allow_failover)
 
@@ -2270,6 +2344,7 @@ class SubagentManager:
             "pipeline_id": pipeline_id,
             "node_order": node_order,
             "node_models": node_models,
+            "node_choices": node_choices,
             "requires_commands": requires_commands,
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
@@ -2328,6 +2403,7 @@ class SubagentManager:
                 allow_failover=effective_failover,
                 node_order=node_order,
                 node_models=node_models,
+                node_choices=node_choices,
                 requires_commands=requires_commands,
                 pipeline_id=pipeline_id,
                 requested_model=requested_model,
@@ -2675,6 +2751,7 @@ class SubagentManager:
                      allow_failover: bool = True,
                      node_order: list[str] | None = None,
                      node_models: dict[str, str] | None = None,
+                     node_choices: list[dict] | None = None,
                      requires_commands: bool = False,
                      pipeline_id: str | None = None,
                      requested_model: str | None = None,
@@ -2724,7 +2801,8 @@ class SubagentManager:
         current_effort = effort
         origin_node_name = node["name"]
         failover_source: str | None = None
-        tried_nodes: set[str] = {node["node_id"]}
+        blocked_nodes: set[str] = set()
+        tried_pairs: set[tuple[str, str]] = set()
         ws_key = self._workspace_lock_key(workspace_dir, task_category, permission_mode)
         iso_enabled = bool(isolation_cfg.get("enabled"))
         node_contract_injected = bool(isolation_cfg.get("contract_injected"))
@@ -2767,17 +2845,27 @@ class SubagentManager:
                         result = self._run_on_node(
                             run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
                             workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
-                            skill_dirs=skill_dirs, model_pinned=bool(node_models and acquired_node_id in node_models),
+                            skill_dirs=skill_dirs, model_pinned=bool(node_choices or (node_models and acquired_node_id in node_models)),
                         )
                         break
                     except UpstreamCallError as exc:
-                        # Single-model stop per site: do NOT retry alternate models on the same site.
-                        mark_node_cooldown(current_node, exc)
+                        # Only explicitly listed alternatives can retry a model-level failure on the same node.
+                        tried_pairs.add((acquired_node_id, current_model))
+                        next_order, next_pins = node_order, node_models
+                        if node_choices:
+                            next_order, next_pins = self._remaining_choices(node_choices, tried_pairs)
+                        if not (node_choices and acquired_node_id in next_order
+                                and _can_try_next_model_on_site(exc.http_status, str(exc))):
+                            blocked_nodes.add(acquired_node_id)
+                            mark_node_cooldown(current_node, exc)
                         if not allow_failover or not exc.retryable or cancel_event.is_set() or self._closing:
                             raise
+                        if node_choices and not next_order:
+                            raise
                         next_node, skipped_domains = self._select_failover_node(
-                            exclude=tried_nodes,
-                            node_order=node_order,
+                            exclude=blocked_nodes,
+                            node_order=next_order,
+                            releasing_id=acquired_node_id,
                             tags=requested_tags,
                             min_permission=permission_mode,
                             api_mode=current_node["api_mode"],
@@ -2795,13 +2883,12 @@ class SubagentManager:
                             raise
                         prev_name = current_node["name"]
                         failover_source = failover_source or origin_node_name
-                        tried_nodes.add(next_node["node_id"])
-                        next_model = self._resolve_node_model(next_node, requested_model, node_models=node_models)
+                        next_model = self._resolve_node_model(next_node, requested_model, node_models=next_pins)
                         next_effort = requested_effort if requested_effort else next_node.get("effort", "")
                         self._add_step(
                             run_id,
                             "failover",
-                            f"切换节点：{prev_name} → {next_node['name']}",
+                            f"切换候选：{prev_name} · {current_model} → {next_node['name']} · {next_model}",
                             f"原因：{exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
                         )
                         self._update_run(

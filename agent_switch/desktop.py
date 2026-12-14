@@ -153,8 +153,8 @@ class DesktopBridge:
         url = validate_url(site['base_url'])
         if site['adapter'] == 'wududu' or (site['adapter'] == 'anyrouter' and url == 'https://anyrouter.top'):
             url += '/profile'
-        elif site['adapter'] == 'chatflows' and url == chatflows.ORIGIN:
-            url += '/custom/daily-checkin'
+        elif site['adapter'] in chatflows.FORMATS:
+            url += chatflows.settings(site)['page_path']
         elif url == 'https://agentrouter.org':
             url += '/login'
         os.startfile(url)

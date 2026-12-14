@@ -18,11 +18,20 @@
   const pendingLogins = new Map();
   const pendingSiteLogins = new Map();
   const siteBalances = new Map();
-  const fixedSiteOrigins = { agentrouter: "https://agentrouter.org", chatflows: "https://ai.chatflowsai.com" };
   const chatflowsChromeLabel = "已登录的 Chrome（Linux DO）";
   const anyRouterOrigin = "https://anyrouter.top";
+  const sitePresets = {
+    chatflows: { name: "ChatFlowsAI", origin: "https://ai.chatflowsai.com", auth: "chrome",
+      path: "/api/checkin", status: "/api/checkin/status", page: "/custom/daily-checkin", reset: "12:00" },
+    check_in: { name: "轻享 AI", origin: "https://gogo.aiqingxiang.xyz", auth: "chrome",
+      path: "/api/v1/check-in", status: "/api/v1/check-in/status", page: "/check-in", reset: "00:00" },
+    wududu: { name: "wududu", origin: "https://wududu.edu.kg", auth: "cookie" },
+    anyrouter: { name: "AnyRouter", origin: anyRouterOrigin, auth: "bearer" },
+    agentrouter: { name: "AgentRouter", origin: "https://agentrouter.org", auth: "oauth" },
+  };
   const anyRouterRequestTimeout = 375000;
   const expandedProviders = new Set();
+  const expandedGroups = new Set();
   const providerModelSaves = new Map();
   // These POST endpoints do not change the state returned by /api/state.
   const readOnlyPosts = new Set([
@@ -385,6 +394,151 @@
       (provider.protocol === "openai" || (client === "antigravity" && provider.protocol === "gemini")));
   }
 
+  const listCollator = new Intl.Collator("zh-CN-u-co-pinyin", { numeric: true, sensitivity: "base" });
+  function modelFamily(model) {
+    const id = String(model || "").toLowerCase().split("/").pop();
+    if (/^(?:gpt|codex|o\d)/.test(id)) return "GPT";
+    const known = /^(gemini|claude|deepseek|qwen|glm|kimi|grok|mistral|llama|doubao|minimax)/.exec(id);
+    return known ? known[1][0].toUpperCase() + known[1].slice(1) : id.split(/[-_:]/)[0] || "";
+  }
+
+  function siteFamilies(site) {
+    const host = raw => { try { return new URL(raw).hostname; } catch { return ""; } };
+    const domain = host(site.base_url);
+    const families = state.providers.filter(p => domain && host(p.base_url) === domain)
+      .flatMap(p => [p.model, ...arr(p.extra_models)]).map(modelFamily).filter(Boolean);
+    return [...new Set(families)].sort(listCollator.compare).join(" / ");
+  }
+
+  // Sort a copy for display. Pool priority and the order of candidates are independent.
+  function sortedList(rows, scope) {
+    const mode = state.settings.list_sort?.[scope] || "default";
+    const select = $("#sort-" + scope);
+    if (!select.disabled) select.value = mode;
+    if (mode === "default") return rows;
+    const key = row => mode === "adapter" ? siteMethodLabel(row)
+      : mode === "model" ? (scope === "sites" ? siteFamilies(row) : modelFamily(row.model)) : "";
+    const keys = new Map(rows.map(row => [row, key(row)]));
+    return [...rows].sort((a, b) => {
+      const x = keys.get(a), y = keys.get(b);
+      return Number(!x) - Number(!y) || listCollator.compare(x, y)
+        || (mode === "name_desc" ? -1 : 1) * listCollator.compare(a.name, b.name);
+    });
+  }
+
+  function addSortMenu(scope, label, anchor, redraw) {
+    const select = el("select");
+    select.id = "sort-" + scope;
+    select.setAttribute("aria-label", label + "排序");
+    select.append(new Option("默认顺序", "default"), new Option("名称 A → Z", "name"),
+      new Option("名称 Z → A", "name_desc"), new Option("模型种类", "model"));
+    if (scope === "sites") {
+      select.append(new Option("签到方式", "adapter"));
+      select.title = "按同域名服务商的模型分类，未关联的站点排在最后";
+    }
+    const wrapper = append(el("label", "switch-route list-sort"), "排序", select);
+    anchor.before(wrapper);
+    select.addEventListener("change", async () => {
+      const mode = select.value;
+      select.disabled = true;
+      try {
+        await api("/api/settings/save", { list_sort: { scope, mode } });
+        (state.settings.list_sort ||= {})[scope] = mode;
+      } catch (error) {
+        showError(error);
+      } finally {
+        select.disabled = false;
+        redraw();
+      }
+    });
+  }
+
+  function providerGroups() {
+    return Object.entries(state.settings.provider_groups || {}).map(([id, data]) => ({ id, ...data }));
+  }
+
+  function groupedProviders(rows, scope) {
+    const members = new Map();
+    for (const group of providerGroups()) {
+      const routes = rows.filter(row => group.node_ids.includes(row.node_id || "provider:" + row.id));
+      if (routes.length < (scope === "pool" ? 1 : 2)) continue;
+      const entry = { group, name: group.name, model: routes.map(r => r.model).sort(listCollator.compare)[0], routes };
+      routes.forEach(row => members.set(row, entry));
+    }
+    return sortedList([...new Set(rows.map(row => members.get(row) || row))], scope);
+  }
+
+  function providerGroupCard(entry, scope, renderRow) {
+    const { group, routes } = entry;
+    const key = scope + ":" + group.id;
+    const card = el("details", "provider-group");
+    card.open = expandedGroups.has(key);
+    card.addEventListener("toggle", () => {
+      if (card.isConnected) card.open ? expandedGroups.add(key) : expandedGroups.delete(key);
+    });
+    const families = [...new Set(routes.map(r => modelFamily(r.model)))].filter(Boolean);
+    const count = scope === "pool" ? routes.filter(r => r.enabled).length + " / " + routes.length + " 已允许调用"
+      : routes.length + " 条线路";
+    const edit = button("管理合并", event => {
+      event.preventDefault();
+      return providerGroupDialog(group.id);
+    }, "button compact");
+    const body = append(el("div", "switch-list"), routes.map(renderRow));
+    const active = scope !== "pool" && $(".is-active", body);
+    return append(card, append(el("summary"), el("strong", "", group.name),
+      el("span", "", families.join(" / ")), tag(count, "purple"), active && tag("使用中", "good"), edit), body);
+  }
+
+  async function providerGroupDialog(groupId = "", initialId = "") {
+    if (currentPage !== "subagents") await loadSubagents();
+    const groups = providerGroups();
+    const group = groups.find(g => g.id === groupId);
+    if (groupId && !group) throw new Error("合并设置已更新，请刷新后重试。");
+    const used = new Set(groups.filter(g => g !== group).flatMap(g => g.node_ids));
+    const candidates = [...subagentsState.pool, ...subagentsState.hiddenPool]
+      .filter(n => n.source_kind !== "app" && !used.has(n.node_id));
+    const checked = new Set(group?.node_ids || (initialId ? [initialId] : []));
+    const first = candidates.find(n => checked.has(n.node_id));
+    const commit = async (body, modal) => {
+      const res = await api("/api/subagents/pool/group", body);
+      state.settings.provider_groups = res.provider_groups;
+      modal.close();
+      renderCodex();
+      renderAgy();
+      if (currentPage === "subagents") renderSubagents();
+      toast(res.message);
+    };
+    const { form, footer } = modalForm(group ? "保存合并" : "合并服务商", (node, modal) => {
+      if (checked.size < 2) throw new Error("请至少选择两条线路。");
+      return commit({ id: groupId, name: node.elements.name.value.trim(), node_ids: [...checked] }, modal);
+    });
+    const name = field("合并名称", "name", { value: group?.name || first?.name, required: true, placeholder: "例如 AnyRouter" });
+    $("input", name).maxLength = 80;
+    const list = el("div", "provider-group-options");
+    candidates.sort((a, b) => Number(checked.has(b.node_id)) - Number(checked.has(a.node_id))
+      || Number(b.domain === first?.domain) - Number(a.domain === first?.domain)
+      || listCollator.compare(a.domain, b.domain) || listCollator.compare(a.name, b.name));
+    for (const node of candidates) {
+      const check = Object.assign(el("input"), { type: "checkbox", checked: checked.has(node.node_id) });
+      check.addEventListener("change", () => {
+        if (check.checked) {
+          checked.add(node.node_id);
+          if (!form.elements.name.value) form.elements.name.value = node.name;
+        } else checked.delete(node.node_id);
+      });
+      const source = clientLabels[node.source_client] || "独立公益站";
+      list.append(append(el("label"), check, append(el("span"), el("strong", "", node.name),
+        el("small", "", [source, node.protocol === "gemini" ? "Gemini" : "OpenAI", node.model, node.domain,
+          node.hidden && "已移出调度池"].filter(Boolean).join(" · ")))));
+    }
+    if (candidates.length < 2) list.append(notice("可合并的线路不足两条。已合并的线路可在原分组中管理。"));
+    if (group) footer.prepend(button("拆分服务商", (_, b) => busy(b, () =>
+      commit({ id: group.id, split: true }, captureModal(form))), "button danger"));
+    form.append(name, list, footer);
+    openModal(group ? "管理合并线路" : "合并服务商",
+      "在节点池中用一张卡片展示多条线路。各线路独立保留模型、密钥、权限和启用状态，随时可以拆分。", form);
+  }
+
   async function renderOverviewUsage(clear = false) {
     if (currentPage !== "overview") return;
     const request = ++overviewUsageRequest;
@@ -473,7 +627,9 @@
     replace("#" + prefix + "-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, slot)) : empty("尚未保存官方账号", "官方账号池在 Codex App 与 Codex CLI 间共用，保存一次即可分别选用。", () => nameDialog(isCli ? "codex-cli-save" : "codex-save"), isCli ? "保存当前 CLI 账号" : "保存当前账号"));
     const route = $("#" + prefix + "-route");
     if (!route.disabled) route.value = proxyEnabled ? "proxy" : "direct";
-    replace("#" + prefix + "-providers", providers.length ? providers.map((p) => providerCard(p, slot)) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog("codex"), "添加服务商"));
+    const entries = groupedProviders(providers, slot);
+    const renderProvider = p => providerCard(p, slot);
+    replace("#" + prefix + "-providers", providers.length ? entries.map(p => p.group ? providerGroupCard(p, slot, renderProvider) : renderProvider(p)) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog("codex"), "添加服务商"));
     const group = status.connection === "aggregation" ? state.active?.[slot] : null;
     if (group) {
       const list = el("div", "switch-list");
@@ -660,6 +816,9 @@
       }, "获取中"), "button switch-models"));
     }
     append(actions, button("编辑", () => providerDialog(client, provider), "button switch-edit"), more);
+    const merged = providerGroups().find(g => g.node_ids.includes("provider:" + provider.id));
+    extra.append(button(merged ? "管理合并 · " + merged.name : "合并服务商",
+      () => providerGroupDialog(merged?.id, "provider:" + provider.id)));
     extra.append(button("删除服务商", () => deleteProviderDialog(provider), "button danger"));
     details.append(extra);
     return append(card, append(el("div", "switch-row-line"), identity, meta, actions), details);
@@ -816,7 +975,8 @@
     replace("#agy-accounts", state.antigravity_accounts.length ? state.antigravity_accounts.map((account) => accountCard(account, "antigravity")) : empty("尚未保存 Google 账号", "在 Antigravity 中完成官方登录后，保存当前账号。", () => nameDialog("agy-save"), "保存当前账号"));
     $("#agy-accounts-count").textContent = state.antigravity_accounts.length;
     $("#agy-providers-count").textContent = providers.length;
-    replace("#agy-providers", providers.length ? providers.map(providerCard) : empty("尚未添加 API 服务商", "填写服务商的地址、API 密钥和精确模型 ID，再启用到桌面应用。", () => providerDialog("antigravity"), "添加服务商"));
+    replace("#agy-providers", providers.length ? groupedProviders(providers, "antigravity").map(p =>
+      p.group ? providerGroupCard(p, "antigravity", providerCard) : providerCard(p)) : empty("尚未添加 API 服务商", "填写服务商的地址、API 密钥和精确模型 ID，再启用到桌面应用。", () => providerDialog("antigravity"), "添加服务商"));
     const accountSelect = $("#agy-launch-account");
     const accountValue = accountSelect.value;
     accountSelect.replaceChildren(new Option("当前登录账号", ""), ...state.antigravity_accounts.map((account) => new Option(account.name, account.id)));
@@ -880,10 +1040,13 @@
   }
 
   function siteMethodLabel(site) {
-    return ({ newapi: "NewAPI 签到接口", anyrouter: "AnyRouter 每日签到", agentrouter: "AgentRouter 官网登录签到", chatflows: "ChatFlowsAI 每日签到", wududu: "wududu 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
+    return ({ newapi: "NewAPI 签到接口", sign_in: "直接提交签到", anyrouter: isOfficialAnyRouter(site) ? "AnyRouter 每日签到" : "直接提交签到",
+      agentrouter: "AgentRouter 官网登录签到", chatflows: "查询后领取 · ChatFlows 格式",
+      check_in: "查询后领取 · 轻享 AI 格式", wududu: "NewAPI 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
   }
 
   function siteAuthLabel(site) {
+    if (site.auth_mode === "chrome" && site.base_url !== sitePresets.chatflows.origin) return "已登录的 Chrome";
     return site.adapter === "agentrouter"
       ? `${siteLoginProvider(site)} 登录`
       : ({ cookie: "Cookie 会话", bearer: "访问令牌", password: "账号密码", chrome: chatflowsChromeLabel, script: "沿用原脚本凭据" })[site.auth_mode] || site.auth_mode;
@@ -985,12 +1148,13 @@
     const openCards = new Set($$("#checkin-sites .site-manage[aria-expanded=true]").map((item) => item.closest(".site-card").dataset.siteId));
     const focused = document.activeElement;
     const focusedSite = focused?.closest(".site-card")?.dataset.siteId;
-    replace("#checkin-sites", state.sites.length ? state.sites.map((site) => {
+    const sites = sortedList(state.sites, "sites");
+    replace("#checkin-sites", sites.length ? sites.map((site) => {
       const oauth = site.adapter === "agentrouter";
       const needsAnyRouterToken = isOfficialAnyRouter(site) && site.auth_mode === "password";
       const loginError = oauth && site.last_login_error;
       const record = state.checkins.find((item) => {
-        if (item.site_id !== site.id) return false;
+        if (item.site_id !== site.id || item.account_revision !== site.account_revision) return false;
         if (oauth) return site.user_id && item.agentrouter_user_id === site.user_id;
         if (isOfficialAnyRouter(site)) {
           if (item.anyrouter_user_id) return item.anyrouter_user_id === site.user_id;
@@ -1000,10 +1164,12 @@
       });
       const login = [...pendingSiteLogins.values()].find((item) => item.site_id === site.id);
       const localDay = site.adapter === "anyrouter-script";
-      const today = site.adapter === "chatflows" ? dayInTimezone("Asia/Shanghai", Date.now() - 12 * 3600000) : dayInTimezone(localDay ? "local" : site.timezone);
+      const reset = site.reset_time || sitePresets[site.adapter]?.reset;
+      const [hour, minute] = (reset || "00:00").split(":").map(Number);
+      const today = dayInTimezone(localDay ? "local" : site.timezone, Date.now() - (hour * 60 + minute) * 60000);
       const browserOnly = oauth && site.chrome_profile_verified_at && !site.has_credential;
       const siteStatus = record && record.day === today ? checkinStatus(record) : ["今日未签到", "neutral"];
-      if (site.adapter === "chatflows") {
+      if (reset) {
         if (!record || record.day !== today) siteStatus[0] = "本轮待签到";
         else if (["success", "already"].includes(record.status)) siteStatus[0] = "本轮已签到";
       }
@@ -1014,6 +1180,8 @@
       const method = siteMethodLabel(site);
       const auth = siteAuthLabel(site);
       const identity = append(el("div", "site-identity"), title, append(el("div", "site-meta"), el("span", "site-url", site.base_url), el("span", "", auth)));
+      if (settings.list_sort?.sites === "model") $(".site-meta", identity).append(el("span", "", siteFamilies(site) || "未关联服务商"));
+      if (settings.list_sort?.sites === "adapter") $(".site-meta", identity).append(el("span", "", method));
       const result = append(el("div", "site-result"), tag(status[0], status[1]));
       if (known(record?.reward)) result.append(el("span", "site-reward", "上次奖励 " + rewardText(record.reward, record.reward_unit)));
       const cachedBalance = siteBalances.get(site.id);
@@ -1022,7 +1190,7 @@
       balanceButton.disabled = balance?.status === "loading";
       if (balanceButton.disabled) balanceButton.setAttribute("aria-busy", "true");
       const info = [["适配方式", method], ["签到日时区", localDay ? "本机时区" : site.timezone || "未设置"]];
-      if (site.adapter === "chatflows") info.push(["签到日重置", "北京时间 12:00"]);
+      if (reset) info.push(["签到日重置", (site.timezone === "Asia/Shanghai" ? "北京时间 " : "") + reset]);
       if ((oauth || isOfficialAnyRouter(site)) && site.user_id) info.push(["登录账号", site.login_username || `用户 ${site.user_id}`]);
       if (oauth && site.chrome_profile_verified_at) info.push(["Chrome 身份核对", date(site.chrome_profile_verified_at)]);
       if (browserOnly) info.push(["会话位置", "当前 Chrome；后台签到需另外连接会话"]);
@@ -1068,7 +1236,7 @@
       }
       details.append(actions);
       return append(card, details);
-    }) : empty("添加你的公益站账号", "支持 ChatFlowsAI、wududu、AnyRouter、AgentRouter 与提供签到接口的 NewAPI 站点。", () => siteDialog(), "添加站点账号"));
+    }) : empty("添加你的公益站账号", "可一键套用 ChatFlowsAI、轻享 AI、wududu、AnyRouter、AgentRouter，或自定义签到方式。", () => siteDialog(), "添加站点账号"));
     if (focusedSite) {
       const card = $("#checkin-sites [data-site-id=" + CSS.escape(focusedSite) + "]");
       const control = card && $$("button", card).find((item) => item.className === focused.className && !item.disabled && !item.closest("[hidden]"));
@@ -1809,6 +1977,7 @@
     subagentsState.deletedIds.clear();
     subagentsState.pool = arr(data.pool);
     subagentsState.hiddenPool = arr(data.hidden_pool);
+    if (data.provider_groups) state.settings.provider_groups = data.provider_groups;
     subagentsState.domainPolicies = arr(data.domain_policies);
     subagentsState.availableSkills = arr(data.available_skills);
     subagentsState.runs = arr(data.runs);
@@ -1872,6 +2041,7 @@
       subagentsState.listGen += 1;
       subagentsState.deletedIds.clear();
       subagentsState.pool = arr(msg.data.pool);
+      if (msg.data.provider_groups) state.settings.provider_groups = msg.data.provider_groups;
       subagentsState.hiddenPool = arr(msg.data.hidden_pool);
       subagentsState.domainPolicies = arr(msg.data.domain_policies);
       if (msg.data.available_skills) subagentsState.availableSkills = arr(msg.data.available_skills);
@@ -2396,7 +2566,7 @@
 
   function renderSubagentPool() {
     const pool = subagentsState.pool;
-    const hidden = subagentsState.hiddenPool;
+    const hidden = sortedList(subagentsState.hiddenPool, "pool");
     const restrictedCount = arr(subagentsState.domainPolicies).filter((d) => d.restricted).length;
     const domainBadge = $("#sa-domain-policy-badge");
     if (domainBadge) domainBadge.textContent = restrictedCount ? `(${restrictedCount})` : "";
@@ -2406,7 +2576,7 @@
         ? empty("当前调度池为空", `已有 ${hidden.length} 个供应商被移出本页调度池（原 Codex / Antigravity 供应商仍正常保留）。你可以在下方展开恢复，或添加独立公益站节点。`, () => subagentEndpointDialog(), "添加公益站节点")
         : empty("暂无可用的公益站或服务商链接", "你可以先在 Codex / Antigravity 中添加服务商，或直接在此添加独立公益站节点。", () => subagentEndpointDialog(), "添加公益站节点"));
     } else {
-      replace("#sa-pool-list", pool.map((node) => {
+      const renderNode = node => {
         const row = el("article", "switch-row" + (node.enabled ? " is-active" : ""));
         const isApp = node.source_kind === "app";
         const sourceLabel = isApp ? "当前账号" : node.source_kind === "endpoint" ? "独立公益站" : (node.source_client === "codex" ? "复用 Codex 服务商" : "复用 Antigravity 服务商");
@@ -2424,7 +2594,7 @@
         const meta = append(
           el("div", "switch-row-meta"),
           el("strong", "", `${modelSummary} · ${saApiModeLabels[node.api_mode] || node.api_mode}`),
-          el("span", "", `并发 ${node.active_runs}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority} · 上限：${permText}${reserveText}${domainRuleText}${tagsText}`),
+          el("span", "", `并发 ${node.active_runs ?? 0}/${node.max_concurrency}${node.queued_runs ? `（排队 ${node.queued_runs}）` : ""} · 优先级 ${node.priority} · 上限：${permText}${reserveText}${domainRuleText}${tagsText}`),
         );
 
         if (node.unavailable_reason) meta.append(el("span", "warning-inline", node.unavailable_reason));
@@ -2483,7 +2653,9 @@
         }
         row.append(append(el("div", "switch-row-line"), identity, meta, actions));
         return row;
-      }));
+      };
+      replace("#sa-pool-list", groupedProviders(pool, "pool").map(entry =>
+        entry.group ? providerGroupCard(entry, "pool", renderNode) : renderNode(entry)));
     }
 
     const existingHidden = $("#sa-pool-hidden .sa-hidden-pool");
@@ -2719,9 +2891,8 @@
     const syncNote = el(
       "small",
       "field-help",
-      node.source_kind === "provider"
-        ? "候选模型与所属 Codex / Antigravity 服务商实时同步（新增或移除模型请在服务商处操作）。调度时仅使用排在 #1 的首选模型；若该模型失败则立即停止本站并切往下一合规公益站（不在同站切换其他模型重试）。可通过「置顶」随时更换当前主力模型。"
-        : "调度时仅使用排在 #1 的首选模型；若该模型失败则立即停止本站并切往下一合规公益站。可通过「置顶」随时更换主力模型，增删模型请在节点「编辑」中操作。",
+      (node.source_kind === "provider" ? "模型与所属服务商同步，增删请在服务商中操作。" : "增删模型请在节点「编辑」中操作。")
+        + "使用「置顶」设置默认模型。自动调度每站使用一个模型。需要按顺序尝试同一节点的多个模型时，在「科研流水线 → 节点策略」复制候选并分别选模型。",
     );
     priorityBox.append(priorityHead, priorityList, syncNote);
 
@@ -3254,9 +3425,8 @@
     }).join(" → ");
   }
 
-  function pipelineModelPicker(node, models, onChange) {
-    const { node_id: id, name } = node;
-    const current = Object.hasOwn(models, id) ? models[id] : "";
+  function pipelineModelPicker(node, current, onChange) {
+    const { name } = node;
     const isApp = node.source_kind === "app";
     const input = el(isApp ? "input" : "select", "sa-pipe-model");
     const defaultLabel = `节点默认 · ${appModelLabel(node.model) || "自动"}`;
@@ -3272,55 +3442,85 @@
     }
     input.value = current;
     input.setAttribute("aria-label", `${name} 的模型`);
-    input.addEventListener(isApp ? "input" : "change", () => {
-      const model = input.value.trim();
-      if (model) models[id] = model;
-      else delete models[id];
-      onChange();
-    });
+    input.addEventListener(isApp ? "input" : "change", () => onChange(input.value.trim()));
     return input;
   }
 
-  function pipelineNodePicker(order, { title = "流水线节点", parentOrder, models, editing = false, requiresCommands = false, exclusive = false, onChange } = {}) {
+  function policyRows(rule) {
+    return rule?.node_choices?.map(row => ({ ...row })) ||
+      arr(rule?.node_order).map(id => ({ node_id: id, model: rule.node_models?.[id] || "" }));
+  }
+
+  function policyRoute(rows) {
+    const ids = rows.map(r => r.node_id);
+    if (new Set(ids).size < ids.length) return { node_choices: rows };
+    return { node_order: ids, node_models: Object.fromEntries(rows.filter(r => r.model).map(r => [r.node_id, r.model])) };
+  }
+
+  function policyLabel(rows) {
+    return rows.map(r => pipelineNodeNames([r.node_id], r.model ? { [r.node_id]: r.model } : {})).join(" → ");
+  }
+
+  function inactiveChoice(id, model) {
+    const node = subagentsState.pool.find(n => n.node_id === id);
+    if (!node || !node.enabled || node.unavailable_reason) return true;
+    return !!model && node.source_kind !== "app" && !(arr(node.available_models).length ? node.available_models : [node.model]).includes(model);
+  }
+
+  function pipelineNodePicker(items, { title = "流水线节点", parentOrder, models, policy = false, requireSelection = false, requiresCommands = false, exclusive = false, onChange } = {}) {
     const box = el("details", "sa-pipe-nodes full-width");
+    if (policy) box.classList.add("rs-choice-picker");
     const summary = el("summary");
     const list = el("div", "sa-priority-list");
     box.append(summary, el("p", "", exclusive
       ? "可在工作区外读写文件和执行命令，无需逐项审批。此节点不可用时不会改派。"
+      : requireSelection ? "勾选节点后可调整顺序。点「复制」为同一节点指定其他模型。"
+      : policy ? "勾选后按顺序尝试。用「复制」为同一节点增加不同模型。不勾选时自动调度。"
       : parentOrder
       ? "默认继承流水线设置。勾选后仅使用所选节点，可逐个指定模型。排在前面的节点优先。"
       : "不勾选时自动调度。勾选后仅使用所选节点，按顺序优先分配，仍须满足权限和站点限制。"), list);
     box.open = !parentOrder;
 
     function render() {
+      const order = policy ? items.map(r => r.node_id) : items;
+      const modelAt = idx => policy ? items[idx].model : models?.[order[idx]] || "";
+      const routeText = () => policy ? policyLabel(items) : pipelineNodeNames(order, models);
       const nodes = new Map(subagentsState.pool.map((n) => [n.node_id, n]));
-      const choices = parentOrder?.length ? parentOrder : [...nodes.keys()];
+      const choices = parentOrder?.length ? parentOrder : [...nodes.keys()].filter(id => !policy || !inactiveChoice(id));
       const invalid = parentOrder?.length && order.some((id) => !parentOrder.includes(id));
-      const inactive = order.some((id) => !nodes.get(id)?.enabled || nodes.get(id)?.unavailable_reason);
-      const fallback = parentOrder ? "继承流水线" : "自动调度";
-      const route = el("span", "", pipelineNodeNames(order, models) || fallback);
-      summary.replaceChildren(el("strong", "", title), route);
-      if (exclusive) summary.append(tag("仅此节点", "warn"));
-      if (invalid || inactive) summary.append(tag(invalid ? "请核对范围" : "含未启用或不可用节点", "warn"));
+      const fallback = requireSelection ? "尚未选择节点" : parentOrder ? "继承流水线" : "自动调度";
+      function updateSummary() {
+        const inactive = order.some((id, idx) => inactiveChoice(id, modelAt(idx)));
+        summary.replaceChildren(el("strong", "", title), el("span", "", routeText() || fallback));
+        if (exclusive) summary.append(tag("仅此节点", "warn"));
+        if (invalid || inactive) summary.append(tag(invalid ? "请核对范围" : "含未启用或不可用节点", "warn"));
+      }
+      updateSummary();
       if (!box.open) return;
-      const ids = exclusive ? order : [...new Set([...order, ...choices])];
-      list.replaceChildren(...ids.map((id) => {
+      const makeRow = (id, idx = -1) => {
         const node = nodes.get(id);
         const name = node?.name || id;
-        const idx = order.indexOf(id);
         const selected = idx !== -1;
         const noCommands = requiresCommands && node?.api_mode === "antigravity_app";
-        const reason = !node ? "已移出节点池" : !choices.includes(id) ? "未在流水线中勾选" : noCommands ? "工作区模式禁用终端"
+        const reason = !node ? "已移出节点池" : parentOrder?.length && !choices.includes(id) ? "未在流水线中勾选" : noCommands ? "工作区模式禁用终端"
           : node.unavailable_reason || (!node.enabled ? "未启用" : "");
+        if (policy && selected && reason) {
+          return append(el("div", "sa-priority-item"), el("span", "warning-inline", (idx + 1) + ". " + [name, modelAt(idx), reason].filter(Boolean).join(" · ")),
+            button("移除失效项", () => {
+              items.splice(idx, 1);
+              render();
+              onChange?.();
+            }, "button compact"));
+        }
         const cb = Object.assign(el("input"), {
           type: "checkbox", checked: selected,
-          disabled: exclusive || (!selected && (!node || noCommands || !!node.unavailable_reason || (!editing && !node.enabled))),
+          disabled: exclusive || (!selected && (!node || noCommands || !!node.unavailable_reason || !node.enabled)),
         });
         cb.setAttribute("aria-label", name);
         cb.addEventListener("change", () => {
-          if (cb.checked) order.push(id);
+          if (cb.checked) items.push(policy ? { node_id: id, model: "" } : id);
           else {
-            order.splice(idx, 1);
+            items.splice(idx, 1);
             if (models) delete models[id];
           }
           render();
@@ -3332,16 +3532,35 @@
           append(el("label"), cb, selected ? tag(String(idx + 1), "purple") : null,
             append(el("span"), el("strong", "", name), el("small", reason ? "warning-inline" : "", info))));
         if (selected) {
-          if (node && models) row.append(pipelineModelPicker(node, models, () => {
-            route.textContent = pipelineNodeNames(order, models);
+          if (node && (models || policy)) row.append(pipelineModelPicker(node, modelAt(idx), model => {
+            if (policy) items[idx].model = model;
+            else if (model) models[id] = model;
+            else delete models[id];
+            updateSummary();
             onChange?.();
           }));
           if (exclusive) return row;
           const actions = el("div", "sa-priority-actions");
+          if (policy) {
+            const copy = button("复制", () => {
+              const used = new Set(items.filter(r => r.node_id === id).map(r => r.model || node.model));
+              const next = arr(node.available_models).find(m => !used.has(m));
+              if (!next && node.source_kind !== "app") {
+                return toast("没有其他可选模型，请先在服务商中添加模型。", "warning");
+              }
+              if (!items[idx].model && node.model !== "app-default") items[idx].model = node.model;
+              items.splice(idx + 1, 0, { node_id: id, model: next || "" });
+              render();
+              onChange?.();
+              $$(".sa-priority-item", list)[idx + 1]?.querySelector(".sa-pipe-model")?.focus();
+            }, "button compact");
+            copy.setAttribute("aria-label", "复制 " + name);
+            actions.append(copy);
+          }
           for (const offset of [-1, 1]) {
             const next = idx + offset;
             const move = button(offset < 0 ? "↑" : "↓", () => {
-              [order[idx], order[next]] = [order[next], order[idx]];
+              [items[idx], items[next]] = [items[next], items[idx]];
               render();
               onChange?.();
             }, "button compact");
@@ -3352,8 +3571,26 @@
           row.append(actions);
         }
         return row;
-      }));
-      if (!ids.length) list.append(el("small", "muted", "请先在节点池中添加节点。"));
+      };
+      const openGroups = new Set($$("details[open]", list).map(d => d.dataset.group));
+      list.replaceChildren(...order.map(makeRow));
+      if (!exclusive) {
+        const available = choices.filter(id => !order.includes(id));
+        if (policy) {
+          for (const entry of groupedProviders(available.map(id => nodes.get(id)), "pool")) {
+            if (!entry.group) list.append(makeRow(entry.node_id));
+            else {
+              const group = el("details", "rs-choice-group");
+              group.dataset.group = entry.group.id;
+              group.open = openGroups.has(entry.group.id);
+              group.append(el("summary", "", entry.name + " · " + entry.routes.map(n => modelFamily(n.model)).join(" / ")),
+                ...entry.routes.map(n => makeRow(n.node_id)));
+              list.append(group);
+            }
+          }
+        } else list.append(...available.map(id => makeRow(id)));
+      }
+      if (!list.childElementCount) list.append(el("small", "muted", "请先在节点池中允许调用节点。"));
     }
     box.addEventListener("toggle", render);
     render();
@@ -3452,7 +3689,7 @@
       const exclusive = method && step.permission_mode === "full_access";
       const picker = pipelineNodePicker(step.node_order ??= [], {
         title: [index + 1, name, mode, saPermLabels[step.permission_mode || mod?.default_permission]].filter(Boolean).join(" · "),
-        models: step.node_models ??= {}, parentOrder: order, editing, exclusive,
+        models: step.node_models ??= {}, parentOrder: order, exclusive,
         requiresCommands: method && step.permission_mode === "workspace_write",
       });
       if (!method) return picker;
@@ -3503,7 +3740,7 @@
     };
     renderSteps();
     stepList.open = method || stages.some((st) => arr(st.steps).some((s) => arr(s.node_order).length));
-    const primary = pipelineNodePicker(order, { editing, onChange: renderSteps });
+    const primary = pipelineNodePicker(order, { onChange: renderSteps });
     if (method) primary.open = !!order.length;
     return append(el("div", "sa-pipe-node-settings full-width"), primary, accessNotice, stepList);
   }
@@ -3590,12 +3827,12 @@
   function editResearchPolicy(type) {
     const research = subagentsState.researchPipelines.research || {};
     const rule = research.policies?.[type?.id] || {};
-    const order = [...arr(rule.node_order)], models = { ...rule.node_models };
+    const choices = policyRows(rule);
     const { form, footer } = modalForm("保存设置", async (node, modal) => {
       const v = formObject(node);
       const body = type ? { task_type: type.id, policy: {
-        node_order: order, node_models: models, instructions: v.instructions,
-        max_parallel: Number(v.max_parallel), effort: v.effort, permission_mode: v.permission_mode,
+        ...policyRoute(choices), instructions: v.instructions,
+        max_parallel: Number(v.max_parallel), effort: v.effort, permission_mode: v.permission_mode || undefined,
       } } : { preferences: v.preferences };
       const res = await api("/api/subagents/research/settings", body);
       subagentsState.researchPipelines.research = res.research;
@@ -3605,9 +3842,11 @@
     });
     const grid = el("div", "form-grid");
     if (type) {
+      const permissions = Object.entries(researchPermissions);
+      if (rule.inherit_permissions) permissions.unshift(["", "沿用任务和模板原有权限"]);
       grid.append(
-        pipelineNodePicker(order, { title: "按顺序尝试", models, editing: true }),
-        field("权限上限", "permission_mode", { options: Object.entries(researchPermissions), value: rule.permission_mode || type.permission_mode, help: "实际权限仍受节点和步骤限制。完全访问允许操作工作区外文件。" }),
+        pipelineNodePicker(choices, { title: "按顺序尝试", policy: true }),
+        field("权限上限", "permission_mode", { options: permissions, value: rule.inherit_permissions ? "" : rule.permission_mode || type.permission_mode, help: "实际权限仍受节点和步骤限制。完全访问允许操作工作区外文件。" }),
         field("推理强度", "effort", { options: [["", "沿用节点设置"], ["none", "无"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "很高"], ["max", "最高"]], value: rule.effort || "", help: "请选用候选模型都支持的强度。" }),
         field("同类任务并发上限", "max_parallel", { type: "number", min: 0, max: 16, step: 1, value: rule.max_parallel ?? 0, help: "跨项目合计。0 表示只受节点池限制。", full: true }),
         field("给子代理的补充要求", "instructions", { type: "textarea", value: rule.instructions, full: true, placeholder: "例如，请逐条列出证据位置和需要修改的原句。" }),
@@ -3627,25 +3866,178 @@
       ? "对模板和临时任务都生效。候选节点必须同时符合模板与任务限制，无法匹配时停止派工。" : "长期保存工作习惯。项目目录和稿件要求由主 Agent 按项目登记。", form);
   }
 
+  function batchResearchRoutes(research) {
+    const types = arr(research.types);
+    const saved = new Map(types.map(t => [t.id, policyRows(research.policies?.[t.id])]));
+    const checks = new Map();
+    const selected = () => types.filter(t => checks.get(t.id).checked);
+    let choices = [];
+    const { form, footer } = modalForm("批量应用", async (_, modal) => {
+      const task_types = selected().map(t => t.id);
+      const problem = routeProblem();
+      if (!task_types.length || problem) throw new Error(problem || "请先勾选任务类型。");
+      const change = source.value === "pool" ? { use_pool: true } : { node_choices: choices };
+      const res = await api("/api/subagents/research/settings", { task_types, ...change });
+      subagentsState.researchPipelines.research = res.research;
+      modal.close();
+      renderResearchPipelines();
+      toast(res.message);
+    });
+    form.classList.add("rs-batch-form");
+    const apply = $("button[type=submit]", footer);
+    const feedback = el("span");
+    const selection = el("strong");
+    const summary = append(el("div", "rs-batch-feedback"), selection, feedback);
+    summary.setAttribute("aria-live", "polite");
+    footer.prepend(summary);
+
+    const count = el("span", "rs-dim");
+    const all = Object.assign(el("input"), { type: "checkbox" });
+    const targets = el("div", "rs-batch-targets");
+    for (const type of types) {
+      const check = Object.assign(el("input"), { type: "checkbox", value: type.id });
+      check.setAttribute("aria-label", type.name);
+      check.addEventListener("change", update);
+      checks.set(type.id, check);
+      const current = policyLabel(saved.get(type.id)) || "沿用节点池";
+      const item = append(el("label"), check, append(el("span"), el("strong", "", type.name), el("small", "", current)));
+      item.title = type.name + " · " + current;
+      targets.append(item);
+    }
+    all.addEventListener("change", () => {
+      for (const check of checks.values()) check.checked = all.checked;
+      update();
+    });
+    const left = append(el("section", "rs-batch-left"),
+      append(el("div", "rs-batch-head"), el("strong", "", "任务类型"), count,
+        append(el("label"), all, "全选")), targets);
+
+    const presets = types.filter(t => saved.get(t.id).length).map(t => [t.id, "套用 · " + t.name]);
+    const sourceField = field("顺序来源", "route_source", { options: [
+      ["", "手动设置节点和模型"], ...presets, ["pool", "沿用节点池（清除指定顺序）"],
+    ] });
+    const source = $("select", sourceField);
+    const picker = el("div", "rs-batch-picker");
+    const same = button("勾选同顺序的任务", () => {
+      const rows = saved.get(source.value);
+      for (const [id, other] of saved) {
+        if (rows.length === other.length && rows.every((row, i) =>
+          row.node_id === other[i].node_id && row.model === other[i].model)) checks.get(id).checked = true;
+      }
+      update();
+    }, "button compact");
+    const right = append(el("section", "rs-batch-right"),
+      append(el("div", "rs-batch-source"), sourceField, same), picker);
+
+    function routeProblem() {
+      if (source.value === "pool") return "";
+      if (!choices.length) return "请先选择节点或套用已有顺序。";
+      const used = new Map();
+      for (const { node_id, model } of choices) {
+        if (inactiveChoice(node_id, model)) return "请先移除失效项或改选可用模型。";
+        const models = used.get(node_id) || new Set();
+        if (models.size && (!model || models.has("") || models.has(model))) return "同一节点的每一行都要指定不同的模型。";
+        models.add(model);
+        used.set(node_id, models);
+      }
+      return "";
+    }
+    function update() {
+      const tasks = selected();
+      const n = tasks.length;
+      $(".modal-error", form)?.remove();
+      all.checked = n === types.length;
+      all.indeterminate = n > 0 && !all.checked;
+      count.textContent = "已选 " + n + " / " + types.length;
+      selection.hidden = !n;
+      selection.textContent = tasks.map(t => t.name).join("、");
+      selection.title = selection.textContent;
+      const problem = routeProblem();
+      const hint = !n ? "请勾选要更新的任务类型。" : problem || (source.value === "pool"
+        ? "所选任务将沿用节点池。" : "按顺序尝试 " + choices.length + " 个候选。");
+      feedback.textContent = hint;
+      feedback.classList.toggle("warning-inline", !!n && !!problem && !!choices.length);
+      if (!apply.hasAttribute("aria-busy")) {
+        apply.disabled = !n || !!problem;
+        apply.textContent = n ? "应用到 " + n + " 类任务" : "批量应用";
+      }
+    }
+    function loadSource() {
+      choices = policyRows(research.policies?.[source.value]);
+      same.hidden = !saved.has(source.value);
+      picker.replaceChildren(source.value === "pool"
+        ? notice("将清除所选任务的指定节点和模型，恢复自动调度。节点池、模板和单步限制仍然有效。", "warning")
+        : pipelineNodePicker(choices, { title: "尝试顺序", policy: true, requireSelection: true, onChange: update }));
+      update();
+    }
+    source.addEventListener("change", loadSource);
+    loadSource();
+    form.append(append(el("div", "rs-batch-grid"), left, right), footer);
+    openModal("批量设置节点", "左侧勾选任务，右侧设置节点和模型顺序。各任务保留自己的权限、推理强度、并发上限和补充要求，之后可单独修改。", form);
+  }
+
+  function editTaskType(type = null, copy = false) {
+    const { form, footer } = modalForm("保存类型", async (node, modal) => {
+      const definition = formObject(node);
+      if (type) definition[copy ? "copy_from" : "id"] = type.id;
+      const res = await api("/api/subagents/research/settings", { type_definition: definition });
+      subagentsState.researchPipelines.research = res.research;
+      const closed = modal.close();
+      renderResearchPipelines();
+      toast(res.message);
+      if (closed && (!type || copy)) {
+        const created = arr(res.research.types).find(t => t.id === res.task_type);
+        if (created) editResearchPolicy(created);
+      }
+    });
+    const grid = el("div", "form-grid");
+    grid.append(field("任务名称", "name", { value: copy ? type.name + "（副本）" : type?.name,
+      placeholder: "例如 论文摘要润色", required: true, full: true }));
+    if (!type) {
+      grid.append(field("任务分类", "category", { options: saTaskCategoryOptions, value: "general",
+        help: "用于检查服务商的域名限制。" }),
+      field("短任务默认权限", "permission_mode", { value: "workspace_read",
+        options: ["workspace_read", "workspace_write"].map(key => [key, researchPermissions[key]]) }));
+    }
+    grid.append(field("任务用途", "purpose", { type: "textarea", full: true, value: type?.purpose,
+      placeholder: "例如 仅修改语法和表达，保留原文的主张及证据。", help: "主 Agent 根据用途选择任务类型。派工时也会将用途发给子代理。" }));
+    $("input[name=name]", grid).maxLength = 60;
+    $("textarea", grid).maxLength = 600;
+    form.append(grid, footer);
+    openModal(copy ? "复制任务类型" : type ? "编辑任务类型" : "新增任务类型", copy
+      ? "新类型会复制原有的候选、权限、并发和补充要求。保存后可单独调整。"
+      : type ? "修改名称和用途后，原有模板与节点设置会继续关联该类型。" : "保存类型后可以配置候选节点、模型和权限。", form);
+  }
+
   function renderResearchPolicies(research) {
     const root = $("#rs-policies");
     const rows = el("div", "panel rs-policy-list");
     for (const type of arr(research.types)) {
       const rule = research.policies?.[type.id];
-      const order = arr(rule?.node_order);
-      const label = pipelineNodeNames(order, rule?.node_models) || "沿用节点池";
-      const unavailable = order.length && !order.some(id => subagentsState.pool.some(n => n.node_id === id && n.enabled && !n.unavailable_reason));
+      const choices = policyRows(rule);
+      const label = policyLabel(choices) || "沿用节点池";
+      const unavailable = choices.filter(c => inactiveChoice(c.node_id, c.model)).length;
       const effort = ({ none: "无", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" })[rule?.effort];
-      const meta = [(rule ? "上限 · " : "短任务 · ") + researchPermissions[rule?.permission_mode || type.permission_mode], effort && "推理" + effort,
+      const meta = [(rule && !rule.inherit_permissions ? "上限 · " : "短任务 · ") + researchPermissions[rule?.permission_mode || type.permission_mode], effort && "推理" + effort,
         rule?.max_parallel ? "并发 " + rule.max_parallel : "", rule?.instructions ? "有补充要求" : ""].filter(Boolean);
       const edit = button("配置", () => editResearchPolicy(type), "button compact");
       edit.setAttribute("aria-label", "配置" + type.name);
+      const rename = button("编辑", () => editTaskType(type), "button compact");
+      const copy = button("复制", () => editTaskType(type, true), "button compact");
+      rename.setAttribute("aria-label", "编辑类型 " + type.name);
+      copy.setAttribute("aria-label", "复制类型 " + type.name);
+      const identity = append(el("div"), el("strong", "", type.name),
+        el("small", "", [rule ? "已配置" : "默认设置", type.builtin === false && "自定义"].filter(Boolean).join(" · ")));
+      identity.title = type.purpose || "";
       rows.append(append(el("div", "rs-policy"),
-        append(el("div"), el("strong", "", type.name), el("small", "", rule ? "已配置" : "默认设置")),
-        append(el("div"), el("span", "", label), unavailable ? tag("所选节点不可用", "warn") : null),
-        el("span", "rs-dim", meta.join(" · ")), edit));
+        identity,
+        append(el("div"), el("span", "", label), unavailable ? tag(unavailable === choices.length ? "所选节点不可用" : "部分候选已失效", "warn") : null),
+        el("span", "rs-dim", meta.join(" · ")), append(el("div", "rs-policy-actions"), edit, rename, copy)));
     }
-    root.replaceChildren(el("h2", "", "每类任务可以交给谁"),
+    root.replaceChildren(append(el("div", "rs-row"), el("h2", "", "每类任务可以交给谁"),
+      append(el("div", "heading-actions"),
+        rows.childElementCount && button("批量设置节点", () => batchResearchRoutes(research), "button primary compact"),
+        button("＋ 新增任务类型", () => editTaskType(), "button compact"))),
       el("p", "rs-copy", "配置后，临时派工和流程模板都受该类型的权限上限和节点范围限制。未配置时，短任务使用下列默认权限，模板沿用各步骤的权限。"),
       rows);
     if (!rows.childElementCount) root.append(empty("连接后可配置节点", "请确认 Agent Switch 3.0 服务正在运行。"));
@@ -3697,7 +4089,10 @@
   }
 
   function renderResearchProjects(research, pipes) {
-    const root = $("#rs-projects"), tasks = arr(research.tasks), projects = arr(research.projects);
+    const root = $("#rs-projects"), projects = arr(research.projects);
+    const deleted = projects.filter(p => p.deleted_at);
+    const hiddenIds = new Set(deleted.map(p => p.id));
+    const tasks = arr(research.tasks).filter(t => !hiddenIds.has(t.project_id));
     const old = pipes.filter(p => !p.task_id && !p.config?.task_id);
     const byTask = id => pipes.filter(p => (p.task_id || p.config?.task_id) === id);
     const isOpen = t => !["completed", "cancelled"].includes(t.status);
@@ -3729,6 +4124,24 @@
       cards.append(card);
     }
     const tools = el("div", "heading-actions");
+    if (deleted.length) tools.append(button("已删除项目 (" + deleted.length + ")", () => {
+      const list = el("div", "rs-history");
+      for (const item of deleted) {
+        const restore = button("恢复", async () => {
+          const res = await api("/api/subagents/research/project", { project_id: item.id, deleted: false });
+          subagentsState.researchPipelines = res.research_pipelines;
+          researchView.taskId = arr(research.tasks).find(t => t.project_id === item.id)?.id || "";
+          subagentsState.selectedPipelineId = "";
+          closeModal();
+          renderSubagents();
+          toast(res.message);
+        }, "button compact");
+        list.append(append(el("div", "rs-revision"),
+          append(el("div", "rs-row"), el("h3", "", item.name), restore),
+          el("small", "", item.workspace_dir + " · " + date(item.deleted_at) + " 删除")));
+      }
+      openModal("已删除项目", "恢复后可查看所有历史任务。在原工作区登记新任务也会自动恢复项目。", list);
+    }, "button compact"));
     if (old.length) tools.append(button("旧版记录 (" + old.length + ")", () => choose({ id: "legacy" }), "button compact"));
     const title = append(el("div", "rs-row rs-title"), el("h2", "", "科研项目"),
       el("span", "rs-dim", active.length + " 项进行中 · " + tasks.length + " 次科研任务"), tools);
@@ -3755,6 +4168,13 @@
     picker.addEventListener("change", () => choose(history.find(t => t.id === picker.value)));
     const actions = append(el("div", "heading-actions"),
       button("版本与审稿意见", () => revisionHistory(selected), "button compact"));
+    if (!history.some(isOpen) && !history.some(t => byTask(t.id).some(p =>
+      ["pending", "running", "cancelling", "waiting_confirm", "awaiting_agent"].includes(p.status)))) {
+      actions.append(button("删除项目", () => confirmResearch("删除项目「" + project.name + "」？",
+        "将从项目进展中移除整个项目及其 " + history.length + " 次任务。工作区文件和记录都会保留，可从「已删除项目」恢复。",
+        "删除项目", "/api/subagents/research/project", { project_id: selected.project_id, deleted: true }),
+      "button compact danger"));
+    }
     if (isOpen(selected)) actions.append(button("中止任务", () => confirmResearch("中止整个科研任务？",
       "将停止本次任务的所有后续派工并中止关联流水线。独立实验、外部监视器和主 Agent 需单独停止，已写入的文件会保留。",
       "中止任务", "/api/subagents/research/stop", { task_id: selected.id }), "button compact danger"));
@@ -4231,7 +4651,7 @@
           const permission = step.permission_mode || modules.find((m) => m.id === step.module_id)?.default_permission;
           const picker = pipelineNodePicker(step.node_order ??= [], {
             title: ["步骤节点", saPermLabels[permission]].filter(Boolean).join(" · "),
-            parentOrder: nodeOrder, models: step.node_models ??= {}, editing: true,
+            parentOrder: nodeOrder, models: step.node_models ??= {},
           });
           stepsWrap.append(row, picker, noteRow);
         });
@@ -4265,7 +4685,7 @@
     );
 
     pipelineTemplateForm(existingTpl, nodeOrder, draftStages, [
-      pipelineNodePicker(nodeOrder, { editing: true, onChange: renderBuilder }),
+      pipelineNodePicker(nodeOrder, { onChange: renderBuilder }),
       builderBox,
     ], writingDefault);
   }
@@ -4399,6 +4819,7 @@
           const box = notice(error.message, "danger modal-error");
           box.setAttribute("role", "alert");
           form.insertBefore(box, $(".form-footer", form));
+          box.scrollIntoView({ block: "center" });
         }
       }, "正在提交");
     });
@@ -4694,7 +5115,9 @@
       toast(values.adapter === "agentrouter" && !result.site?.has_credential ? "站点账号已保存。点击「连接已有 Chrome」接入会话，登录成功后会自动保存。" : "站点账号已保存。");
       await refresh({ silent: true });
     });
-    const siteTypes = [["newapi", "NewAPI 签到接口"], ["chatflows", "ChatFlowsAI 每日签到"], ["wududu", "wududu"], ["anyrouter", "AnyRouter 每日签到"], ["agentrouter", "AgentRouter（GitHub / Linux DO 登录）"]];
+    const siteTypes = [["newapi", "NewAPI · 按月查询后签到"], ["sign_in", "直接提交 · sign_in"],
+      ["chatflows", "查询后领取 · ChatFlows 格式"], ["check_in", "查询后领取 · 轻享 AI 格式"],
+      ["wududu", "NewAPI · wududu"], ["anyrouter", "专用令牌 · AnyRouter"], ["agentrouter", "登录奖励 · AgentRouter"]];
     const authTypes = [["chrome", chatflowsChromeLabel], ["cookie", "Cookie 会话"], ["bearer", "访问令牌（Bearer）"], ["password", "用户名和密码"], ["oauth", "第三方官网登录"]];
     if (site?.adapter === "anyrouter-script") {
       siteTypes.push(["anyrouter-script", "AnyRouter 已关联的旧脚本"]);
@@ -4702,38 +5125,55 @@
     }
     const authField = field("认证方式", "auth_mode", { value: data.auth_mode || "cookie", options: authTypes });
     const userField = field("用户 ID（如站点要求）", "user_id", { value: data.user_id, placeholder: "New-Api-User 对应的数字 ID" });
-    const grid = append(el("div", "form-grid"), field("站点 / 账号名称", "name", { value: data.name, placeholder: "例如 ChatFlowsAI · 主账号", required: true }), field("站点类型", "adapter", { value: data.adapter, options: siteTypes }), field("站点地址", "base_url", { type: "url", value: data.base_url, placeholder: "https://example.com", required: true, full: true }), authField, userField);
+    const grid = append(el("div", "form-grid"), field("站点 / 账号名称", "name", { value: data.name, placeholder: "例如 ChatFlowsAI · 主账号", required: true }), field("签到方式", "adapter", { value: data.adapter, options: siteTypes }), field("站点地址", "base_url", { type: "url", value: data.base_url, placeholder: "https://example.com", required: true, full: true }), authField, userField);
     const providerField = field("官网登录方式", "login_provider", { value: data.login_provider || "github", options: [["github", "GitHub"], ["linuxdo", "Linux DO"]], help: "每个账号单独保存。保存后在账号卡片中登录，无需填写第三方账号密码。" });
     const credentialField = field("Cookie / 访问令牌", "credential", { type: "password", placeholder: site ? "留空保留已保存凭据" : "保存在本机加密存储中", full: true, help: "只填写此站点的凭据。站点会话过期后需要更新。" });
     const usernameField = field("用户名", "username", { value: data.username, placeholder: site ? "留空保留已保存用户名" : "站点登录用户名" });
     const passwordField = field("密码", "password", { type: "password", placeholder: site ? "留空保留已保存密码" : "站点登录密码" });
-    const checkinPathField = field("签到接口路径", "checkin_path", { value: data.checkin_path || "/api/user/checkin", placeholder: "/api/user/checkin", help: "自定义站点可填写其提供的签到接口路径。" });
+    const defaults = sitePresets[data.adapter];
+    const checkinPathField = field("签到接口路径", "checkin_path", { value: data.checkin_path || defaults?.path || "/api/user/checkin", placeholder: "/api/user/checkin" });
+    const statusPathField = field("状态接口路径", "status_path", { value: data.status_path || defaults?.status });
+    const pagePathField = field("签到页面路径", "page_path", { value: data.page_path || defaults?.page });
+    const resetField = field("每日重置时间", "reset_time", { type: "time", value: data.reset_time || defaults?.reset || "00:00" });
     const scriptField = site?.adapter === "anyrouter-script" && pathField("现有脚本路径", "script_path", "anyrouter_script", { value: data.script_path, placeholder: "已有 AnyRouter 脚本目录中的 run.cjs", full: true, help: "复用原脚本的五账号凭据与账本；仅本机 08:00 后运行。保存后点击签到才执行。" });
     const timezoneField = field("签到日时区", "timezone", { value: data.timezone || "Asia/Shanghai", required: true, help: "按该时区判断是否已签到。" });
-    append(grid, providerField, credentialField, usernameField, passwordField, scriptField, checkinPathField, timezoneField);
+    append(grid, providerField, credentialField, usernameField, passwordField, scriptField, statusPathField,
+      checkinPathField, pagePathField, timezoneField, resetField);
     const auth = $("[name=auth_mode]", grid);
     const baseUrl = $("[name=base_url]", grid);
-    let previousAdapter = data.adapter;
-    let otherBaseUrl = fixedSiteOrigins[data.adapter] || isOfficialAnyRouter(data) ? "" : data.base_url || "";
+    const method = $("[name=adapter]", grid);
+    const siteName = $("[name=name]", grid);
+    const presets = el("div", "site-presets");
+    const destination = () => baseUrl.value.trim().replace(/\/+$/, "");
+    let previousOrigin = destination();
+    let automaticName = "";
     const accountHelp = notice("");
+    function toggleField(field, visible) {
+      field.hidden = !visible;
+      $("input", field).disabled = !visible;
+    }
     function updateAuth() {
       const adapter = $("[name=adapter]", grid).value;
       const scriptMode = adapter === "anyrouter-script";
       const oauthMode = adapter === "agentrouter";
-      const chatflows = adapter === "chatflows";
-      baseUrl.readOnly = !!fixedSiteOrigins[adapter];
-      if (baseUrl.readOnly) baseUrl.value = fixedSiteOrigins[adapter];
+      const daily = !!sitePresets[adapter]?.status;
+      const officialChatFlows = adapter === "chatflows" && destination() === sitePresets.chatflows.origin;
+      baseUrl.readOnly = oauthMode || scriptMode;
+      if (oauthMode) baseUrl.value = sitePresets.agentrouter.origin;
       const officialAnyRouter = isOfficialAnyRouter({adapter, base_url: baseUrl.value});
-      auth.querySelector('option[value="chrome"]').disabled = !chatflows;
-      auth.querySelector('option[value="cookie"]').disabled = chatflows;
+      const current = sitePresets[adapter]?.origin === destination() ? adapter : "custom";
+      for (const button of $$("[data-preset]", presets)) button.setAttribute("aria-pressed", String(button.dataset.preset === current));
+      auth.querySelector('option[value="chrome"]').disabled = !daily;
+      auth.querySelector('option[value="chrome"]').textContent = officialChatFlows ? chatflowsChromeLabel : "已登录的 Chrome";
+      auth.querySelector('option[value="cookie"]').disabled = daily || officialAnyRouter;
       const scriptOption = auth.querySelector('option[value="script"]');
       if (scriptOption) scriptOption.disabled = !scriptMode;
-      auth.querySelector('option[value="password"]').disabled = officialAnyRouter || (adapter !== "anyrouter" && !chatflows);
+      auth.querySelector('option[value="password"]').disabled = officialAnyRouter || (!["anyrouter", "sign_in"].includes(adapter) && !daily);
       auth.querySelector('option[value="oauth"]').disabled = !oauthMode;
       for (const option of auth.options) option.hidden = option.disabled;
       if (scriptMode) auth.value = "script";
       else if (oauthMode) auth.value = "oauth";
-      else if (auth.selectedOptions[0]?.disabled) auth.value = officialAnyRouter ? "bearer" : chatflows ? "chrome" : "cookie";
+      else if (auth.selectedOptions[0]?.disabled) auth.value = officialAnyRouter ? "bearer" : daily ? "chrome" : "cookie";
       const passwordMode = auth.value === "password";
       providerField.hidden = !oauthMode;
       $("select", providerField).disabled = !oauthMode;
@@ -4748,12 +5188,13 @@
       const pathInput = $("input", checkinPathField);
       if (officialAnyRouter) pathInput.value = "/api/user/checkin";
       else if (adapter === "anyrouter" && pathInput.disabled) pathInput.value = "/api/user/sign_in";
-      checkinPathField.hidden = scriptMode || officialAnyRouter || oauthMode || chatflows;
-      userField.hidden = scriptMode || oauthMode || chatflows;
-      pathInput.disabled = checkinPathField.hidden;
-      $("input", userField).disabled = userField.hidden;
-      timezoneField.hidden = scriptMode || chatflows;
-      $("input", timezoneField).disabled = timezoneField.hidden;
+      const apiPaths = daily && !officialChatFlows && auth.value !== "chrome";
+      toggleField(statusPathField, apiPaths);
+      toggleField(checkinPathField, !scriptMode && !officialAnyRouter && !oauthMode && (!daily || apiPaths));
+      toggleField(pagePathField, daily && !officialChatFlows);
+      toggleField(resetField, daily && !officialChatFlows);
+      toggleField(userField, !scriptMode && !oauthMode && !daily);
+      toggleField(timezoneField, !scriptMode && !officialChatFlows);
       authField.hidden = scriptMode || oauthMode;
       const sameAccount = site?.adapter === adapter && site.auth_mode === auth.value && site.base_url === baseUrl.value.replace(/\/+$/, "");
       for (const field of [credentialField, usernameField, passwordField]) {
@@ -4761,51 +5202,75 @@
         input.disabled = field.hidden;
         input.required = !field.hidden && !sameAccount;
       }
-      usernameField.firstChild.textContent = chatflows ? "官网登录邮箱" : "用户名";
-      $("input", usernameField).type = chatflows ? "email" : "text";
-      $("input", usernameField).placeholder = sameAccount ? "留空保留已保存账号" : chatflows ? "官网注册邮箱" : "站点登录用户名";
-      credentialField.firstChild.textContent = chatflows ? "官网登录令牌" : officialAnyRouter && auth.value === "bearer" ? "站点访问令牌" : "Cookie / 访问令牌";
+      usernameField.firstChild.textContent = daily ? "官网登录邮箱" : "用户名";
+      $("input", usernameField).type = daily ? "email" : "text";
+      $("input", usernameField).placeholder = sameAccount ? "留空保留已保存账号" : daily ? "官网注册邮箱" : "站点登录用户名";
+      credentialField.firstChild.textContent = daily ? "官网登录令牌" : officialAnyRouter && auth.value === "bearer" ? "站点访问令牌" : "Cookie / 访问令牌";
       $("input", credentialField).placeholder = sameAccount ? "留空保留已保存凭据" : "保存在本机加密存储中";
       $("input", passwordField).placeholder = sameAccount ? "留空保留已保存密码" : "站点登录密码";
-      if (chatflows) {
+      if (daily) {
         const help = {
-          chrome: "签到和查询余额会在单独的 Chrome 窗口打开官网，沿用当前登录的账号。如果登录已过期，请先在日常使用的 Chrome 中通过 Linux DO 登录 ChatFlowsAI。",
-          password: "请填写 ChatFlowsAI 的注册邮箱和密码。",
-          bearer: "先在浏览器登录 ChatFlowsAI，再打开开发者工具 → 应用 → 本地存储，在本站域名下复制 auth_token 的值。官网登录令牌过期后请在此更新。",
+          chrome: officialChatFlows ? "请先在日常使用的 Chrome 中通过 Linux DO 登录 ChatFlowsAI。签到和查询余额时会单独打开官网窗口。"
+            : "请先在日常使用的 Chrome 登录本站。仅在签到页的按钮和状态与所选格式一致时领取，不执行补签。",
+          password: "使用本站注册邮箱和密码登录。若需要额外验证，可改用已登录的 Chrome。",
+          bearer: "请使用本站的网页登录令牌（auth_token）。令牌过期后需更新，模型 API 密钥不能用于签到。",
         };
-        accountHelp.textContent = help[auth.value];
+        accountHelp.textContent = help[auth.value] + (officialChatFlows ? "" : auth.value === "chrome" ? " 页面不同可改用登录令牌。" :
+          adapter === "check_in" ? " 本格式识别 checked_in_today 和 reward_amount。" : " 本格式识别 can_checkin 和 amount。");
       } else if (officialAnyRouter && auth.value === "bearer") {
         accountHelp.textContent = "在 AnyRouter 官网「个人设置 → 安全 → 个人访问令牌」创建令牌，勾选 profile:read、wallet:read 和 wallet:write。可填写用户 ID 供软件核对身份。";
       } else {
         accountHelp.textContent = oauthMode ? "保存后点击「连接已有 Chrome」，使用本地连接组件接入所选账号。官网要求授权或验证时，请在打开的登录窗口完成操作。会话保存后可用于每日签到。" : "站点要求验证码或浏览器登录时，请按签到记录中的提示处理。奖励以站点返回的数据为准。";
       }
     }
-    auth.addEventListener("change", updateAuth);
-    $("[name=base_url]", grid).addEventListener("input", updateAuth);
-    $("[name=adapter]", grid).addEventListener("change", () => {
-      const adapter = $("[name=adapter]", grid).value;
-      $("input", checkinPathField).value = "/api/user/checkin";
-      const wasPreset = fixedSiteOrigins[previousAdapter] || previousAdapter === "anyrouter";
-      const isPreset = fixedSiteOrigins[adapter] || adapter === "anyrouter";
-      if (!wasPreset && isPreset) otherBaseUrl = baseUrl.value;
-      if (wasPreset && !isPreset) baseUrl.value = otherBaseUrl;
-      if (adapter === "anyrouter") {
-        baseUrl.value = anyRouterOrigin;
-        auth.value = "bearer";
-      } else if (adapter === "chatflows") {
-        auth.value = "chrome";
-      } else if (previousAdapter === "anyrouter" && auth.value === "bearer") {
-        auth.value = "cookie";
+    function clearAccount() {
+      for (const field of [credentialField, usernameField, passwordField, userField]) $("input", field).value = "";
+    }
+    function applyMethod(adapter, quick = false) {
+      const preset = sitePresets[adapter];
+      const customAddress = destination() && !Object.values(sitePresets).some(p => p.origin === destination());
+      method.value = adapter;
+      if (quick || !customAddress || adapter === "agentrouter" || adapter === "anyrouter") {
+        baseUrl.value = preset?.origin || (adapter === "anyrouter-script" ? anyRouterOrigin : "");
       }
-      if (previousAdapter !== adapter) {
-        for (const field of [credentialField, usernameField, passwordField]) $("input", field).value = "";
+      if (!siteName.value || siteName.value === automaticName) {
+        automaticName = destination() === preset?.origin ? preset.name : "";
+        siteName.value = automaticName;
       }
-      previousAdapter = adapter;
+      auth.value = preset?.auth || "cookie";
+      $("input", checkinPathField).value = preset?.path || (adapter === "sign_in" ? "/api/user/sign_in" : "/api/user/checkin");
+      $("input", statusPathField).value = preset?.status || "";
+      $("input", pagePathField).value = preset?.page || "";
+      $("input", resetField).value = preset?.reset || "00:00";
+      if (quick) $("input", timezoneField).value = "Asia/Shanghai";
+      previousOrigin = destination();
+      clearAccount();
+      updateAuth();
+    }
+    for (const [id, preset] of Object.entries({ ...sitePresets, custom: { name: "自定义" } })) {
+      const choice = button(preset.name, () => applyMethod(id === "custom" ? "newapi" : id, true), "button compact");
+      choice.dataset.preset = id;
+      presets.append(choice);
+    }
+    auth.addEventListener("change", () => {
+      for (const field of [credentialField, usernameField, passwordField]) $("input", field).value = "";
       updateAuth();
     });
+    baseUrl.addEventListener("input", () => {
+      if (destination() !== previousOrigin) {
+        clearAccount();
+        if (siteName.value === automaticName) siteName.value = automaticName = "";
+      }
+      previousOrigin = destination();
+      const match = Object.keys(sitePresets).find(id => sitePresets[id].origin === destination());
+      if (sitePresets[match]?.status && match !== method.value && (method.value === "newapi" || sitePresets[method.value]?.status)) {
+        applyMethod(match, true);
+      } else updateAuth();
+    });
+    method.addEventListener("change", () => applyMethod(method.value));
     updateAuth();
-    append(form, grid, accountHelp, footer);
-    openModal(site ? "编辑站点账号" : "添加站点账号", "每个账号单独保存，支持同站点多账号。", form);
+    append(form, presets, grid, accountHelp, footer);
+    openModal(site ? "编辑站点账号" : "添加站点账号", "选择常用站点套用设置，或自定义地址和签到方式。更换站点后需重新登录或填写凭据。", form);
   }
 
   function deleteSiteDialog(site) {
@@ -4834,7 +5299,7 @@
     const url = new URL(site.base_url);
     if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("站点地址无效。");
     if (site.adapter === "wududu" || isOfficialAnyRouter(site)) url.pathname = "/profile";
-    else if (site.adapter === "chatflows" && url.origin === fixedSiteOrigins.chatflows) url.pathname = "/custom/daily-checkin";
+    else if (sitePresets[site.adapter]?.page) url.pathname = site.page_path || sitePresets[site.adapter].page;
     else if (["https://anyrouter.top", "https://agentrouter.org"].includes(url.origin)) url.pathname = "/login";
     window.open(url.href, "_blank", "noopener,noreferrer");
   }
@@ -5098,6 +5563,12 @@
   $("#sa-settings-button").addEventListener("click", () => subagentSettingsDialog());
   $("#sa-dispatch-button").addEventListener("click", () => subagentDispatchDialog());
   $("#sa-endpoint-add-button").addEventListener("click", () => subagentEndpointDialog());
+  addSortMenu("codex", "Codex App 服务商", $("#codex-route").parentElement, () => renderCodexSurface("codex"));
+  addSortMenu("codex_cli", "Codex CLI 服务商", $("#codex-cli-route").parentElement, () => renderCodexSurface("codex_cli"));
+  addSortMenu("antigravity", "Antigravity 服务商", $("#agy-route").parentElement, renderAgy);
+  addSortMenu("sites", "站点账号", $("#checkin-schedule"), renderCheckins);
+  addSortMenu("pool", "节点池", $("#sa-pool-merge-button"), renderSubagentPool);
+  $("#sa-pool-merge-button").addEventListener("click", () => providerGroupDialog().catch(showError));
   $("#sa-domain-policy-button").addEventListener("click", () => subagentDomainPoliciesDialog());
   $("#sa-pool-add-button").addEventListener("click", () => subagentEndpointDialog());
   $("#sa-pipeline-new-tpl-button")?.addEventListener("click", () => pipelineTemplateDialog(null));

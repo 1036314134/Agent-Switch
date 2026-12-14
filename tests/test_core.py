@@ -599,7 +599,7 @@ class CheckinTests(TemporaryStoreCase):
         self.assertFalse(site["has_credential"])
         self.assertIsNone(self.store.get_secret("site:" + site["id"]))
         for bad in (fields, {**fields, "adapter": "newapi", "base_url": self.base},
-                    {**fields, "id": site["id"], "base_url": "https://example.invalid"}):
+                    {**fields, "id": site["id"], "base_url": "https://example.invalid/subpage"}):
             with self.assertRaises(ValueError):
                 self.manager.save_site(bad)
         renamed = self.manager.save_site({**site, "name": "Renamed"})["site"]
@@ -610,6 +610,77 @@ class CheckinTests(TemporaryStoreCase):
             self.assertEqual(self.manager.run(all_sites=True, start_if=lambda: True)["results"][0]["status"], "already")
             self.assertEqual(site_balance(self.store, site["id"], True)["status"], "ok")
             self.assertEqual([c.args[0] for c in run.call_args_list], ["checkin", "balance"])
+
+    def test_current_chrome_is_shared_across_sites_but_only_once_per_origin(self):
+        saved = [self.manager.save_site({"name": "Daily", "adapter": adapter, "auth_mode": "chrome", **extra})["site"]
+                 for adapter, extra in (("chatflows", {}), ("check_in", {}),
+                                        ("chatflows", {"base_url": "https://daily.example.test/"}))]
+        self.assertEqual(saved[1]["base_url"], "https://gogo.aiqingxiang.xyz")
+        self.assertEqual(saved[1]["page_path"], "/check-in")
+        self.assertEqual(saved[2]["page_path"], "/custom/daily-checkin")
+        with self.assertRaises(ValueError):
+            self.manager.save_site({"name": "Duplicate", "adapter": "check_in", "auth_mode": "chrome",
+                                    "base_url": "https://daily.example.test"})
+        with patch.object(self.store, "get_secret", side_effect=AssertionError("Chrome uses no stored credentials")), \
+                patch("agent_switch.chatflows._chrome_action", return_value={"status": "already"}) as run:
+            self.manager.run(all_sites=True)
+        self.assertEqual([c.args[1]["base_url"] for c in run.call_args_list], [s["base_url"] for s in saved])
+
+    def test_daily_check_in_status_balance_reward_and_repeat(self):
+        site = self.site(adapter="check_in", auth_mode="bearer", credential="daily-test")
+        status, claim = "/api/v1/check-in/status", "/api/v1/check-in"
+        self.assertEqual((site["status_path"], site["checkin_path"], site["reset_time"]), (status, claim, "00:00"))
+        data = {"enabled": True, "checked_in_today": False, "balance": 9.25}
+        self.route("GET", status, {"code": 0, "data": data})
+        self.route("POST", claim, {"code": 0, "data": {"reward_amount": "0.75"}})
+        self.assertEqual(site_balance(self.store, site["id"], allow_local=True)["amount"], 9.25)
+        result, = self.manager.run(site["id"])["results"]
+        self.assertEqual((result["status"], result["reward"]), ("success", 0.75))
+        self.route("GET", status, {"code": 0, "data": {**data, "checked_in_today": True}})
+        self.assertEqual(self.manager.run(site["id"])["results"][0]["status"], "already")
+        self.assertEqual([(m, p) for m, p, _, _ in self.calls],
+                         [("GET", status), ("GET", status), ("POST", claim), ("GET", status)])
+        for _, _, headers, body in self.calls:
+            self.assertEqual(headers["Authorization"], "Bearer daily-test")
+            self.assertEqual(body, b"")
+        self.assertNotIn("daily-test", json.dumps(self.store.read()))
+
+    def test_daily_skips_claim_when_status_unknown_or_feature_off(self):
+        site = self.site(adapter="check_in", auth_mode="bearer", credential="daily-test")
+        for payload in ({"enabled": False, "checked_in_today": False}, {"enabled": True},
+                        {"enabled": True, "checked_in_today": "false"}, {"can_checkin": True}):
+            self.route("GET", site["status_path"], {"code": 0, "data": payload})
+            self.assertEqual(self.manager.run(site["id"])["results"][0]["status"], "unverified")
+        self.assertEqual([m for m, *_ in self.calls], ["GET"] * 4)
+
+    def test_custom_daily_paths_and_credential_binding(self):
+        site = self.site(adapter="chatflows", auth_mode="bearer", credential="daily-test",
+                         status_path="/api/daily/status", checkin_path="/api/daily/claim", reset_time="03:30")
+        self.route("GET", "/api/daily/status", {"code": 0, "data": {"can_checkin": True}})
+        self.route("POST", "/api/daily/claim", {"code": 0, "data": {"amount": 2}})
+        self.assertEqual(self.manager.run(site["id"])["results"][0]["reward"], 2)
+        for field, value in (("status_path", "//another.test/api"), ("checkin_path", "/api/../admin"),
+                             ("page_path", "https://another.test/"), ("reset_time", "24:00"),
+                             ("base_url", "https://another.test")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.manager.save_site({**site, field: value})
+        secret = self.store.get_secret("site:" + site["id"])
+        self.assertEqual(secret["origin"], self.base)
+        change = {**site, "base_url": "https://another.test", "credential": "new-token"}
+        with patch.object(self.store, "update", side_effect=OSError("write failed")), self.assertRaises(OSError):
+            self.manager.save_site(change)
+        self.assertEqual(self.store.get_secret("site:" + site["id"]), secret)
+        updated = self.manager.save_site(change)["site"]
+        self.assertNotEqual(updated["account_revision"], site.get("account_revision"))
+        self.assertEqual(self.store.get_secret("site:" + site["id"])["origin"], updated["base_url"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_direct_sign_in_submits_once_without_status_and_skips_local_repeat(self):
+        site = self.site(adapter="sign_in")
+        self.route("POST", "/api/user/sign_in", {"success": True, "data": {"quota": 7}})
+        for _ in range(2):
+            self.assertEqual(self.manager.run(site["id"])["results"][0]["reward"], 7)
+        self.assertEqual([(m, p) for m, p, _, _ in self.calls], [("POST", "/api/user/sign_in")])
 
     def test_chatflows_mode_changes_never_forward_old_credentials(self):
         fields = {"adapter": "chatflows", "name": "Fixture", "auth_mode": "bearer", "credential": "old-token"}

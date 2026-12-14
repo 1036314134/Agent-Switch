@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本为 3.0.1。
+当前版本为 3.1.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 3.0.1\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版不需要安装 Python；需要 Windows 10 / 11 x64、.NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 3.1.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版无需安装 Python。系统需为 Windows 10 / 11 x64，并安装 .NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 3.0.1" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 3.1.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -41,13 +41,13 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | Codex App / CLI 独立目录 | 折叠子菜单分别管理桌面 App（`~/.codex`）与终端 CLI（`~/.codex-cli`），共享服务商与官方账号池，终端直接输入 `codex` 自动走独立 CLI 配置 |
 | Codex 第三方 API | 一键切换 Responses 兼容服务商，支持直连或通过本地代理。写入前加密备份，失败时恢复 |
 | Codex 模型聚合 | 将多家 Responses 服务商加入同一模型选择器。服务商即使使用相同模型 ID，也能分别选择和计量 |
-| 公益站签到 | 支持 NewAPI、wududu、AnyRouter、AgentRouter 和 ChatFlowsAI。可按账号查看余额、单独签到，或对所有启用的账号一键签到 |
+| 公益站签到 | 支持 NewAPI、直接提交和查询后领取，可套用五个常用站点或自定义地址。可按账号查看余额、单独签到，或对所有启用的账号一键签到 |
 | 定时签到 | 在「公益签到 → 自动签到」设置每日时间，跟随 Windows 本机时区。默认关闭，软件运行期间生效 |
 | 校园网断线重拨 | 在「设置与恢复」开启宽带断线重拨，选择 Windows 已保存的 PPPoE 宽带连接和检测间隔。默认关闭，开启后在托盘中也能工作 |
 | Antigravity 官方多账号 | Windows 指定凭据条目快照、切换前备份、回存更新后的凭据、运行中拒绝切换 |
 | Antigravity CLI 第三方 | 使用官方 Gemini API 模式、每服务商独立配置目录、仅子进程环境变量；需要已安装 `agy` CLI |
 | Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
-| Subagent 调度（公益站池 + MCP） | 通过本机官方 CLI 直连已启用的 OpenAI（Codex CLI）/ Gemini（Gemini CLI）服务商，支持原生只读/修改/完全访问三档沙盒、站点保底保留额度、阻塞等待与 SSE 保活、按域名配置准入限制与纯原生直通、按需原生挂载本机 Skill、单模型失败即停并跨站切换、同目录写保护与输出隔离 |
+| Subagent 调度（公益站池 + MCP） | 通过本机官方 CLI 直连已启用的 OpenAI（Codex CLI）/ Gemini（Gemini CLI）服务商，支持原生只读/修改/完全访问三档沙盒、站点保底保留额度、阻塞等待与 SSE 保活、按域名配置准入限制与纯原生直通、按需原生挂载本机 Skill、按策略切换模型与站点、同目录写保护与输出隔离 |
 | [科研流水线](docs/research-iteration.md) | 主 Agent 登记项目、按需派工并完成多轮论文迭代。按任务类型和模板约束节点，查看多项目进度、实验监督、版本与审稿问题 |
 | [方法论文自主科研](docs/method-paper.md) | 七阶段可选模板，支持已有论文接手、实验排名与核验、撰稿制图、独立审稿与补实验、定稿和获授权的本地提交 |
 | 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
@@ -67,6 +67,12 @@ Codex App 更新后，Agent Switch 会在刷新节点池和派发任务时自动
 主 Agent 可用 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。可以派发一次只读复审、自定义多步骤流程，或使用[七阶段模板接手已有论文](docs/method-paper.md#接手已有论文)。压缩包附带供主客户端选用的 `skills/research-iteration`。
 
 按任务类型、模板和步骤勾选节点并上下排序。临时派工和模板运行都受类型策略限制。主 Agent 可用 `node_order` 在允许范围内缩小候选集合。并行步骤轮流分配起始节点，同一工作目录的写任务排队。故障切换与重跑遵守原有范围，全部不可用时停止派发。未指定范围时由节点池调度。
+
+多类任务要使用相同的节点和模型顺序时，在「科研流水线 → 节点策略」点[批量设置节点](docs/research-iteration.md#批量设置节点)。勾选任务后可手动排序，或套用已有任务的顺序。保存后各类任务仍保留自己的权限、推理强度、并发上限和补充要求。
+
+在「节点池 → 合并服务商」勾选同一服务商的多条线路，例如 AnyRouter 的 GPT 和 Gemini，填写合并名称。展开卡片可分别调整每条线路的模型、权限和「允许调用」。在「管理合并」可修改成员或拆分。合并保留各线路的地址、密钥和原有策略，也不会自动启用节点。
+
+服务商列表、节点池和签到站点分别记住排序选择。名称排序支持拼音和数字，模型种类按默认模型归类。签到站点根据同域名服务商的模型分类，未关联的排在末尾，也可按签到方式排序。列表排序不改变派工优先级。
 
 子代理任务有三档权限，均受节点的最高允许权限约束。
 
@@ -117,19 +123,30 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 
 ## 公益站
 
+在「站点管理 → 添加站点账号」点常用站点，或选「自定义」并输入站点根地址。更换站点或认证方式后，需提供对应站点的登录信息。选择方式时以站点的签到流程和返回字段为准。
+
+| 签到方式 | 适用站点与设置 |
+| --- | --- |
+| NewAPI 按月查询 | wududu 等兼容站点。默认在 `/api/user/checkin` 查询当月记录并签到 |
+| 直接提交 | 使用 `/api/user/sign_in` 等接口直接签到，支持填写站内 API 路径 |
+| 查询后领取 | ChatFlows 格式识别 `can_checkin` 和 `amount`，轻享 AI 格式识别 `checked_in_today` 和 `reward_amount`。可按站点调整页面路径，使用令牌或邮箱密码时可分别设置状态和领取接口 |
+| 专用登录流程 | AnyRouter 个人访问令牌、AgentRouter 官网授权分别使用下方的专用预设 |
+
+添加[轻享 AI](https://gogo.aiqingxiang.xyz/)时，点「轻享 AI」或在新表单粘贴站点地址即可套用设置。使用「已登录的 Chrome」前先在日常使用的 Chrome 登录该站。同一 Chrome 会话可分别连接不同站点，每站保留一张会话卡片。页面布局不同或无法确认状态时，请在官网核对，也可改用该站登录令牌。轻享 AI 的记录日期默认按北京时间零点划分，可按站点实际规则修改。每次领取前仍查询站点状态。
+
 在「公益签到 → 站点管理」点击账号卡片上的「查看余额」。余额旁会注明单位和读取时间。AnyRouter 使用该账号保存的凭据读取余额，AgentRouter 使用已授权的站点会话。如果只能取得历史余额，卡片会标明记录时间。
 
 `wududu.edu.kg` 与常见 NewAPI 站点使用站点登录 Cookie 或站点账户 Bearer 凭据，通常还需要用户 ID。**模型推理 API key 与站点账户凭据用途不同**。凭据只在本地软件表单中输入，不要粘贴到聊天或提交到 Git。站点改变认证流程、开启人机验证或凭据过期时显示需人工处理。
 
 ### AnyRouter
 
-在官网「个人设置 → 安全 → 个人访问令牌」创建令牌，选择 `profile:read`、`wallet:read` 和 `wallet:write`，用于核对账号、查询签到记录和领取奖励。在 Agent Switch 的「添加站点账号」选择「AnyRouter 每日签到」，填写账号名称和对应令牌。原先使用用户名、密码的卡片可直接点击「配置访问令牌」。每个账号各自保存一张卡片，用户 ID 可用于核对令牌归属。[AnyRouter 个人设置](https://anyrouter.top/profile)
+在官网「个人设置 → 安全 → 个人访问令牌」创建令牌，选择 `profile:read`、`wallet:read` 和 `wallet:write`，用于核对账号、查询签到记录和领取奖励。在 Agent Switch 的「添加站点账号」选择「AnyRouter」，填写账号名称和对应令牌。原先使用用户名、密码的卡片可直接点击「配置访问令牌」。每个账号各自保存一张卡片，用户 ID 可用于核对令牌归属。[AnyRouter 个人设置](https://anyrouter.top/profile)
 
 使用卡片的「签到」、「一键签到」或每日定时任务，软件会先读取该账号的官网签到状态，已领取时显示「当日已签」。奖励以官网签到记录为准。若站点要求人工验证，点击卡片的「打开站点」前往官网处理。
 
 ### ChatFlowsAI
 
-先在日常使用的 Chrome 中通过 Linux DO 登录 ChatFlowsAI。在「公益签到 → 添加站点账号」选择「ChatFlowsAI 每日签到」，保留默认的「已登录的 Chrome（Linux DO）」，填写账号名称并保存。这个模式使用当前 Chrome 中的一个账号。如果登录过期，在同一 Chrome 中重新登录官网即可。已有的邮箱密码和官网登录令牌也可继续使用。[ChatFlowsAI 控制台](https://ai.chatflowsai.com/dashboard)
+先在日常使用的 Chrome 中通过 Linux DO 登录 ChatFlowsAI。在「公益签到 → 添加站点账号」选择「ChatFlowsAI」，保留默认的「已登录的 Chrome（Linux DO）」，填写账号名称并保存。这个模式使用当前 Chrome 中的一个账号。如果登录过期，在同一 Chrome 中重新登录官网即可。已有的邮箱密码和官网登录令牌也可继续使用。[ChatFlowsAI 控制台](https://ai.chatflowsai.com/dashboard)
 
 启用的站点卡片会加入现有的每日自动签到计划，也可单独「签到」「查看余额」或参与「一键签到」。Chrome 模式会在单独的窗口打开官网签到页，读取本轮状态，可领取时点击一次签到。官网在北京时间每天 12:00 开启新一轮，例如每天 09:00 自动签到会领取前一天中午开启的那一轮。[ChatFlowsAI 每日签到](https://ai.chatflowsai.com/custom/daily-checkin)
 

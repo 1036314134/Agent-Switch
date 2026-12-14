@@ -56,13 +56,13 @@ def _newapi_amount(quota, config):
 
 def _live(site, secret, base):
     adapter, mode = site['adapter'], site['auth_mode']
-    if adapter not in ('newapi', 'wududu', 'anyrouter', 'agentrouter'):
+    if adapter not in ('newapi', 'wududu', 'sign_in', 'anyrouter', 'agentrouter'):
         return _failure('此站点类型尚未提供余额查询接口。')
     expected_id = site.get('user_id') or ''
     username = ''
     headers = {'New-API-User': expected_id} if expected_id else {}
     opener = None
-    if adapter == 'anyrouter' and mode == 'password' and base != anyrouter.ORIGIN:
+    if mode == 'password' and (adapter == 'sign_in' or adapter == 'anyrouter' and base != anyrouter.ORIGIN):
         username = secret.get('username')
         if not username or not secret.get('password'):
             return _failure('请填写此账号的登录用户名和密码。', 'manual_required')
@@ -198,8 +198,8 @@ def site_balance(store, site_id, allow_local=False, *, cancel_event=None):
             return _failure('无法读取此账号的本机加密凭据，请使用保存凭据的 Windows 账号。', 'manual_required')
     try:
         base = validate_url(site['base_url'], allow_local)
-        if site['adapter'] == 'chatflows':
-            return chatflows.balance(site, secret)
+        if site['adapter'] in chatflows.FORMATS:
+            return chatflows.balance(site, secret, allow_local=allow_local)
         if site['adapter'] == 'anyrouter-script':
             return _script_balance(site, secret)
         if site['adapter'] == 'anyrouter' and base == anyrouter.ORIGIN and site['auth_mode'] == 'bearer':

@@ -240,6 +240,7 @@ class Application:
                 s['providers'] = [p for p in s['providers'] if p['id'] != pid]
                 s.setdefault('pending_provider_deletions', []).append(pid)
                 s['settings'].get('subagent_pool', {}).pop('provider:' + pid, None)
+                self.subagents.remove_group_member(s, 'provider:' + pid)
                 if client == 'codex':
                     for agg_key in ('codex_aggregation', 'codex_cli_aggregation'):
                         selection = s['settings'].get(agg_key, {})
@@ -263,6 +264,16 @@ class Application:
 
     def save_settings(self, data):
         data = data.get('settings', data)
+        if 'list_sort' in data:
+            option = data['list_sort']
+            scope = option.get('scope') if isinstance(option, dict) else None
+            if scope not in ('codex', 'codex_cli', 'antigravity', 'pool', 'sites'):
+                raise ValueError('请选择要排序的列表。')
+            mode = option.get('mode')
+            if mode not in ('default', 'name', 'name_desc', 'model') and not (scope == 'sites' and mode == 'adapter'):
+                raise ValueError('请选择有效的排序方式。')
+            self.store.update(lambda s: s['settings'].setdefault('list_sort', {}).__setitem__(scope, mode))
+            return {'message': '排序方式已保存。'}
         changes = {}
         if 'codex_proxy_enabled' in data:
             if not isinstance(data['codex_proxy_enabled'], bool):
@@ -346,10 +357,11 @@ class Application:
             self.telemetry.set_prices('model:' + model, prices)
             self.store.update(lambda s: s['settings'].setdefault('model_prices', {}).__setitem__(model, prices))
             return {'prices': prices, 'message': '模型报价已保存，后续导入和调用按此报价估算。'}
-        if path == '/api/providers/save':
-            return self.save_provider(data)
-        if path == '/api/providers/delete':
-            return self.delete_provider(data.get('id'), data.get('client'))
+        if path in ('/api/providers/save', '/api/providers/delete'):
+            result = (self.save_provider(data) if path.endswith('/save')
+                      else self.delete_provider(data.get('id'), data.get('client')))
+            self.subagents.provider_changed()
+            return result
         if path == '/api/providers/models':
             with self.store.lock:
                 row = find_provider(self.store.read(), data.get('id'), data.get('client'))
@@ -498,6 +510,8 @@ class Application:
             raise ValueError('该备份类型暂不支持自动恢复。')
         if path == '/api/subagents/pool/update':
             return self.subagents.update_pool_node(data)
+        if path == '/api/subagents/pool/group':
+            return self.subagents.save_provider_group(data)
         if path == '/api/subagents/pool/batch-enable':
             return self.subagents.batch_enable_pool_nodes(data)
         if path == '/api/subagents/domains/save':
@@ -560,6 +574,11 @@ class Application:
             raise ValueError('科研流水线仅由主 Agent 通过 MCP 启动和接续。')
         if path == '/api/subagents/research/settings':
             return self.subagents.pipelines.research.configure(data)
+        if path == '/api/subagents/research/project':
+            deleted = data.get('deleted')
+            self.subagents.pipelines.research.set_project_deleted(str(data.get('project_id') or ''), deleted)
+            return {'research_pipelines': self.subagents.pipelines.snapshot(),
+                    'message': '已移至「已删除项目」。' if deleted else '项目已恢复。'}
         if path == '/api/subagents/research/stop':
             self.subagents.pipelines.research.update({'task_id': data.get('task_id')}, 'ui', emergency=True)
             return {'research_pipelines': self.subagents.pipelines.snapshot(), 'message': '已停止派工并请求中止关联流水线。'}

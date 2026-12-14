@@ -380,8 +380,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "properties": {
                     "detail": detail,
                     "title": {"type": "string", "description": "Optional pipeline run title."},
-                    "task_type": {"type": "string", "enum": list(research_tasks.TYPES),
-                                  "description": "One short assignment, no template needed. Default read-only except coding, experiment, writing, figures, final."},
+                    "task_type": {"type": "string",
+                                  "description": "One short assignment. Use an ID from research_guide.types or research_status.types, including user-defined types. Use writing for drafting and substantial rewriting, polish for language-only edits preserving meaning."},
                     "permission_mode": permission,
                     "node_order": node_order,
                     **method_options,
@@ -1278,7 +1278,8 @@ class SubagentMCP:
 
             if name == "research_guide":
                 path = Path(__file__).resolve().parent / "skills" / "research-iteration" / "SKILL.md"
-                return {"skill": path.read_text(encoding="utf-8")}, False
+                return {"skill": path.read_text(encoding="utf-8"),
+                        "types": self.subagents.pipelines.research.type_list()}, False
 
             if name.startswith("research_"):
                 tasks = self.subagents.pipelines.research

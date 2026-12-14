@@ -103,6 +103,35 @@ class ServerTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_display_sort_settings_are_scoped_and_validated(self):
+        for scope, mode in [('sites', 'adapter'), ('pool', 'model'), ('codex', 'name'), ('codex_cli', 'name_desc')]:
+            self.assertEqual(self.call('/api/settings/save', {'list_sort': dict(scope=scope, mode=mode)})[0], 200)
+        for bad in [False, {}, dict(scope='pool', mode='adapter'), dict(scope='others', mode='name')]:
+            self.assertEqual(self.call('/api/settings/save', {'list_sort': bad})[0], 400)
+        self.assertEqual(self.store.read()['settings']['list_sort'],
+                         {'sites': 'adapter', 'pool': 'model', 'codex': 'name', 'codex_cli': 'name_desc'})
+
+    def test_batch_order_is_one_authenticated_settings_request(self):
+        path = "/api/subagents/research/settings"
+        endpoint = self.app.subagents.save_endpoint({
+            "name": "Fixture", "base_url": "http://127.0.0.1:8912", "protocol": "openai",
+            "api_mode": "codex_cli", "api_key": "test", "model": "one", "extra_models": ["two"],
+            "max_permission_mode": "workspace_write", "enabled": True,
+        })["endpoint"]
+        node = "endpoint:" + endpoint["id"]
+        rows = [{"node_id": node, "model": model} for model in ("two", "one")]
+        request = {"task_types": ["review", "writing"], "node_choices": rows}
+        self.assertEqual(self.call(path, request, authorized=False)[0], 401)
+        self.assertEqual(self.call(path, {**request, "task_types": ["review", "unknown"]})[0], 400)
+        self.assertEqual(self.app.subagents.pipelines.research.snapshot()["policies"], {})
+        status, _, raw = self.call(path, request)
+        self.assertEqual(status, 200)
+        rules = json.loads(raw)["research"]["policies"]
+        self.assertEqual(set(rules), {"review", "writing"})
+        for rule in rules.values():
+            self.assertEqual(rule["node_choices"], rows)
+        self.assertNotIn(b"api_key", raw)
+
     def test_site_balance_route_is_authenticated_and_reads_just_the_stored_card(self):
         code, _, body = self.call('/api/sites/save', {'name': 'Local fixture', 'adapter': 'wududu',
                                   'base_url': 'https://example.test', 'credential': 'session=fixture'})
