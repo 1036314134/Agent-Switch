@@ -17,7 +17,7 @@ class ProviderDialogTest(unittest.TestCase):
         backend.setUp()
         self.addCleanup(backend.tearDown)
         window = webview.create_window("Provider test", backend.app.origin + "/#token=" + backend.app.token,
-                                       hidden=True)
+                                       width=1180, height=780, hidden=True)
         js = window.evaluate_js
         errors = []
         operations = []
@@ -59,25 +59,73 @@ class ProviderDialogTest(unittest.TestCase):
             }})()""")
             wait("!document.querySelector('#modal').open")
 
+        def verify_overview(theme):
+            click("#manage-appearance")
+            click(f'#theme-options [data-choice="{theme}"]')
+            wait(f"document.documentElement.dataset.theme === '{theme}' && "
+                 "document.querySelector('#appearance-status').textContent === '已保存'")
+            click('nav [data-page="overview"]')
+            names = ["Codex App", "Codex CLI", "Antigravity"]
+            self.assertEqual(js("""[...document.querySelectorAll('#overview-clients .client-link')]
+                                    .map(link => link.title)"""),
+                             [f"管理 {name} · 0 个账号 · 1 个服务商" for name in names], theme)
+            self.assertEqual(js("""[...document.querySelectorAll('#overview-clients .client-add')]
+                                    .map(add => add.getAttribute('aria-label'))"""),
+                             [f"添加 {name} 服务商" for name in names], theme)
+            # The full-card link must not intercept the add button in any layout.
+            blocked = js("""(() => {
+                const selectors = ['#usage-period', '#usage-filter-button', '#refresh-button', '#network-monitor-shortcut'];
+                const controls = selectors.map(selector => document.querySelector(selector));
+                controls.push(...document.querySelectorAll('#overview-clients button'));
+                return controls.filter(control => {
+                    const r = control.getBoundingClientRect();
+                    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                    if (!r.width || !r.height || !control.contains(hit)) return true;
+                    const card = control.closest('.client-card');
+                    if (!card) return false;
+                    const bounds = card.getBoundingClientRect();
+                    return r.left < bounds.left || r.right > bounds.right ||
+                           r.top < bounds.top || r.bottom > bounds.bottom;
+                }).map(control => control.id || control.title);
+            })()""")
+            self.assertEqual(blocked, [], theme)
+            click('#overview-clients [data-client="codex_cli"] .client-add')
+            self.assertEqual(js("document.querySelector('#modal-title').textContent"), "添加 Codex 服务商")
+            click("#modal-close")
+            if theme == "orange":
+                click("#nav-clients .nav-trigger")
+            wait("document.querySelector('nav [data-page=codex-cli]').checkVisibility()")
+            click('nav [data-page="codex-cli"]')
+            wait("document.querySelector('#codex-cli-providers .switch-edit').checkVisibility()")
+            if theme == "orange":
+                wait_count("#codex-cli-providers .provider-choice", 1)
+                wait_count("#codex-cli-providers .provider-inspector .provider-card", 1)
+            click('nav [data-page="overview"]')
+
         def verify():
             try:
                 self.assertTrue(window.events.loaded.wait(20))
                 wait("document.querySelector('#connection span').textContent === '本地已连接'")
+                js("document.body.classList.add('is-desktop')")
+                self.assertEqual(js("""[...document.querySelectorAll('#overview-clients .client-link h2')]
+                                        .map(node => node.textContent)"""), ["Codex App", "Codex CLI", "Antigravity"])
+                self.assertTrue(js("""(() => {
+                    const card = document.querySelector('#overview-clients [data-client=codex_cli] svg path');
+                    const nav = document.querySelector('nav [data-page=codex-cli] svg path');
+                    return !!card && card.getAttribute('d') === nav?.getAttribute('d');
+                })()"""))
                 ids = {}
-                for client, short, label in (("codex", "codex", "Codex"), ("antigravity", "agy", "Antigravity")):
+                for client, short, label in (("codex", "codex", "Codex App"), ("antigravity", "agy", "Antigravity")):
                     host = f"#{short}-providers"
                     wait(f"""(() => {{
-                        const card = [...document.querySelectorAll('#overview-clients article')]
-                            .find(item => item.querySelector('h2').textContent === '{label}');
-                        const navIcon = '{client}' === 'codex'
-                            ? document.querySelector('#codex-menu img')
-                            : document.querySelector('nav [data-page="{client}"] img');
-                        const icons = [card?.querySelector('img'), navIcon,
+                        const icons = [document.querySelector('#overview-clients [data-client="{client}"] .client-link img'),
+                            document.querySelector('nav [data-page="{client}"] img'),
                             document.querySelector('#page-{client} .switch-product img')];
                         return icons.every(icon => icon?.naturalWidth > 0 && icon.currentSrc === icons[0].currentSrc);
                     }})()""")
                     click(f'#overview-clients [aria-label="添加 {label} 服务商"]')
-                    self.assertEqual(js("document.querySelector('#modal-title').textContent"), f"添加 {label} 服务商")
+                    dialog_client = "Codex" if client == "codex" else label
+                    self.assertEqual(js("document.querySelector('#modal-title').textContent"), f"添加 {dialog_client} 服务商")
                     protocols = js("[...document.querySelector('#modal [name=protocol]').options].map(x=>x.value)")
                     self.assertEqual(protocols, ["openai"] if client == "codex" else ["openai", "gemini"])
                     save({"name": "Same relay", "base_url": "http://127.0.0.1:9876/v1", "model": "same",
@@ -93,21 +141,19 @@ class ProviderDialogTest(unittest.TestCase):
                     js("document.querySelector('#modal select[multiple] option').selected=true")
                     js("[...document.querySelectorAll('#modal button')].find(b=>b.textContent==='添加所选模型').click()")
                     save({})
-                    wait("document.querySelector(" + json.dumps(host) + ").textContent.includes('2 个模型')")
+                    details = json.dumps(host + " .switch-row-details")
+                    wait(f"document.querySelector({details})?.textContent.includes('{client}-key-model')")
+                    self.assertTrue(js(f"document.querySelector({details}).hidden"))
+                    click(host + " .switch-more")
+                    self.assertEqual(js(f"""[...document.querySelector({details}).querySelectorAll('dt')]
+                                          .find(node => node.textContent === '模型').nextElementSibling.textContent"""),
+                                     f"same、{client}-key-model")
+                    click(host + " .switch-more")
                     ids[client] = js("document.querySelector(" + json.dumps(host + " .provider-card") + ").dataset.rowId")
                     click('nav [data-page="overview"]')
                 self.assertNotEqual(ids["codex"], ids["antigravity"])
-                self.assertEqual(js("[...document.querySelectorAll('#overview-clients .client-card-foot>span')].map(s=>s.textContent)"),
-                                 ["0 个账号 · 1 个服务商"] * 2)
-                for width in (250, 360, 510):
-                    js(f"document.querySelectorAll('#overview-clients .client-card').forEach(card=>card.style.width='{width}px')")
-                    self.assertTrue(js("""[...document.querySelectorAll('#overview-clients .client-card-foot')].every(foot => {
-                        const actions = [...foot.querySelectorAll('button')].map(b => b.getBoundingClientRect());
-                        const bounds = foot.closest('.client-card').getBoundingClientRect();
-                        return actions.every(r => r.left >= bounds.left && r.right <= bounds.right) &&
-                            (actions[0].right <= actions[1].left || actions[0].bottom <= actions[1].top);
-                    })"""), width)
-                js("document.querySelectorAll('#overview-clients .client-card').forEach(card=>card.style.width='')")
+                for theme in ("night", "orange", "sky"):
+                    verify_overview(theme)
 
                 click('nav [data-page="codex"]')
                 click("#codex-providers .switch-enable")

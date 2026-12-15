@@ -198,11 +198,11 @@ def site_balance(store, site_id, allow_local=False, *, cancel_event=None):
             return _failure('无法读取此账号的本机加密凭据，请使用保存凭据的 Windows 账号。', 'manual_required')
     try:
         base = validate_url(site['base_url'], allow_local)
-        if site['adapter'] in chatflows.FORMATS:
-            return chatflows.balance(site, secret, allow_local=allow_local)
         if site['adapter'] == 'anyrouter-script':
             return _script_balance(site, secret)
-        if site['adapter'] == 'anyrouter' and base == anyrouter.ORIGIN and site['auth_mode'] == 'bearer':
+        if site['adapter'] in chatflows.FORMATS:
+            result = chatflows.balance(site, secret, allow_local=allow_local)
+        elif site['adapter'] == 'anyrouter' and base == anyrouter.ORIGIN and site['auth_mode'] == 'bearer':
             result = anyrouter.token_action(site, secret, cancel_event=cancel_event)
         else:
             result = _live(site, secret, base)
@@ -214,18 +214,31 @@ def site_balance(store, site_id, allow_local=False, *, cancel_event=None):
             if previous:
                 result = {**previous, 'message': result['message']}
         if result.get('status') in ('ok', 'historical') and anyrouter._amount(result.get('amount')):
-            cached = {
-                'amount': float(result['amount']),
-                'unit': str(result.get('unit') or 'USD'),
-                'checked_at': str(result.get('checked_at') or now_iso()),
-            }
-            with store.lock:
-                def _save_bal(s):
-                    for row in s.get('sites', []):
-                        if row.get('id') == site_id:
-                            row['last_balance'] = cached
-                            break
-                store.update(_save_bal)
+            return _remember_balance(store, site, result)
         return result
     except (OSError, KeyError, TypeError, ValueError):
         return _failure('无法读取此账号的余额，请核对站点配置与本机记录。')
+
+
+def _remember_balance(store, site, result):
+    """Only attach a reading to the original account, never supersede a newer observation."""
+    stamp = anyrouter._observed_at(result.get('checked_at'))
+    if not stamp or not result.get('unit'):
+        return result
+    with store.lock:
+        current = find_item(store, 'sites', site['id'])
+        if any(current.get(k) != site.get(k) for k in (
+                'updated_at', 'account_revision', 'adapter', 'base_url', 'auth_mode', 'user_id', 'login_provider')):
+            return _failure('查询期间站点账号已更改，请刷新后重新查询。')
+        previous = current.get('last_balance')
+        recorded = anyrouter._observed_at(previous.get('checked_at')) if isinstance(previous, dict) else None
+        if recorded and recorded >= stamp:
+            return result
+        cached = {k: result[k] for k in ('amount', 'unit', 'checked_at')}
+
+        def save(state):
+            row = next(item for item in state['sites'] if item['id'] == site['id'])
+            row['last_balance'] = cached
+
+        store.update(save)
+        return result

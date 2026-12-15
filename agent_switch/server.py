@@ -32,7 +32,7 @@ from .site_balance import site_balance
 from .storage import atomic_write, find_item, find_provider, local_now
 from .subagents import SubagentManager
 from .telemetry import Telemetry
-from .pricing import ANYROUTER, ANYROUTER_DEFAULT, CATALOG, VERIFIED
+from .pricing import price_catalog
 
 
 class Application:
@@ -101,6 +101,11 @@ class Application:
         self.subagents.refresh_codex_app_command()
         s = self.store.read()
         pmap = self._provider_name_map(s)
+        summary = self.telemetry.summary(provider_map=pmap)
+        model_ids = set(summary.get('by_model', ())) | set(s['settings'].get('model_prices', ()))
+        for provider in s['providers']:
+            model_ids.add(provider.get('model'))
+            model_ids.update(provider.get('extra_models') or ())
         pending_logins = [
             {'id': key, 'name': value['name'], 'target': slot,
              'message': '完成官方浏览器授权后，点击完成登录。'}
@@ -111,10 +116,11 @@ class Application:
                 'codex': self.codex.status(),
                 'codex_cli': {**self.codex_cli.status(), 'shim': self.codex_cli_shim.status()},
                 'antigravity': self.antigravity.status(),
+                'network_monitor': self.network_monitor.status(),
                 'subagent_mcp': self.mcp.integration_status(),
-                'summary': self.telemetry.summary(provider_map=pmap), 'events': self.telemetry.list_events(5),
-                'usage_sync': self.history.snapshot(), 'official_prices': {'verified': VERIFIED, 'models': CATALOG,
-                    'anyrouter': ANYROUTER_DEFAULT, 'anyrouter_source': ANYROUTER},
+                'pipeline_highlight': self.subagents.pipelines.dashboard_highlight(),
+                'summary': summary, 'events': self.telemetry.list_events(5),
+                'usage_sync': self.history.snapshot(), 'official_prices': price_catalog(model_ids),
                 'checkins': list(reversed(s['checkins'][-100:])), 'proxy_origin': self.origin,
                 'data_dir': str(self.store.root), 'checkin_running': self.checkin.lock.locked(),
                 'pending_site_logins': self.checkin.agentrouter.pending_logins() + self.browser_sessions.pending_logins(),
@@ -264,6 +270,19 @@ class Application:
 
     def save_settings(self, data):
         data = data.get('settings', data)
+        if 'appearance' in data:
+            prefs = data['appearance']
+            if not isinstance(prefs, dict) or prefs.get('theme') not in ('sky', 'night', 'orange'):
+                raise ValueError('请选择有效的界面主题。')
+            visibility = prefs.get('clients')
+            if not isinstance(visibility, dict) or len(visibility) > 64 or any(
+                not re.fullmatch(r'[a-z][a-z0-9_-]{0,47}', key) or not isinstance(value, bool)
+                for key, value in visibility.items()
+            ):
+                raise ValueError('客户端显示设置无效。')
+            appearance = {'theme': prefs['theme'], 'clients': visibility}
+            self.store.update(lambda s: s['settings'].update(appearance=appearance))
+            return {'appearance': appearance, 'message': '界面偏好已保存。'}
         if 'list_sort' in data:
             option = data['list_sort']
             scope = option.get('scope') if isinstance(option, dict) else None
@@ -305,16 +324,20 @@ class Application:
         return {'settings': settings, 'message': '设置已保存。定时签到仅在本软件运行期间执行。'}
 
     def network_status(self):
+        try:
+            entries = list_broadband_entries()
+        except OSError:
+            entries = None
         with self.store.lock:
-            status = self.network_monitor.status()
+            status = self.network_monitor.status(entries=entries)
             if self.network_settings_error:
                 status['message'] = self.network_settings_error
-        try:
-            saved, _ = list_broadband_entries()
-            status['profiles'] = list(dict.fromkeys(saved))
-        except OSError:
+                status['settings_error'] = True
+        if entries is None:
             status['profiles'] = []
             status['profiles_error'] = '无法读取 Windows 宽带连接，请检查系统拨号设置。'
+        else:
+            status['profiles'] = list(dict.fromkeys(entries[0]))
         return status
 
     def save_network_settings(self, data):
@@ -338,6 +361,8 @@ class Application:
         raise ValueError('未知的 Codex 目标客户端。')
 
     def post(self, path, data):
+        if path == '/api/network-monitor/probe':
+            return self.network_monitor.probe_once()
         if path == '/api/network-monitor/settings':
             return self.save_network_settings(data)
         if path == '/api/desktop/show':
@@ -816,7 +841,11 @@ def handler_class(app):
                         raise ValueError('请求必须是 JSON 对象。')
                     self.json(200, app.post(path, data))
                     return
-            if self.command == 'GET' and path in ('/', '/index.html', '/app.js', '/style.css', '/codex.png', '/antigravity.svg', '/devin.svg', '/browser-connect', '/browser-connect.js'):
+            if self.command == 'GET' and path in (
+                '/', '/index.html', '/app.js', '/style.css', '/appearance.css', '/filters.css',
+                '/scenery.svg', '/courier.svg', '/codex.png', '/antigravity.svg', '/devin.svg',
+                '/browser-connect', '/browser-connect.js',
+            ):
                 filename = 'index.html' if path == '/' else 'browser-connect.html' if path == '/browser-connect' else path[1:]
                 file = Path(__file__).parent.parent / 'web' / filename
                 content = file.read_bytes()

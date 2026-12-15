@@ -18,6 +18,7 @@
   const pendingLogins = new Map();
   const pendingSiteLogins = new Map();
   const siteBalances = new Map();
+  let balanceBatch = null;
   const chatflowsChromeLabel = "已登录的 Chrome（Linux DO）";
   const anyRouterOrigin = "https://anyrouter.top";
   const sitePresets = {
@@ -35,7 +36,8 @@
   const providerModelSaves = new Map();
   // These POST endpoints do not change the state returned by /api/state.
   const readOnlyPosts = new Set([
-    "/api/providers/models", "/api/antigravity/last-request", "/api/sites/balance",
+    "/api/network-monitor/probe",
+    "/api/providers/models", "/api/antigravity/last-request",
     "/api/codex/plan", "/api/codex-cli/plan",
   ]);
   let currentPage = "overview";
@@ -43,12 +45,16 @@
   let refreshing = false;
   let refreshQueued = false;
   let refreshQueuedSilent = true;
+  let reconnectTimer = null;
+  let reconnectDelay = 0;
+  let sessionExpired = false;
   let stateMutationGen = 0;
   let activeModalSeq = 0;
   let renderOpenModelList = null;
   let scheduleDirty = false;
   let networkMonitorDirty = false;
   let networkMonitorRequest = 0;
+  let networkMonitorTimer = null;
   let token = "";
   let lastError = "";
   let localCheckinRunning = false;
@@ -68,7 +74,6 @@
   let usageDebounce = null;
   const usageFilterNames = { model: "模型", provider: "供应商", source: "来源", status: "状态" };
   const usageSelections = { model: new Map(), provider: new Map(), source: new Map(), status: new Map() };
-  const renderedUsageChoices = new WeakMap();
   const nativePathKinds = new Set(["codex_log", "antigravity_log", "anyrouter_script", "antigravity_executable"]);
 
   // The bridge is usable only after the host announces that its API is ready.
@@ -81,11 +86,10 @@
       desktopReady = true;
       document.body.classList.add("is-desktop");
       $$(".native-control").forEach((node) => { node.hidden = false; });
-      $("#environment-label").textContent = "桌面应用";
       $("#runtime-footer").textContent = info.close_to_tray ? "关闭窗口后保留托盘运行" : "本地桌面服务";
       if (!info.close_to_tray) {
-        $("#desktop-run-description").textContent = "已启用的本地代理、自动签到和宽带重拨随程序运行。";
-        $("#desktop-close-description").textContent = "当前运行方式未启用关闭到托盘；关闭窗口会退出程序。";
+        $("#desktop-panel .help-button").dataset.help = "当前未启用系统托盘。关闭窗口会退出程序，代理转发、自动签到和宽带重拨也会停止。";
+        $("#desktop-close-mode").textContent = "关闭时退出";
       }
       renderSettings();
     } catch (_) {
@@ -125,12 +129,19 @@
   function shortNumber(value) {
     if (!known(value) || !Number.isFinite(Number(value))) return "—";
     const n = Number(value);
+    if (n >= 1e9) return (n / 1e9).toLocaleString("en-US", { maximumFractionDigits: 2 }) + "B";
     if (n >= 1e6) return (n / 1e6).toLocaleString("en-US", { maximumFractionDigits: 2 }) + "M";
     if (n >= 1e4) return (n / 1e3).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "K";
     return number(n);
   }
   function money(value, fallback = "未计价") {
     return known(value) && Number.isFinite(Number(value)) ? "$" + Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 }) : fallback;
+  }
+  function summaryCost(value) {
+    if (!known(value) || !Number.isFinite(Number(value))) return "—";
+    if (value >= 10000) return "$" + shortNumber(value);
+    if (value > 0 && value < .01) return "<$0.01";
+    return "$" + Number(value).toFixed(2);
   }
   function date(value, options) {
     if (!known(value)) return "—";
@@ -155,8 +166,77 @@
     return b;
   }
   function notice(message, kind = "") { return el("div", "notice " + kind, message); }
+  function helpButton(text, label = "说明") {
+    const control = button("?", null, "help-button");
+    control.setAttribute("aria-label", label);
+    control.dataset.help = text;
+    return control;
+  }
+
+  // One tooltip for static headings and dynamically created form fields.
+  const helpPopover = $("#help-popover");
+  let helpAnchor = null;
+  let helpTimer;
+  function hideHelp() {
+    clearTimeout(helpTimer);
+    if (!helpAnchor) return;
+    helpAnchor.removeAttribute("aria-describedby");
+    helpAnchor = null;
+    helpPopover.hidden = true;
+    helpPopover.textContent = "";
+  }
+  function showHelp(control) {
+    if (!control.dataset.help) return;
+    hideHelp();
+    helpAnchor = control;
+    // A native dialog makes everything outside of it inert.
+    (control.closest("dialog") || document.body).append(helpPopover);
+    helpPopover.textContent = control.dataset.help;
+    helpPopover.hidden = false;
+    control.setAttribute("aria-describedby", helpPopover.id);
+    positionHelp();
+  }
+  function positionHelp() {
+    if (!helpAnchor) return;
+    const rect = helpAnchor.getBoundingClientRect();
+    if (!rect.width || rect.bottom < 0 || rect.top > innerHeight) return hideHelp();
+    const { width, height } = helpPopover.getBoundingClientRect();
+    const left = Math.max(10, Math.min(rect.left - 12, innerWidth - width - 10));
+    const top = rect.bottom + height + 18 <= innerHeight ? rect.bottom + 8 : Math.max(10, rect.top - height - 8);
+    helpPopover.style.left = left + "px";
+    helpPopover.style.top = top + "px";
+  }
+  for (const type of ["pointerover", "focusin", "click"]) {
+    document.addEventListener(type, event => {
+      const control = event.target.closest(".help-button");
+      if (control) showHelp(control);
+      else if (event.target === helpPopover) clearTimeout(helpTimer);
+      else if (type !== "pointerover") hideHelp();
+    });
+  }
+  document.addEventListener("pointerout", event => {
+    if (helpAnchor && (event.target === helpAnchor || event.target === helpPopover)) {
+      clearTimeout(helpTimer);
+      helpTimer = setTimeout(hideHelp, 120);
+    }
+  });
+  document.addEventListener("focusout", event => { if (event.target === helpAnchor) hideHelp(); });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !helpAnchor) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    hideHelp();
+  }, true);
+  // A scroll event can arrive after a field has already scrolled into view and gained focus.
+  document.addEventListener("scroll", event => {
+    if (helpAnchor && event.target !== helpPopover) positionHelp();
+  }, true);
+  window.addEventListener("resize", hideHelp);
+  window.addEventListener("blur", hideHelp);
+
   function empty(title, subtitle, action, actionText) {
-    const box = append(el("div", "empty"), el("div", "empty-icon", "◇"), el("strong", "", title), el("p", "", subtitle));
+    const box = append(el("div", "empty"), el("strong", "", title));
+    if (subtitle) box.append(el("p", "", subtitle));
     if (action) box.append(button(actionText || "开始设置", action));
     return box;
   }
@@ -192,12 +272,16 @@
       });
       const type = response.headers.get("content-type") || "";
       const result = type.includes("application/json") ? await response.json() : null;
-      if (!response.ok) throw new Error(result?.error || (response.status === 401 || response.status === 403 ? "连接令牌无效或已过期，请重新打开启动程序提供的地址。" : `请求失败（HTTP ${response.status}）。`));
+      if (!response.ok) {
+        const expired = response.status === 401 || response.status === 403;
+        const message = result?.error || (expired ? "连接令牌无效或已过期，请重新打开启动程序提供的地址。" : `请求失败（HTTP ${response.status}）。`);
+        throw Object.assign(new Error(message), { expired, transient: response.status >= 500 || response.status === 408 });
+      }
       if (result?.error) throw new Error(result.error);
       return result || {};
     } catch (error) {
-      if (error.name === "AbortError") throw new Error("等待操作结果超时。服务器可能仍在处理，请先刷新记录，避免重复提交。");
-      if (error instanceof TypeError) throw new Error("无法连接本地服务。请确认 Agent Switch 仍在运行。");
+      if (error.name === "AbortError") throw Object.assign(new Error("等待操作结果超时。服务器可能仍在处理，请先刷新记录，避免重复提交。"), { transient: true });
+      if (error instanceof TypeError) throw Object.assign(new Error("无法连接本地服务。请确认 Agent Switch 仍在运行。"), { transient: true });
       throw error;
     } finally {
       clearTimeout(timer);
@@ -219,13 +303,29 @@
     }
   }
 
-  function connection(ok, message) {
+  function connection(ok, error) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    sessionExpired = !ok && (!token || !!error.expired);
     const indicator = $("#connection");
     indicator.className = "connection " + (ok ? "" : "error");
-    $("span", indicator).textContent = ok ? "本地已连接" : "连接中断";
+    $("span", indicator).textContent = ok ? "本地已连接" : sessionExpired ? "会话失效" : "本地连接中断";
     const errorBox = $("#connection-error");
     errorBox.hidden = ok;
-    if (!ok) errorBox.textContent = message;
+    if (ok) {
+      reconnectDelay = 0;
+      return;
+    }
+    renderNetworkShortcut();
+    errorBox.textContent = error.message;
+    if (sessionExpired || !error.transient) return;
+    reconnectDelay = Math.min(15, reconnectDelay ? reconnectDelay * 2 : 2);
+    errorBox.append(` ${reconnectDelay} 秒后自动重连。`, button("立即重连", () => refresh({ silent: true }), "button compact"));
+    // Only retry reading local state. In-flight actions may have already reached the server.
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!document.hidden) refresh({ silent: true });
+    }, reconnectDelay * 1000);
   }
 
   function queueRefresh(silent) {
@@ -239,6 +339,8 @@
       return;
     }
     refreshing = true;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     const generation = stateMutationGen;
     if (currentPage === "settings") loadNetworkMonitor();
     try {
@@ -248,6 +350,8 @@
         return;
       }
       Object.assign(state, data);
+      appearanceReady = true;
+      if (currentPage !== "settings") renderNetworkShortcut(data.network_monitor);
       if (Array.isArray(data.pending_logins)) {
         const activeLoginIds = new Set(data.pending_logins.map((login) => login.id));
         for (const id of pendingLogins.keys()) if (!activeLoginIds.has(id)) pendingLogins.delete(id);
@@ -258,7 +362,7 @@
         for (const id of pendingSiteLogins.keys()) if (!activeLoginIds.has(id)) pendingSiteLogins.delete(id);
         data.pending_site_logins.forEach((login) => { if (login.id) pendingSiteLogins.set(login.id, login); });
       }
-      for (const login of [...pendingSiteLogins.values()].filter((item) => item.ready && item.source !== "chrome")) {
+      for (const login of [...pendingSiteLogins.values()].filter((item) => !reconnectDelay && item.ready && item.source !== "chrome")) {
         try { await finishSiteLogin(login); }
         catch (error) {
           pendingSiteLogins.delete(login.id);
@@ -276,8 +380,9 @@
       render();
       $("#last-update").textContent = "最近同步 " + date(Date.now(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
       $("#sidebar-version").textContent = state.version ? "v" + state.version : "本地服务";
+      $("#settings-version").textContent = state.version ? "Agent Switch v" + state.version : "";
     } catch (error) {
-      connection(false, error.message);
+      connection(false, error);
       if (!silent && error.message !== lastError) showError(error);
       lastError = error.message;
     } finally {
@@ -291,31 +396,169 @@
     }
   }
 
-  function expandCodexMenu(expanded) {
-    $("#codex-menu").setAttribute("aria-expanded", String(expanded));
-    $("#codex-submenu").hidden = !expanded;
+  // The same registry drives navigation, visibility, overview and MCP settings.
+  const clients = [
+    { key: "codex", page: "codex", title: "Codex App", logo: "/codex.png", subtitle: "写入 ~/.codex/config.toml", vendor: "openai", glyph: "◎" },
+    { key: "codex_cli", page: "codex-cli", title: "Codex CLI", logo: "/codex.png", subtitle: "写入 ~/.codex-cli/config.toml", source: "codex" },
+    { key: "antigravity", page: "antigravity", title: "Antigravity", logo: "/antigravity.svg", subtitle: "写入 ~/.gemini/config/mcp_config.json", vendor: "gemini", glyph: "✦" },
+  ];
+  const iconPaths = {
+    overview: "M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z",
+    subagents: "M9 2h6v6H9zM2 16h6v6H2zM16 16h6v6h-6zM5 16v-4h14v4M12 8v4",
+    usage: "M3 3v18h18M7 15l5-6 4 3 5-7",
+    codex_cli: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM6 9l3 3-3 3m6 0h5",
+    checkin: "M3 5h18v16H3zM7 3v4m10-4v4M3 10h18M8 15l3 3 5-5",
+    "checkin-auto": "M12 3a9 9 0 1 1-7 3.3M2 3v5h5m5-1v6l3 2",
+    settings: "M3 7h5m4 0h9M3 17h9m4 0h5M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M16 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"
+  };
+  let appearanceReady = false;
+  let appearanceSaving = false;
+  const visibleClient = item => state.settings.appearance?.clients?.[item.key] ?? true;
+  function menuIcon(key, logo) {
+    if (!iconPaths[key]) {
+      const img = el("img", "nav-icon product-icon");
+      img.src = logo;
+      img.alt = "";
+      return img;
+    }
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("class", "nav-icon menu-icon");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", iconPaths[key]);
+    return append(svg, path);
   }
-
-  function expandCheckinMenu(expanded) {
-    $("#checkin-menu").setAttribute("aria-expanded", String(expanded));
-    $("#checkin-submenu").hidden = !expanded;
+  function updateNavigation() {
+    const pipeline = currentPage === "subagents" && !$("#sa-pipeline-pane").hidden;
+    const mcp = currentPage === "subagents" && !$("#sa-mcp-pane").hidden;
+    for (const nav of $$("nav [data-page]")) {
+      const active = nav.dataset.page === currentPage;
+      nav.classList.toggle("active", active);
+      if (active) nav.setAttribute("aria-current", "page"); else nav.removeAttribute("aria-current");
+    }
+    const breadcrumb = $("#breadcrumb-current");
+    breadcrumb.textContent = pipeline ? "科研流水线" : mcp ? "客户端接入" : pageNames[currentPage];
+    breadcrumb.hidden = $("#title-" + currentPage)?.firstChild?.textContent === breadcrumb.textContent;
+    for (const group of $$("nav .nav-group")) {
+      $(".nav-trigger", group).classList.toggle("active", !!$(".nav-item.active", group));
+    }
   }
-
+  function closeNavMenus() {
+    for (const trigger of $$("nav .nav-trigger")) trigger.setAttribute("aria-expanded", "false");
+  }
+  function initAppearance() {
+    function group(key, name) {
+      const trigger = button(name + " ﹀", () => {
+        const open = trigger.getAttribute("aria-expanded") === "false";
+        closeNavMenus();
+        trigger.setAttribute("aria-expanded", String(open));
+      }, "nav-trigger");
+      trigger.setAttribute("aria-expanded", "false");
+      const list = el("div", "nav-entries");
+      const block = append(el("div", "nav-group"), trigger, el("div", "nav-label", name), list);
+      block.id = "nav-" + key;
+      $("nav").append(block);
+      return list;
+    }
+    function link(parent, page, title, short, item) {
+      const node = button(null, () => navigate(page), "nav-item");
+      node.title = title;
+      node.dataset.page = page;
+      node.setAttribute("aria-label", title);
+      if (["codex", "checkin"].includes(page)) node.id = page + "-menu";
+      append(node, menuIcon(item?.key || page, item?.logo), el("span", "full-name", title), el("span", "short-name", short || title));
+      parent.append(node);
+    }
+    const nav = $("nav");
+    link(nav, "overview", "总览");
+    link(nav, "subagents", "Subagent 调度", "调度");
+    link(nav, "usage", "调用明细", "调用");
+    const clientMenu = group("clients", "客户端");
+    for (const item of clients) {
+      link(clientMenu, item.page, item.title, ({codex: "App", codex_cli: "CLI", antigravity: "AGY"})[item.key], item);
+      const input = el("input");
+      input.type = "checkbox";
+      input.name = item.key;
+      input.addEventListener("change", () => saveAppearance({clients: {
+        ...state.settings.appearance?.clients, [item.key]: input.checked,
+      }}));
+      const info = el("b", "", item.title);
+      $("#client-options").append(append(el("label"), menuIcon(item.key, item.logo), info, input));
+    }
+    const sites = group("sites", "公益签到");
+    link(sites, "checkin", "站点管理", "站点");
+    link(sites, "checkin-auto", "自动签到", "自动");
+    link(nav, "settings", "设置与恢复", "设置");
+    for (const choice of $$("[data-choice]")) {
+      choice.addEventListener("click", () => saveAppearance({theme: choice.dataset.choice}));
+    }
+    document.addEventListener("click", event => { if (!event.target.closest("nav .nav-group")) closeNavMenus(); });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        $("nav .nav-trigger[aria-expanded=true]")?.focus();
+        closeNavMenus();
+      }
+    });
+    nav.addEventListener("focusout", event => { if (!event.target.closest(".nav-group")?.contains(event.relatedTarget)) closeNavMenus(); });
+    $("#overview-pipeline-link").addEventListener("click", () => navigate("pipeline"));
+    $("#manage-appearance").addEventListener("click", () => navigate("settings"));
+  }
+  function renderAppearance() {
+    const theme = state.settings.appearance?.theme;
+    document.documentElement.dataset.theme = ["night", "orange"].includes(theme) ? theme : "sky";
+    for (const choice of $$("[data-choice]")) {
+      choice.setAttribute("aria-pressed", String(choice.dataset.choice === document.documentElement.dataset.theme));
+      choice.disabled = !appearanceReady || appearanceSaving;
+    }
+    for (const item of clients) {
+      const shown = visibleClient(item);
+      const checkbox = $("#client-options input[name=" + item.key + "]");
+      checkbox.checked = shown;
+      checkbox.disabled = !appearanceReady || appearanceSaving;
+      $("nav [data-page=" + item.page + "]").hidden = !shown;
+      if (!shown && currentPage === item.page) navigate("overview");
+    }
+    $("#nav-clients").hidden = !clients.some(visibleClient);
+    updateNavigation();
+  }
+  async function saveAppearance(change) {
+    if (!appearanceReady || appearanceSaving) return;
+    const previous = state.settings.appearance;
+    const prefs = {theme: "sky", clients: {}, ...previous, ...change};
+    appearanceSaving = true;
+    const status = $("#appearance-status");
+    status.textContent = "保存中…";
+    state.settings.appearance = prefs;
+    renderAppearance();
+    try {
+      const saved = await api("/api/settings/save", {appearance: prefs}, 15000);
+      state.settings.appearance = saved.appearance;
+      status.textContent = "已保存";
+    } catch (error) {
+      state.settings.appearance = previous;
+      status.textContent = "保存失败，已恢复";
+      showError(error);
+    } finally {
+      appearanceSaving = false;
+      renderAppearance();
+      renderOverview();
+      renderCodex();
+      renderAgy();
+    }
+  }
   function navigate(page) {
+    const client = clients.find(item => item.page === page);
+    if (client && !visibleClient(client)) return false;
+    const target = page === "pipeline" ? "pipeline" : "";
+    if (target) page = "subagents";
     if (typeof page !== "string" || !Object.hasOwn(pageNames, page)) return false;
+    hideHelp();
+    closeNavMenus();
     currentPage = page;
     $$(".page").forEach((section) => { section.hidden = section.id !== "page-" + page; });
-    $$("nav [data-page]").forEach((nav) => {
-      nav.classList.toggle("active", nav.dataset.page === page);
-      if (nav.dataset.page === page) nav.setAttribute("aria-current", "page"); else nav.removeAttribute("aria-current");
-    });
-    const inCodex = page === "codex" || page === "codex-cli";
-    $("#codex-menu").classList.toggle("in-section", inCodex);
-    expandCodexMenu(inCodex);
-    const inCheckin = page === "checkin" || page === "checkin-auto";
-    $("#checkin-menu").classList.toggle("in-section", inCheckin);
-    expandCheckinMenu(inCheckin);
-    $("#breadcrumb-current").textContent = pageNames[page];
+    if (page === "subagents") selectContentTab($("#sa-" + (target || "monitor") + "-tab"));
+    updateNavigation();
     document.title = pageNames[page] + " · Agent Switch";
     if (page === "overview" || page === "usage") {
       $("#" + page + "-stats").before($("#usage-time-controls"));
@@ -334,6 +577,7 @@
       disconnectSubagentStream();
       stopSubagentTicker();
     }
+    $(".main-shell").scrollTo({ top: 0 });
     $("#main").scrollTo({ top: 0 });
     window.scrollTo({ top: 0 });
     return true;
@@ -366,9 +610,13 @@
     replace(selector, rows.map(([label, value, unit, note, icon], i) => {
       const card = el("div", "stat");
       const unpriced = i === 3 && summary.requests > 0 && summary.unpriced_requests === summary.requests;
-      const main = el("div", "stat-value", unpriced ? "未计价" : i === 3 ? money(value, "—") : shortNumber(value));
+      const main = el("div", "stat-value", unpriced ? "未计价" : i === 3 ? summaryCost(value) : shortNumber(value));
+      const exact = !unpriced && known(value) ? (i === 3 ? money(value) : number(value)) : "";
+      card.title = [exact, note].filter(Boolean).join(" · ");
+      if (i === 3 && !unpriced && summary.unpriced_requests > 0) label = "估算费用（部分）";
       if (unit && !unpriced) main.append(el("span", "stat-unit", unit));
-      return append(card, append(el("div", "stat-label"), document.createTextNode(label), el("span", "stat-icon", icon)), main, el("div", "stat-note", note));
+      const breakdown = i === 0 && selector === "#overview-stats" && known(summary.successes) ? el("span", "stat-note", note) : null;
+      return append(card, append(el("div", "stat-label"), document.createTextNode(label), el("span", "stat-icon", icon)), main, breakdown);
     }));
   }
 
@@ -539,71 +787,159 @@
       "在节点池中用一张卡片展示多条线路。各线路独立保留模型、密钥、权限和启用状态，随时可以拆分。", form);
   }
 
+  function trendPointLabel(p, unit) {
+    const full = unit === "hour" ? p.period.replace("T", " ") : p.period;
+    if (!p.requests) return full + "　无调用";
+    return full + "　输入 " + (p.input_reports ? number(p.input_tokens) : "未记录")
+      + "　输出 " + (p.output_reports ? number(p.output_tokens) : "未记录")
+      + (p.partial ? "　已知合计 " : "　合计 ") + (p.input_reports || p.output_reports ? number(p.input_tokens + p.output_tokens) : "—");
+  }
+
+  function renderNightTrend(trend) {
+    const target = $("#night-trend");
+    if (!target || document.documentElement.dataset.theme !== "night") return;
+    const points = arr(trend?.buckets);
+    if (!points.length || !trend.known_fields) {
+      target.replaceChildren(el("p", "trend-message", "当前范围暂无可展示的 Token 记录"));
+      return;
+    }
+    const svg = (name, attrs) => {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      return node;
+    };
+    const graph = svg("svg", { viewBox: "0 0 600 150", preserveAspectRatio: "none", role: "group", "aria-label": "已知输入和输出 Token 趋势" });
+    const max = Math.max(1, ...points.map(p => Math.max(p.input_tokens, p.output_tokens)));
+    const step = 600 / points.length;
+    const x = i => step * (i + 0.5);
+    const y = n => 148 - (144 * n / max);
+    const axis = el("div", "night-axis");
+    for (const f of [1, .5, 0]) {
+      graph.append(svg("line", { x1: 0, x2: 600, y1: y(max * f), y2: y(max * f), class: "trend-gridline" }));
+      axis.append(el("span", "", shortNumber(Math.round(max * f))));
+    }
+    for (const type of ["input", "output"]) {
+      const coords = points.map((p, i) => x(i) + "," + y(p[type + "_tokens"]));
+      const fill = svg("linearGradient", {id: "area-" + type, x2: "0%", y2: "100%"});
+      for (const [offset, opacity] of [[0, .28], [1, .01]]) {
+        fill.append(svg("stop", {offset, "stop-opacity": opacity, "stop-color": "currentColor"}));
+      }
+      const series = svg("g", {class: "series-" + type});
+      append(series, fill, svg("polygon", {points: [x(0) + ",148", ...coords, x(coords.length - 1) + ",148"].join(" "), fill: "url(#area-" + type + ")"}),
+        svg("polyline", {points: coords.join(" "), stroke: "currentColor", fill: "none", "stroke-width": 2, "stroke-linejoin": "round"}));
+      points.forEach((p, i) => series.append(svg("circle", { cx: x(i), cy: y(p[type + "_tokens"]), r: i === points.length - 1 ? 3.6 : 1.8, fill: "currentColor" })));
+      graph.append(series);
+    }
+    const readout = el("div", "night-readout");
+    const reset = () => {
+      const fmt = p => trend.unit === "hour" ? p.period.slice(11, 16) : p.period;
+      readout.replaceChildren(...[...new Set([0, Math.floor(points.length / 2), points.length - 1])].map(i => el("span", "", fmt(points[i]))));
+    };
+    reset();
+    points.forEach((p, i) => {
+      const label = trendPointLabel(p, trend.unit);
+      const hit = svg("rect", { x: i * step, width: step, height: 150, fill: "transparent", tabindex: 0, "aria-label": label });
+      hit.onmouseenter = hit.onfocus = () => { readout.textContent = label; };
+      hit.onmouseleave = hit.onblur = reset;
+      graph.append(hit);
+    });
+    target.replaceChildren(axis, graph, readout);
+  }
+
   async function renderOverviewUsage(clear = false) {
     if (currentPage !== "overview") return;
     const request = ++overviewUsageRequest;
     const bounds = usageTimeBounds();
-    if (!bounds && !usageSelections.model.size && !usageSelections.provider.size) {
+    const night = document.documentElement.dataset.theme === "night";
+    const filtered = bounds || Object.values(usageSelections).some((selection) => selection.size);
+    if (!filtered && !night) {
       renderStats("#overview-stats");
+      renderNightTrend(null);
       replace("#overview-events", eventTable(state.events.slice(0, 5), true));
       return;
     }
     if (bounds?.error || !token) {
       renderStats("#overview-stats", {});
+      renderNightTrend(null);
       replace("#overview-events", notice(bounds?.error || "等待连接本地服务。"));
       return;
     }
     if (clear) {
       renderStats("#overview-stats", {});
+      renderNightTrend(null);
       replace("#overview-events", notice("正在查询调用记录…"));
     }
     try {
       const params = new URLSearchParams({ ...bounds, size: "5" });
-      appendUsageSelections(params, ["model", "provider"]);
+      appendUsageSelections(params);
+      if (night) params.set("trend_zone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
       const result = await api("/api/usage/events?" + params, undefined, 20000);
       if (request !== overviewUsageRequest || currentPage !== "overview") return;
-      renderStats("#overview-stats", result.summary);
-      replace("#overview-events", result.events.length ? eventTable(result.events, true) : empty("没有匹配的调用", "请调整时间范围、模型或供应商。"));
+      renderStats("#overview-stats", result.summary || (filtered ? {} : state.summary));
+      renderNightTrend(result.trend || null);
+      replace("#overview-events", result.events.length ? eventTable(result.events, true) : empty("没有匹配的调用"));
     } catch (error) {
       if (request !== overviewUsageRequest || currentPage !== "overview") return;
       renderStats("#overview-stats", {});
+      renderNightTrend(null);
       replace("#overview-events", empty("无法读取调用记录", error.message, () => renderOverviewUsage(true), "重试"));
     }
   }
 
   function renderOverview() {
     renderOverviewUsage();
-    const codex = state.codex;
-    const codexCli = state.codex_cli || {};
-    const agy = state.antigravity;
-    const gateway = agy.desktop?.gateway || {};
-    const agyProvider = gateway.mode === "provider" ? providersFor("antigravity").find((provider) => provider.id === gateway.provider_id) : null;
-    const agyConnection = agyDesktopConnection(gateway);
-    const cliSummary = codexCli.shim?.enabled
-      ? `${codexConnection(codexCli)}${codexCli.model ? " · " + codexCli.model : ""}`
-      : "跟随默认目录";
-    const clientCards = [
-      { title: "Codex", subtitle: "OpenAI · App 与独立 CLI", logo: "/codex.png", ready: ["official", "api"].includes(codex.auth_mode) || ["official", "api"].includes(codexCli.auth_mode), status: codex.auth_mode === "official" ? "App 官方登录" : codex.auth_mode === "api" ? "App 服务商模式" : "未识别登录方式", left: ["App 模式", `${codexConnection(codex)}${codex.model ? " · " + codex.model : ""}`], right: ["CLI 终端模式", cliSummary], count: `${state.codex_accounts.length} 个账号 · ${providersFor("codex").length} 个服务商`, page: "codex" },
-      { title: "Antigravity", subtitle: "Google · 账号与 API", logo: "/antigravity.svg", ready: gateway.mode === "provider" && gateway.configured || !!agy.credential?.compatible, status: gateway.mode === "provider" && gateway.configured ? "已配置桌面 API" : agy.credential?.compatible ? "已识别官方账号" : agy.cli?.installed || agy.desktop?.installed ? "已检测客户端" : "未检测客户端", left: agyProvider ? ["桌面模型（配置）", agyProvider.model] : ["官方账号", agy.credential?.email || (agy.credential?.available ? "凭据格式待适配" : "未读取")], right: ["桌面连接", agyConnection], count: `${state.antigravity_accounts.length} 个账号 · ${providersFor("antigravity").length} 个服务商`, page: "antigravity" },
-    ];
-    replace("#overview-clients", clientCards.map((item) => {
+    const cards = clients.filter(visibleClient).map(item => {
+      const key = item.key;
+      const client = item.source || key;
+      const agy = client === "antigravity";
+      const status = state[key] || {};
+      const gateway = status.desktop?.gateway || {};
+      const providers = providersFor(client);
+      const selected = providers.find(p => p.id === (agy ? gateway.provider_id : activeId(key)));
+      const accounts = agy ? state.antigravity_accounts : state.codex_accounts;
+      const count = accounts.length + " 个账号 · " + providers.length + " 个服务商";
+      let mode, summary;
+      if (agy) {
+        mode = agyDesktopConnection(gateway);
+        summary = gateway.mode === "provider" ? selected?.model || "待检查配置" : status.credential?.email || "尚未识别账号";
+      } else {
+        mode = key === "codex_cli" && !status.shim?.enabled ? "跟随默认目录" : codexConnection(status);
+        summary = [selected?.name, status.model].filter(Boolean).join(" · ") || "尚未识别模型";
+      }
       const card = el("article", "client-card");
-      const logo = el("img", "client-logo");
-      logo.src = item.logo;
-      logo.alt = "";
-      const head = append(el("div", "client-card-head"), logo, append(el("div"), el("h2", "", item.title), el("p", "", item.subtitle)), tag(item.status, item.ready ? "good" : "neutral"));
-      const info = append(el("div", "client-info"), ...[item.left, item.right].map(([label, value]) => append(el("div"), el("small", "", label), el("strong", "", display(value, "未配置")))));
-      const addProvider = button("添加服务商", () => providerDialog(item.page), "button compact");
-      addProvider.setAttribute("aria-label", "添加 " + item.title + " 服务商");
-      const actions = append(el("div", "heading-actions"), addProvider, button("管理配置 ↗", () => navigate(item.page), "button subtle compact"));
-      const foot = append(el("div", "client-card-foot"), el("span", "", item.count), actions);
-      return append(card, head, info, foot);
-    }));
-    const checkins = state.checkins.slice(0, 4);
+      card.dataset.client = key;
+      const name = append(button(null, () => navigate(item.page), "client-link"),
+        menuIcon(key, item.logo), el("h2", "", item.title), el("span", "goto", "↗"));
+      name.title = "管理 " + item.title + " · " + count;
+      const text = el("div", "client-summary", summary);
+      text.title = summary;
+      const route = el("span", "client-route", mode);
+      route.title = mode;
+      const add = button("＋", () => providerDialog(client), "client-add");
+      add.title = "添加 " + item.title + " 服务商";
+      add.setAttribute("aria-label", add.title);
+      const foot = append(el("div", "client-card-foot"), route, add);
+      return append(card, name, text, foot);
+    });
+    replace("#overview-clients", cards.length ? cards : button("选择要显示的客户端", () => navigate("settings"), "button"));
+    const pipe = state.pipeline_highlight;
+    if (pipe) {
+      const [label, tone] = saPipelineStatusMeta[pipe.status] || [pipe.status, "neutral"];
+      const meter = el("div", "pipeline-meter");
+      for (const status of arr(pipe.stages)) meter.append(el("i", status));
+      replace("#project-summary", append(el("div", "project-name"), el("strong", "", pipe.title), tag(label, tone)),
+        meter, pipe.current_action && el("div", "project-action", pipe.current_action));
+    } else {
+      replace("#project-summary", el("div", "project-action", "暂无运行记录"));
+    }
+    const checkins = state.checkins.slice(0, 2);
     replace("#overview-checkins", checkins.length ? checkins.map((record) => {
       const status = checkinStatus(record);
-      return append(el("div", "checkin-row"), el("div", "checkin-avatar", (record.site_name || "S").slice(0, 1).toUpperCase()), append(el("div"), el("h3", "", record.site_name || "站点账号"), el("p", "", `${record.day || date(record.timestamp)} · ${record.message || status[0]}`)), tag(status[0], status[1]));
-    }) : empty("尚无签到记录", "添加站点账号后，可以手动签到或启用每日检查。", () => navigate("checkin"), "添加站点"));
+      const row = append(el("div", "checkin-row"), el("div", "checkin-avatar", (record.site_name || "S").slice(0, 1).toUpperCase()),
+        el("h3", "", record.site_name || "站点账号"), tag(status[0], status[1]));
+      row.title = [record.day || date(record.timestamp), record.message].filter(Boolean).join(" · ");
+      return row;
+    }) : empty("尚无签到记录"));
   }
 
   function renderCodexSurface(slot) {
@@ -624,12 +960,10 @@
     replace("#" + prefix + "-warnings", status.error && notice(status.error, "danger"));
     $("#" + prefix + "-accounts-count").textContent = state.codex_accounts.length;
     $("#" + prefix + "-providers-count").textContent = providers.length;
-    replace("#" + prefix + "-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, slot)) : empty("尚未保存官方账号", "官方账号池在 Codex App 与 Codex CLI 间共用，保存一次即可分别选用。", () => nameDialog(isCli ? "codex-cli-save" : "codex-save"), isCli ? "保存当前 CLI 账号" : "保存当前账号"));
+    replace("#" + prefix + "-accounts", state.codex_accounts.length ? state.codex_accounts.map((account) => accountCard(account, slot)) : empty("尚未保存官方账号", "", () => nameDialog(isCli ? "codex-cli-save" : "codex-save"), isCli ? "保存当前 CLI 账号" : "保存当前账号"));
     const route = $("#" + prefix + "-route");
     if (!route.disabled) route.value = proxyEnabled ? "proxy" : "direct";
-    const entries = groupedProviders(providers, slot);
-    const renderProvider = p => providerCard(p, slot);
-    replace("#" + prefix + "-providers", providers.length ? entries.map(p => p.group ? providerGroupCard(p, slot, renderProvider) : renderProvider(p)) : empty("尚未添加 API 服务商", "填写兼容 Responses API 的地址、模型和密钥。", () => providerDialog("codex"), "添加服务商"));
+    renderProviderList("#" + prefix + "-providers", providers, slot, activeId(slot));
     const group = status.connection === "aggregation" ? state.active?.[slot] : null;
     if (group) {
       const list = el("div", "switch-list");
@@ -643,10 +977,9 @@
           el("span", "switch-secondary", routes.length + " 个模型"));
         list.append(row);
       }
-      const hintText = isCli ? "新打开终端输入 codex 后，可在模型选择器中切换以上模型。" : "重启 Codex App 后，可在模型选择器中切换以上模型。";
-      replace("#" + prefix + "-aggregation-status", list.childElementCount ? [list, el("p", "switch-hint", hintText)] : empty("聚合中没有可用的 Codex 服务商", "请重新配置聚合成员。"));
+      replace("#" + prefix + "-aggregation-status", list.childElementCount ? list : empty("聚合中没有可用的 Codex 服务商"));
     } else {
-      replace("#" + prefix + "-aggregation-status", empty("尚未启用聚合", "选择多家 Responses 服务商，将它们的模型加入同一个模型选择器。"));
+      replace("#" + prefix + "-aggregation-status", empty("尚未启用聚合"));
     }
     $("#" + prefix + "-aggregation-config").disabled = !providers.some((provider) => provider.has_key);
     if (isCli) {
@@ -654,11 +987,9 @@
       const enabled = !!shim.enabled;
       const copy = append(
         el("div", "codex-cli-shim-copy"),
-        tag(enabled ? "终端 codex · 独立目录已接管" : "终端 codex · 默认目录", enabled ? "good" : "neutral"),
-        el("span", "", enabled
-          ? `终端直接输入 codex 自动使用 ${display(shim.cli_home || status.home, "~/.codex-cli")}，Codex App 继续保持 ~/.codex 不变。`
-          : "当前终端输入 codex 仍读取默认 ~/.codex；启用服务商时会自动开启接管，也可手动切换。"),
+        tag(enabled ? "终端 codex · 独立目录" : "终端 codex · 默认目录", enabled ? "good" : "neutral"),
       );
+      copy.title = enabled ? display(shim.cli_home || status.home, "~/.codex-cli") : "~/.codex";
       const toggle = button(enabled ? "恢复默认目录" : "启用终端接管", (_, b) => busy(b, async () => {
         const res = await api("/api/codex-cli/shim", { enable: !enabled });
         toast(res.message);
@@ -695,7 +1026,7 @@
       const list = el("ul", "aggregation-preview");
       plan.models.forEach((m) => list.append(el("li", "", m.model + " · " + m.name)));
       append(confirm.form, list, ...plan.warnings.map((w) => notice(w)), confirm.footer);
-      openModal("确认启用 " + targetName + " 模型聚合", "下列模型将出现在 " + targetName + " 模型选择器中。", confirm.form);
+      openModal("确认启用 " + targetName + " 模型聚合", "", confirm.form);
     });
     const defaultField = field("默认服务商", "default_id", { options: [], required: true });
     const select = $("select", defaultField);
@@ -716,12 +1047,12 @@
       $("button[type=submit]", footer).disabled = !members.length;
     }
     updateDefault();
-    append(form, ...choices.map((x) => x.row), defaultField, notice("未带聚合前缀的请求由默认服务商处理。启用后需保持 Agent Switch 运行。切换到单个服务商或官方账号即可退出聚合。"), footer);
-    openModal("配置 " + targetName + " 模型聚合", "勾选要使用的服务商。各家的额外模型可在服务商编辑页添加。", form);
+    append(form, ...choices.map((x) => x.row), defaultField, footer);
+    openModal("配置 " + targetName + " 模型聚合", "默认服务商处理未带聚合前缀的请求。聚合期间请保持 Agent Switch 运行。切换到单个服务商或官方账号即可退出。", form);
   }
 
   function switchConnection(label, entries, active, notes = []) {
-    const control = button(label, () => openModal("连接详情", "", append(el("div"), kv(entries, "key-values event-detail"), ...notes.map((note) => el("p", "switch-hint", note)))), "switch-status-button");
+    const control = button(label, () => openModal("连接详情", "", append(el("div"), kv(entries, "key-values event-detail"), ...notes.map((note) => notice(note, "warning")))), "switch-status-button");
     control.classList.toggle("connected", active);
     control.title = "查看连接详情";
     control.setAttribute("aria-label", label + "，查看连接详情");
@@ -732,7 +1063,7 @@
     const mark = el("span", "switch-mark " + kind, [...name.trim()][0]?.toUpperCase() || "·");
     mark.setAttribute("aria-hidden", "true");
     const title = append(el("div", "switch-row-title"), el("h3", "", name), badge && el("span", "switch-row-badge", badge));
-    return append(el("div", "switch-identity"), mark, append(el("div", "switch-row-copy"), title, el("p", "", subtitle)));
+    return append(el("div", "switch-identity"), mark, append(el("div", "switch-row-copy"), title, subtitle && subtitle !== name && el("p", "", subtitle)));
   }
 
   function accountCard(account, client) {
@@ -743,9 +1074,10 @@
     const badge = active ? "使用中" : otherActive ? (otherSlot === "codex_cli" ? "CLI 使用中" : "App 使用中") : "";
     const card = el("article", "account-card switch-row" + (active ? " is-active" : ""));
     card.dataset.rowId = account.id;
-    const identity = switchIdentity(account.name || "未命名账号", account.email || account.account_id || "已保存的本地登录态", badge, isCodex ? "codex" : client);
+    const identity = switchIdentity(account.name || "未命名账号", account.email || account.account_id, badge, isCodex ? "codex" : client);
     const saved = account.saved_at || account.created_at || account.updated_at;
-    const meta = el("span", "switch-secondary", saved ? "保存于 " + date(saved) : "本机加密保存");
+    const meta = el("span", "switch-secondary", saved ? date(saved) : "");
+    if (saved) meta.title = "账号保存时间";
     const activate = button("切换账号", (_, b) => isCodex ? busy(b, () => switchCodex("official", account.id, client), "切换中") : confirmAgySwitch(account), "button switch-enable");
     return append(card, append(el("div", "switch-row-line"), identity, meta, append(el("div", "card-actions"), activate)));
   }
@@ -756,6 +1088,62 @@
       return provider ? "API · " + provider.name : "Agent Switch API";
     }
     return ({ official: "官方 Google 登录", external: "外部网关配置", unknown: "配置待检查" })[gateway.mode] || "等待读取";
+  }
+
+  const inspectedProvider = new Map();
+  function renderProviderList(selector, providers, slot, active) {
+    const root = $(selector);
+    const isAgy = slot === "antigravity";
+    const theme = document.documentElement.dataset.theme;
+    root.classList.add("provider-list");
+    root.classList.remove("with-inspector");
+    if (!providers.length) {
+      root.replaceChildren(empty("尚未添加 API 服务商", "",
+        () => providerDialog(isAgy ? "antigravity" : "codex"), "添加服务商"));
+      return;
+    }
+    const entries = groupedProviders(providers, slot);
+    const current = providers.find(p => p.id === active);
+    const row = p => providerCard(p, slot);
+    if (theme === "orange") {
+      const selected = providers.find(p => p.id === inspectedProvider.get(slot)) || current || providers[0];
+      const list = el("div", "provider-picker");
+      const inspector = el("section", "provider-inspector");
+      function inspect(provider) {
+        inspectedProvider.set(slot, provider.id);
+        for (const option of $$(".provider-choice", list)) {
+          option.setAttribute("aria-pressed", String(option.dataset.provider === provider.id));
+        }
+        const card = row(provider);
+        const details = $(".switch-row-details", card);
+        details.hidden = false;
+        $(".switch-more", card).remove();
+        inspector.replaceChildren(el("h2", "", "服务商详情"), card);
+      }
+      const option = p => {
+        const pick = button(null, () => inspect(p), "provider-choice");
+        pick.dataset.provider = p.id;
+        if (p.id === active) pick.classList.add("is-active");
+        const other = !isAgy && activeId(slot === "codex" ? "codex_cli" : "codex") === p.id;
+        const badge = p.id === active ? "使用中" : other ? (slot === "codex" ? "CLI 使用中" : "App 使用中") : "";
+        pick.title = p.base_url;
+        return append(pick, switchIdentity(p.name, "", badge, p.protocol), el("span", "", "›"));
+      };
+      list.append(...entries.map(p => p.group ? providerGroupCard(p, slot, option) : option(p)));
+      root.classList.add("with-inspector");
+      root.replaceChildren(list, inspector);
+      inspect(selected);
+      return;
+    }
+    const rows = entries.map(p => p.group ? providerGroupCard(p, slot, row) : row(p));
+    if (theme === "night" && current) {
+      const banner = el("div", "active-provider");
+      for (const [label, value] of [["当前服务商", current.name], ["默认模型", current.model], ["思考强度", current.effort || "跟随客户端"]]) {
+        banner.append(append(el("div"), el("small", "", label), el("strong", "", value)));
+      }
+      rows.unshift(banner);
+    }
+    root.replaceChildren(...rows);
   }
 
   function providerCard(provider, codexSlot = "codex") {
@@ -772,10 +1160,11 @@
     const badge = active ? (client === "antigravity" && gateway.stale ? "配置待更新" : "使用中") : member ? (group.default_id === provider.id ? "聚合默认" : "聚合成员") : otherActive ? (otherSlot === "codex_cli" ? "CLI 使用中" : "App 使用中") : "";
     const card = el("article", "provider-card switch-row" + (active ? " is-active" : ""));
     card.dataset.rowId = provider.id;
-    const identity = switchIdentity(provider.name, provider.base_url, badge, provider.protocol);
+    const identity = switchIdentity(provider.name, "", badge, provider.protocol);
+    identity.title = provider.base_url;
     const models = [...new Set([provider.model, ...arr(provider.extra_models)].filter(known))];
-    const meta = append(el("div", "switch-row-meta"), el("strong", "", provider.model), el("span", "", protocolLabel + (models.length > 1 ? " · " + models.length + " 个模型" : "")));
-    const facts = [["模型", models.join("、")], ["思考强度", provider.effort || "使用客户端参数"], ["API 密钥", provider.has_key ? "已加密保存" : "未配置"]];
+    const meta = append(el("div", "switch-row-meta"), el("strong", "", provider.model));
+    const facts = [["API 地址", provider.base_url], ["协议", protocolLabel], ["模型", models.join("、")], ["思考强度", provider.effort || "使用客户端参数"], ["API 密钥", provider.has_key ? "已加密保存" : "未配置"]];
     if (provider.protocol === "gemini" && provider.antigravity_model) facts.push(["CLI 模型显示名", provider.antigravity_model]);
     const prices = provider.prices || {};
     if ([prices.input, prices.cached_input, prices.output].some(known)) facts.push(["单价 / 百万 Token", `输入 ${money(prices.input, "未设置")} · 缓存 ${money(prices.cached_input, "未设置")} · 输出 ${money(prices.output, "未设置")}`]);
@@ -826,7 +1215,6 @@
 
   function providerModelsDialog(provider, models) {
     const currentProvider = () => state.providers.find((item) => item.id === provider.id);
-    const clientName = clientLabels[provider.client] || pageNames[provider.client] || provider.client;
     const wrap = el("div", "sa-models-modal");
     const search = el("input", "sa-models-search");
     search.type = "search";
@@ -909,8 +1297,8 @@
     search.addEventListener("input", renderList);
     renderList();
     const footer = append(el("div", "form-footer"), button("关闭", closeModal, "button primary"));
-    append(wrap, notice(`已从「${provider.name}」获取到 ${models.length} 个可用模型（仅本次手动触发，不会自动请求）。可直接设为默认模型，或加入该服务商的候选模型列表。`), search, list, footer);
-    openModal("可用模型列表 · " + provider.name, `${provider.protocol === "gemini" ? "Gemini /v1beta/models" : "OpenAI /v1/models"} 实时查询结果（${clientName}）`, wrap);
+    append(wrap, search, list, footer);
+    openModal("可用模型列表 · " + provider.name, "", wrap);
     renderOpenModelList = renderList;
   }
 
@@ -941,7 +1329,7 @@
       else message = errors[event.error_code] || (event.status === "success" ? "代理已收到完整响应。" : "此次请求未成功完成。请在「调用明细」查看错误代码。");
     }
     append(content, kv(details, "key-values event-detail"), notice(message, event?.status === "success" ? "success" : "warning"));
-    openModal("最近转发诊断", "读取此服务商和配置模型的本地调用记录。", content);
+    openModal("最近转发诊断", "", content);
   }
 
   function renderAgy() {
@@ -972,11 +1360,10 @@
     const diagnostic = activeProvider && gateway.proxy_enabled ? button("最近转发诊断", () => inspectAgyRequest(activeProvider), "button switch-diagnose") : null;
     replace("#agy-status", connection, diagnostic);
     replace("#agy-warnings", notices);
-    replace("#agy-accounts", state.antigravity_accounts.length ? state.antigravity_accounts.map((account) => accountCard(account, "antigravity")) : empty("尚未保存 Google 账号", "在 Antigravity 中完成官方登录后，保存当前账号。", () => nameDialog("agy-save"), "保存当前账号"));
+    replace("#agy-accounts", state.antigravity_accounts.length ? state.antigravity_accounts.map((account) => accountCard(account, "antigravity")) : empty("尚未保存 Google 账号", "", () => nameDialog("agy-save"), "保存当前账号"));
     $("#agy-accounts-count").textContent = state.antigravity_accounts.length;
     $("#agy-providers-count").textContent = providers.length;
-    replace("#agy-providers", providers.length ? groupedProviders(providers, "antigravity").map(p =>
-      p.group ? providerGroupCard(p, "antigravity", providerCard) : providerCard(p)) : empty("尚未添加 API 服务商", "填写服务商的地址、API 密钥和精确模型 ID，再启用到桌面应用。", () => providerDialog("antigravity"), "添加服务商"));
+    renderProviderList("#agy-providers", providers, "antigravity", activeProvider?.id);
     const accountSelect = $("#agy-launch-account");
     const accountValue = accountSelect.value;
     accountSelect.replaceChildren(new Option("当前登录账号", ""), ...state.antigravity_accounts.map((account) => new Option(account.name, account.id)));
@@ -1001,18 +1388,17 @@
     $("#agy-provider-field").hidden = !providerMode;
     form.elements.provider_id.required = providerMode;
     const proxyEnabled = $("#agy-route").value === "proxy";
-    $("#agy-route-help").textContent = (proxyEnabled ? "启用后请保持 Agent Switch 运行，以转发请求并记录用量。" : "直连时 API 密钥会写入 Antigravity 本机配置。服务商要求完整模型强度后缀，或使用 AnyRouter 的 Gemini 桌面对话时，请选「本地转发」。") + "连接方式在下次启用或启动桌面服务商时生效。";
     const customExecutable = !!form.elements.executable.value.trim();
     const unsupported = !customExecutable && (providerMode ? support.provider_supported === false : support.official_supported === false);
     const missingProvider = providerMode && !form.elements.provider_id.value;
     $("button[type=submit]", form).disabled = unsupported || missingProvider;
-    let help = "首次使用官方账号时，请在客户端完成登录。";
+    let help = "";
     if (unsupported) help = support.reason || "未找到支持此方式的客户端，请填写程序路径。";
     else if (missingProvider) help = surface === "cli" ? "agy CLI 需要 Gemini 原生 API 服务商。" : "请先添加并选择 API 服务商。";
-    else if (providerMode) help = surface === "desktop" ? proxyEnabled ? "保存所选 API 连接并启动桌面应用。请先完整退出 Antigravity，并保持 Agent Switch 运行。" : "保存客户端直连配置并启动。请先完整退出 Antigravity；API 密钥会写入其本机配置。" : "通过 Gemini 原生接口启动 agy CLI；Agent Switch 需保持运行。";
-    else if (surface === "desktop") help = "保存官方 Google 连接并启动。首次使用请在 Antigravity 中完成登录。";
+    else if (providerMode && surface === "desktop") help = proxyEnabled ? "请先退出 Antigravity，并保持 Agent Switch 运行。" : "请先退出 Antigravity。直连会将 API 密钥写入本机配置。";
+    else if (providerMode) help = "请保持 Agent Switch 运行。";
     $("#agy-launch-help").textContent = help;
-    $("#agy-launch-help").classList.toggle("warning-inline", unsupported || missingProvider);
+    $("#agy-launch-help").classList.toggle("warning-inline", !!help);
     const configureUnsupported = desktop.installed && desktop.config_supported === false && !customExecutable;
     $$("[data-agy-configure]").forEach((node) => {
       node.disabled = configureUnsupported;
@@ -1053,33 +1439,90 @@
   }
 
   function balanceAccount(site) {
-    return JSON.stringify([site.adapter, site.base_url, site.auth_mode, site.user_id, site.login_provider, site.oauth_session_verified_at, site.updated_at]);
+    return JSON.stringify([site.adapter, site.base_url, site.auth_mode, site.user_id, site.login_provider, site.oauth_session_verified_at, site.updated_at, site.account_revision]);
+  }
+
+  function savedBalance(site) {
+    const saved = site.last_balance;
+    return Number.isFinite(saved?.amount) && saved.checked_at && saved.unit ? { ...saved, status: "historical" } : null;
+  }
+
+  function balanceReadings(balance) {
+    return (Array.isArray(balance.accounts) ? balance.accounts : [balance]).filter((item) => Number.isFinite(item?.amount));
   }
 
   async function querySiteBalance(site) {
     const account = balanceAccount(site);
     const previous = siteBalances.get(site.id);
     if (previous?.account === account && previous.status === "loading") return;
+    const prior = previous?.account === account && balanceReadings(previous).length ? previous : savedBalance(site);
     const request = { account, status: "loading" };
     siteBalances.set(site.id, request);
     renderCheckins();
     try {
       const result = await api("/api/sites/balance", { id: site.id }, isOfficialAnyRouter(site) ? anyRouterRequestTimeout : 180000);
       Object.assign(request, { status: "unavailable" }, result);
+      if (!balanceReadings(request).length) request.status = "unavailable";
     } catch (error) {
       Object.assign(request, { status: "unavailable", message: error.message });
     }
-    if (siteBalances.get(site.id) === request) renderCheckins();
+    const current = state.sites.find((item) => item.id === site.id);
+    if (siteBalances.get(site.id) !== request || !current || balanceAccount(current) !== account) return;
+    if (prior && request.status !== "ok" && (request.status !== "historical" ||
+        Date.parse(prior.checked_at) > Date.parse(request.checked_at))) {
+      const message = request.message || "本次未能取得实时余额。";
+      Object.assign(request, prior, { status: "historical", message });
+    }
+    renderCheckins();
+    return request.status;
   }
 
-  function siteBalanceResult(balance) {
+  async function queryEnabledBalances() {
+    if (balanceBatch) {
+      balanceBatch.stop = true;
+      renderCheckins();
+      return;
+    }
+    const sites = sortedList(state.sites, "sites").filter((site) => site.enabled !== false);
+    if (!sites.length) return;
+    selectContentTab($("#checkin-accounts-tab"));
+    const progress = $("#balance-progress");
+    const batch = balanceBatch = { stop: false };
+    let live = 0, historical = 0, failed = 0;
+    progress.hidden = false;
+    try {
+      // A Chrome-backed site can open a window. Keep requests serial and stop between accounts.
+      for (const [index, site] of sites.entries()) {
+        if (batch.stop || localCheckinRunning || state.checkin_running) break;
+        const current = state.sites.find((item) => item.id === site.id);
+        if (!current || current.enabled === false || balanceAccount(current) !== balanceAccount(site) ||
+            [...pendingSiteLogins.values()].some((item) => item.site_id === site.id)) continue;
+        progress.textContent = `正在查询余额 ${index + 1} / ${sites.length} · ${site.name}`;
+        const status = await querySiteBalance(current);
+        if (status === "ok") live++;
+        else if (status === "historical") historical++;
+        else if (status) failed++;
+      }
+      const skipped = sites.length - live - historical - failed;
+      const summary = [`实时 ${live}`, `仅历史 ${historical}`, `失败 ${failed}`];
+      if (skipped) summary.push(`跳过 ${skipped}`);
+      toast("余额查询 · " + summary.join(" · "), failed || skipped ? "warning" : "");
+    } finally {
+      progress.hidden = true;
+      progress.textContent = "";
+      balanceBatch = null;
+      renderCheckins();
+    }
+  }
+
+  function siteBalanceResult(balance, site) {
     if (!balance || balance.status === "loading") return null;
     const box = el("div", "site-balance");
     box.setAttribute("role", "status");
     const historical = balance.status === "historical";
-    const accounts = (Array.isArray(balance.accounts) ? balance.accounts : [balance]).filter((item) => Number.isFinite(item?.amount));
+    const accounts = balanceReadings(balance);
     if ((historical || balance.status === "ok") && accounts.length) {
-      box.append(el("span", "", historical ? "上次记录的余额" : "账户余额"));
+      box.append(tag(historical ? "上次记录的余额" : "账户余额", historical ? "neutral" : "good"));
       for (const item of accounts) {
         const row = el("div", "site-balance-reading");
         const amount = item.amount.toLocaleString("zh-CN", { maximumSignificantDigits: 16 });
@@ -1087,7 +1530,8 @@
         row.append(el("strong", "", [amount, item.unit].filter(Boolean).join(" ")));
         if (item.checked_at) {
           const checked = date(item.checked_at, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
-          row.append(el("small", "", (historical ? "记录于 " : "查询于 ") + checked));
+          const source = site.auth_mode === "chrome" ? "Chrome 页面" : "站点接口";
+          row.append(el("small", "", historical ? checked : source + " · " + checked));
         }
         box.append(row);
       }
@@ -1149,6 +1593,11 @@
     const focused = document.activeElement;
     const focusedSite = focused?.closest(".site-card")?.dataset.siteId;
     const sites = sortedList(state.sites, "sites");
+    const signingIn = !!state.checkin_running || localCheckinRunning;
+    const querying = !!balanceBatch || sites.some((site) => {
+      const request = siteBalances.get(site.id);
+      return request?.status === "loading" && request.account === balanceAccount(site);
+    });
     replace("#checkin-sites", sites.length ? sites.map((site) => {
       const oauth = site.adapter === "agentrouter";
       const needsAnyRouterToken = isOfficialAnyRouter(site) && site.auth_mode === "password";
@@ -1179,17 +1628,21 @@
       const title = el("h3", "", site.name);
       const method = siteMethodLabel(site);
       const auth = siteAuthLabel(site);
-      const identity = append(el("div", "site-identity"), title, append(el("div", "site-meta"), el("span", "site-url", site.base_url), el("span", "", auth)));
-      if (settings.list_sort?.sites === "model") $(".site-meta", identity).append(el("span", "", siteFamilies(site) || "未关联服务商"));
-      if (settings.list_sort?.sites === "adapter") $(".site-meta", identity).append(el("span", "", method));
+      const identity = append(el("div", "site-identity"), title);
+      identity.title = site.base_url;
+      const sort = settings.list_sort?.sites;
+      if (sort === "model" || sort === "adapter") {
+        const group = sort === "adapter" ? method : siteFamilies(site) || "未关联服务商";
+        identity.append(append(el("div", "site-meta"), el("span", "", group)));
+      }
       const result = append(el("div", "site-result"), tag(status[0], status[1]));
       if (known(record?.reward)) result.append(el("span", "site-reward", "上次奖励 " + rewardText(record.reward, record.reward_unit)));
       const cachedBalance = siteBalances.get(site.id);
-      const balance = cachedBalance?.account === balanceAccount(site) ? cachedBalance : null;
+      const balance = cachedBalance?.account === balanceAccount(site) ? cachedBalance : savedBalance(site);
       const balanceButton = button(balance?.status === "loading" ? "查询中…" : balance ? "刷新余额" : "查看余额", () => querySiteBalance(site), "button site-balance-button");
-      balanceButton.disabled = balance?.status === "loading";
-      if (balanceButton.disabled) balanceButton.setAttribute("aria-busy", "true");
-      const info = [["适配方式", method], ["签到日时区", localDay ? "本机时区" : site.timezone || "未设置"]];
+      balanceButton.disabled = !!balanceBatch || !!login || signingIn || balance?.status === "loading";
+      if (balance?.status === "loading") balanceButton.setAttribute("aria-busy", "true");
+      const info = [["站点地址", site.base_url], ["认证方式", auth], ["适配方式", method], ["签到日时区", localDay ? "本机时区" : site.timezone || "未设置"]];
       if (reset) info.push(["签到日重置", (site.timezone === "Asia/Shanghai" ? "北京时间 " : "") + reset]);
       if ((oauth || isOfficialAnyRouter(site)) && site.user_id) info.push(["登录账号", site.login_username || `用户 ${site.user_id}`]);
       if (oauth && site.chrome_profile_verified_at) info.push(["Chrome 身份核对", date(site.chrome_profile_verified_at)]);
@@ -1201,7 +1654,7 @@
       const run = needsAnyRouterToken
         ? button("配置访问令牌", () => siteDialog(site), "button site-checkin-button")
         : button("签到", (_, b) => busy(b, () => checkin(site.id), "签到中"), "button site-checkin-button");
-      run.disabled = !!state.checkin_running || localCheckinRunning || (oauth && (!site.has_credential || !!login));
+      run.disabled = signingIn || !!balanceBatch || balance?.status === "loading" || (oauth && (!site.has_credential || !!login));
       const manage = button("管理", () => {
         details.hidden = !details.hidden;
         manage.setAttribute("aria-expanded", String(!details.hidden));
@@ -1227,7 +1680,7 @@
       actions.append(del);
       append(quick, run, balanceButton, manage);
       append(card, append(el("div", "site-summary"), identity, result, quick));
-      append(card, siteBalanceResult(balance));
+      append(card, siteBalanceResult(balance, site));
       const message = login?.message || loginError?.message || record?.message;
       if (message) {
         const note = el("p", loginError?.message ? "site-note site-login-error" : "site-note", message);
@@ -1236,13 +1689,18 @@
       }
       details.append(actions);
       return append(card, details);
-    }) : empty("添加你的公益站账号", "可一键套用 ChatFlowsAI、轻享 AI、wududu、AnyRouter、AgentRouter，或自定义签到方式。", () => siteDialog(), "添加站点账号"));
+    }) : empty("尚未添加站点账号", "", () => siteDialog(), "添加站点账号"));
     if (focusedSite) {
       const card = $("#checkin-sites [data-site-id=" + CSS.escape(focusedSite) + "]");
       const control = card && $$("button", card).find((item) => item.className === focused.className && !item.disabled && !item.closest("[hidden]"));
       control?.focus({ preventScroll: true });
     }
-    $("#checkin-all-button").disabled = !state.sites.some((site) => site.enabled !== false) || !!state.checkin_running || localCheckinRunning;
+    const canRun = sites.some((site) => site.enabled !== false) && !signingIn && !querying;
+    $("#checkin-all-button").disabled = !canRun;
+    const balanceAll = $("#balance-all-button");
+    balanceAll.disabled = balanceBatch ? balanceBatch.stop : !canRun;
+    balanceAll.title = balanceBatch ? "当前查询将继续完成" : "只查已启用账号的余额，不会签到";
+    balanceAll.textContent = balanceBatch ? (balanceBatch.stop ? "等待当前查询完成" : "停止后续查询") : "一键查余额";
     replace("#checkin-history", checkinTable(state.checkins));
   }
 
@@ -1253,7 +1711,7 @@
   }
 
   function checkinTable(records) {
-    if (!records.length) return empty("还没有签到记录", "签到结果会显示在这里。未核实的到账不会记为成功奖励。");
+    if (!records.length) return empty("还没有签到记录");
     const table = el("table", "data-table checkin-records");
     table.setAttribute("aria-label", "签到记录");
     const header = el("tr");
@@ -1301,18 +1759,17 @@
     const fallback = isModel ? event.forwarded_model || request : request;
     const label = event.source === "codex_session" ? (isModel ? "会话模型" : "会话设置")
       : isModel && event.forwarded_model && event.forwarded_model !== request ? "转发模型" : "请求参数";
-    append(cell, el("div", "primary-text model-pair", response || fallback || "—"),
-      el("div", "secondary-text model-pair", response ? responseSourceLabel(source, event) : fallback ? label : responseNote(event)));
-    if (response && request && response !== request) cell.append(el("div", "secondary-text model-pair", "请求 " + request));
-    cell.title = `请求：${request || "未记录"}\n返回：${response || responseNote(event)}`;
+    cell.append(el("div", "primary-text model-pair", response || fallback || "—"));
+    const origin = response ? responseSourceLabel(source, event) : fallback ? label : "";
+    const forwarded = isModel && event.forwarded_model && event.forwarded_model !== request ? "转发：" + event.forwarded_model : "";
+    cell.title = [origin, "请求：" + (request || "未记录"), forwarded, "返回：" + (response || responseNote(event))].filter(Boolean).join("\n");
     return cell;
   }
 
   function eventTable(events, compact = false) {
     if (!events.length) {
       const scanning = ["scanning", "waiting"].includes(state.usage_sync?.phase);
-      return empty(scanning ? "正在同步本机会话" : "尚无调用记录",
-        scanning ? "已读取的调用会陆续显示。" : "Codex 会话和 Antigravity 已导出的日志会自动同步。也可以选择其他日志目录。",
+      return empty(scanning ? "正在同步本机会话" : "尚无调用记录", "",
         compact ? () => navigate("usage") : () => importDialog(), compact ? "查看同步状态" : "导入其他日志");
     }
     const table = el("table", "data-table");
@@ -1326,17 +1783,22 @@
       const timeCell = append(el("td"), el("div", "primary-text", date(event.timestamp)), el("div", "secondary-text", event.provider_name || event.provider_id || sourceName(event.source)));
       const model = callField(event, event.response_model, event.request_model, event.response_model_source, true);
       const effort = callField(event, event.response_effort, event.requested_effort, event.response_effort_source, false);
-      if (known(event.thinking_budget)) effort.append(el("div", "secondary-text", "预算 " + number(event.thinking_budget)));
       append(row, timeCell, model, effort);
-      if (compact) row.append(append(el("td", "numeric"), el("div", "primary-text", `${number(event.input_tokens)} / ${number(event.output_tokens)}`), el("div", "secondary-text", "推理 " + number(event.reasoning_tokens))));
+      if (compact) row.append(append(el("td", "numeric"), el("div", "primary-text", `${number(event.input_tokens)} / ${number(event.output_tokens)}`)));
       else {
-        const input = append(el("td", "numeric"), el("div", "primary-text", number(event.input_tokens)), el("div", "secondary-text", "缓存 " + number(event.cached_input_tokens)));
+        const input = append(el("td", "numeric"), el("div", "primary-text", number(event.input_tokens)));
         append(row, input, el("td", "numeric", number(event.output_tokens)), el("td", "numeric", number(event.reasoning_tokens)));
       }
       const cost = append(el("td", "numeric"), el("div", known(event.estimate_usd) ? "primary-text" : "unknown", money(event.estimate_usd)));
       if (event.excluded_from_totals) cost.append(el("div", "secondary-text", "重复来源，未计入汇总"));
       append(row, cost, append(el("td"), statusTag(event)));
       if (!compact) row.append(append(el("td"), button("详情", () => eventDialog(event), "text-link")));
+      else {
+        row.tabIndex = 0;
+        row.title = "查看调用详情";
+        row.addEventListener("click", () => eventDialog(event));
+        row.addEventListener("keydown", e => { if (e.key === "Enter") eventDialog(event); });
+      }
       body.append(row);
     }
     table.append(body);
@@ -1391,7 +1853,6 @@
   function notifyUsageRange() {
     const custom = $("#usage-period").value === "custom";
     $("#usage-custom-range").hidden = !custom;
-    $("#usage-clear-period").hidden = $("#usage-period").value === "all";
     const allDay = $("#usage-whole-days").checked;
     $("#usage-from-label").textContent = allDay ? "开始日期" : "开始时间";
     $("#usage-to-label").textContent = allDay ? "结束日期" : "结束时间";
@@ -1427,123 +1888,103 @@
     notifyUsageRange();
   }
 
-  function appendUsageSelections(params, keys) {
-    for (const key of keys) {
-      for (const value of usageSelections[key].keys()) params.append(key, value);
-    }
-  }
-
-  function updateUsageFilter(key, choices) {
-    const name = usageFilterNames[key], selected = usageSelections[key];
-    const options = new Map(choices);
-    // Keep selected values visible even if a refresh removes them from the available history.
-    for (const [value, label] of selected) {
-      if (options.has(value)) selected.set(value, options.get(value));
-      else options.set(value, label);
-    }
-    const signature = JSON.stringify([...options]);
-    for (const filter of $$(`.usage-filter[data-filter="${key}"]`)) {
-      const list = $(".usage-filter-options", filter);
-      if (renderedUsageChoices.get(filter) !== signature) {
-        const focused = list.contains(document.activeElement) ? document.activeElement.value : null;
-        const scroll = list.scrollTop;
-        const rows = Array.from(options, ([value, label]) => {
-          const input = el("input");
-          input.type = "checkbox";
-          input.value = value;
-          return append(el("label"), input, el("span", "", label));
-        });
-        list.replaceChildren(...(rows.length ? rows : [el("p", "usage-filter-empty", "暂无可选" + name)]));
-        renderedUsageChoices.set(filter, signature);
-        if (focused !== null) {
-          const next = $$("input", list).find((input) => input.value === focused);
-          (next || $("summary", filter)).focus({ preventScroll: true });
-        }
-        list.scrollTop = scroll;
-        if (filter.open) positionUsageMenu(filter);
-      }
-      for (const input of $$("input", list)) input.checked = selected.has(input.value);
-      const summary = $("summary", filter);
-      const labels = [...selected.values()];
-      summary.textContent = selected.size > 1 ? `${name} · ${selected.size} 项` : labels[0] || "全部" + name;
-      summary.setAttribute("aria-label", name + "，" + (selected.size === 1 ? labels[0] : summary.textContent));
-      summary.title = labels.length ? labels.join("、") : (key === "model" ? "按请求、转发或返回模型筛选" : "按" + name + "筛选");
-      filter.classList.toggle("has-selection", selected.size > 0);
-      $(".usage-filter-reset", filter).disabled = !selected.size;
+  function appendUsageSelections(params) {
+    for (const [key, selected] of Object.entries(usageSelections)) {
+      // The provider menu lists display names, which may also be IDs of other accounts.
+      for (const value of selected.keys()) params.append(key, key === "provider" ? "name:" + value : value);
     }
   }
 
   function renderUsageFilters() {
+    const active = Object.entries(usageSelections).filter(([, selected]) => selected.size);
+    const count = active.reduce((sum, [, selected]) => sum + selected.size, 0);
+    const badge = $("#usage-filter-count");
+    badge.textContent = String(count);
+    badge.hidden = !count;
+    const trigger = $("#usage-filter-button");
+    trigger.classList.toggle("has-selection", count > 0);
+    trigger.title = active.map(([key, selected]) => usageFilterNames[key] + "：" + [...selected.values()].join("、")).join("\n")
+      || "按模型、供应商、来源或状态筛选";
+  }
+
+  function usageFilterChoices() {
     const filters = state.summary.filter_options;
-    updateUsageFilter("model", (filters?.models || []).map((model) => [model, model]));
-    const configured = new Map(state.providers.map((p) => [p.id, p.name]));
-    const byAccountLower = new Map();
-    for (const [id, rawName] of Object.entries(filters?.providers || {})) {
-      const resolved = String(configured.get(id) || rawName || id || "").trim();
-      if (!resolved) continue;
-      const low = resolved.toLowerCase();
-      if (!byAccountLower.has(low) || configured.has(id)) {
-        byAccountLower.set(low, resolved);
-      }
-    }
-    const choices = [...byAccountLower.values()].map((acct) => [acct, acct]);
-    choices.sort((a, b) => a[1].localeCompare(b[1], "zh-CN"));
-    updateUsageFilter("provider", choices);
-    updateUsageFilter("source", ["proxy", "subagent", "codex_session", "antigravity_session"].map((s) => [s, sourceName(s)]));
-    updateUsageFilter("status", [["success", "成功"], ["error", "失败"], ["incomplete", "未完成"]]);
+    const providers = Object.values(filters?.providers || {}).sort(listCollator.compare);
+    return {
+      model: (filters?.models || []).map((model) => [model, model]),
+      provider: providers.map((name) => [name, name]),
+      source: ["proxy", "subagent", "codex_session", "antigravity_session"].map((s) => [s, sourceName(s)]),
+      status: [["success", "成功"], ["error", "失败"], ["incomplete", "未完成"]],
+    };
   }
 
-  function positionUsageMenu(filter) {
-    const menu = $(".usage-filter-menu", filter);
-    const rect = filter.getBoundingClientRect();
-    const rightLimit = document.documentElement.clientWidth - 8;
-    menu.style.left = Math.max(8 - rect.left, Math.min(0, rightLimit - rect.left - menu.offsetWidth)) + "px";
-    const below = window.innerHeight - rect.bottom;
-    menu.classList.toggle("above", below < menu.offsetHeight + 8 && rect.top > below);
-  }
-
-  function initUsageFilters() {
-    for (const filter of $$(".usage-filter")) {
-      const key = filter.dataset.filter, name = usageFilterNames[key];
-      function changed() {
-        renderUsageFilters();
-        changeUsagePage(1);
-        if (key === "model" || key === "provider") renderOverviewUsage(true);
-      }
-      const reset = button("清除选择", () => {
-        usageSelections[key].clear();
-        filter.open = false;
-        $("summary", filter).focus();
-        changed();
-      }, "usage-filter-reset");
-      reset.setAttribute("aria-label", "清除" + name + "选择");
-      const list = el("div", "usage-filter-options");
+  function usageFilterDialog() {
+    // Keep edits local until Apply, including during periodic state refreshes.
+    const draft = structuredClone(usageSelections);
+    const { form, footer } = modalForm("应用筛选", (_, modal) => {
+      Object.assign(usageSelections, draft);
+      modal.close();
+      renderUsageFilters();
+      changeUsagePage(1);
+      renderOverviewUsage(true);
+    });
+    form.classList.add("usage-filters");
+    const grid = el("div", "usage-facets");
+    const resets = [];
+    for (const [key, choices] of Object.entries(usageFilterChoices())) {
+      const name = usageFilterNames[key], selected = draft[key];
+      const group = el("section", "usage-facet");
+      group.id = "usage-" + key;
+      const caption = el("span", "usage-facet-count");
+      const list = el("div", "usage-choices");
       list.setAttribute("role", "group");
       list.setAttribute("aria-label", name + "（可多选）");
-      list.addEventListener("change", ({ target }) => {
-        if (target.checked) usageSelections[key].set(target.value, target.parentElement.textContent);
-        else usageSelections[key].delete(target.value);
-        changed();
+      const options = new Map(choices);
+      for (const [value, label] of selected) if (!options.has(value)) options.set(value, label);
+      const rows = Array.from(options, ([value, label]) => {
+        const input = Object.assign(el("input"), { type: "checkbox", value, checked: selected.has(value) });
+        return append(el("label"), input, el("span", "", label));
       });
-      filter.append(append(el("div", "usage-filter-menu"), list, reset));
-      filter.addEventListener("toggle", () => { if (filter.open) positionUsageMenu(filter); });
-      filter.addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && filter.open) {
-          filter.open = false;
-          $("summary", filter).focus();
-          event.preventDefault();
-        }
-      });
-      filter.addEventListener("focusout", (event) => {
-        if (event.relatedTarget && !filter.contains(event.relatedTarget)) filter.open = false;
-      });
-    }
-    document.addEventListener("click", ({ target }) => {
-      for (const filter of $$(".usage-filter[open]")) {
-        if (!filter.contains(target)) filter.open = false;
+      const emptyText = el("p", "usage-choice-empty", "暂无可选" + name);
+      emptyText.hidden = rows.length > 0;
+      list.append(...rows, emptyText);
+      function updateCount() {
+        caption.textContent = selected.size ? "已选 " + selected.size : "不限";
+        reset.disabled = !selected.size;
       }
-    });
-    window.addEventListener("resize", () => $$(".usage-filter[open]").forEach(positionUsageMenu));
+      function clearSelection() {
+        selected.clear();
+        for (const input of $$("input:checked", list)) input.checked = false;
+        updateCount();
+      }
+      resets.push(clearSelection);
+      const reset = button("清空", clearSelection, "usage-facet-clear");
+      reset.setAttribute("aria-label", "清空" + name);
+      group.append(append(el("div", "usage-facet-heading"), el("strong", "", name), caption, reset));
+      if (key === "model" || key === "provider") {
+        const search = Object.assign(el("input"), { type: "search", placeholder: "搜索" + name, autocomplete: "off" });
+        search.setAttribute("aria-label", search.placeholder);
+        search.addEventListener("input", () => {
+          const query = search.value.trim().toLowerCase();
+          for (const row of rows) row.hidden = !row.textContent.toLowerCase().includes(query);
+          emptyText.textContent = query ? "没有匹配的" + name : "暂无可选" + name;
+          emptyText.hidden = rows.some((row) => !row.hidden);
+        });
+        group.append(search);
+      }
+      list.addEventListener("change", ({ target }) => {
+        if (target.checked) selected.set(target.value, options.get(target.value));
+        else selected.delete(target.value);
+        updateCount();
+      });
+      updateCount();
+      group.append(list);
+      grid.append(group);
+    }
+    footer.prepend(button("清空全部", () => resets.forEach((reset) => reset()), "button subtle"));
+    form.append(grid, footer);
+    openModal("筛选调用", "", form);
+    $("input[type=search]", form).focus();
   }
 
   function renderTokenTrend(trend) {
@@ -1566,21 +2007,17 @@
     const ceiling = [1, 2, 4, 6, 8, 10].find(n => n * magnitude >= max) * magnitude;
     const axis = el("div", "trend-axis");
     [ceiling, ceiling / 2, 0].forEach(n => axis.append(el("span", "", shortNumber(n))));
-    const plot = svg("svg", { class: "trend-plot", role: "group", "aria-label": "输入与输出 Token 堆叠柱状图" });
+    const plot = svg("svg", { class: "trend-plot", role: "group", "aria-label": "输入与输出 Token 堆叠柱状图，" + granularity + "，本地时间" });
     [0, 50, 100].forEach(y => plot.append(svg("line", { x1: 0, x2: "100%", y1: y + "%", y2: y + "%", class: "trend-gridline" })));
     const labels = svg("svg", { class: "trend-labels", "aria-hidden": "true" });
-    const meta = [granularity + " · 本地时间"];
+    const meta = [];
     if (trend.partial) meta.push(number(trend.partial) + " 次调用缺少完整用量，仅汇总已知值");
     if (trend.missing_time) meta.push(number(trend.missing_time) + " 次调用缺少有效时间");
     const readout = el("p", "trend-readout", meta.join(" · "));
     const step = 100 / points.length;
     const tickEvery = Math.max(1, Math.ceil((points.length - 1) / 4));
     points.forEach((p, i) => {
-      const full = trend.unit === "hour" ? p.period.replace("T", " ") : p.period;
-      const values = p.requests === 0 ? full + "　无调用" : full
-        + "　输入 " + (p.input_reports ? number(p.input_tokens) : "未记录")
-        + "　输出 " + (p.output_reports ? number(p.output_tokens) : "未记录")
-        + (p.partial ? "　已知合计 " : "　合计 ") + (p.input_reports || p.output_reports ? number(p.input_tokens + p.output_tokens) : "—");
+      const values = trendPointLabel(p, trend.unit) + "　·　本地时间";
       const group = svg("g", { class: "trend-point", tabindex: 0, role: "img", "aria-label": values });
       const slot = svg("svg", { x: i * step + "%", width: step + "%", height: "100%", "aria-hidden": "true" });
       let bottom = 100;
@@ -1637,7 +2074,7 @@
       q: $("#usage-search").value.trim(), page: String(usagePage),
       trend_zone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     });
-    appendUsageSelections(params, Object.keys(usageSelections));
+    appendUsageSelections(params);
     const pinned = (keepSnapshot || usagePage > 1) && usageThrough !== null;
     const bounds = pinned ? usageSnapshotBounds : usageTimeBounds();
     if (bounds?.error) {
@@ -1663,7 +2100,7 @@
       const filtered = bounds || ["q", "source", "status", "model", "provider"].some((key) => params.get(key));
       renderStats("#usage-stats", result.summary || (filtered ? {} : state.summary));
       if (!previousTrend || JSON.stringify(previousTrend) !== JSON.stringify(result.trend)) renderTokenTrend(result.trend);
-      replace("#usage-events", events.length ? eventTable(events) : filtered ? empty("没有匹配的调用", "请调整时间范围或调用筛选条件。", clearUsageFilters, "清除全部筛选") : eventTable([]));
+      replace("#usage-events", events.length ? eventTable(events) : filtered ? empty("没有匹配的调用", "", clearUsageFilters, "清除全部筛选") : eventTable([]));
       $("#usage-count").textContent = `共 ${number(result.total)} 条记录 · 第 ${number(result.page)} / ${number(result.pages)} 页`;
       $("#usage-prev").disabled = result.page <= 1;
       $("#usage-next").disabled = result.page >= result.pages;
@@ -1680,26 +2117,65 @@
     }
   }
 
+  const networkStates = {
+    disabled: ["已关闭", "neutral", "断网重连"], checking: ["检测中", "purple", "检测中"],
+    online: ["互联网已连接", "good", "外网正常"], offline: ["互联网未连接", "warn", "外网断开"],
+    portal: ["需要网页认证", "warn", "需认证"], reconnecting: ["正在重拨", "purple", "重拨中"],
+    unavailable: ["暂时无法重拨", "warn", "检查网络"],
+  };
+
+  function openNetworkMonitor() {
+    navigate("settings");
+    $("#network-monitor-title").focus({ preventScroll: true });
+    $("#network-monitor-panel").scrollIntoView({ block: "center" });
+  }
+
+  function renderNetworkShortcut(data) {
+    const shortcut = $("#network-monitor-shortcut");
+    const [, color, text] = networkStates[data?.state] || ["", "neutral", "断网重连"];
+    shortcut.className = "button compact " + (color === "warn" ? "danger" : "subtle");
+    $("span", shortcut).textContent = text;
+    shortcut.title = "断网重连设置" + (data?.message ? " · " + data.message : "");
+    shortcut.setAttribute("aria-label", "断网重连设置" + (data?.enabled ? "，" + text : ""));
+  }
+
   function renderNetworkMonitor(data) {
-    const states = {
-      disabled: ["已关闭", "neutral"], checking: ["检测中", "purple"], online: ["互联网已连接", "good"],
-      offline: ["互联网未连接", "warn"], portal: ["需要网页认证", "warn"],
-      reconnecting: ["正在重拨", "purple"], unavailable: ["暂时无法重拨", "warn"],
-    };
-    const [label, color] = states[data.state] || ["状态未知", "neutral"];
+    renderNetworkShortcut(data);
+    const [label, color] = networkStates[data.state] || ["状态未知", "neutral"];
     const badge = $("#network-monitor-state");
     badge.className = "tag " + color;
     if (badge.textContent !== label) badge.textContent = label;
     const message = $("#network-monitor-message");
     if (message.textContent !== data.message) message.textContent = data.message || "";
+    message.hidden = !data.message || (!data.settings_error && ["disabled", "online", "checking"].includes(data.state));
+    $(".network-monitor-status dl").hidden = !data.enabled && !data.last_checked_at;
     $("#network-monitor-checked").textContent = date(data.last_checked_at);
     $("#network-monitor-attempt").textContent = date(data.last_attempt_at);
+    $("#network-monitor-next").textContent = data.enabled && !data.next_check_at ? "进行中" : date(data.next_check_at);
+    $("#network-monitor-target").textContent = data.target || "—";
+    const warning = $("#network-monitor-target-error");
+    warning.textContent = data.enabled && data.target_error || "";
+    warning.hidden = !warning.textContent || warning.textContent === message.textContent;
+    const retry = $("#network-monitor-retry");
+    retry.hidden = !data.attempts;
+    const scheduled = data.state === "offline" && Date.parse(data.retry_not_before) > Date.now();
+    $("dd", retry).textContent = `${data.attempts || 0} 次` + (scheduled ? " · 最早重试时间 " + date(data.retry_not_before) : "");
+
+    // Refresh short transitions without waiting for the next 15-second dashboard poll.
+    clearTimeout(networkMonitorTimer);
+    const delay = data.next_check_at ? Date.parse(data.next_check_at) - Date.now() + 500 : 1500;
+    if (data.enabled && delay < 15000) {
+      networkMonitorTimer = setTimeout(() => {
+        if (currentPage === "settings" && !document.hidden && !sessionExpired) loadNetworkMonitor();
+      }, Math.max(1500, delay));
+    }
 
     const form = $("#network-monitor-form");
     const profiles = data.profiles || [];
-    $("#network-monitor-profile-help").textContent = data.profiles_error || (profiles.length
-      ? "自动选择本次监测中最近使用的宽带连接，或系统中唯一的宽带连接。"
-      : "未找到宽带连接。请先在 Windows 网络设置中创建 PPPoE 宽带连接。");
+    const profileError = $("#network-monitor-profile-help");
+    profileError.textContent = data.profiles_error || (!profiles.length && data.enabled && !warning.textContent
+      ? "未找到宽带连接，请先在 Windows 设置中创建 PPPoE 连接。" : "");
+    profileError.hidden = !profileError.textContent || profileError.textContent === warning.textContent;
     const select = form.elements.profile;
     const selected = networkMonitorDirty ? select.value : data.profile || "";
     const choices = [["", "自动选择"], ...profiles.map(name => [name, name])];
@@ -1711,13 +2187,14 @@
     select.value = selected;
     if (!networkMonitorDirty) {
       form.elements.enabled.checked = data.enabled;
-      form.elements.interval_seconds.value = data.interval_seconds;
+      form.elements.interval_seconds.value = data.interval_seconds ?? 60;
     }
     $("#network-monitor-controls").disabled = false;
   }
 
   async function loadNetworkMonitor() {
     if ($("#network-monitor-form").getAttribute("aria-busy") === "true") return;
+    clearTimeout(networkMonitorTimer);
     const request = ++networkMonitorRequest;
     try {
       const data = await api("/api/network-monitor", undefined, 15000);
@@ -1727,19 +2204,31 @@
       const badge = $("#network-monitor-state");
       badge.className = "tag warn";
       badge.textContent = "读取失败";
+      renderNetworkShortcut();
       $("#network-monitor-message").textContent = error.message;
+      $("#network-monitor-message").hidden = false;
     }
   }
 
   function renderSettings() {
     replace("#local-info", kv([["程序版本", desktopInfo?.version || state.version], ["运行方式", desktopReady ? "独立桌面窗口" : "本地网页界面"], ["本地转发地址", state.proxy_origin], ["数据目录", state.data_dir || state.root], ["Codex App 配置目录", state.codex.home], ["Codex CLI 配置目录", state.codex_cli?.home], ["凭据存储", state.secret_storage || "Windows DPAPI（当前用户）"], ["元数据采集", "记录模型、强度、Token 和状态，不保存请求与回复正文。"]]));
+    renderPriceList();
+  }
+
+  function renderPriceList() {
     const prices = state.settings.model_prices || {};
     const official = state.official_prices || {};
     const catalog = official.models || {};
     const usage = state.summary?.by_model || {};
-    const expanded = new Set($$("#price-list details[open]").map(node => node.dataset.model));
-    const models = [...new Set([...Object.keys(usage), ...Object.keys(prices), ...Object.keys(catalog)])]
-      .filter(id => id !== "unknown").sort((a, b) => (usage[b]?.requests || 0) - (usage[a]?.requests || 0) || a.localeCompare(b));
+    const active = new Set([...Object.keys(usage), ...Object.keys(prices),
+      ...state.providers.flatMap(p => [p.model, ...arr(p.extra_models)])].filter(id => id && id !== "unknown"));
+    const expanded = new Set($$("#price-list details[data-model][open]").map(node => node.dataset.model));
+    const query = $("#price-search").value.trim().toLowerCase();
+    const references = [...Object.keys(catalog), ...Object.keys(official.agentrouter || {})];
+    if (official.auto_review) references.push("codex-auto-review");
+    const models = [...new Set([...active, ...references])]
+      .filter(id => id.toLowerCase().includes(query))
+      .sort((a, b) => (usage[b]?.requests || 0) - (usage[a]?.requests || 0) || a.localeCompare(b, "en", { numeric: true }));
     const rateText = rate => `输入 ${money(rate.input, "—")} · 缓存读 ${money(rate.cached_input, "—")} · 输出 ${money(rate.output, "—")}`
       + (known(rate.write_30m) ? ` · 缓存写入 30 分钟 ${money(rate.write_30m)} / 12 小时 ${money(rate.write_12h)}` : "");
     const sourceLink = (label, url) => {
@@ -1747,30 +2236,68 @@
       link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
       return link;
     };
-    replace("#price-list", models.map(model => {
-      const entry = Object.hasOwn(catalog, model) && catalog[model];
+    const row = model => {
+      const base = Object.hasOwn(official.aliases || {}, model) ? official.aliases[model] : model;
+      const entry = Object.hasOwn(catalog, base) ? catalog[base] : null;
+      const agent = Object.hasOwn(official.agentrouter || {}, model) && official.agentrouter[model];
+      const any = Object.hasOwn(official.anyrouter || {}, model) && official.anyrouter[model];
+      const review = model === "codex-auto-review" && official.auto_review;
       const saved = Object.hasOwn(prices, model) && prices[model];
       const custom = saved && ["input", "cached_input", "output"].some(k => known(saved[k])) ? saved : null;
-      const info = append(el("div"), el("h3", "", model));
+      const rate = custom || entry?.short || agent;
+      const origin = custom ? "自定义" : base !== model ? "折算" : entry?.vendor || (agent ? "分组参考" : review ? "Codex" : "未公布");
+      const details = el("details", "price-item");
+      details.dataset.model = model;
+      details.open = expanded.has(model);
+      const name = el("strong", "", model);
+      name.title = model;
+      const line = append(el("summary", "price-line"), name,
+        tag(origin, custom ? "purple" : base !== model ? "good" : "neutral"));
+      if (rate) {
+        for (const key of ["input", "cached_input", "output"]) line.append(el("span", "", money(rate[key], "—")));
+      } else {
+        line.append(el("span", "price-condition", review ? "ChatGPT 登录免费" : "暂无公开单价"));
+      }
+      const info = el("div", "price-details");
+      const source = (label, url, verified) => append(el("p"), sourceLink(label + " ↗", url),
+        verified && el("span", "", "　核对日期 " + verified));
       if (custom) info.append(el("p", "", "自定义报价　" + rateText(custom)));
       if (entry) {
-        const details = el("details");
-        details.dataset.model = model;
-        details.open = expanded.has(model);
-        details.append(el("summary", "", entry.vendor + " 标准 API　" + rateText(entry.short)));
-        if (entry.threshold) details.append(el("p", "", `输入超过 ${number(entry.threshold)} Token 时，${rateText(entry.long)}`));
-        if (entry.next_rates) details.append(el("p", "", `自 ${entry.effective} 起，${rateText(entry.next_rates)}`));
-        details.append(append(el("p"), sourceLink(entry.vendor + " 官方价目表", entry.source),
-          el("span", "", "　核对日期 " + official.verified)));
-        if (official.anyrouter?.[model]) details.append(append(el("p"), sourceLink("AnyRouter 默认分组", official.anyrouter_source),
-          el("span", "", "　" + rateText(official.anyrouter[model]) + "（缓存单价未公开）")));
-        info.append(details);
-      } else if (!custom) {
-        info.append(el("p", "", "该模型 ID 尚无可核对的公开单价。"));
+        if (base !== model) info.append(el("p", "", "参考模型　" + base + "（标准 API 单价折算）"));
+        if (custom || known(entry.short.write_30m)) info.append(el("p", "", "标准 API　" + rateText(entry.short)));
+        if (entry.threshold) info.append(el("p", "", `输入超过 ${number(entry.threshold)} Token 时，${rateText(entry.long)}`));
+        if (entry.previous_rates) info.append(el("p", "", `${entry.effective} 之前　${rateText(entry.previous_rates)}`));
+        if (entry.next_rates) info.append(el("p", "", `自 ${entry.effective} 起　${rateText(entry.next_rates)}`));
+        info.append(source(entry.vendor + " 官方价目表", entry.source, official.verified));
       }
-      return append(el("div", "backup-row"), info, button(custom ? "编辑" : "自定义",
-        () => priceDialog(model, custom || {}), "button"));
-    }));
+      if (review) info.append(el("p", "", review.note), source("OpenAI 自动审批说明", review.source, official.verified));
+      if (agent) {
+        append(info, el("p", "", "AgentRouter 1 倍分组参考　" + rateText(agent) + "（缓存单价未公布）"),
+          model === "gemini-4-neon1" && el("p", "", "仅限 neon 和 test 分组。请按账号实际倍率自定义单价。"),
+          source("AgentRouter 分组倍率", official.agentrouter_source, official.verified));
+      }
+      if (any) info.append(el("p", "", "AnyRouter 默认分组　" + rateText(any) + "（缓存单价未公布）"),
+        source("AnyRouter 价目表", official.anyrouter_source, official.anyrouter_verified));
+      if (!info.childElementCount) info.append(el("p", "", "未匹配到公开报价，可按服务商账单填写单价。"));
+      details.append(line, info);
+      const edit = button(custom ? "编辑" : "自定义", () => priceDialog(model, custom || {}), "button compact");
+      edit.setAttribute("aria-label", edit.textContent + " " + model + " 单价");
+      return append(el("div", "price-row"), details, edit);
+    };
+    if (!models.length) {
+      replace("#price-list", el("div", "empty", query ? "没有匹配的模型" : "暂无报价"));
+      return;
+    }
+    const fold = !query && active.size > 0;
+    const rest = fold ? models.filter(name => !active.has(name)) : [];
+    const rows = models.filter(name => !fold || active.has(name)).map(row);
+    if (rest.length) {
+      const more = el("details", "price-more");
+      more.open = !!$("#price-list .price-more[open]");
+      more.append(el("summary", "", `其他模型（${rest.length}）`), ...rest.map(row));
+      rows.push(more);
+    }
+    replace("#price-list", rows);
   }
 
   function renderSync() {
@@ -1787,11 +2314,16 @@
     }
     if (sync.errors) parts.push(`${number(sync.errors)} 项读取失败，将自动重试`);
     if (sync.malformed) parts.push(`${number(sync.malformed)} 行格式异常`);
-    $("#usage-sync-status").textContent = parts.join(" · ");
-    $("#usage-sync-button").disabled = running;
+    const syncStatus = $("#usage-sync-status");
+    syncStatus.hidden = !running && sync.phase !== "error" && !sync.errors && !sync.malformed;
+    syncStatus.textContent = parts.join(" · ");
+    const syncButton = $("#usage-sync-button");
+    syncButton.title = syncStatus.textContent;
+    syncButton.disabled = running;
   }
 
   function render() {
+    if (!appearanceSaving) renderAppearance();
     renderUsageFilters();
     renderOverview();
     renderCodex();
@@ -1839,15 +2371,15 @@
     full_access: "完全访问 (Full Access)",
   };
   const saPermOptions = [
-    ["workspace_read", "工作区只读（可查看工作区文件）"],
+    ["workspace_read", "工作区只读"],
     ["workspace_write", "工作区修改（直接修改所选目录的真实文件）"],
     ["full_access", "完全访问（可在工作区外读写文件和执行命令，无需逐项审批）"],
   ];
   const saWorkspaceHelp = "写入会直接更改所选目录中的文件。选择正式仓库就会修改该仓库。系统不会复制整个工作区，取消或失败也不会自动回滚。";
   const saWritingModeOptions = [
-    ["serial", "串行逐章精写（推荐：单写作节点即可稳跑，上下文前后承接最严密）"],
-    ["parallel", "骨架先行 + 多站并发撰稿（需多个写作节点，多账号并行加速）"],
-    ["single_pass", "整稿单次连贯撰稿（适合短篇草稿、单节补写或审稿定向改写）"],
+    ["serial", "按章节串行撰稿"],
+    ["parallel", "先拟提纲，再按章节并行撰稿"],
+    ["single_pass", "一次完成整稿"],
   ];
   const saWritingModeShortLabels = {
     serial: "串行撰稿",
@@ -2260,16 +2792,18 @@
 
   function renderSubagentRoster() {
     const mcp = subagentsState.mcp || state.subagent_mcp || {};
-    const agyCount = subagentsState.runs.filter((r) => r.client_source === "antigravity" && saActiveStatuses.has(r.status)).length;
-    const codexCount = subagentsState.runs.filter((r) => r.client_source === "codex" && saActiveStatuses.has(r.status)).length;
-    const devinCount = subagentsState.runs.filter((r) => r.client_source === "devin" && saActiveStatuses.has(r.status)).length;
-    const codexConnected = mcp.codex?.state === "connected" || mcp.codex_cli?.state === "connected";
-    const orchRows = [
-      { name: "Codex", logo: "/codex.png", vendor: "openai", glyph: "◎", active: codexCount, connected: codexConnected, sub: codexCount ? `正在调度 ${codexCount} 个子任务` : (codexConnected ? "已接入 MCP · 空闲" : "未接入 MCP") },
-      { name: "Devin", logo: "/devin.svg", vendor: "devin", glyph: "⬡", active: devinCount, connected: mcp.devin?.state === "connected", sub: devinCount ? `正在调度 ${devinCount} 个子任务` : (mcp.devin?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
-      { name: "Antigravity", logo: "/antigravity.svg", vendor: "gemini", glyph: "✦", active: agyCount, connected: mcp.antigravity?.state === "connected", sub: agyCount ? `正在调度 ${agyCount} 个子任务` : (mcp.antigravity?.state === "connected" ? "已接入 MCP · 空闲" : "未接入 MCP") },
-    ];
-    replace("#sa-roster-orchestrators", orchRows.map((o) => {
+    // App and CLI share a source. Keep active tasks visible when a client is hidden.
+    const shown = [];
+    for (const client of clients.filter(c => !c.source)) {
+      const group = clients.filter(c => (c.source || c.key) === client.key);
+      const active = subagentsState.runs.filter(r => r.client_source === client.key && saActiveStatuses.has(r.status)).length;
+      if (!active && !group.some(visibleClient)) continue;
+      const connected = group.some(c => mcp[c.key]?.state === "connected");
+      const sub = active ? `正在调度 ${active} 个子任务` : connected ? "已接入 MCP · 空闲" : "未接入 MCP";
+      shown.push({ ...client, name: client.key === "codex" ? "Codex" : client.title, active, connected, sub });
+    }
+    $("#sa-roster-orchestrators").hidden = !shown.length;
+    replace("#sa-roster-orchestrators", shown.map((o) => {
       const avWrap = el("div", "sa-avatar-wrap");
       const av = el("div", "sa-avatar");
       const img = el("img");
@@ -2298,11 +2832,7 @@
     replace("#sa-roster-summary", stripItems.map(([cls, text]) => append(el("span", "sa-stat-chip " + cls), el("i"), document.createTextNode(text))));
 
     if (!runs.length) {
-      replace("#sa-roster-tree", append(
-        el("div", "sa-roster-empty"),
-        el("strong", "", "当前还没有 Subagent 成员运行"),
-        el("p", "", "先在「节点池」勾选可用节点，再通过 Antigravity / Codex MCP 派单或点击右上角手动派发测试任务。"),
-      ));
+      replace("#sa-roster-tree", el("div", "sa-roster-empty", "暂无成员"));
       return;
     }
 
@@ -2319,7 +2849,7 @@
     if (foreground.length) {
       for (const item of buildSubagentTree(foreground)) nodes.push(subagentMemberRow(item.run, item.depth));
     } else if (finishedOnly.length) {
-      nodes.push(el("div", "sa-idle-banner", "当前无运行中成员 · 历史记录已收起在下方"));
+      nodes.push(el("div", "sa-idle-banner", "暂无运行中的成员"));
     }
     if (finishedOnly.length) {
       const doneOk = finishedOnly.filter((r) => r.status === "completed").length;
@@ -2355,10 +2885,8 @@
     if (!run) {
       const enabledCount = subagentsState.pool.filter((n) => n.enabled).length;
       replace("#sa-detail-content", empty(
-        "选择左侧成员查看运行详情",
-        enabledCount
-          ? `当前已有 ${enabledCount} 个节点就绪。点击任意成员可查看推理步骤、工具读取记录与最终输出，或直接派发新任务。`
-          : "请先在「节点池」勾选允许调用的 App 或服务商，再开始派发任务。",
+        subagentsState.runs.length ? "选择成员查看详情" : enabledCount ? "暂无任务" : "尚未启用节点",
+        "",
         () => enabledCount ? subagentDispatchDialog() : selectContentTab($("#sa-pool-tab")),
         enabledCount ? "手动派发任务" : "前往节点池",
       ));
@@ -2483,7 +3011,7 @@
           card.append(el("div", "sa-iso-meta", "遗留风险：" + risks.join("；")));
         }
       } else if (iso.native_excerpt) {
-        card.append(el("div", "sa-iso-meta", "纯原生 Prompt 直通（未注入协议标签），已向主 Agent 返回精简摘录并归档原文："));
+        card.append(el("div", "sa-iso-meta", "已归档原文，主 Agent 收到以下摘录"));
         card.append(el("p", "sa-iso-summary", iso.native_excerpt));
       } else if (iso.unstructured_notice) {
         card.append(notice("模型未输出 <DELIVERY_SUMMARY_JSON>，原始回复已隔离存盘，未透传给主 Agent。", "warning"));
@@ -2525,7 +3053,7 @@
       parts.push(card);
     }
 
-    parts.push(el("h4", "sa-section-title", "执行时间线（最新在上）"));
+    parts.push(el("h4", "sa-section-title", "执行时间线"));
     if (subagentsState.detailLoading && !matchedDetail) {
       parts.push(el("p", "muted", "正在加载成员详情与步骤记录…"));
     } else {
@@ -2551,7 +3079,7 @@
       if (isoEnabled) {
         const rawFold = el("details", "sa-raw-fold");
         rawFold.append(
-          el("summary", "", "查看隔离原文（供人工审查，已从主 Agent MCP 返回中剥离）"),
+          el("summary", "", "查看隔离原文"),
           el("pre", "code-block", run.result_text),
         );
         parts.push(rawFold);
@@ -2573,9 +3101,7 @@
     if (domainBadge) domainBadge.textContent = restrictedCount ? `(${restrictedCount})` : "";
     $("#sa-pool-count").textContent = `${pool.filter((n) => n.enabled).length} / ${pool.length} 已启用` + (hidden.length ? ` · 已移出 ${hidden.length} 个` : "");
     if (!pool.length) {
-      replace("#sa-pool-list", hidden.length
-        ? empty("当前调度池为空", `已有 ${hidden.length} 个供应商被移出本页调度池（原 Codex / Antigravity 供应商仍正常保留）。你可以在下方展开恢复，或添加独立公益站节点。`, () => subagentEndpointDialog(), "添加公益站节点")
-        : empty("暂无可用的公益站或服务商链接", "你可以先在 Codex / Antigravity 中添加服务商，或直接在此添加独立公益站节点。", () => subagentEndpointDialog(), "添加公益站节点"));
+      replace("#sa-pool-list", empty(hidden.length ? "暂无可用节点" : "尚未添加节点", "", () => subagentEndpointDialog(), "添加公益站节点"));
     } else {
       const renderNode = node => {
         const row = el("article", "switch-row" + (node.enabled ? " is-active" : ""));
@@ -2670,7 +3196,7 @@
     details.addEventListener("toggle", () => {
       if (details.isConnected) subagentsState.hiddenPoolOpen = details.open;
     });
-    details.append(el("summary", "", `已从调度池移出的供应商（${hidden.length}）— 仅在本页隐藏，Codex / Antigravity 供应商配置不受影响`));
+    details.append(el("summary", "", `已从调度池移出的服务商（${hidden.length}）`));
     const hiddenList = el("div", "sa-hidden-list");
     for (const node of hidden) {
       const sourceLabel = node.source_client === "codex" ? "Codex 服务商" : "Antigravity 服务商";
@@ -2698,13 +3224,8 @@
 
   function renderSubagentMCP() {
     const mcp = subagentsState.mcp || state.subagent_mcp || {};
-    const clients = [
-      { key: "codex", title: "Codex App", subtitle: "写入 ~/.codex/config.toml", logo: "/codex.png", info: mcp.codex || {} },
-      { key: "codex_cli", title: "Codex CLI", subtitle: "写入 ~/.codex-cli/config.toml", logo: "/codex.png", info: mcp.codex_cli || {} },
-      { key: "devin", title: "Devin", subtitle: "写入 %APPDATA%\\devin\\mcp_config.json", logo: "/devin.svg", info: mcp.devin || {} },
-      { key: "antigravity", title: "Antigravity", subtitle: "写入 ~/.gemini/config/mcp_config.json", logo: "/antigravity.svg", info: mcp.antigravity || {} },
-    ];
-    replace("#sa-mcp-clients", clients.map((item) => {
+    const cards = clients.filter(visibleClient).map((client) => {
+      const item = {...client, info: mcp[client.key] || {}};
       const stateMap = {
         connected: ["已接入", "good"],
         needs_update: ["地址已变更，请更新", "warn"],
@@ -2720,23 +3241,17 @@
       const logo = el("img", "client-logo");
       logo.src = item.logo;
       logo.alt = "";
-      const head = append(el("div", "client-card-head"), logo, append(el("div"), el("h2", "", item.title), el("p", "", item.subtitle)), tag(label, kind));
+      const head = append(el("div", "client-card-head"), logo, el("h2", "", item.title), tag(label, kind));
       const info = append(
         el("div", "client-info"),
-        append(el("div"), el("small", "", "配置文件路径"), el("strong", "", display(item.info.path, "默认目录"))),
+        append(el("div"), el("small", "", "配置文件路径"), el("strong", "", display(item.info.path, item.subtitle?.replace(/^写入 /, "") || "默认目录"))),
         append(el("div"), el("small", "", "本地 MCP 地址"), el("strong", "", display(mcp.masked_url, "本地 127.0.0.1"))),
       );
       if (isCodex && item.info.configured) {
         const timeoutText = item.info.timeout_ready
-          ? `${item.info.tool_timeout_sec} 秒（支持长时间等待）`
-          : `${item.info.tool_timeout_sec ? item.info.tool_timeout_sec + " 秒" : "默认 60 秒"}（易提前断连，请点「重新写入」升级至 3600 秒）`;
+          ? `${item.info.tool_timeout_sec} 秒`
+          : `${item.info.tool_timeout_sec ? item.info.tool_timeout_sec + " 秒" : "默认 60 秒"}（重新写入可延长至 3600 秒）`;
         info.append(append(el("div"), el("small", "", "工具静默等待上限"), el("strong", "", timeoutText)));
-      }
-      if (item.key === "devin" && item.info.configured) {
-        const permText = item.info.auto_approved
-          ? "已自动放行 mcp__agent-switch-subagents__*（免审批直通，底层走原生 Codex/Gemini CLI）"
-          : "点击「重新写入」可同步写入免审批权限规则";
-        info.append(append(el("div"), el("small", "", "权限与反风控链路"), el("strong", "", permText)));
       }
       const actions = el("div", "heading-actions");
       actions.append(button(item.info.state === "connected" ? "重新写入" : "一键接入 " + item.title, (_, b) => busy(b, async () => {
@@ -2755,24 +3270,28 @@
           toast(res.message);
         }, "移除中"), "button compact"));
       }
-      const foot = append(el("div", "client-card-foot"), el("span", "", "写入前自动加密备份原配置"), actions);
+      const foot = append(el("div", "client-card-foot"), actions);
       return append(card, head, info, foot);
-    }));
+    });
+    replace("#sa-mcp-clients", cards.length ? cards :
+      empty("所有客户端入口已隐藏", "", () => navigate("settings"), "管理客户端显示"));
 
     const guide = $("#sa-mcp-guide");
+    if (guide.firstElementChild) return;
     const toolTags = [
       "research_guide", "research_open", "research_status", "research_update", "research_wait",
       "subagent_list_pool", "subagent_spawn", "subagent_spawn_batch", "subagent_status", "subagent_wait", "subagent_cancel",
       "pipeline_list", "pipeline_save_template", "pipeline_run", "pipeline_status", "pipeline_resume", "pipeline_cancel",
     ];
-    guide.replaceChildren(
-      el("h3", "", "在 Codex / Devin / Antigravity 中如何调度子任务与科研流水线"),
+    guide.append(append(el("details"),
+      el("summary", "", "调度使用指南"),
+      el("p", "", "接入前会加密备份已有配置。写入后，请在 Codex 中重新打开会话，或在 Antigravity 中重新加载 MCP。"),
       el("p", "", "接入 MCP 后无需另装 Skill。在主会话说“用 Agent Switch 持续迭代当前论文”。主 Agent 读取 research_guide、核对 research_status，再用 research_open 登记目标，按需调用 pipeline_run。"),
       el("p", "", "接手已有论文时，在 pipeline_run 中设置 start_mode 为 existing，manuscript_filename 填写主稿相对路径。takeover_scopes 可单选 auto，或组合 text、figures、experiments 和 review。"),
       append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, t.startsWith("pipeline_") ? "good" : "purple"))),
       el("p", "", "默认自主执行。主 Agent 派工后用 wait=true 静默等待整条流水线完成、中断或到达交接点。等待超时后，对原流水线调用 pipeline_status(wait=true) 续等。多条流水线用 research_wait 等待任一条返回。"),
       el("p", "", "收到 awaiting_agent 后，主 Agent 核对结果，带上任务凭据、pipeline_id、handoff_id 和后续要求调用 pipeline_resume。请保持客户端与 Agent Switch 连接，断线后回到原会话接续。"),
-    );
+    ));
   }
 
   function renderSubagents() {
@@ -2827,7 +3346,7 @@
       renderSubagents();
       toast(res.message);
     });
-    const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node.enabled }), el("span", "", "允许将此链接作为 Subagent 调用"));
+    const enabledRow = append(el("label", "field-inline full-width"), Object.assign(el("input"), { type: "checkbox", name: "enabled", checked: node.enabled }), el("span", "", "允许调用此节点"));
     const apiOptions = saApiModeOptions(node.protocol);
     if (node.unavailable_reason) {
       $("input", enabledRow).disabled = true;
@@ -2836,7 +3355,8 @@
 
     const priorityBox = el("div", "sa-priority-box full-width");
     const priorityHead = el("div", "sa-priority-head");
-    priorityHead.append(el("strong", "", `模型优先顺序（共 ${modelOrder.length} 个）`));
+    priorityHead.append(append(el("strong", "", `模型优先顺序（${modelOrder.length}）`),
+      helpButton("首位是默认模型。自动调度每站只用一个模型。如需按顺序尝试多个模型，在科研流水线的节点策略中复制候选并分别选择模型。", "模型优先顺序说明")));
     if (node.source_kind === "provider") {
       const srcProvider = state.providers.find((p) => p.id === node.provider_id);
       if (srcProvider) {
@@ -2890,13 +3410,7 @@
       }));
     };
     renderModelOrder();
-    const syncNote = el(
-      "small",
-      "field-help",
-      (node.source_kind === "provider" ? "模型与所属服务商同步，增删请在服务商中操作。" : "增删模型请在节点「编辑」中操作。")
-        + "使用「置顶」设置默认模型。自动调度每站使用一个模型。需要按顺序尝试同一节点的多个模型时，在「科研流水线 → 节点策略」复制候选并分别选模型。",
-    );
-    priorityBox.append(priorityHead, priorityList, syncNote);
+    priorityBox.append(priorityHead, priorityList);
 
     const dp = node.domain_policy || { domain: node.domain || "", restricted: false, summary: "无特殊限制", rules_text: "" };
     const domainBox = el("div", "sa-priority-box full-width");
@@ -2904,7 +3418,7 @@
       el("div", "sa-priority-head"),
       append(
         el("div", "sa-domain-title"),
-        el("strong", "", "所属域名限制策略"),
+        append(el("strong", "", "域名限制"), helpButton("同一域名下的所有账号共用这套策略。", "域名限制说明")),
         node.domain ? el("code", "", node.domain) : null,
         tag(dp.summary || "无特殊限制", dp.restricted ? "warn" : "good"),
       ),
@@ -2918,7 +3432,6 @@
     if (dp.rules_text) {
       domainBox.append(el("div", "sa-domain-rules-preview", dp.rules_text));
     }
-    domainBox.append(el("small", "field-help", "同一域名下的所有账号共享一套限制策略。主 Agent 派发前会先过滤不适用域名，再按站点优先级调度。"));
 
     let modelField = priorityBox;
     let effortOptions;
@@ -2947,26 +3460,30 @@
       enabledRow,
       modelField,
       domainBox,
-      isApp ? null : field(node.protocol === "openai" ? "OpenAI 接口模式" : "接口模式", "api_mode", { value: node.api_mode || apiOptions[0][0], options: apiOptions, full: true, help: node.protocol === "openai" ? "Exec 在后台运行。可见终端自动带入任务，两种模式均可在成员监控查看进度和结果。" : undefined }),
-      field("最高允许权限（免审批直通）", "max_permission_mode", { value: node.permission_review_required ? "" : node.max_permission_mode, options: saPermOptions, required: true, full: true, help: node.permission_review_required ? "旧权限已停用。请选择新的权限，并勾选允许调用以重新启用节点。" : "该权限是此节点可接受的任务权限上限。" }),
-      field("思考强度（可选）", "effort", { value: isApp ? node.effort_override || "" : node.effort, options: effortOptions, placeholder: "例如 low / medium / high", help: isApp ? "仅影响之后派发的子任务。可选档位取决于模型。" : "留空则使用节点默认强度。" }),
+      isApp ? null : field(node.protocol === "openai" ? "OpenAI 接口模式" : "接口模式", "api_mode", { value: node.api_mode || apiOptions[0][0], options: apiOptions, full: true }),
+      field("最高允许权限（免审批）", "max_permission_mode", { value: node.permission_review_required ? "" : node.max_permission_mode, options: saPermOptions, required: true, full: true }),
+      node.permission_review_required ? notice("旧权限已停用。请选择新的权限，并勾选「允许调用此节点」。", "warning") : null,
+      field("思考强度（可选）", "effort", { value: isApp ? node.effort_override || "" : node.effort, options: effortOptions, placeholder: "留空使用节点默认强度" }),
       field("用途标签（逗号分隔）", "tags", { value: arr(node.tags).join(", "), placeholder: "例如 coding, review, fast" }),
-      field("单站最大并发", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node.max_concurrency, required: true, help: "超出上限的任务将进入并发队列排队（1-16）。" }),
-      field("路由优先级", "priority", { type: "number", min: 1, max: 999, step: 1, value: node.priority, required: true, help: "数字越小越优先被自动路由选中（1-999）；相同优先级会按负载自动均衡。" }),
-      field("429/5xx 熔断冷却（秒）", "cooldown_seconds", { type: "number", min: 5, max: 600, step: 1, value: node.cooldown_seconds, required: true, help: "遇限流或上游故障时暂停自动分配的时长（5-600）。" }),
-      isApp ? null : field("保底保留额度（USD，可选）", "reserve_quota_usd", { type: "number", min: 0, max: 100000, step: "0.01", value: node.reserve_quota_usd ?? 0, help: (known(node.known_balance_usd) ? `当前已知余额 $${node.known_balance_usd}。` : "结合签到页查得的账号余额生效。") + "当已知余额 ≤ 保底线时自动停接后台流水线与自动路由（0 表示不限）。" }),
+      field("单站最大并发", "max_concurrency", { type: "number", min: 1, max: 16, step: 1, value: node.max_concurrency, required: true }),
+      field("路由优先级", "priority", { type: "number", min: 1, max: 999, step: 1, value: node.priority, required: true, help: "数字越小越优先。优先级相同时按负载分配。" }),
+      field("429/5xx 冷却时间（秒）", "cooldown_seconds", { type: "number", min: 5, max: 600, step: 1, value: node.cooldown_seconds, required: true }),
+      isApp ? null : field("保留额度（USD）" + (known(node.known_balance_usd) ? ` · 已知余额 $${node.known_balance_usd}` : ""), "reserve_quota_usd", {
+        type: "number", min: 0, max: 100000, step: "0.01", value: node.reserve_quota_usd ?? 0,
+        help: "签到页查得的余额不高于保留额度时，暂停接收后台流水线和自动路由任务。填 0 不限制。",
+      }),
     );
     append(form, grid, footer);
-    openModal("配置 Subagent 策略 · " + node.name, "设置该节点的模型优先顺序、并发与权限上限；保存策略不会发起任何上游请求。", form);
+    openModal("配置 Subagent 策略 · " + node.name, "", form);
   }
 
   function subagentSettingsDialog() {
     const cfg = subagentsState.settings || { retention_max_runs: 100, retention_days: 7, notify_on_complete: true, default_permission_mode: "workspace_write", output_isolation: true, output_isolation_mode: "all" };
     const currentIsoMode = cfg.output_isolation_mode || (cfg.output_isolation === false ? "off" : "all");
     const isoModeOptions = [
-      ["all", "全部任务默认启用摘要隔离（勾选「原生直通」的域名自动免除协议尾缀）"],
-      ["coding_only", "仅「编程与代码工程」启用摘要契约（检索/写作/画图直接返回结论正文）"],
-      ["off", "默认关闭输出隔离契约（直接返回子代理原文）"],
+      ["all", "全部任务返回摘要"],
+      ["coding_only", "仅编程与代码工程任务返回摘要"],
+      ["off", "关闭隔离，返回原文"],
     ];
     const { form, footer } = modalForm("保存全局设置", async (formNode, modal) => {
       const v = formObject(formNode);
@@ -2989,18 +3506,18 @@
     const notifyRow = append(
       el("label", "field-inline full-width"),
       Object.assign(el("input"), { type: "checkbox", name: "notify_on_complete", checked: cfg.notify_on_complete !== false }),
-      el("span", "", "整批子任务全部完成后弹出 Windows 桌面通知（托盘运行期间生效）"),
+      el("span", "", "托盘运行时，整批子任务完成后发送桌面通知"),
     );
     const grid = append(
       el("div", "form-grid"),
-      field("默认派发权限", "default_permission_mode", { value: cfg.default_permission_mode || "workspace_write", options: saPermOptions, full: true, help: "当调用方未指定 permission_mode 时的默认值（仍受所选节点最高权限约束）。" }),
-      field("默认输出隔离策略", "output_isolation_mode", { value: currentIsoMode, options: isoModeOptions, full: true, help: "控制主 Agent 收到的回复内容，不隔离工作区文件。可在「域名限制策略」中单独开启原生 Prompt 直通。" }),
-      field("自动保留最近条数", "retention_max_runs", { type: "number", min: 0, max: 2000, step: 1, value: cfg.retention_max_runs ?? 100, required: true, help: "仅针对已结束任务；0 表示不限制条数（0-2000）。" }),
-      field("自动清理过期天数", "retention_days", { type: "number", min: 0, max: 365, step: 1, value: cfg.retention_days ?? 7, required: true, help: "超过该天数的已结束记录自动清理；0 表示不按天清理（0-365）。" }),
+      field("默认派发权限", "default_permission_mode", { value: cfg.default_permission_mode || "workspace_write", options: saPermOptions, full: true }),
+      field("默认输出隔离策略", "output_isolation_mode", { value: currentIsoMode, options: isoModeOptions, full: true, help: "只影响主 Agent 收到的回复，工作区文件不隔离。启用原生直通的域名使用独立规则。" }),
+      field("已结束任务保留条数", "retention_max_runs", { type: "number", min: 0, max: 2000, step: 1, value: cfg.retention_max_runs ?? 100, required: true, help: "自动清理更早的记录。填 0 不限制条数。" }),
+      field("已结束任务保留天数", "retention_days", { type: "number", min: 0, max: 365, step: 1, value: cfg.retention_days ?? 7, required: true, help: "自动清理过期记录。填 0 不按天清理。" }),
       notifyRow,
     );
     append(form, grid, footer);
-    openModal("Subagent 全局调度设置", "控制默认免审批权限、灵活输出隔离策略、历史记录自动清理与完成通知。", form);
+    openModal("Subagent 全局调度设置", "", form);
   }
 
   function subagentDomainPoliciesDialog() {
@@ -3008,12 +3525,12 @@
     const wrap = el("div", "sa-domain-modal");
     const toolbar = append(
       el("div", "sa-domain-toolbar"),
-      el("p", "", "按域名统一设置任务准入限制（同域名多账号自动继承）。主 Agent 派发前会先匹配适合该任务的站点，再按站点优先级派发；自动切站同样遵守此限制。"),
+      el("strong", "", `${policies.length} 个域名`),
       button("＋ 按域名添加策略", () => subagentEditDomainPolicyDialog(null, true), "button compact"),
     );
     const list = el("div", "sa-domain-list");
     if (!policies.length) {
-      list.append(empty("暂无可配置的公益站域名", "请先添加服务商或独立公益站节点，或点击右上角手动输入域名配置策略。", () => subagentEditDomainPolicyDialog(null, true), "手动添加域名策略"));
+      list.append(empty("暂无域名策略", ""));
     } else {
       for (const item of policies) {
         const card = el("div", "sa-domain-card" + (item.restricted ? " is-restricted" : ""));
@@ -3042,7 +3559,7 @@
         );
         const nodeText = item.node_count
           ? `关联 ${item.node_count} 个节点（已启用 ${item.enabled_node_count}）：${arr(item.node_names).join("、")}`
-          : "当前调度池暂无该域名节点（策略已保留，后续添加同域名节点将自动生效）";
+          : "暂无关联节点";
         card.append(head, el("div", "sa-domain-nodes", nodeText));
         if (item.rules_text) {
           card.append(el("div", "sa-domain-rules-preview", item.rules_text));
@@ -3052,7 +3569,7 @@
     }
     const footer = append(el("div", "form-footer"), button("关闭", closeModal, "button primary"));
     append(wrap, toolbar, list, footer);
-    openModal("公益站域名限制策略", "防止主 Agent 或自动切站将不适用的任务误发给有特定规则的公益站。", wrap);
+    openModal("公益站域名限制策略", "同一域名下的账号共用策略，手动指定、自动调度和故障切换均遵守限制。", wrap);
   }
 
   function subagentEditDomainPolicyDialog(policyItem = null, returnToList = true) {
@@ -3115,25 +3632,24 @@
     );
     const catBox = append(
       el("div", "sa-cat-box full-width"),
-      append(el("div", "sa-cat-head"), el("strong", "", "允许接收的任务分类（本地硬拦截）"), presetBtns),
+      append(el("div", "sa-cat-head"), el("strong", "", "允许的任务分类"), presetBtns),
       catGrid,
-      el("small", "field-help", "未勾选的任务分类在自动选站、手动点名及故障跨站切换（Failover）时均会自动跳过该域名。"),
     );
 
     const reqWsRow = append(
       el("label", "field-inline full-width"),
       Object.assign(el("input"), { type: "checkbox", name: "require_workspace", checked: Boolean(policyItem?.require_workspace) }),
-      el("span", "", "要求必须绑定本地工作区目录（workspace_dir）— 拦截无项目上下文的纯聊天问答调用"),
+      el("span", "", "必须指定本地工作目录"),
     );
     const noContractRow = append(
       el("label", "field-inline full-width"),
       Object.assign(el("input"), { type: "checkbox", name: "disable_output_contract", checked: Boolean(policyItem?.disable_output_contract) }),
-      el("span", "", "禁用输出隔离协议注入（纯原生 Prompt 直通）— 不向该站发送 <DELIVERY_SUMMARY_JSON> 尾缀防巡检识别，本地仍归档原文并回传精简摘录"),
+      el("span", "", "原生 Prompt 直通，归档原文并返回摘录"),
     );
     const noSkillsRow = append(
       el("label", "field-inline full-width"),
       Object.assign(el("input"), { type: "checkbox", name: "disallow_skills", checked: Boolean(policyItem?.disallow_skills) }),
-      el("span", "", "禁止向该域名挂载外部 Skill — 携带 skills 的任务自动跳过该域名，仅路由至不限制的站点"),
+      el("span", "", "禁止挂载外部 Skill"),
     );
 
     const grid = append(
@@ -3143,23 +3659,24 @@
       reqWsRow,
       noContractRow,
       noSkillsRow,
-      field("站点详细限制说明（同步给主 Agent 派单前审阅，可选）", "rules_text", {
+      field("站点限制说明（可选）", "rules_text", {
         type: "textarea",
         value: policyItem?.rules_text || "",
-        placeholder: "例如：\n- AgentRouter：不喜欢非编程用户和非支持 Agent 的调用；\n- api666：粘贴该站列出的具体禁用场景说明。\n主 Agent 调取 MCP 工具时会直接看到这段规则，若当前任务触发禁忌会自动将此域名加入 exclude_domains。",
+        placeholder: "填写站点允许或禁止的使用场景",
         full: true,
-        help: "支持自由填写最多 2000 字。修改保存后对后续 MCP 调用立即生效。",
+        help: "最多 2000 字，将在派工前提供给主 Agent。",
       }),
-      field("本地禁用关键词硬拦截（可选，逗号或换行分隔）", "blocked_keywords", {
+      field("禁用关键词（可选）", "blocked_keywords", {
         value: arr(policyItem?.blocked_keywords).join(", "),
-        placeholder: "可选，例如：翻译全文, 角色扮演（任务标题或 Prompt 命中时直接跳过该域名）",
+        placeholder: "用逗号分隔",
+        help: "任务标题或提示词包含这些关键词时跳过该域名。",
         full: true,
       }),
     );
     append(form, grid, footer);
     openModal(
       policyItem?.domain ? `编辑域名限制策略 · ${policyItem.domain}` : "新增公益站域名限制策略",
-      "先由主 Agent 结合站规筛选适合该任务的站点，再由 Agent Switch 在合规站点内按优先级调度。",
+      "同域名的所有账号共用此策略。未勾选的任务分类无法派往该域名。",
       form,
     );
   }
@@ -3230,8 +3747,8 @@
       field("优先级", "priority", { type: "number", min: 1, max: 999, step: 1, value: node?.priority || 50, required: true }),
       enabledRow,
     );
-    append(form, grid, notice("独立节点仅用于 Subagent 池，不会修改 Codex 或 Antigravity 的主力服务商配置。密钥使用 Windows DPAPI 加密保存。"), footer);
-    openModal(node ? "编辑独立公益站节点" : "添加独立公益站节点", "Codex 可见终端会自动带入任务。所有模式的进度和结果均可在成员监控中查看。", form);
+    append(form, grid, footer);
+    openModal(node ? "编辑独立公益站节点" : "添加独立公益站节点", "独立节点只用于 Subagent 调度，密钥由 Windows DPAPI 加密保存。", form);
   }
 
   function subagentDeleteEndpointDialog(node) {
@@ -3245,8 +3762,8 @@
       toast(res.message);
     });
     $("button[type=submit]", footer).className = "button danger";
-    append(form, kv([["节点名称", node.name], ["API 地址", node.base_url], ["默认模型", node.model]]), el("p", "", "将移除该独立节点及其本地加密保存的 API 密钥。"), footer);
-    openModal("删除独立公益站节点", "确认删除该节点？", form);
+    append(form, kv([["节点名称", node.name], ["API 地址", node.base_url], ["默认模型", node.model]]), footer);
+    openModal("删除独立公益站节点", "将移除该独立节点及其本地加密保存的 API 密钥。", form, { warning: true });
   }
 
   function subagentDispatchDialog(prefill = {}) {
@@ -3291,10 +3808,10 @@
     const stalePrefillNode = Boolean(prefill.node_id && !enabled.some((n) => n.node_id === prefill.node_id));
     const nodeOptions = [
       ...(stalePrefillNode ? [["__invalid__", "原节点已停用或移除（请重新选择）"]] : []),
-      ["", "自动路由（先筛符合限制策略的站点，再按优先级选择）"],
+      ["", "自动路由"],
       ...enabled.map((n) => [n.node_id, `${n.name} · ${appModelLabel(n.model)} (${saPermLabels[n.max_permission_mode] || n.max_permission_mode}${n.domain_policy?.restricted ? " · " + n.domain_policy.summary : ""})`]),
     ];
-    const categoryField = field("任务分类", "task_category", { value: defaultCategory, options: saTaskCategoryOptions, required: true, full: true, help: "用于自动跳过不允许该类任务的公益站域名。" });
+    const categoryField = field("任务分类", "task_category", { value: defaultCategory, options: saTaskCategoryOptions, required: true, full: true });
     const nodeField = field("目标节点", "node_id", { value: stalePrefillNode ? "__invalid__" : (prefill.node_id || ""), options: nodeOptions, full: true });
     const excludeDomainsField = field("排除公益站域名（可选，逗号分隔）", "exclude_domains", { value: prefill.exclude_domains || "", placeholder: "例如 api666.xyz", full: true });
     let skillsBox = null;
@@ -3309,13 +3826,12 @@
       }
       skillsBox = append(
         el("div", "sa-cat-box full-width"),
-        append(el("div", "sa-cat-head"), el("strong", "", "按需挂载本机原生 Skill（可选，默认不挂最省 Token）")),
+        el("strong", "sa-cat-head", "挂载本机 Skill（可选）"),
         skGrid,
-        el("small", "field-help", "以官方 CLI 原生 skills/ 目录方式挂载进独立隔离目录，不拼接任何自定义系统提示词。"),
       );
     }
     const permField = field("工具权限（免审批直通）", "permission_mode", { value: defaultPerm, options: saPermOptions, required: true, full: true });
-    const wsField = field("工作目录（工作区修改必填，完全访问可选）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 D:\\projects\\demo", full: true, help: saWorkspaceHelp });
+    const wsField = field("工作目录（工作区修改时必填）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 D:\\projects\\demo", full: true, help: saWorkspaceHelp });
     const compatHint = el("div", "full-width");
     const submitBtn = $("button[type=submit]", footer);
     const checkNodeClientCompat = (n, mode, cat, hasWs, exDomains, hasSkills) => {
@@ -3371,6 +3887,7 @@
           }
         }
       }
+      compatHint.hidden = !blockReason;
       compatHint.replaceChildren(blockReason ? notice(blockReason, "warning") : "");
       submitBtn.disabled = Boolean(blockReason);
     };
@@ -3385,7 +3902,7 @@
     const isoDetails = el("details", "sa-dispatch-iso full-width");
     if (prefill.baseline_assumptions || prefill.allowed_paths || prefill.verification_commands) isoDetails.open = true;
     isoDetails.append(
-      el("summary", "", `输出隔离与审计契约（${isoDefault ? "默认开启" : "默认关闭"}）— 可选填写基线假设、允许目录与验证命令`),
+      el("summary", "", `输出隔离与审计（${isoDefault ? "默认开启" : "默认关闭"}）`),
       append(
         el("div", "form-grid"),
         append(
@@ -3415,7 +3932,7 @@
       isoDetails,
     );
     append(form, grid, footer);
-    openModal("手动派发 Subagent 任务", "任务将在后台异步运行，并在「成员监控」树中实时更新状态。", form);
+    openModal("手动派发 Subagent 任务", "", form);
   }
 
   /* --- Research pipelines --- */
@@ -3474,13 +3991,10 @@
     if (policy) box.classList.add("rs-choice-picker");
     const summary = el("summary");
     const list = el("div", "sa-priority-list");
-    box.append(summary, el("p", "", exclusive
-      ? "可在工作区外读写文件和执行命令，无需逐项审批。此节点不可用时不会改派。"
-      : requireSelection ? "勾选节点后可调整顺序。点「复制」为同一节点指定其他模型。"
-      : policy ? "勾选后按顺序尝试。用「复制」为同一节点增加不同模型。不勾选时自动调度。"
-      : parentOrder
-      ? "默认继承流水线设置。勾选后仅使用所选节点，可逐个指定模型。排在前面的节点优先。"
-      : "不勾选时自动调度。勾选后仅使用所选节点，按顺序优先分配，仍须满足权限和站点限制。"), list);
+    const heading = el("strong", "", title);
+    if (policy) heading.append(helpButton("勾选节点后可调整顺序。用「复制」为同一节点指定其他模型。", title));
+    else if (!parentOrder) heading.append(helpButton("勾选后只在所选节点内按顺序调度，各步骤可进一步缩小范围。", title));
+    box.append(summary, list);
     box.open = !parentOrder;
 
     function render() {
@@ -3493,7 +4007,7 @@
       const fallback = requireSelection ? "尚未选择节点" : parentOrder ? "继承流水线" : "自动调度";
       function updateSummary() {
         const inactive = order.some((id, idx) => inactiveChoice(id, modelAt(idx)));
-        summary.replaceChildren(el("strong", "", title), el("span", "", routeText() || fallback));
+        summary.replaceChildren(heading, el("span", "", routeText() || fallback));
         if (exclusive) summary.append(tag("仅此节点", "warn"));
         if (invalid || inactive) summary.append(tag(invalid ? "请核对范围" : "含未启用或不可用节点", "warn"));
       }
@@ -3592,7 +4106,7 @@
           }
         } else list.append(...available.map(id => makeRow(id)));
       }
-      if (!list.childElementCount) list.append(el("small", "muted", "请先在节点池中允许调用节点。"));
+      if (!list.childElementCount) list.append(el("small", "muted", "暂无可选节点"));
     }
     box.addEventListener("toggle", render);
     render();
@@ -3648,12 +4162,11 @@
     const git = Object.assign(el("input"), { type: "checkbox", name: "git_commit", checked: tpl.git_commit !== false });
     return append(el("div", "sa-method-settings full-width"),
       append(el("div", "sa-method-limits"),
-        field("实验轮数上限", "max_experiment_rounds", { ...rounds, value: tpl.max_experiment_rounds ?? 5 }),
+        field("实验轮数上限", "max_experiment_rounds", { ...rounds, value: tpl.max_experiment_rounds ?? 5,
+          help: "新论文验证集综合排名第一（含并列）后撰稿。审稿返修可补实验，达到轮数上限仍未通过时停止。" }),
         field("审稿轮数上限", "max_review_rounds", { ...rounds, value: tpl.max_review_rounds ?? 3 }),
         field("实验检查间隔（分钟）", "monitor_minutes", { ...rounds, max: 1440, value: tpl.monitor_minutes ?? 30 })),
-      el("p", "sa-new-paper-rule", "验证集综合排名第一（含并列）后撰稿。审稿返修可补实验，达到轮数上限仍未通过时停止。"),
-      append(el("label", "sa-method-commit"), git, document.createTextNode("本次任务有明确授权时，默认本地提交")),
-      el("p", "", "主 Agent 需为每次科研任务单独登记提交授权。只提交申报的源码和文本，不推送到 GitHub。"));
+      append(el("label", "sa-method-commit"), git, document.createTextNode("当次任务明确授权后自动提交到本地 Git 仓库")));
   }
 
   function methodSettingsData(v) {
@@ -3734,11 +4247,11 @@
 
     const renderSteps = () => {
       const steps = stages.flatMap((st, index) => arr(st.steps).map((step) => stagePicker(st, index, step)));
-      stepList.replaceChildren(el("summary", "", method ? "各阶段节点、模型和补充要求" : "各步骤节点、模型和优先顺序"));
+      const heading = el("summary", "", method ? "各阶段节点、模型和补充要求" : "各步骤节点、模型和优先顺序");
       if (method && subagentsState.pool.some((n) => n.api_mode === "antigravity_app")) {
-        stepList.append(el("p", "sa-pipe-stage-meta", "需要运行命令时，Antigravity App 仅支持完全访问。可逐阶段选择由它单独执行。"));
+        heading.append(helpButton("Antigravity App 运行命令时需要完全访问权限，且必须单独执行该阶段。", "阶段权限"));
       }
-      stepList.append(...steps);
+      stepList.replaceChildren(heading, ...steps);
     };
     renderSteps();
     stepList.open = method || stages.some((st) => arr(st.steps).some((s) => arr(s.node_order).length));
@@ -3759,8 +4272,8 @@
     });
     return append(el("div", "sa-method-flow-wrap"), flow,
       append(el("div", "sa-method-rules"),
-        el("span", "", `2 ⇄ 3　综合第一后撰稿，最多 ${tpl.max_experiment_rounds ?? 5} 轮实验`),
-        el("span", "", `5 ⇄ 6　按需补实验，最多 ${tpl.max_review_rounds ?? 3} 轮审稿`)));
+        el("span", "", `实验上限 ${tpl.max_experiment_rounds ?? 5} 轮`),
+        el("span", "", `审稿上限 ${tpl.max_review_rounds ?? 3} 轮`)));
   }
 
   function methodHistory(pipe) {
@@ -3785,7 +4298,7 @@
           commits.length ? el("code", "", "Git " + commits.join(" · ")) : null),
         entry.summary ? el("p", "", entry.summary) : null));
     }
-    return history.length ? [el("h4", "sa-section-title", "迭代记录 · 最新在前"), list] : [];
+    return history.length ? [el("h4", "sa-section-title", "迭代记录"), list] : [];
   }
 
   const researchView = { section: "projects", taskId: "", fetching: "", expired: "" };
@@ -3802,7 +4315,7 @@
   function researchGuide() {
     const content = el("div", "rs-guide");
     for (const [title, body] of [
-      ["1　连接主 Agent", "在「客户端接入」连接 Codex、Antigravity 或 Devin。MCP 已内置科研指南，无需另装 Skill。升级后请重新连接 MCP。"],
+      ["1　连接主 Agent", "在「客户端接入」连接 Codex 或 Antigravity。MCP 已内置科研指南，无需另装 Skill。升级后请重新连接 MCP。"],
       ["2　选择可用节点", "先在节点池启用账号，再在「节点策略」设置各类任务的候选节点和顺序。未限定时使用节点池策略。"],
       ["3　在主会话说明目标", "例如“用 Agent Switch 持续迭代当前论文，目标 TII，仅用 CPU，明早 5 点收尾”。主 Agent 自行判断是否派工，短任务也能使用节点策略。"],
       ["4　选择交接方式", "默认自主执行。主 Agent 派工后静默等待，Agent Switch 连续推进各阶段，直到流水线完成、中断、需要授权或到达指定交接点。若每个阶段都需要主 Agent 复核，在「流程模板」选择「逐阶段交接」。"],
@@ -3810,7 +4323,7 @@
       ["截止与中断", "到点停止新开和重跑，进行中的流水线可正常交接收尾。保持主会话和本机服务在线。断开后回到原对话继续，丢失主控凭据时先中止旧任务再重新登记。"],
     ]) content.append(el("h3", "", title), el("p", "", body));
     content.append(button("知道了", closeModal, "button primary"));
-    openModal("怎样使用科研流水线", "在对话里决定研究方向，在这里查看进展和配置节点。", content);
+    openModal("怎样使用科研流水线", "", content);
   }
 
   function confirmResearch(title, message, label, path, body) {
@@ -3824,7 +4337,7 @@
       toast(res.message);
     });
     form.append(footer);
-    openModal(title, message, form);
+    openModal(title, message, form, { warning: true });
   }
 
   function editResearchPolicy(type) {
@@ -3850,7 +4363,7 @@
       grid.append(
         pipelineNodePicker(choices, { title: "按顺序尝试", policy: true }),
         field("权限上限", "permission_mode", { options: permissions, value: rule.inherit_permissions ? "" : rule.permission_mode || type.permission_mode, help: "实际权限仍受节点和步骤限制。完全访问允许操作工作区外文件。" }),
-        field("推理强度", "effort", { options: [["", "沿用节点设置"], ["none", "无"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "很高"], ["max", "最高"]], value: rule.effort || "", help: "请选用候选模型都支持的强度。" }),
+        field("推理强度", "effort", { options: [["", "沿用节点设置"], ["none", "无"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "很高"], ["max", "最高"]], value: rule.effort || "" }),
         field("同类任务并发上限", "max_parallel", { type: "number", min: 0, max: 16, step: 1, value: rule.max_parallel ?? 0, help: "跨项目合计。0 表示只受节点池限制。", full: true }),
         field("给子代理的补充要求", "instructions", { type: "textarea", value: rule.instructions, full: true, placeholder: "例如，请逐条列出证据位置和需要修改的原句。" }),
       );
@@ -3956,8 +4469,7 @@
       selection.textContent = tasks.map(t => t.name).join("、");
       selection.title = selection.textContent;
       const problem = routeProblem();
-      const hint = !n ? "请勾选要更新的任务类型。" : problem || (source.value === "pool"
-        ? "所选任务将沿用节点池。" : "按顺序尝试 " + choices.length + " 个候选。");
+      const hint = !n ? "" : problem || (source.value === "pool" ? "沿用节点池" : choices.length + " 个候选");
       feedback.textContent = hint;
       feedback.classList.toggle("warning-inline", !!n && !!problem && !!choices.length);
       if (!apply.hasAttribute("aria-busy")) {
@@ -3976,7 +4488,7 @@
     source.addEventListener("change", loadSource);
     loadSource();
     form.append(append(el("div", "rs-batch-grid"), left, right), footer);
-    openModal("批量设置节点", "左侧勾选任务，右侧设置节点和模型顺序。各任务保留自己的权限、推理强度、并发上限和补充要求，之后可单独修改。", form);
+    openModal("批量设置节点", "只修改节点和模型顺序，保留各任务原有的权限、推理强度、并发上限和补充要求。", form);
   }
 
   function editTaskType(type = null, copy = false) {
@@ -3997,8 +4509,7 @@
     grid.append(field("任务名称", "name", { value: copy ? type.name + "（副本）" : type?.name,
       placeholder: "例如 论文摘要润色", required: true, full: true }));
     if (!type) {
-      grid.append(field("任务分类", "category", { options: saTaskCategoryOptions, value: "general",
-        help: "用于检查服务商的域名限制。" }),
+      grid.append(field("任务分类", "category", { options: saTaskCategoryOptions, value: "general" }),
       field("短任务默认权限", "permission_mode", { value: "workspace_read",
         options: ["workspace_read", "workspace_write"].map(key => [key, researchPermissions[key]]) }));
     }
@@ -4037,13 +4548,13 @@
         append(el("div"), el("span", "", label), unavailable ? tag(unavailable === choices.length ? "所选节点不可用" : "部分候选已失效", "warn") : null),
         el("span", "rs-dim", meta.join(" · ")), append(el("div", "rs-policy-actions"), edit, rename, copy)));
     }
-    root.replaceChildren(append(el("div", "rs-row"), el("h2", "", "每类任务可以交给谁"),
+    root.replaceChildren(append(el("div", "rs-row"), append(el("h2", "", "任务类型"),
+      helpButton("节点范围和权限上限适用于临时任务和流程模板。未配置时，短任务使用默认权限，模板沿用各步骤的权限。", "节点策略说明")),
       append(el("div", "heading-actions"),
         rows.childElementCount && button("批量设置节点", () => batchResearchRoutes(research), "button primary compact"),
         button("＋ 新增任务类型", () => editTaskType(), "button compact"))),
-      el("p", "rs-copy", "配置后，临时派工和流程模板都受该类型的权限上限和节点范围限制。未配置时，短任务使用下列默认权限，模板沿用各步骤的权限。"),
       rows);
-    if (!rows.childElementCount) root.append(empty("连接后可配置节点", "请确认 Agent Switch 3.0 服务正在运行。"));
+    if (!rows.childElementCount) root.append(empty("暂无任务类型", ""));
   }
 
   function taskBadge(task, pipes) {
@@ -4082,7 +4593,7 @@
       }, "button compact"));
       root.append(box);
     }
-    if (!reports.length) root.append(empty("还没有版本记录", "主 Agent 上报审稿问题、版本或核验结果后会出现在这里。"));
+    if (!reports.length) root.append(empty("暂无版本记录", ""));
     openModal("版本与审稿意见", "按主 Agent 上报的时间排列。问题按原文对照，移出待办也可能源于改写。", root);
   }
 
@@ -4151,13 +4662,10 @@
     root.replaceChildren(title, cards);
     if (!selected) {
       if (!tasks.length) {
-        const box = append(el("section", "panel rs-welcome"), el("h3", "", "从主 Agent 的对话开始"),
-          el("p", "", "先在节点池启用可用节点，按需设置各类任务的顺序。主 Agent 登记科研目标后，这里会显示进展。"),
-          el("blockquote", "", "用 Agent Switch 持续迭代当前论文，目标 TII，仅用 CPU，明早 5 点收尾。"),
-          el("small", "", "可在对话中随时调整方向。任务由主 Agent 发起，这里只配置和监控。"));
-        root.append(box);
+        root.append(empty("暂无科研任务", "", researchGuide, "如何发起任务"));
       }
-      if (old.length) root.append(el("p", "rs-copy", "以下是旧版记录。可查看阶段与产物，接续工作请让主 Agent 核对现有成果后登记新任务。"));
+      if (old.length) root.append(append(el("h3", "", "旧版运行记录"),
+        helpButton("接续工作时，请主 Agent 核对现有成果后登记新任务。", "接续旧版任务")));
       return { pipelines: old, selectedTask: null };
     }
     const project = selected.project || projects.find(p => p.id === selected.project_id) || {};
@@ -4209,7 +4717,7 @@
     more.append(kv(context.filter(([, value]) => value)));
     summary.append(append(el("div", "rs-row"), more, el("small", "", "主 Agent 最近上报 " + date(selected.updated_at))));
     root.append(summary);
-    if (!runs.length) root.append(el("p", "rs-copy", "本次任务尚无流水线记录。主 Agent 可直接处理工作，按需派工。"));
+    if (!runs.length) root.append(el("p", "rs-copy", "本次任务暂无流水线记录"));
     return { pipelines: runs, selectedTask: selected };
   }
 
@@ -4228,7 +4736,7 @@
     const banner = $("#sa-pipeline-pool-banner");
     if (banner) {
       const active = subagentsState.pool.filter((n) => n.enabled && !n.unavailable_reason);
-      banner.textContent = `已启用 ${active.length} 个节点，可为各阶段指定模型和优先顺序。`;
+      banner.textContent = `已启用 ${active.length} 个节点`;
     }
 
     const templates = arr(rp.templates);
@@ -4240,7 +4748,7 @@
       const label = method ? "方法论文" : hasWriter ? saWritingModeShortLabels[pipelineWritingMode(tpl.stages, tpl.default_writing_mode)] || "分步撰稿" : "自定义流程";
       const head = append(
         el("div", "sa-tpl-head"),
-        append(el("div"), el("h3", "", tpl.name), el("p", "sa-tpl-desc", tpl.description || "")),
+        append(el("h3", "", tpl.name), tpl.description && helpButton(tpl.description, "模板简介")),
         tag(label, method ? "purple" : "neutral"),
       );
       const stages = arr(tpl.stages);
@@ -4263,7 +4771,7 @@
           toast(res.message);
         });
         form.append(footer);
-        openModal(`删除「${tpl.name}」？`, "删除模板会移除其中的自定义配置。已有运行记录和工作区文件将保留。", form);
+        openModal(`删除「${tpl.name}」？`, "删除模板会移除其中的自定义配置。已有运行记录和工作区文件将保留。", form, { warning: true });
       }, "button danger compact"));
       const meta = method ? `每 ${tpl.monitor_minutes ?? 30} 分钟检查实验 · ${tpl.git_commit === false ? "自动提交已关闭" : "任务授权后本地提交"}` : `共 ${stages.length} 个阶段`;
       const foot = append(el("div", "sa-tpl-foot"), el("small", "muted", `${saExecutionModes[tpl.execution_mode || "autonomous"]} · ${meta}`), actions);
@@ -4398,7 +4906,17 @@
       factsGrid.append(append(el("div"), el("small", "", k), el("strong", "", display(v, "—"))));
     }
 
-    const parts = [detailHead];
+    const stageBar = el("div", "stage-map");
+    arr(cur.stages).forEach((stage, i) => {
+      const node = button(stage.title || "阶段 " + (i + 1), () => {
+        const card = stagesWrap.children[i];
+        card?.scrollIntoView({block: "nearest"});
+        card?.focus({preventScroll: true});
+      }, "stage-jump " + (stage.status || "pending"));
+      node.dataset.step = String(i + 1);
+      stageBar.append(node);
+    });
+    const parts = [detailHead, stageBar];
     const live = subagentsState.runs.filter(r => r.pipeline_id === cur.id && saActiveStatuses.has(r.status));
     for (const run of live) {
       const elapsed = el("span", "", researchDuration(run));
@@ -4418,10 +4936,11 @@
     if (research.experiment_pending === "monitor") {
       parts.push(notice("中止流水线会停止等待和后续派工。独立运行的实验和监视器需要单独管理。", "warning"));
     }
-    if (awaitingAgent && cur.config?.task_id && selectedTask?.status !== "waiting_user") {
-      parts.push(notice("下一步由主 Agent 核对结果并派工，无需手动确认。若会话断开，请回到原对话接续。"));
+    if (isWaitingConfirm || (awaitingAgent && !cur.config?.task_id)) {
+      $("h3", detailHead).append(helpButton("旧版检查点需由主 Agent 核对已有产物，在新任务中接续。", "旧版交接说明"));
+    } else if (awaitingAgent && selectedTask?.status !== "waiting_user") {
+      $("h3", detailHead).append(helpButton("主 Agent 核对结果后继续派工。若会话断开，请回到原对话接续。", "交接说明"));
     }
-    if (isWaitingConfirm || (awaitingAgent && !cur.config?.task_id)) parts.push(notice("这是旧版检查点。请主 Agent 核对已有产物，在新任务中接续。"));
     if (method) parts.push(...methodHistory(cur));
     parts.push(el("h4", "sa-section-title", method ? "阶段与产物" : "各阶段与产物"));
     const stagesWrap = el("div", "sa-pipe-stages");
@@ -4438,6 +4957,7 @@
       };
       const [bLabel, bKind] = stBadgeMap[stStatus] || [stStatus, "neutral"];
       const stCard = el("div", "sa-pipe-stage-card " + stStatus);
+      stCard.tabIndex = -1;
       const stepLabels = arr(st.steps).map((s) => {
         if (method) return pipelineNodeNames(s.node_order, s.node_models) || "继承流水线";
         let extra = "";
@@ -4693,7 +5213,7 @@
     builderBox.append(
       append(
         el("div", "sa-priority-head"),
-        el("strong", "", "按顺序添加阶段。每个阶段可安排多个步骤，完成后可交给主 Agent 判断。"),
+        el("strong", "", "流程阶段"),
         button("＋ 添加新阶段", () => {
           if (draftStages.length >= 20) return;
           draftStages.push({ title: "新增阶段", parallel: false, checkpoint_after: false, steps: [{ module_id: "section_writer", title: "分章节主笔撰稿", preferred_protocol: "any", writing_mode: defaultSelect.value, max_repair_rounds: 1 }] });
@@ -4742,21 +5262,29 @@
     append(form, grid, footer);
     openModal(
       editing ? `编辑流水线 · ${existingTpl.name}` : method ? "新建方法论文流水线" : "新建自定义科研流水线模板",
-      method ? "可调整实验与审稿轮数，为七个阶段分别设置执行要求、节点、模型和优先顺序。" : "保存后可由主 Agent 通过 MCP 选用，界面只负责配置和监控。",
+      method ? "本地提交需由主 Agent 为每次任务单独登记授权。只提交申报的源码和文本，不推送到远端。" : "",
       form,
     );
   }
 
-  function openModal(title, description, content) {
+  function openModal(title, description, content, { warning = false } = {}) {
+    hideHelp();
     ++activeModalSeq;
     renderOpenModelList = null;
     $("#modal-title").textContent = title;
-    $("#modal-description").textContent = description || "";
+    const help = $("#modal-help");
+    help.hidden = warning || !description;
+    help.dataset.help = help.hidden ? "" : description;
+    const alert = $("#modal-description");
+    alert.hidden = !warning || !description;
+    alert.className = alert.hidden ? "" : "notice warning";
+    alert.textContent = alert.hidden ? "" : description;
     replace("#modal-content", content);
     if (!$("#modal").open) $("#modal").showModal();
   }
 
   function closeModal() {
+    hideHelp();
     ++activeModalSeq;
     renderOpenModelList = null;
     $("#modal").close();
@@ -4798,8 +5326,14 @@
     }
     if (name === "effort") input.setAttribute("list", "effort-list");
     if (name === "timezone") input.setAttribute("list", "timezone-list");
+    if (help) {
+      input.id = "form-field-" + ++nativePathSequence;
+      label.htmlFor = input.id;
+      label.className = "";
+      return append(el("div", "help-field" + (full ? " full-width" : "")), label,
+        helpButton(help, labelText + "说明"), input);
+    }
     label.append(input);
-    if (help) label.append(el("small", "", help));
     return label;
   }
 
@@ -4818,8 +5352,8 @@
     input.required = !!options.required;
     const browse = button("浏览…", (_, b) => busy(b, () => chooseNativePath(input, typeof kind === "function" ? kind() : kind), "选择中"), "button native-control");
     browse.hidden = !desktopReady;
-    append(wrapper, label, append(el("div", "path-input-row"), input, browse));
-    if (options.help) wrapper.append(el("small", "field-help", options.help));
+    const heading = options.help ? append(el("div", "help-heading"), label, helpButton(options.help, labelText + "说明")) : label;
+    append(wrapper, heading, append(el("div", "path-input-row"), input, browse));
     return wrapper;
   }
 
@@ -4949,12 +5483,12 @@
     const grid = append(el("div", "form-grid"),
       field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }),
       field("协议", "protocol", { value: data.protocol, options: protocols }),
-      field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "按服务商说明选择协议。OpenAI 可填写 API 根地址或带 /v1 的地址，Gemini 填写 /v1beta 前的根地址。" : "填写兼容 OpenAI Responses API 的 HTTPS 地址，通常以 /v1 结尾。" }),
-      field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置", help: "支持的档位取决于模型与客户端。" }),
+      field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "Gemini 请填写 /v1beta 之前的根地址。OpenAI 可保留 /v1。" : "" }),
+      field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置" }),
       field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存，留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }),
       modelsEditor.section);
     if (agy) {
-      const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "填写 agy CLI 模型菜单中的显示名称", full: true, help: "CLI 请求已登记的模型 ID 时使用该模型，其他 CLI 别名映射到默认模型。" });
+      const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "agy CLI 模型菜单中的名称", full: true, help: "未登记的 CLI 别名将使用默认模型。" });
       const protocolInput = $("[name=protocol]", grid);
       const updateAgyModelField = () => {
         agyField.hidden = protocolInput.value !== "gemini";
@@ -4988,13 +5522,13 @@
     if (!agy) {
       const caps = data.aggregation_capabilities || {};
       append(grid,
-        field("Codex 输入类型", "aggregate_input", { value: caps.image_input ? "image" : "text", options: [["text", "仅文本"], ["image", "文本和图片"]], help: "适用于此服务商的 Codex 模型。仅在每个模型都支持图片时启用。" }),
-        field("Codex 推理档位", "aggregate_levels", { value: arr(caps.reasoning_levels).join(", "), placeholder: "例如 low, medium, high", help: "填写所有模型共同支持的档位，可选 none、minimal、low、medium、high、xhigh。留空时仅主模型沿用上方兼容的请求思考强度。重新启用服务商或聚合后生效。" }),
+        field("Codex 输入类型", "aggregate_input", { value: caps.image_input ? "image" : "text", options: [["text", "仅文本"], ["image", "文本和图片"]] }),
+        field("Codex 推理档位", "aggregate_levels", { value: arr(caps.reasoning_levels).join(", "), placeholder: "例如 low, medium, high", help: "输入类型和推理档位需所有模型支持，重新启用后生效。可选 none、minimal、low、medium、high、xhigh。留空时仅主模型沿用兼容的请求强度。" }),
       );
     }
-    const priceGrid = append(el("div", "prices-grid"), field("输入 / 百万 Token", "price_input", { type: "number", value: data.prices?.input, placeholder: "USD" }), field("缓存输入 / 百万 Token", "price_cached", { type: "number", value: data.prices?.cached_input, placeholder: "USD" }), field("输出 / 百万 Token", "price_output", { type: "number", value: data.prices?.output, placeholder: "USD" }));
-    append(form, grid, el("h3", "", "默认模型自定义单价（美元 / 百万 Token）"), priceGrid, notice("留空可使用公开参考价。其他模型的自定义报价可在「设置与恢复 → 模型价目表」填写。"), footer);
-    openModal((provider ? "编辑 " : "添加 ") + clientName + " 服务商", "密钥只发送到本机服务，不会在列表或日志中回显。", form);
+    const priceGrid = append(el("div", "prices-grid"), field("输入", "price_input", { type: "number", value: data.prices?.input, placeholder: "留空用参考价" }), field("缓存输入", "price_cached", { type: "number", value: data.prices?.cached_input, placeholder: "留空用参考价" }), field("输出", "price_output", { type: "number", value: data.prices?.output, placeholder: "留空用参考价" }));
+    append(form, grid, el("h3", "", "默认模型单价（美元 / 百万 Token）"), priceGrid, footer);
+    openModal((provider ? "编辑 " : "添加 ") + clientName + " 服务商", "", form);
   }
 
   function deleteProviderDialog(provider) {
@@ -5010,16 +5544,16 @@
     const scopeText = provider.client === "codex" ? "Codex（App 与 CLI 共用列表）" : clientName;
     append(form, kv([["服务商", provider.name], ["地址", provider.base_url], ["默认模型", provider.model]]),
       el("p", "", "将从 " + scopeText + " 移除这项配置及其保存的 API 密钥。历史用量和已有的客户端配置备份会保留。"), footer);
-    openModal("删除 " + clientName + " 服务商", "确认要移除这个服务商吗？", form);
+    openModal("删除 " + clientName + " 服务商", "", form);
   }
 
   function nameDialog(action) {
     const modes = {
-      "codex-save": { title: "保存当前 Codex App 账号", description: "读取默认 ~/.codex 当前官方登录态并加入共享官方账号池。", route: "/api/codex/save", submit: "保存账号" },
-      "codex-cli-save": { title: "保存当前 Codex CLI 账号", description: "读取独立 ~/.codex-cli 当前官方登录态并加入共享官方账号池。", route: "/api/codex-cli/save", submit: "保存账号" },
-      "codex-login": { title: "登录新的 Codex 账号", description: "启动 Codex 官方授权流程。保存后在 Codex App 与 Codex CLI 中均可切换使用。", route: "/api/codex/login", submit: "开始登录", page: "codex" },
-      "codex-cli-login": { title: "登录新的 Codex 账号", description: "启动 Codex 官方授权流程。保存后在 Codex App 与 Codex CLI 中均可切换使用。", route: "/api/codex-cli/login", submit: "开始登录", page: "codex-cli" },
-      "agy-save": { title: "保存当前 Antigravity 账号", description: "保存受支持的 Google 官方登录凭据，供后续切换。", route: "/api/antigravity/save", submit: "保存账号" },
+      "codex-save": { title: "保存当前 Codex App 账号", route: "/api/codex/save", submit: "保存账号" },
+      "codex-cli-save": { title: "保存当前 Codex CLI 账号", route: "/api/codex-cli/save", submit: "保存账号" },
+      "codex-login": { title: "登录新的 Codex 账号", route: "/api/codex/login", submit: "开始登录", page: "codex" },
+      "codex-cli-login": { title: "登录新的 Codex 账号", route: "/api/codex-cli/login", submit: "开始登录", page: "codex-cli" },
+      "agy-save": { title: "保存当前 Antigravity 账号", route: "/api/antigravity/save", submit: "保存账号" },
     };
     const mode = modes[action];
     const { form, footer } = modalForm(mode.submit, async (formNode, modal) => {
@@ -5040,7 +5574,7 @@
       }
     });
     append(form, field("账号名称", "name", { placeholder: "例如 工作账号 / 个人账号", required: true }), footer);
-    openModal(mode.title, mode.description, form);
+    openModal(mode.title, "", form);
   }
 
   function renderLogins() {
@@ -5096,14 +5630,15 @@
     });
     const details = provider ? [["服务商", provider.name], ["API 地址", provider.base_url], ["模型 ID", provider.model], ["协议", provider.protocol === "openai" ? "OpenAI Chat Completions" : "Gemini 原生 API"], ["连接方式", proxyEnabled ? "本地转发（记录用量）" : "客户端直连"]] : [["连接方式", "官方 Google 登录"]];
     if (desktop.config_path) details.push(["桌面配置", desktop.config_path]);
-    const restartHelp = provider ? proxyEnabled ? "请先完整退出 Antigravity。当前网关配置会备份；保存后重新启动桌面应用，并保持 Agent Switch 运行以转发 API 调用。" : "请先完整退出 Antigravity。当前网关配置会备份；直连时 API 密钥会写入 Antigravity 本机配置，Agent Switch 内仍加密保存。保存后重新启动桌面应用。" : "请先完整退出 Antigravity。当前网关配置会备份；保存后重新启动桌面应用，在客户端继续使用官方账号。";
+    let restartHelp = "请先退出 Antigravity。保存时将备份当前网关配置，重启后生效。";
+    if (provider) restartHelp += proxyEnabled ? "转发期间请保持 Agent Switch 运行。" : "直连会将 API 密钥写入 Antigravity 本机配置。";
     const executable = $("#agy-launch-form").elements.surface.value === "desktop" ? $("#agy-executable").value : "";
-    append(form, el("p", "", provider ? "将桌面应用的 API 连接切换到「" + provider.name + "」。" : "将桌面应用切回官方 Google 登录连接。"), kv(details), pathField("桌面程序路径（可选）", "executable", "antigravity_executable", { value: executable, placeholder: "留空自动检测 Antigravity.exe", help: "未自动检测到桌面应用时，请选择其程序文件。" }), notice(restartHelp, "warning"), footer);
-    openModal(provider ? "启用 API 到桌面应用" : "恢复官方连接", "保存到 Antigravity 的桌面配置，后续从正常快捷方式启动也会使用此连接。", form);
+    append(form, kv(details), pathField("桌面程序路径（可选）", "executable", "antigravity_executable", { value: executable, placeholder: "留空自动检测 Antigravity.exe" }), notice(restartHelp, "warning"), footer);
+    openModal(provider ? "启用桌面 API 连接" : "恢复官方连接", "", form);
   }
 
   function confirmAgySwitch(account) {
-    const content = append(el("div", "modal-body-text"), el("p", "", `切换到官方账号「${account.name}」。请先退出 Antigravity，以免客户端写回旧登录态。`), notice("切换前会保存当前凭据的加密备份。切换完成后重新启动客户端。", "warning"));
+    const content = append(el("div", "modal-body-text"), el("p", "", `切换到官方账号「${account.name}」。`), notice("请先退出 Antigravity，避免写回旧登录态。切换前会加密备份当前凭据，切换后请重启客户端。", "warning"));
     append(content, append(el("div", "modal-actions"), button("取消", closeModal), button("备份并切换", (_, b) => busy(b, async () => {
       const modal = captureModal(b);
       const result = await api("/api/antigravity/switch", { id: account.id });
@@ -5111,7 +5646,7 @@
       toast(result.message || "官方账号已切换，请重新启动 Antigravity。");
       await refresh({ silent: true });
     }, "正在切换"), "button primary")));
-    openModal("切换 Antigravity 账号", "只修改明确支持的凭据条目。", content);
+    openModal("切换 Antigravity 账号", "", content);
   }
 
   function siteDialog(site = null) {
@@ -5147,8 +5682,8 @@
     const authField = field("认证方式", "auth_mode", { value: data.auth_mode || "cookie", options: authTypes });
     const userField = field("用户 ID（如站点要求）", "user_id", { value: data.user_id, placeholder: "New-Api-User 对应的数字 ID" });
     const grid = append(el("div", "form-grid"), field("站点 / 账号名称", "name", { value: data.name, placeholder: "例如 ChatFlowsAI · 主账号", required: true }), field("签到方式", "adapter", { value: data.adapter, options: siteTypes }), field("站点地址", "base_url", { type: "url", value: data.base_url, placeholder: "https://example.com", required: true, full: true }), authField, userField);
-    const providerField = field("官网登录方式", "login_provider", { value: data.login_provider || "github", options: [["github", "GitHub"], ["linuxdo", "Linux DO"]], help: "每个账号单独保存。保存后在账号卡片中登录，无需填写第三方账号密码。" });
-    const credentialField = field("Cookie / 访问令牌", "credential", { type: "password", placeholder: site ? "留空保留已保存凭据" : "保存在本机加密存储中", full: true, help: "只填写此站点的凭据。站点会话过期后需要更新。" });
+    const providerField = field("官网登录方式", "login_provider", { value: data.login_provider || "github", options: [["github", "GitHub"], ["linuxdo", "Linux DO"]] });
+    const credentialField = field("Cookie / 访问令牌", "credential", { type: "password", placeholder: site ? "留空保留已保存凭据" : "保存在本机加密存储中", full: true });
     const usernameField = field("用户名", "username", { value: data.username, placeholder: site ? "留空保留已保存用户名" : "站点登录用户名" });
     const passwordField = field("密码", "password", { type: "password", placeholder: site ? "留空保留已保存密码" : "站点登录密码" });
     const defaults = sitePresets[data.adapter];
@@ -5156,8 +5691,8 @@
     const statusPathField = field("状态接口路径", "status_path", { value: data.status_path || defaults?.status });
     const pagePathField = field("签到页面路径", "page_path", { value: data.page_path || defaults?.page });
     const resetField = field("每日重置时间", "reset_time", { type: "time", value: data.reset_time || defaults?.reset || "00:00" });
-    const scriptField = site?.adapter === "anyrouter-script" && pathField("现有脚本路径", "script_path", "anyrouter_script", { value: data.script_path, placeholder: "已有 AnyRouter 脚本目录中的 run.cjs", full: true, help: "复用原脚本的五账号凭据与账本；仅本机 08:00 后运行。保存后点击签到才执行。" });
-    const timezoneField = field("签到日时区", "timezone", { value: data.timezone || "Asia/Shanghai", required: true, help: "按该时区判断是否已签到。" });
+    const scriptField = site?.adapter === "anyrouter-script" && pathField("现有脚本路径", "script_path", "anyrouter_script", { value: data.script_path, placeholder: "已有 AnyRouter 脚本目录中的 run.cjs", full: true, help: "沿用原脚本的五个账号与账本。仅在本机时间 08:00 后执行签到。" });
+    const timezoneField = field("签到日时区", "timezone", { value: data.timezone || "Asia/Shanghai", required: true });
     append(grid, providerField, credentialField, usernameField, passwordField, scriptField, statusPathField,
       checkinPathField, pagePathField, timezoneField, resetField);
     const auth = $("[name=auth_mode]", grid);
@@ -5168,7 +5703,7 @@
     const destination = () => baseUrl.value.trim().replace(/\/+$/, "");
     let previousOrigin = destination();
     let automaticName = "";
-    const accountHelp = notice("");
+    const accountHelp = helpButton("", "站点认证说明");
     function toggleField(field, visible) {
       field.hidden = !visible;
       $("input", field).disabled = !visible;
@@ -5231,18 +5766,19 @@
       $("input", passwordField).placeholder = sameAccount ? "留空保留已保存密码" : "站点登录密码";
       if (daily) {
         const help = {
-          chrome: officialChatFlows ? "请先在日常使用的 Chrome 中通过 Linux DO 登录 ChatFlowsAI。签到和查询余额时会单独打开官网窗口。"
-            : "请先在日常使用的 Chrome 登录本站。仅在签到页的按钮和状态与所选格式一致时领取，不执行补签。",
-          password: "使用本站注册邮箱和密码登录。若需要额外验证，可改用已登录的 Chrome。",
-          bearer: "请使用本站的网页登录令牌（auth_token）。令牌过期后需更新，模型 API 密钥不能用于签到。",
+          chrome: officialChatFlows ? "请先在 Chrome 中通过 Linux DO 登录 ChatFlowsAI。签到和查询余额会打开官网窗口。"
+            : "请先在 Chrome 登录本站。仅在页面符合所选格式时领取当天奖励。",
+          password: "使用本站注册邮箱和密码。需额外验证时可改用已登录的 Chrome。",
+          bearer: "请使用网页登录令牌（auth_token），过期后需更新。模型 API 密钥无法用于签到。",
         };
-        accountHelp.textContent = help[auth.value] + (officialChatFlows ? "" : auth.value === "chrome" ? " 页面不同可改用登录令牌。" :
+        accountHelp.dataset.help = help[auth.value] + (officialChatFlows ? "" : auth.value === "chrome" ? " 页面不同可改用登录令牌。" :
           adapter === "check_in" ? " 本格式识别 checked_in_today 和 reward_amount。" : " 本格式识别 can_checkin 和 amount。");
       } else if (officialAnyRouter && auth.value === "bearer") {
-        accountHelp.textContent = "在 AnyRouter 官网「个人设置 → 安全 → 个人访问令牌」创建令牌，勾选 profile:read、wallet:read 和 wallet:write。可填写用户 ID 供软件核对身份。";
+        accountHelp.dataset.help = "在 AnyRouter 官网「个人设置 → 安全 → 个人访问令牌」创建令牌，勾选 profile:read、wallet:read 和 wallet:write。";
       } else {
-        accountHelp.textContent = oauthMode ? "保存后点击「连接已有 Chrome」，使用本地连接组件接入所选账号。官网要求授权或验证时，请在打开的登录窗口完成操作。会话保存后可用于每日签到。" : "站点要求验证码或浏览器登录时，请按签到记录中的提示处理。奖励以站点返回的数据为准。";
+        accountHelp.dataset.help = oauthMode ? "保存后点击「连接已有 Chrome」，在打开的官网窗口完成授权或验证。" : "";
       }
+      accountHelp.hidden = !accountHelp.dataset.help;
     }
     function clearAccount() {
       for (const field of [credentialField, usernameField, passwordField, userField]) $("input", field).value = "";
@@ -5290,8 +5826,9 @@
     });
     method.addEventListener("change", () => applyMethod(method.value));
     updateAuth();
-    append(form, presets, grid, accountHelp, footer);
-    openModal(site ? "编辑站点账号" : "添加站点账号", "选择常用站点套用设置，或自定义地址和签到方式。更换站点后需重新登录或填写凭据。", form);
+    presets.append(accountHelp);
+    append(form, presets, grid, footer);
+    openModal(site ? "编辑站点账号" : "添加站点账号", "", form);
   }
 
   function deleteSiteDialog(site) {
@@ -5312,7 +5849,7 @@
       el("p", "", "将移除该签到账号及其本机加密保存的登录凭据，后续不再对其执行自动或一键签到。已有的签到记录会保留。"),
       footer,
     );
-    openModal("删除签到站点账号", "确认要移除这个签到账号吗？", form);
+    openModal("删除签到站点账号", "", form);
   }
 
   function openSite(site) {
@@ -5370,8 +5907,8 @@
       ...(event.recovery_reason ? [["已尝试恢复", geminiRecoveryReason(event.recovery_reason)]] : []),
       ["会话 ID", event.session_id], ["请求 ID", event.request_id], ["响应 ID", event.response_id],
     ];
-    append(content, kv(facts, "key-values event-detail"), notice("服务商返回的模型名称是其声明，无法据此独立验证底层模型。未知强度不会根据推理 Token 数量推断。"), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
-    openModal("调用详情", "分别展示请求参数、转发路由与响应数据。", content);
+    append(content, kv(facts, "key-values event-detail"), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
+    openModal("调用详情", "返回模型名由服务商声明，无法据此核实底层模型。推理 Token 数量不能确定思考强度。", content);
   }
 
   function importDialog() {
@@ -5388,13 +5925,13 @@
       }
       toast(message);
       if (modal.isCurrent() && (result.errors || result.malformed)) {
-        const detail = append(el("div", "modal-body-text"), el("p", "", "导入结果"), el("pre", "code-block", JSON.stringify(result, null, 2)), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
-        openModal("日志导入统计", "无法解析的记录不会补造模型或用量数据。", detail);
+        const detail = append(el("div", "modal-body-text"), el("pre", "code-block", JSON.stringify(result, null, 2)), append(el("div", "modal-actions"), button("关闭", closeModal, "button primary")));
+        openModal("日志导入统计", "", detail);
       } else modal.close();
       await refresh({ silent: true });
     });
-    append(form, field("日志来源", "source", { value: "codex", options: [["codex", "Codex 会话日志"], ["antigravity", "Antigravity 官方日志"]] }), el("div", "small-meta", " "), pathField("会话目录或日志文件（可选）", "path", () => form.elements.source.value === "antigravity" ? "antigravity_log" : "codex_log", { placeholder: "留空使用所选客户端的默认目录", help: "只读导入；重复导入会按记录去重。" }), notice("导入历史日志可获取已记录的模型、思考强度和 Token；日志未包含的服务端响应信息保持未知。"), footer);
-    openModal("导入客户端历史", "读取本机已有会话日志，不会向模型服务商发起请求。", form);
+    append(form, field("日志来源", "source", { value: "codex", options: [["codex", "Codex 会话日志"], ["antigravity", "Antigravity 官方日志"]] }), pathField("会话目录或日志文件（可选）", "path", () => form.elements.source.value === "antigravity" ? "antigravity_log" : "codex_log", { placeholder: "留空使用默认目录" }), footer);
+    openModal("导入客户端历史", "仅读取本机日志，自动去重。日志缺失的响应信息保持未知。", form);
   }
 
   function priceDialog(model = "", price = {}) {
@@ -5407,8 +5944,8 @@
       toast("模型价格已保存。");
       await refresh({ silent: true });
     });
-    append(form, field("精确模型 ID", "model", { value: model, placeholder: "与日志中的模型名一致", required: true }), el("h3", "", "美元 / 百万 Token"), append(el("div", "prices-grid"), field("输入", "input", { type: "number", value: price.input, placeholder: "USD" }), field("缓存输入", "cached_input", { type: "number", value: price.cached_input, placeholder: "USD" }), field("输出", "output", { type: "number", value: price.output, placeholder: "USD" })), notice("会话日志使用此价目表计算 API 等价费用，不能视为订阅账单。请依据你使用的服务商当前报价填写。"), footer);
-    openModal("模型价格", "价格由你维护；未填写的字段保持未知。", form);
+    append(form, field("精确模型 ID", "model", { value: model, placeholder: "与日志中的模型名一致", required: true }), el("h3", "", "美元 / 百万 Token"), append(el("div", "prices-grid"), field("输入", "input", { type: "number", value: price.input, placeholder: "USD" }), field("缓存输入", "cached_input", { type: "number", value: price.cached_input, placeholder: "USD" }), field("输出", "output", { type: "number", value: price.output, placeholder: "USD" })), footer);
+    openModal("模型价格", "按 API 单价估算会话费用，不能视为订阅账单。留空表示未知。", form);
   }
 
   async function exportCSV() {
@@ -5454,7 +5991,11 @@
     if (!token) return;
     const result = await api("/api/backups");
     const backups = arr(result.backups || result.items || result);
-    replace("#backup-list", backups.length ? backups.map((backup) => append(el("div", "backup-row"), append(el("div"), el("h3", "", backupKindLabels[backup.kind] || backup.kind || backup.name || "配置备份"), el("p", "", `${date(backup.timestamp || backup.created_at)} · ${backup.id}`)), button("恢复…", () => restoreDialog(backup), "button"))) : empty("尚无配置备份", "执行账号切换时会自动创建备份。"));
+    replace("#backup-list", backups.length ? backups.map((backup) => {
+      const stamp = el("p", "", date(backup.timestamp || backup.created_at, { dateStyle: "medium", timeStyle: "medium", hour12: false }));
+      stamp.title = backup.id;
+      return append(el("div", "backup-row"), append(el("div"), el("h3", "", backupKindLabels[backup.kind] || backup.kind || backup.name || "配置备份"), stamp), button("恢复…", () => restoreDialog(backup), "button"));
+    }) : empty("尚无配置备份"));
   }
 
   function restoreDialog(backup) {
@@ -5467,18 +6008,10 @@
       await refresh({ silent: true });
       await loadBackups();
     }, "恢复中"), "button primary")));
-    openModal("恢复配置备份", "备份凭据不会在工作台中展示。", content);
+    openModal("恢复配置备份", "", content);
   }
 
-  $$("[data-page]").forEach((node) => node.addEventListener("click", () => navigate(node.dataset.page)));
-  $("#codex-menu").addEventListener("click", () => {
-    if ($("#codex-submenu").hidden && currentPage !== "codex-cli") navigate("codex");
-    else expandCodexMenu($("#codex-submenu").hidden);
-  });
-  $("#checkin-menu").addEventListener("click", () => {
-    if ($("#checkin-submenu").hidden && currentPage !== "checkin-auto") navigate("checkin");
-    else expandCheckinMenu($("#checkin-submenu").hidden);
-  });
+  initAppearance();
   function selectContentTab(selected) {
     for (const tab of $$("[role=tab]", selected.closest("[role=tablist]"))) {
       const active = tab === selected;
@@ -5486,6 +6019,7 @@
       tab.tabIndex = active ? 0 : -1;
       document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
     }
+    if (selected.id.startsWith("sa-")) updateNavigation();
   }
   $$("[role=tablist] [role=tab]").forEach((tab) => {
     tab.addEventListener("click", () => selectContentTab(tab));
@@ -5547,6 +6081,7 @@
   });
   $("#agy-save-button").addEventListener("click", () => nameDialog("agy-save"));
   $("#site-add-button").addEventListener("click", () => siteDialog());
+  $("#balance-all-button").addEventListener("click", () => queryEnabledBalances().catch(showError));
   $("#checkin-all-button").addEventListener("click", (event) => busy(event.currentTarget, () => checkin(), "签到中").catch(showError));
   $("#usage-import-button").addEventListener("click", importDialog);
   $("#usage-sync-button").addEventListener("click", async () => {
@@ -5571,15 +6106,11 @@
     }
     notifyUsageRange();
   });
-  $("#usage-clear-period").addEventListener("click", () => {
-    $("#usage-period").value = "all";
-    notifyUsageRange();
-  });
   $("#usage-whole-days").addEventListener("change", switchUsageDayMode);
   for (const id of ["usage-from", "usage-to"]) $("#" + id).addEventListener("input", notifyUsageRange);
   document.addEventListener("usage-range-change", () => changeUsagePage(1));
   $("#usage-search").addEventListener("input", () => changeUsagePage(1, 225));
-  initUsageFilters();
+  $("#usage-filter-button").addEventListener("click", usageFilterDialog);
   $("#backups-refresh-button").addEventListener("click", (event) => busy(event.currentTarget, loadBackups, "刷新中").catch(showError));
   $("#sa-settings-button").addEventListener("click", () => subagentSettingsDialog());
   $("#sa-dispatch-button").addEventListener("click", () => subagentDispatchDialog());
@@ -5607,13 +6138,19 @@
     toast(res.message);
     await loadSubagents();
   }, "清理中").catch(showError));
-  $("#sa-mcp-rotate-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
-    const res = await api("/api/subagents/mcp/rotate-key", {});
-    subagentsState.mcp = res.status;
-    state.subagent_mcp = res.status;
-    renderSubagents();
-    toast(res.message, "warning");
-  }, "重置中").catch(showError));
+  $("#sa-mcp-rotate-button").addEventListener("click", () => {
+    const { form, footer } = modalForm("重置密钥", async (_, modal) => {
+      const res = await api("/api/subagents/mcp/rotate-key", {});
+      modal.close();
+      subagentsState.mcp = res.status;
+      state.subagent_mcp = res.status;
+      renderSubagents();
+      toast(res.message, "warning");
+    });
+    form.append(notice("重置后，所有已接入的客户端都需重新写入配置。已隐藏的客户端可先在「设置与恢复」中重新显示。", "warn"), footer);
+    openModal("重置本地 MCP 密钥", "", form);
+  });
+  $("#price-search").addEventListener("input", renderPriceList);
   $("#price-add-button").addEventListener("click", () => priceDialog());
   $("#agy-browse-button").addEventListener("click", (event) => busy(event.currentTarget, async () => {
     await chooseNativePath($("#agy-executable"), "antigravity_executable");
@@ -5663,6 +6200,22 @@
     }, "正在启动").catch(showError);
   });
   $("#checkin-schedule-form").addEventListener("input", () => { scheduleDirty = true; });
+  $("#network-monitor-shortcut").addEventListener("click", openNetworkMonitor);
+  $("#network-monitor-reload").addEventListener("click", (event) => busy(event.currentTarget, loadNetworkMonitor, "刷新中").catch(showError));
+  $("#network-monitor-probe").addEventListener("click", (event) => busy(event.currentTarget, async () => {
+    const result = $("#network-monitor-probe-result");
+    result.hidden = true;
+    try {
+      const data = await api("/api/network-monitor/probe", {}, 15000);
+      const text = { online: "互联网连接正常。", offline: "未检测到外网连接。", portal: "请在浏览器中完成网页认证。" };
+      result.textContent = `手动检测 · ${date(data.checked_at)} · ${text[data.result] || "暂时无法确认外网状态。"}`;
+      result.className = "notice " + (data.result === "online" ? "success" : "warning");
+    } catch (error) {
+      result.textContent = error.message;
+      result.className = "notice danger";
+    }
+    result.hidden = false;
+  }, "检测中").catch(showError));
   $("#network-monitor-form").addEventListener("input", () => { networkMonitorDirty = true; });
   $("#network-monitor-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -5700,10 +6253,13 @@
   });
 
   // Poll only when the tab is visible. Forms and pending login controls are not reset.
-  setInterval(() => { if (!document.hidden) refresh({ silent: true }); }, 15000);
+  setInterval(() => { if (!document.hidden && !sessionExpired && !reconnectDelay) refresh({ silent: true }); }, 15000);
+  window.addEventListener("online", () => {
+    if (!document.hidden && !sessionExpired && reconnectDelay && !refreshing) refresh({ silent: true });
+  });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
-      refresh({ silent: true });
+      if (!sessionExpired) refresh({ silent: true });
       if (currentPage === "subagents") {
         loadSubagents().catch(() => {});
         connectSubagentStream();

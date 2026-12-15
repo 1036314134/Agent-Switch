@@ -161,7 +161,7 @@ class CheckinDialogTest(unittest.TestCase):
                         self.assertFalse(js("document.querySelector('#modal [name=base_url]').readOnly"))
                         for field in ("user_id", "checkin_path", "timezone", "username", "password", "credential"):
                             self.assertTrue(js(f"document.querySelector('#modal [name={field}]').disabled"))
-                        self.assertTrue(js("document.querySelector('#modal .notice').textContent.includes('Linux DO')"))
+                        self.assertTrue(js("document.querySelector('#modal .site-presets .help-button:not([hidden])').dataset.help.includes('Linux DO')"))
                         if auth == "chrome":
                             js("""(() => {
                                 const f = document.querySelector('#modal form').elements;
@@ -179,7 +179,7 @@ class CheckinDialogTest(unittest.TestCase):
                             select.dispatchEvent(new Event('change'));
                         }})()""")
                         if auth == "bearer":
-                            self.assertTrue(js("document.querySelector('#modal .notice').textContent.includes('auth_token')"))
+                            self.assertTrue(js("document.querySelector('#modal .site-presets .help-button:not([hidden])').dataset.help.includes('auth_token')"))
                     self.assertEqual(js("document.querySelector('#modal [name=auth_mode]').value"), auth)
                     if adapter == "anyrouter":
                         self.assertEqual(js("document.querySelector('#modal [name=base_url]').value"), "https://anyrouter.top")
@@ -251,7 +251,7 @@ class CheckinDialogTest(unittest.TestCase):
                     js("document.querySelector('#modal-close').click()")
                 chatflows = next(site for site in sites if site["auth_mode"] == "chrome")
                 chatflows_card = f'#checkin-sites [data-site-id="{chatflows["id"]}"]'
-                self.assertTrue(js(f"document.querySelector('{chatflows_card} .site-meta').textContent.includes('已登录的 Chrome（Linux DO）')"))
+                self.assertTrue(js(f"document.querySelector('{chatflows_card} .site-details').textContent.includes('已登录的 Chrome（Linux DO）')"))
                 js(f"document.querySelector('{chatflows_card} .site-checkin-button').click()")
                 wait_for("document.querySelector('#toast-region').textContent.includes('1 个已签到')")
                 wait_for(f"document.querySelector('{chatflows_card} .site-result').textContent.includes('本轮已签到')")

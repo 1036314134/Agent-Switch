@@ -1,5 +1,6 @@
 """Periodic Internet checks and opt-in Windows broadband redial."""
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 
@@ -12,6 +13,10 @@ _CONFIRM_OFFLINE_SECONDS = 10
 _VERIFY_REDIAL_SECONDS = 5
 _FIRST_RETRY_SECONDS = 60
 _MAX_RETRY_SECONDS = 900
+
+
+def _after(seconds):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
 def validate_settings(enabled, interval_seconds, profile=''):
@@ -75,11 +80,26 @@ class NetworkMonitor:
         self._recovering = False
         self._closed = False
         self._status = dict(enabled=False, interval_seconds=DEFAULT_INTERVAL_SECONDS, profile='',
-                            state='disabled', message='断网重连已关闭。', last_checked_at=None, last_attempt_at=None)
+                            state='disabled', message='断网重连已关闭。', last_checked_at=None, last_attempt_at=None,
+                            next_check_at=None, retry_not_before=None, attempts=0)
 
-    def status(self):
+    def status(self, *, entries=None):
         with self._condition:
-            return dict(self._status)
+            status = dict(self._status)
+            if entries is not None and self._session:
+                status['target'], status['target_error'] = self._session.dial_target(*entries)
+            return status
+
+    def probe_once(self):
+        """A user-requested diagnostic never advances the automatic redial policy."""
+        with self._condition:
+            if self._closed:
+                raise ValueError('网络监测已停止。')
+        try:
+            result = self._probe()
+        except Exception:
+            result = 'unknown'
+        return {'result': result, 'checked_at': now_iso()}
 
     def configure(self, enabled, interval_seconds, profile=''):
         validate_settings(enabled, interval_seconds, profile)
@@ -92,7 +112,8 @@ class NetworkMonitor:
                 self._session = _Session(profile) if enabled else None
                 self._status.update(state='checking' if enabled else 'disabled',
                                     message='正在检测互联网连接。' if enabled else '断网重连已关闭。',
-                                    last_checked_at=None, last_attempt_at=None)
+                                    last_checked_at=None, last_attempt_at=None,
+                                    next_check_at=None, retry_not_before=None, attempts=0)
             self._status.update(enabled=enabled, interval_seconds=interval_seconds, profile=profile)
             if enabled and self._thread is None:
                 self._thread = threading.Thread(target=self._run, name='network-monitor', daemon=True)
@@ -106,7 +127,8 @@ class NetworkMonitor:
             if self._session:
                 self._session.cancel.set()
             self._session = None
-            self._status.update(enabled=False, state='disabled', message='网络监测已停止。')
+            self._status.update(enabled=False, state='disabled', message='网络监测已停止。',
+                                next_check_at=None, retry_not_before=None, attempts=0)
             # RAS can take up to eight seconds to release a port after cancellation.
             wait_seconds = 10 if self._recovering else 1
             self._condition.notify_all()
@@ -128,6 +150,7 @@ class NetworkMonitor:
                     return
                 session = self._session
                 interval = self._status['interval_seconds']
+                self._status['next_check_at'] = None
             try:
                 delay = self._check(session, interval)
             except Exception:
@@ -136,8 +159,14 @@ class NetworkMonitor:
                 self._publish(session, 'unavailable', '本次检测失败，将在下次检测时重试。', last_checked_at=now_iso())
                 delay = interval
             with self._condition:
+                if self._session is not session:
+                    continue
+                self._status['next_check_at'] = _after(delay)
+                # Changing the routine interval must not skip the outage confirmation or dial verification.
+                fixed_delay = session.offline_checks == 1 or self._status['state'] == 'reconnecting'
                 self._condition.wait_for(lambda: session.cancel.is_set() or
-                                         self._status['interval_seconds'] != interval, timeout=delay)
+                                         (not fixed_delay and self._status['interval_seconds'] != interval),
+                                         timeout=delay)
 
     def _check(self, session, interval):
         if session.cancel.is_set():
@@ -161,7 +190,8 @@ class NetworkMonitor:
                         session.last_active = ''
                 except OSError:
                     pass  # Online status remains valid when Windows RAS is unavailable.
-            self._publish(session, 'online', '互联网连接正常。', last_checked_at=checked_at)
+            self._publish(session, 'online', '互联网连接正常。', last_checked_at=checked_at,
+                          retry_not_before=None, attempts=0)
         elif outcome == 'portal':
             self._publish(session, 'portal', '网络需要网页登录。请在浏览器中完成认证，软件会继续检测。',
                           last_checked_at=checked_at)
@@ -170,10 +200,11 @@ class NetworkMonitor:
             if session.offline_checks == 1:
                 self._publish(session, 'offline', '未检测到互联网连接，10 秒后再次确认。', last_checked_at=checked_at)
                 return _CONFIRM_OFFLINE_SECONDS
-            if self._monotonic() < session.retry_after:
+            remaining = session.retry_after - self._monotonic()
+            if remaining > 0:
                 self._publish(session, 'offline', '互联网尚未恢复，等待下次重拨。', last_checked_at=checked_at)
-            else:
-                return self._recover(session, interval, checked_at)
+                return min(interval, remaining)
+            return self._recover(session, interval, checked_at)
         else:
             self._publish(session, 'unavailable', '暂时无法确认互联网状态，将在下次检测时重试。', last_checked_at=checked_at)
         return interval
@@ -192,7 +223,8 @@ class NetworkMonitor:
             if self._session is not session:
                 return interval
             self._status.update(state='reconnecting', message='正在重新拨号。',
-                                last_checked_at=checked_at, last_attempt_at=now_iso())
+                                last_checked_at=checked_at, last_attempt_at=now_iso(), retry_not_before=None,
+                                attempts=self._status['attempts'] + 1)
             self._recovering = True
         try:
             accepted = self._reconnect(target, cancel=session.cancel)
@@ -212,10 +244,12 @@ class NetworkMonitor:
         finally:
             with self._condition:
                 self._recovering = False
-        session.retry_after = self._monotonic() + session.retry_delay
-        session.retry_delay = min(_MAX_RETRY_SECONDS, session.retry_delay * 2)
+        delay = session.retry_delay
+        session.retry_after = self._monotonic() + delay
+        session.retry_delay = min(_MAX_RETRY_SECONDS, delay * 2)
         if accepted:
-            self._publish(session, 'reconnecting', '已完成拨号请求，正在等待互联网连接恢复。')
+            self._publish(session, 'reconnecting', '已完成拨号请求，正在等待互联网连接恢复。',
+                          retry_not_before=_after(delay))
             return _VERIFY_REDIAL_SECONDS
-        self._publish(session, 'offline', message)
-        return interval
+        self._publish(session, 'offline', message, retry_not_before=_after(delay))
+        return min(interval, delay)

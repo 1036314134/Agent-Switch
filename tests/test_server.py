@@ -73,7 +73,8 @@ class ServerTests(unittest.TestCase):
         self.store = Store(self.root / "store", cipher=TestCipher())
         with patch("agent_switch.server.AntigravityManager", return_value=SimpleNamespace(status=lambda: {"supported": False})):
             self.app = Application(self.store, "http://127.0.0.1:0", codex_home=self.root / "codex",
-                                   gemini_home=self.root / "gemini", allow_local_upstream=True)
+                                   gemini_home=self.root / "gemini", devin_home=self.root / "devin",
+                                   allow_local_upstream=True)
         self.server = make_server(self.app, 0)
         self.app.origin = f"http://127.0.0.1:{self.server.server_port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -102,6 +103,35 @@ class ServerTests(unittest.TestCase):
             return response.status, dict(response.getheaders()), response.read()
         finally:
             client.close()
+
+    def test_appearance_is_persistent_and_does_not_change_client_settings(self):
+        before = self.store.read()['settings']
+        for theme in ('night', 'orange', 'sky'):
+            appearance = {'theme': theme, 'clients': {'codex': False, 'codex_cli': True, 'devin': True}}
+            status, _, body = self.call('/api/settings/save', {'appearance': appearance})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)['appearance'], appearance)
+        for bad in [None, {}, {'theme': 'none', 'clients': {}}, {'theme': 'sky', 'clients': []},
+                    {'theme': 'sky', 'clients': {'codex': 1}}, {'theme': 'sky', 'clients': {'../': True}}]:
+            self.assertEqual(self.call('/api/settings/save', {'appearance': bad})[0], 400)
+        self.assertEqual(self.store.read()['settings'], {**before, 'appearance': appearance})
+
+    def test_dashboard_highlight_prefers_ongoing_work_and_only_exposes_stage_statuses(self):
+        pipelines = self.app.subagents.pipelines
+        self.assertIsNone(pipelines.dashboard_highlight())
+        with pipelines._connect() as db:
+            db.executemany("""INSERT INTO pipelines
+                (id, title, topic, workspace_dir, status, config_json, stages_json, artifacts_json, child_run_ids_json, created_at)
+                VALUES (?, ?, '', '', ?, '{}', ?, '{}', '[]', ?)""", [
+                ('p1', 'Ongoing', 'running', '[{"status":"running","prompt":"private"}]', '2026-12-10'),
+                ('p2', 'Later', 'completed', 'invalid', '2026-12-11'),
+            ])
+        self.assertEqual(pipelines.dashboard_highlight(), {
+            'title': 'Ongoing', 'status': 'running', 'current_action': None, 'stages': ['running']})
+        with pipelines._connect() as db:
+            db.execute("UPDATE pipelines SET status = 'completed' WHERE id = 'p1'")
+        self.assertEqual(pipelines.dashboard_highlight(), {
+            'title': 'Later', 'status': 'completed', 'current_action': None, 'stages': []})
 
     def test_display_sort_settings_are_scoped_and_validated(self):
         for scope, mode in [('sites', 'adapter'), ('pool', 'model'), ('codex', 'name'), ('codex_cli', 'name_desc')]:
@@ -775,6 +805,24 @@ class ServerTests(unittest.TestCase):
                 self.app._run_due_checkins()
                 self.assertEqual(run.call_count, 2)
 
+    def test_broadband_manual_probe_requires_authorization_and_is_separate_from_monitoring(self):
+        url = '/api/network-monitor/probe'
+        with patch.object(self.app.network_monitor, '_probe', return_value='portal') as probe:
+            self.assertEqual(self.call(url, {}, authorized=False)[0], 401)
+            self.assertNotEqual(self.call(url)[0], 200)
+            probe.assert_not_called()
+            code, _, body = self.call(url, {})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)['result'], 'portal')
+            self.assertTrue(json.loads(body)['checked_at'])
+            probe.assert_called_once_with()
+        with patch('agent_switch.server.list_broadband_entries') as entries:
+            status = json.loads(self.call('/api/state')[2])['network_monitor']
+            entries.assert_not_called()
+        self.assertFalse(status['enabled'])
+        self.assertIsNone(status['last_checked_at'])
+        self.assertIsNone(status['last_attempt_at'])
+
     def test_broadband_settings_persist_and_reload(self):
         url = '/api/network-monitor'
         config = {'enabled': False, 'interval_seconds': 120, 'profile': '校园宽带'}
@@ -802,6 +850,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(code, 200)
             status = json.loads(body)
             self.assertFalse(status['enabled'])
+            self.assertTrue(status['settings_error'])
             self.assertIn('重新', status['message'])
             self.assertEqual(status['profiles'], [])
             self.assertTrue(status['profiles_error'])
@@ -1098,6 +1147,21 @@ class ServerTests(unittest.TestCase):
                 headers = {} if origin is None else {"Origin": origin}
                 status, _, body = self.call(path, data=request, headers=headers, authorized=False)
                 self.assertEqual(status, expected_status, body)
+
+    def test_price_catalog_resolves_session_and_configured_aliases(self):
+        self.app.telemetry.record(dict(source="antigravity_session", status="success",
+                                       request_model="gemini-4-neon-xhigh", input_tokens=10,
+                                       cached_input_tokens=0, output_tokens=2))
+        code, _, _ = self.call("/api/providers/save", data={
+            "client": "codex", "name": "fixture", "base_url": "http://127.0.0.1:9",
+            "model": "gpt-6.3-astra", "extra_models": ["gemini-4-carbon-medium"], "api_key": "fixture-key"})
+        self.assertEqual(code, 200)
+        result = json.loads(self.call("/api/state")[2])
+        rates = result["official_prices"]
+        self.assertEqual(rates["aliases"], {"gemini-4-neon-xhigh": "gemini-4-neon",
+                                            "gemini-4-carbon-medium": "gemini-4-carbon"})
+        self.assertEqual(rates["models"]["gpt-6.3-astra"]["short"]["input"], 8)
+        self.assertEqual(result["summary"]["by_model"]["gemini-4-neon-xhigh"]["estimated_cost_usd"], .00006)
 
     def test_provider_save_is_local_and_public_state_hides_keys(self):
         # Port 9 has no fake inference service: creation must never probe it.

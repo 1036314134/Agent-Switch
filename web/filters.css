@@ -1,0 +1,110 @@
+#usage-filter-button {
+  display: inline-flex;
+  gap: 7px;
+  min-height: 34px;
+  padding: 6px 13px;
+}
+#usage-filter-button.has-selection {
+  color: var(--purple);
+  background: var(--purple-soft);
+  border-color: color-mix(in srgb, var(--purple) 32%, var(--line));
+}
+#usage-filter-count {
+  min-width: 19px;
+  border-radius: 10px;
+  padding: 0 5px;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 19px;
+  background: var(--purple);
+  color: var(--paper);
+}
+#modal:has(.usage-filters) { width: min(690px, calc(100vw - 32px)); }
+.usage-facets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.usage-facet {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.usage-facet-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-size: 14px;
+}
+.usage-facet-count { font-size: 14px; color: var(--muted); }
+.usage-facet-clear {
+  margin-left: auto;
+  padding: 2px 4px;
+  border: 0;
+  color: var(--purple);
+  background: transparent;
+  font-size: 14px;
+}
+.usage-facet-clear:disabled { cursor: default; color: var(--muted); }
+.usage-facet input[type=search] {
+  padding: 7px 10px;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.usage-choices {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.usage-facet input[type=search] + .usage-choices {
+  grid-template-columns: 1fr;
+  height: clamp(98px, 23vh, 185px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.usage-choices label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.usage-choices label:is(:hover, :focus-within, :has(:checked)) { background: var(--purple-soft); }
+.usage-choices input[type=checkbox] {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--purple);
+  cursor: pointer;
+}
+.usage-choice-empty { padding: 8px; font-size: 14px; color: var(--muted); }
+.usage-filters .form-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  position: sticky;
+  bottom: 0;
+  padding-bottom: 12px;
+  margin: 16px 0 -12px;
+  background: var(--paper);
+}
+.usage-filters .form-footer > :first-child { margin-right: auto; }
+@media (max-width: 660px) {
+  .usage-facets { grid-template-columns: 1fr; }
+  .usage-filters .form-footer { flex-direction: row; align-items: center; flex-wrap: wrap; }
+}

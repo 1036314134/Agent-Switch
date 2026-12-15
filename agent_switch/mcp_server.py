@@ -614,7 +614,7 @@ class SubagentMCP:
         self._mcp_key(rotate=True)
         return {
             "status": self.integration_status(),
-            "message": "已重置本地 MCP 密钥。如已接入 Codex 或 Antigravity，请重新点击对应客户端的「启用」更新配置。",
+            "message": "已重置本地 MCP 密钥。请为所有已接入的客户端重新写入配置，包括已隐藏的客户端。",
         }
 
     def _codex_config_path(self, target: str = "codex") -> Path:

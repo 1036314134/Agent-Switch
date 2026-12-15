@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from agent_switch.telemetry import Telemetry, estimate_cost
-from agent_switch.pricing import official_estimate
+from agent_switch.pricing import CATALOG, official_estimate, price_catalog, price_model
 
 
 class TelemetryTests(unittest.TestCase):
@@ -123,6 +123,57 @@ class TelemetryTests(unittest.TestCase):
         self.telemetry.record(dict(g, pricing_origin="anyrouter.top", response_model="gemini-4-neon"))
         event = self.telemetry.list_events()[0]
         self.assertEqual((event["estimate_usd"], event["price_source"]), (.003, "anyrouter_default_group_equivalent"))
+
+    def test_catalog_current_prices_and_historical_tiers_share_utc_cutoff(self):
+        alias = "gemini-4-carbon-high"
+        view = price_catalog([alias, "unlisted/gpt-6-astra", "gemini-4-neon1"], "2026-12-15")
+        self.assertEqual(view["aliases"], {alias: "gemini-4-carbon"})
+        for name in ("gemini-4-carbon", "gemini-4-argon"):
+            row = view["models"][name]
+            self.assertEqual(row["short"]["input"], 4)
+            self.assertEqual(row["previous_rates"]["input"], 2)
+            self.assertNotIn("next_rates", row)
+            self.assertEqual(CATALOG[name]["short"]["input"], 2)
+        event = dict(input_tokens=1000, cached_input_tokens=100, output_tokens=10, status="success")
+        for stamp, expected in (("2026-12-01T07:59:59+08:00", .00191), ("2026-12-01T08:00:00+08:00", .00382)):
+            self.assertAlmostEqual(official_estimate(dict(event, timestamp=stamp), alias)[0], expected)
+        self.assertIsNone(official_estimate(dict(event, timestamp="2026-12-15T01:00:00Z",
+                                                 timestamp_source="first_import_time"), alias)[0])
+        flash = view["models"]["gemini-3.8-flash"]
+        self.assertEqual(flash["short"]["input"], .75)
+        self.assertEqual(price_catalog([], "2027-01-01")["models"]["gemini-3.8-flash"]["short"]["input"], 1.5)
+
+    def test_public_price_limits_and_undisclosed_rates(self):
+        event = dict(input_tokens=272000, cached_input_tokens=4000, output_tokens=25, status="success",
+                     cache_write_tokens=7000, cache_write_30m_tokens=3000, cache_write_12h_tokens=4000)
+        self.assertAlmostEqual(official_estimate(event, "gpt-6.3-astra")[0],
+                               (261000*8 + 4000*.4 + 3000*10 + 4000*20 + 25*40)/1e6)
+        self.assertAlmostEqual(official_estimate(dict(event, input_tokens=272001), "gpt-6.3-astra")[0],
+                               (261001*16 + 4000*.8 + 3000*20 + 4000*40 + 25*60)/1e6)
+        basic = dict(input_tokens=100, cached_input_tokens=0, output_tokens=50, status="success")
+        self.assertEqual(official_estimate(basic, "gpt-5.5-pro")[0], .012)
+        self.assertIsNone(official_estimate(dict(basic, cached_input_tokens=2), "gpt-5.5-pro")[0])
+        self.assertIsNone(official_estimate(basic, "gemini-4-neon1")[0])
+        self.assertIsNone(official_estimate(basic, "codex-auto-review")[0])
+        self.assertIn("ChatGPT", official_estimate(basic, "codex-auto-review")[1])
+        self.assertEqual(price_model("ccs-newapi-7/gpt-6.1-sol"), "gpt-6.1-sol")
+        self.assertEqual(price_model("gemini-4-neon-xhigh"), "gemini-4-neon")
+        for model in ("unlisted/gpt-6-astra", "gemini-4-neon1", "gemini-4-neon-internal", "gpt-6.3-astra-high"):
+            self.assertEqual(price_model(model), model)
+
+    def test_alias_rates_across_usage_views_and_exact_custom_override(self):
+        alias = "gemini-4-hydrogen-tiered-high"
+        self.telemetry.record(dict(source="antigravity_session", request_model=alias,
+                                   input_tokens=1000, cached_input_tokens=100, output_tokens=25, status="success"))
+        total = (900*1.5 + 100*.075 + 25*7.5) / 1e6
+        self.assertAlmostEqual(self.telemetry.summary()["estimated_cost_usd"], total)
+        page = self.telemetry.search_events("status=success")
+        self.assertAlmostEqual(page["summary"]["estimated_cost_usd"], total)
+        self.assertEqual(page["events"][0]["price_model"], "gemini-4-hydrogen")
+        self.assertEqual(page["events"][0]["request_model"], alias)
+        self.assertIn("折算", page["events"][0]["price_note"])
+        self.telemetry.set_prices("model:" + alias, {"input": 0, "cached_input": 0, "output": 0})
+        self.assertEqual(self.telemetry.list_events()[0]["estimate_usd"], 0)
 
     def test_historical_reference_estimate_matches_detail_filter_total_and_preserves_ledger(self):
         self.telemetry.record(dict(source="codex_session", request_model="gpt-6.2-astra", input_tokens=1000,

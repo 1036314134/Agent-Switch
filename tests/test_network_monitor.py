@@ -1,6 +1,7 @@
 """Network-monitor policy and lifecycle, with simulated Internet and broadband connections."""
 import threading
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 from agent_switch import network_monitor as monitor_module
@@ -51,6 +52,70 @@ class NetworkMonitorTests(unittest.TestCase):
         self.reconnect.assert_not_called()
         self.assertIsNotNone(self.monitor.status()['last_checked_at'])
         self.assertIsNone(self.monitor.status()['last_attempt_at'])
+
+    def test_manual_diagnostics_do_not_enable_or_advance_automatic_redial(self):
+        initial = self.monitor.status()
+        self.probe.return_value = 'offline'
+        self.assertEqual(self.monitor.probe_once()['result'], 'offline')
+        self.assertEqual(self.monitor.status(), initial)
+        self.configure_for_manual_checks()
+        self.check('offline')
+        automatic = self.monitor.status()
+        self.assertEqual(self.monitor.probe_once()['result'], 'offline')
+        self.probe.side_effect = OSError('private details')
+        result = self.monitor.probe_once()
+        self.assertEqual(result['result'], 'unknown')
+        self.assertNotIn('private', str(result))
+        self.assertEqual(self.monitor.status(), automatic)
+        self.assertEqual(self.monitor._session.offline_checks, 1)
+        self.reconnect.assert_not_called()
+
+    def test_long_poll_does_not_delay_retry_or_restart_backoff(self):
+        self.configure_for_manual_checks()
+        session = self.monitor._session
+        self.probe.return_value = 'offline'
+        self.reconnect.return_value = False
+        self.assertEqual(self.monitor._check(session, 3600), 10)
+        self.assertEqual(self.monitor._check(session, 3600), 60)
+        status = self.monitor.status(entries=(['校园宽带'], []))
+        self.assertEqual(status['target'], '校园宽带')
+        self.assertEqual(status['attempts'], 1)
+        self.assertTrue(status['retry_not_before'])
+        self.clock += 43
+        self.assertEqual(self.monitor._check(session, 3600), 17)
+        self.reconnect.assert_called_once()
+        self.clock += 17
+        self.assertEqual(self.monitor._check(session, 3600), 120)
+        self.assertEqual(self.monitor.status()['attempts'], 2)
+        self.check('online')
+        self.assertIsNone(self.monitor.status()['retry_not_before'])
+        self.assertEqual(self.monitor.status()['attempts'], 0)
+
+    def test_current_target_uses_remembered_connection_and_detects_conflicts(self):
+        self.configure_for_manual_checks()
+        self.entries.return_value = (['A', 'B'], ['B'])
+        self.check('online')
+        self.assertEqual(self.monitor.status(entries=(['A', 'B'], []))['target'], 'B')
+        status = self.monitor.status(entries=(['A', 'B'], ['A', 'B']))
+        self.assertIsNone(status['target'])
+        self.assertIn('多个', status['target_error'])
+        self.reconnect.assert_not_called()
+
+    def test_interval_edit_cannot_skip_confirmation_and_disable_clears_schedule(self):
+        self.probe.return_value = 'offline'
+        self.monitor.configure(True, 3600)
+        for _ in range(100):
+            status = self.monitor.status()
+            if status['next_check_at']:
+                break
+            threading.Event().wait(.01)
+        next_time = datetime.fromisoformat(status['next_check_at'])
+        self.assertGreater((next_time - datetime.now(timezone.utc)).total_seconds(), 8)
+        self.monitor.configure(True, 15)
+        self.assertEqual(self.monitor.status()['next_check_at'], status['next_check_at'])
+        self.monitor.configure(False, 15)
+        self.assertIsNone(self.monitor.status()['next_check_at'])
+        self.reconnect.assert_not_called()
 
     def test_confirmed_outage_recovers_and_stops_redial_when_online(self):
         self.configure_for_manual_checks()

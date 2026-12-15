@@ -688,6 +688,20 @@ class ResearchPipelineManager:
             rows = db.execute("SELECT * FROM pipelines ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [self._row_to_pipeline(r) for r in rows]
 
+    def dashboard_highlight(self):
+        """Only send stage states for one recent run, prioritizing ongoing work."""
+        with self._connect() as db:
+            row = db.execute("""SELECT title, status, current_action,
+                (SELECT json_group_array(json_extract(value, '$.status'))
+                 FROM json_each(CASE WHEN json_valid(p.stages_json) THEN p.stages_json ELSE '[]' END)
+                 WHERE type='object') AS stages
+                FROM pipelines p WHERE rowid = (
+                    SELECT rowid FROM pipelines
+                    ORDER BY status IN ('running','pending','awaiting_agent','waiting_confirm','cancelling') DESC,
+                             created_at DESC, rowid DESC LIMIT 1
+                )""").fetchone()
+        return {**dict(row), 'stages': json.loads(row['stages'])} if row else None
+
     def summaries(self, task_id=None):
         # Keep the dashboard independent of the last-40 detailed pipeline cache.
         query = """SELECT id, title, status, current_action, current_stage_idx, created_at, finished_at,

@@ -21,7 +21,7 @@ from .usage_query import (
     same_codex_response,
     utc_microseconds,
 )
-from .pricing import ANYROUTER_DEFAULT, billable_input, observed_model, official_estimate
+from .pricing import ANYROUTER_DEFAULT, billable_input, observed_model, official_estimate, price_model
 
 
 TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "cache_write_tokens")
@@ -116,7 +116,7 @@ def _price_view(db):
         event["estimate_usd"] = cost
         event["price_note"] = basis
         if cost is not None:
-            event.update(price_model=model, price_source=source)
+            event.update(price_model=model if override else price_model(model), price_source=source)
         return event
 
     return apply

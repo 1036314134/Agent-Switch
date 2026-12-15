@@ -33,7 +33,8 @@ async function dashboard(t, handlers = {}) {
     const pathname = new URL(route.request().url()).pathname;
     if (Object.hasOwn(handlers, pathname)) {
       await route.fulfill({ json: await handlers[pathname](route.request()) });
-    } else if (['/', '/app.js', '/style.css', '/codex.png', '/antigravity.svg', '/devin.svg'].includes(pathname)) {
+    } else if (['/', '/app.js', '/style.css', '/appearance.css', '/filters.css', '/scenery.svg', '/courier.svg',
+      '/codex.png', '/antigravity.svg'].includes(pathname)) {
       await route.fulfill({ path: path.join(web, pathname === '/' ? 'index.html' : pathname.slice(1)) });
     } else {
       await route.fulfill({ json: {} });
@@ -43,6 +44,406 @@ async function dashboard(t, handlers = {}) {
   await page.locator('#connection:not(.connecting):not(.error)').waitFor();
   return page;
 }
+
+test('model prices show effective rates, configured models, source details and exact custom overrides', async t => {
+  const carbon = { input: 4, cached_input: .2, output: 20 };
+  const config = {
+    providers: [{ id: 'one', client: 'codex', name: 'One', model: 'gpt-6.3-astra', extra_models: ['gemini-4-neon1'] }],
+    settings: { model_prices: { 'special': { input: 0, cached_input: .4, output: 3 } } },
+    summary: { by_model: { 'gemini-4-carbon-high': { requests: 12 }, 'codex-auto-review': { requests: 5 } } },
+    official_prices: {
+      verified: '2026-12-15', aliases: { 'gemini-4-carbon-high': 'gemini-4-carbon' },
+      models: {
+        'gemini-4-carbon': { vendor: 'Google', short: carbon, source: 'https://example.test/carbon',
+          previous_rates: { input: 2, cached_input: .1, output: 10 }, effective: '2026-12-01' },
+        'gpt-6.3-astra': { vendor: 'OpenAI', source: 'https://example.test/astra',
+          short: { input: 8, cached_input: .4, output: 40, write_30m: 10, write_12h: 20 } },
+      },
+      agentrouter: { 'gemini-4-neon1': { input: 1, cached_input: null, output: 1 } },
+      agentrouter_source: 'https://example.test/groups',
+      auto_review: { source: 'https://example.test/review', note: '未公布独立 API 单价' },
+    },
+  };
+  const page = await dashboard(t, { '/api/state': () => config });
+  await page.locator('#manage-appearance').click();
+  const item = id => page.locator('#price-list [data-model="' + id + '"]');
+  const alias = item('gemini-4-carbon-high');
+  assert.match(await alias.locator('summary').textContent(), /折算\$4\.00\$0\.20\$20\.00/);
+  assert.equal(await alias.locator('.price-details').isVisible(), false);
+  await alias.locator('summary').click();
+  assert.match(await alias.locator('.price-details').innerText(), /2026-12-01 之前.*\$2\.00/);
+  assert.equal(await alias.locator('a').getAttribute('href'), 'https://example.test/carbon');
+  assert.match(await item('special').locator('summary').textContent(), /自定义\$0\.00/);
+  assert.match(await item('codex-auto-review').innerText(), /ChatGPT 登录免费/);
+  assert.match(await item('gemini-4-neon1').innerText(), /分组参考.*\$1\.00.*—.*\$1\.00/s);
+  assert.equal(await item('gpt-6.3-astra').isVisible(), true);
+  assert.equal(await item('gemini-4-carbon').isVisible(), false);
+  await page.locator('#price-search').fill('CARBON');
+  assert.equal(await item('gemini-4-carbon').isVisible(), true);
+  assert.equal(await item('gpt-6.3-astra').count(), 0);
+  await page.getByRole('button', { name: '自定义 gemini-4-carbon-high 单价' }).click();
+  assert.equal(await page.locator('#modal [name=model]').inputValue(), 'gemini-4-carbon-high');
+});
+
+test('appearance waits for saved client choices before allowing a theme change', async t => {
+  const pending = deferred();
+  let loaded = false;
+  const page = await dashboard(t, {
+    '/api/state': () => loaded ? pending.promise : {},
+  });
+  loaded = true;
+  await page.reload();
+  await page.locator('#manage-appearance').click();
+  assert.equal(await page.locator('[data-choice=orange]').isDisabled(), true);
+  assert.equal(await page.locator('#client-options input[name=codex]').isDisabled(), true);
+  pending.resolve({ settings: { appearance: { theme: 'night', clients: { codex: false } } } });
+  await page.locator('html[data-theme=night]').waitFor();
+  assert.equal(await page.locator('[data-choice=orange]').isEnabled(), true);
+  assert.equal(await page.locator('#client-options input[name=codex]').isChecked(), false);
+});
+
+async function assertMcpClients(page, expected) {
+  await page.locator('nav [data-page=subagents]').click();
+  await page.locator('#sa-mcp-tab').click();
+  const titles = page.locator('#sa-mcp-clients h2');
+  await titles.first().waitFor();
+  assert.deepEqual(await titles.allTextContents(), expected);
+}
+
+test('appearance saves each theme and restores it on reload without resetting client choices', async t => {
+  let appearance = { theme: 'sky', clients: { codex_cli: false, devin: true } };
+  const page = await dashboard(t, {
+    '/api/state': () => ({ settings: { appearance } }),
+    '/api/settings/save': req => {
+      appearance = req.postDataJSON().appearance;
+      return { appearance };
+    },
+  });
+  for (const theme of ['night', 'orange', 'sky']) {
+    await page.locator('#manage-appearance').click();
+    await page.locator(`#theme-options [data-choice=${theme}]`).click();
+    await page.locator('#appearance-status').filter({ hasText: '已保存' }).waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
+    assert.deepEqual(appearance, { theme, clients: { codex_cli: false, devin: true } });
+    await page.reload();
+    await page.locator('#connection:not(.connecting):not(.error)').waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
+    assert.equal(await page.locator('#theme-options [aria-pressed=true]').getAttribute('data-choice'), theme);
+    assert.equal(await page.locator('#overview-clients [data-client=codex_cli]').count(), 0);
+    assert.equal(await page.locator('#overview-clients [data-client=devin]').count(), 0);
+    assert.equal(await page.locator('nav [data-page=devin], #client-options input[name=devin]').count(), 0);
+    assert.equal(await page.evaluate(() => window.AgentSwitchDesktop.navigate('devin')), false);
+  }
+  await assertMcpClients(page, ['Codex App', 'Antigravity']);
+});
+
+test('research pipeline stays under Subagent across all themes and overview shortcuts', async t => {
+  let theme = 'sky';
+  const page = await dashboard(t, {
+    '/api/state': () => ({ settings: { appearance: { theme } } }),
+    '/api/subagents/state': () => ({ pool: [], runs: [], research_pipelines: { pipelines: [] } }),
+  });
+  await page.setViewportSize({ width: 960, height: 640 });
+  const parent = page.locator('nav > [data-page=subagents]');
+  const checkPipeline = async () => {
+    await page.locator('#sa-pipeline-pane').waitFor();
+    assert.equal(await page.locator('#sa-pipeline-tab').getAttribute('aria-selected'), 'true');
+    assert.equal(await page.locator('nav .active[aria-current=page]').getAttribute('data-page'), 'subagents');
+  };
+  for (theme of ['sky', 'night', 'orange']) {
+    await page.reload();
+    await page.locator(`html[data-theme=${theme}]`).waitFor();
+    assert.equal(await page.locator('nav [data-page=pipeline]').count(), 0);
+    await parent.click();
+    await page.locator('#sa-monitor-pane').waitFor();
+    await page.locator('#sa-pipeline-tab').click();
+    await checkPipeline();
+    await page.locator('nav [data-page=overview]').click();
+    await page.locator('#overview-pipeline-link').click();
+    await checkPipeline();
+  }
+});
+
+test('appearance independently toggles App and CLI, ignores configured Devin and recovers all hidden clients', async t => {
+  let appearance = { theme: 'sky', clients: {} };
+  const mcp = { devin: { configured: true, state: 'connected' } };
+  const page = await dashboard(t, {
+    '/api/state': () => ({ settings: { appearance }, subagent_mcp: mcp }),
+    '/api/settings/save': req => {
+      appearance = req.postDataJSON().appearance;
+      return { appearance };
+    },
+    '/api/subagents/state': () => ({ pool: [], runs: [], mcp }),
+  });
+  const cards = () => page.locator('#overview-clients [data-client]').evaluateAll(nodes => nodes.map(n => n.dataset.client));
+  const toggle = async key => {
+    await page.locator(`#client-options label:has(input[name=${key}])`).click();
+    await page.locator('#appearance-status').filter({ hasText: '已保存' }).waitFor();
+  };
+  assert.deepEqual(await cards(), ['codex', 'codex_cli', 'antigravity']);
+  assert.equal(await page.locator('nav [data-page=devin], #client-options input[name=devin]').count(), 0);
+  assert.equal(await page.evaluate(() => window.AgentSwitchDesktop.navigate('devin')), false);
+  await page.locator('#manage-appearance').click();
+  await toggle('codex');
+  assert.deepEqual(await cards(), ['codex_cli', 'antigravity']);
+  assert.equal(await page.evaluate(() => window.AgentSwitchDesktop.navigate('codex')), false);
+  assert.equal(await page.locator('nav [data-page=codex]').isHidden(), true);
+  assert.equal(await page.locator('nav [data-page=codex-cli]').isVisible(), true);
+  await assertMcpClients(page, ['Codex CLI', 'Antigravity']);
+  await page.locator('nav [data-page=settings]').click();
+  for (const key of ['codex_cli', 'antigravity']) await toggle(key);
+  assert.deepEqual(appearance.clients, { codex: false, codex_cli: false, antigravity: false });
+  await page.reload();
+  await page.locator('nav [data-page=subagents]').click();
+  await page.locator('#sa-mcp-tab').click();
+  await page.locator('#sa-mcp-clients').getByRole('button', { name: '管理客户端显示' }).click();
+  await page.locator('#client-options').waitFor();
+  await page.locator('nav [data-page=overview]').click();
+  await page.locator('#overview-clients').getByRole('button', { name: '选择要显示的客户端' }).click();
+  assert.equal(await page.locator('#nav-clients').isHidden(), true);
+  await toggle('codex');
+  assert.deepEqual(await cards(), ['codex']);
+  assert.equal(await page.locator('nav [data-page=codex]').isVisible(), true);
+  assert.equal(await page.locator('nav [data-page=codex-cli]').isHidden(), true);
+});
+
+for (const closeToTray of [true, false]) {
+  test(`desktop help opens on hover and focus and closes on Escape (close_to_tray=${closeToTray})`, async t => {
+    const page = await dashboard(t);
+    await page.locator('nav [data-page=settings]').click();
+    const panel = page.locator('#desktop-panel');
+    assert.equal(await panel.isHidden(), true);
+    await page.evaluate(close_to_tray => {
+      window.pywebview = { api: { desktop_info: async () => ({ desktop: true, close_to_tray }) } };
+      window.dispatchEvent(new Event('pywebviewready'));
+    }, closeToTray);
+    await panel.waitFor();
+    assert.doesNotMatch(await panel.innerText(), /自动签到|宽带重拨|隐藏到托盘|关闭窗口会退出程序/);
+    const help = panel.locator('.help-button').first();
+    const tip = page.locator('#help-popover');
+    const description = closeToTray ? /隐藏到系统托盘/ : /关闭窗口会退出程序/;
+    assert.equal(await tip.isHidden(), true);
+    await help.hover();
+    await tip.waitFor();
+    assert.equal(await tip.evaluate(node => node.hidden), false);
+    assert.match(await tip.innerText(), description);
+    await page.mouse.move(0, 0);
+    await tip.waitFor({ state: 'hidden' });
+    await help.focus();
+    await tip.waitFor();
+    assert.match(await tip.innerText(), description);
+    await page.keyboard.press('Escape');
+    await tip.waitFor({ state: 'hidden' });
+    assert.equal(await tip.evaluate(node => node.hidden), true);
+  });
+}
+
+test('appearance restores the previous theme and client visibility after a rejected save', async t => {
+  const pending = deferred();
+  const page = await dashboard(t, {
+    '/api/state': () => ({ settings: { appearance: { theme: 'sky', clients: { codex: false } } } }),
+    '/api/settings/save': () => pending.promise,
+  });
+  await page.locator('#manage-appearance').click();
+  await page.locator('[data-choice=night]').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'night');
+  assert.equal(await page.locator('#client-options input[name=codex]').isDisabled(), true);
+  pending.resolve({ error: '测试保存失败' });
+  await page.locator('#appearance-status').filter({ hasText: '保存失败' }).waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'sky');
+  assert.equal(await page.locator('[data-choice=sky]').getAttribute('aria-pressed'), 'true');
+  await page.locator('#client-options label:has(input[name=codex])').click();
+  await page.locator('#toast-region .toast.error').filter({ hasText: '测试保存失败' }).nth(1).waitFor();
+  assert.equal(await page.locator('#client-options input[name=codex]').isChecked(), false);
+  assert.equal(await page.locator('nav [data-page=codex]').isHidden(), true);
+  assert.equal(await page.locator('#overview-clients [data-client=codex]').count(), 0);
+});
+
+test('orange provider selection only changes the inspector, night trend reads local usage', async t => {
+  const providers = ['alpha', 'beta'].map(id => ({
+    id, name: id, base_url: 'https://' + id + '.example/v1', client: 'codex', protocol: 'openai', model: id + '-model',
+  }));
+  let theme = 'orange', switches = 0;
+  const page = await dashboard(t, {
+    '/api/state': () => ({ settings: { appearance: { theme, clients: {} } }, providers, codex: { active: 'alpha' } }),
+    '/api/codex/switch': () => { ++switches; return {}; },
+    '/api/usage/events': () => ({ events: [], trend: { unit: 'day', known_fields: 1, buckets: [
+      { period: '2026-12-12', input_tokens: 15, output_tokens: 0, input_reports: 1, output_reports: 0, partial: 1, requests: 1 },
+    ] } }),
+  });
+  await page.locator('#nav-clients .nav-trigger').click();
+  await page.locator('nav [data-page=codex]').click();
+  await page.locator('#codex-providers .provider-choice[data-provider=beta]').click();
+  assert.equal(await page.locator('#codex-providers .provider-inspector .provider-card').getAttribute('data-row-id'), 'beta');
+  assert.equal(await page.locator('#codex-providers .provider-choice.is-active').getAttribute('data-provider'), 'alpha');
+  assert.equal(switches, 0);
+  theme = 'night';
+  await page.reload();
+  const hit = page.locator('#night-trend rect[tabindex]');
+  await hit.focus();
+  assert.match(await page.locator('.night-readout').textContent(), /输入 15.*输出 未记录.*已知合计 15/);
+});
+
+test('one shared usage filter preserves drafts, page snapshots and the exported page', async t => {
+  const requests = [];
+  const page = await dashboard(t, {
+    '/api/state': () => ({ summary: { filter_options: {
+      models: ['alpha', 'beta', 'gamma'], providers: { first: 'id:Lab', second: 'Cloud' },
+    } } }),
+    '/api/usage/events': req => {
+      const params = new URL(req.url()).searchParams;
+      requests.push(params);
+      const current = Number(params.get('page') || 1);
+      return { page: current, pages: 2, through: 84, total: 2, summary: { requests: 2 },
+        events: [{ id: current, request_model: current === 1 ? 'alpha' : 'beta',
+          provider_name: 'id:Lab', source: 'proxy', status: 'success', request_id: 'row-' + current }] };
+    },
+  });
+  const trigger = page.locator('#usage-filter-button');
+  const modal = page.locator('#modal');
+  const apply = () => modal.getByRole('button', { name: '应用筛选' }).click();
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('usage'));
+  await page.locator('#usage-events tbody tr').waitFor();
+  assert.equal(await page.locator('#usage-time-controls button').count(), 1);
+  await trigger.click();
+  await modal.getByLabel('搜索模型').fill('ALP');
+  assert.equal(await modal.locator('#usage-model input[type=checkbox]:visible').count(), 1);
+  await modal.getByRole('checkbox', { name: 'alpha' }).check();
+  await modal.getByLabel('搜索模型').fill('bet');
+  await modal.getByRole('checkbox', { name: 'beta' }).check();
+  await modal.getByLabel('搜索供应商').fill('lab');
+  await modal.getByRole('checkbox', { name: 'id:Lab' }).check();
+  await modal.getByRole('checkbox', { name: '本地转发' }).check();
+  await modal.getByRole('checkbox', { name: '成功' }).check();
+  assert.equal(requests.some(params => params.has('model')), false);
+  await apply();
+  await page.locator('#usage-events tbody tr').waitFor();
+  const applied = requests.at(-1);
+  assert.deepEqual(applied.getAll('model'), ['alpha', 'beta']);
+  assert.equal(applied.get('provider'), 'name:id:Lab');
+  assert.equal(applied.get('source'), 'proxy');
+  assert.equal(applied.get('status'), 'success');
+  assert.equal(await page.locator('#usage-filter-count').textContent(), '5');
+  await trigger.click();
+  await modal.getByRole('button', { name: '清空全部' }).click();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#usage-filter-count').textContent(), '5');
+  await page.locator('#usage-next').click();
+  await page.locator('#usage-events tbody tr').filter({ hasText: 'beta' }).waitFor();
+  const second = requests.at(-1);
+  for (const key of ['model', 'provider', 'source', 'status', 'from', 'to', 'trend_zone']) {
+    assert.deepEqual(second.getAll(key), applied.getAll(key));
+  }
+  assert.equal(second.get('through'), '84');
+  const [csv] = await Promise.all([page.waitForEvent('download'), page.locator('#usage-export-button').click()]);
+  const stream = await csv.createReadStream();
+  let text = '';
+  for await (const chunk of stream) text += chunk.toString('utf8');
+  assert.match(text, /row-2/);
+  assert.doesNotMatch(text, /row-1/);
+  await trigger.click();
+  await modal.getByRole('button', { name: '清空全部' }).click();
+  await modal.getByRole('checkbox', { name: '本地转发' }).check();
+  await apply();
+  await page.locator('#usage-events tbody tr').waitFor();
+  assert.equal(requests.at(-1).get('page'), '1');
+  assert.equal(requests.at(-1).has('through'), false);
+  await page.locator('#usage-period').selectOption('all');
+  await page.locator('#usage-events tbody tr').waitFor();
+  const overview = page.waitForRequest(req => new URL(req.url()).searchParams.get('size') === '5');
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('overview'));
+  const params = new URL((await overview).url()).searchParams;
+  assert.equal(params.get('source'), 'proxy');
+  assert.equal(params.has('from'), false);
+  assert.equal(params.has('model'), false);
+  assert.equal(await page.locator('#page-overview #usage-filter-button').count(), 1);
+});
+
+test('Network shortcut exposes redial state and manual diagnostics preserve edits without dialing', async t => {
+  const monitor = {
+    enabled: true, interval_seconds: 60, profile: '', profiles: ['校园宽带'], target: '校园宽带',
+    state: 'offline', attempts: 2, message: '互联网尚未恢复，等待下次重拨。',
+    next_check_at: new Date(Date.now() + 55000).toISOString(),
+    retry_not_before: new Date(Date.now() + 115000).toISOString(),
+  };
+  const writes = [];
+  const page = await dashboard(t, {
+    '/api/state': () => ({ network_monitor: monitor }),
+    '/api/network-monitor': () => monitor,
+    '/api/network-monitor/probe': req => {
+      writes.push(req.postDataJSON());
+      return { result: 'portal', checked_at: new Date().toISOString() };
+    },
+    '/api/network-monitor/settings': req => {
+      writes.push(req.postDataJSON());
+      return { ...monitor, ...req.postDataJSON(), state: 'disabled', attempts: 0 };
+    },
+  });
+  const shortcut = page.locator('#network-monitor-shortcut');
+  assert.match(await shortcut.textContent(), /外网断开/);
+  await shortcut.click();
+  await page.locator('#network-monitor-controls:enabled').waitFor();
+  assert.equal(await page.locator('#network-monitor-target').textContent(), '校园宽带');
+  assert.match(await page.locator('#network-monitor-retry').textContent(), /2 次.*最早重试/);
+  const form = page.locator('#network-monitor-form');
+  await form.locator('[name=interval_seconds]').fill('37');
+  await form.locator('[name=profile]').selectOption('校园宽带');
+  await page.locator('#network-monitor-probe').click();
+  await page.locator('#network-monitor-probe-result').getByText(/网页认证/).waitFor();
+  assert.deepEqual(writes, [{}]);
+  monitor.profiles.push('备用宽带');
+  await page.locator('#network-monitor-reload').click();
+  await form.locator('option[value=备用宽带]').waitFor({ state: 'attached' });
+  assert.equal(await form.locator('[name=interval_seconds]').inputValue(), '37');
+  assert.equal(await form.locator('[name=profile]').inputValue(), '校园宽带');
+  await form.locator('[name=enabled]').uncheck();
+  await form.locator('[type=submit]').click();
+  await page.locator('#network-monitor-state').filter({ hasText: '已关闭' }).waitFor();
+  assert.deepEqual(writes, [{}, { enabled: false, interval_seconds: 37, profile: '校园宽带' }]);
+  assert.match(await shortcut.textContent(), /断网重连/);
+  assert.equal(await page.locator('#network-monitor-message').isVisible(), false);
+  Object.assign(monitor, { enabled: false, state: 'disabled', settings_error: true, message: '请重新选择宽带连接' });
+  await page.locator('#network-monitor-reload').click();
+  await page.locator('#network-monitor-message').filter({ hasText: '请重新选择宽带连接' }).waitFor();
+});
+
+test('Local service reconnection reads state without replaying a failed save or finalizing pending logins', async t => {
+  const page = await dashboard(t, {
+    '/api/network-monitor': () => ({ enabled: false, state: 'disabled', interval_seconds: 60 }),
+  });
+  const posts = [];
+  page.on('request', req => { if (req.method() === 'POST') posts.push(new URL(req.url()).pathname); });
+  await page.route(origin + '/api/network-monitor/settings', route => route.abort());
+  let reads = 0;
+  await page.route(origin + '/api/state', route => ++reads === 1 ? route.abort() :
+    route.fulfill({ json: { pending_site_logins: [{ id: 'fixture', ready: true }] } }));
+  await page.locator('#network-monitor-shortcut').click();
+  await page.locator('#network-monitor-form [name=interval_seconds]').fill('77');
+  await page.locator('#network-monitor-form [type=submit]').click();
+  await page.locator('#network-monitor-controls:enabled').waitFor();
+  await page.locator('#refresh-button').click();
+  const notice = page.locator('#connection-error');
+  await notice.filter({ hasText: '2 秒后自动重连' }).waitFor();
+  await notice.waitFor({ state: 'hidden' });
+  assert.equal(reads, 2);
+  assert.deepEqual(posts, ['/api/network-monitor/settings']);
+  assert.equal(await page.locator('#network-monitor-form [name=interval_seconds]').inputValue(), '77');
+});
+
+test('A rejected management session prompts for a fresh page without attempting to reconnect', async t => {
+  const page = await dashboard(t);
+  let reads = 0;
+  await page.route(origin + '/api/state', route => {
+    reads++;
+    return route.fulfill({ status: 401, json: { error: '管理会话已失效' } });
+  });
+  await page.locator('#refresh-button').click();
+  await page.locator('#connection-error').filter({ hasText: '管理会话已失效' }).waitFor();
+  assert.equal(await page.locator('#connection-error button').count(), 0);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.locator('#network-monitor-shortcut').click();
+  assert.equal(reads, 1);
+});
 
 test('App nodes require individual opt-in and retain editable model and effort settings', async t => {
   const pool = [
@@ -143,6 +544,66 @@ test('site presets allow an editable address, isolate credentials, and recognize
   await preset('agentrouter').click();
   assert.equal(await input('base_url').isEditable(), false);
   assert.equal(await input('auth_mode').inputValue(), 'oauth');
+});
+
+test('site balances restore dated readings, query enabled accounts serially and never claim rewards', async t => {
+  const checked_at = '2026-04-20T01:02:03Z';
+  const sites = ['one', 'two', 'three', 'four'].map(id => ({
+    id, name: id, base_url: 'https://example.test', adapter: 'newapi', auth_mode: 'cookie', enabled: id !== 'four',
+  }));
+  sites[0].last_balance = { amount: 41, unit: 'USD', checked_at };
+  sites[1].last_balance = { amount: 3.5, unit: 'CNY', checked_at };
+  const first = deferred(), calls = [], claims = [];
+  const page = await dashboard(t, {
+    '/api/state': () => ({ sites }),
+    '/api/sites/balance': req => {
+      const { id } = req.postDataJSON();
+      calls.push(id);
+      if (id === 'one') return first.promise;
+      if (id === 'four') return { status: 'ok', amount: 16, unit: '站内额度', checked_at };
+      return { status: 'manual_required', message: '请更新登录会话。' };
+    },
+    '/api/checkin/run': req => { claims.push(req.postDataJSON()); return {}; },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('checkin'));
+  const card = id => page.locator('[data-site-id="' + id + '"]');
+  assert.match(await card('one').innerText(), /上次记录的余额/);
+  assert.deepEqual(calls, []);
+  await page.locator('#checkin-history-tab').click();
+  await page.locator('#balance-all-button').click();
+  await page.locator('#balance-progress').waitFor();
+  await card('one').getByRole('button', { name: '查询中…' }).waitFor();
+  assert.equal(await card('two').locator('.site-balance-button').isDisabled(), true);
+  assert.deepEqual(calls, ['one']);
+  first.resolve({ status: 'ok', amount: 0, unit: 'USD', checked_at });
+  await page.locator('#balance-progress').waitFor({ state: 'hidden' });
+  assert.deepEqual(calls, ['one', 'two', 'three']);
+  assert.equal(await card('one').locator('.site-balance strong').textContent(), '0 USD');
+  assert.match(await card('one').innerText(), /站点接口/);
+  assert.match(await card('two').innerText(), /上次记录的余额[\s\S]*3.5 CNY[\s\S]*请更新登录会话/);
+  assert.match(await card('three').innerText(), /请更新登录会话/);
+  assert.match(await page.locator('#toast-region').innerText(), /实时 1 · 仅历史 1 · 失败 1/);
+  await card('four').locator('.site-balance-button').click();
+  await card('four').getByText('16 站内额度').waitFor();
+  assert.deepEqual(calls, ['one', 'two', 'three', 'four']);
+  assert.deepEqual(claims, []);
+});
+
+test('stopping a balance batch completes just the in-flight account', async t => {
+  const sites = ['first', 'second'].map(id => ({ id, name: id, adapter: 'newapi', base_url: 'https://example.test' }));
+  const reply = deferred(), calls = [];
+  const page = await dashboard(t, {
+    '/api/state': () => ({ sites }),
+    '/api/sites/balance': req => { calls.push(req.postDataJSON().id); return reply.promise; },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('checkin'));
+  await page.locator('#balance-all-button').click();
+  await page.getByRole('button', { name: '停止后续查询' }).click();
+  reply.resolve({ status: 'ok', amount: 100, unit: 'USD', checked_at: '2026-03-01T01:02:03Z' });
+  await page.locator('#balance-progress').waitFor({ state: 'hidden' });
+  assert.deepEqual(calls, ['first']);
+  assert.match(await page.locator('#toast-region').innerText(), /跳过 1/);
+  assert.equal(await page.locator('#balance-all-button').isEnabled(), true);
 });
 
 test('display sorting is persistent per client and groups sites using matching hosts', async t => {
@@ -489,10 +950,12 @@ test('method paper pipeline preserves stage contracts, edits models and rounds a
     await button(modal, name).click();
     await modal.waitFor({ state: 'hidden' });
   };
-  await card.getByText(/综合第一/).waitFor();
+  await card.getByText('实验上限 5 轮').waitFor();
   assert.equal(await card.locator('.sa-method-flow li').count(), 7);
   await button(card, '编辑模板').click();
   assert.equal(await modal.locator('.sa-builder-stage').count(), 0);
+  await modal.getByRole('button', { name: '实验轮数上限说明' }).hover();
+  await page.locator('#help-popover').filter({ hasText: '验证集综合排名第一' }).waitFor();
   assert.equal(await modal.locator('[name=git_commit]').isChecked(), true);
   const mode = modal.locator('[name=execution_mode]');
   assert.equal(await mode.inputValue(), 'autonomous');
@@ -670,7 +1133,10 @@ test('built-in pipeline help explains silent waits, handoffs and reconnection wi
   assert.match(await help.innerText(), /静默等待.*交接点.*逐阶段交接/);
   await help.getByRole('button', { name: '知道了' }).click();
   await page.locator('#sa-mcp-tab').click();
+  assert.equal(await page.locator('#sa-mcp-guide p').first().isVisible(), false);
+  await page.locator('#sa-mcp-guide summary').click();
   const guide = await page.locator('#sa-mcp-guide').innerText();
+  assert.doesNotMatch(guide, /Devin/);
   assert.match(guide, /无需另装 Skill/);
   assert.match(guide, /pipeline_status\(wait=true\).*research_wait/);
   assert.match(guide, /断线后回到原会话接续/);

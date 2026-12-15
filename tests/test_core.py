@@ -477,6 +477,27 @@ class CheckinTests(TemporaryStoreCase):
         for quota in (True, None, "0", float("inf")):
             self.assertEqual(query({"id": 12, "quota": quota})["status"], "unavailable")
 
+    def test_balance_does_not_follow_a_replaced_account_or_regress_an_observation(self):
+        site = self.site()
+
+        def replace_account(*args):
+            self.manager.save_site({**site, "credential": "session=replacement", "user_id": "76"})
+            return {"status": "ok", "amount": 10, "unit": "USD", "checked_at": "2026-10-01T08:00:00Z"}
+
+        with patch("agent_switch.site_balance._live", side_effect=replace_account):
+            result = site_balance(self.store, site["id"], True)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertNotIn("amount", result)
+        self.assertNotIn("last_balance", self.store.read()["sites"][0])
+        latest = {"amount": 0, "unit": "USD", "checked_at": "2026-10-02T08:00:00Z"}
+        older = {"amount": 5, "unit": "USD", "checked_at": "2026-10-01T08:00:00Z"}
+        with patch("agent_switch.site_balance._live", side_effect=[
+                {"status": "ok", **latest}, {"status": "ok", **older}]):
+            site_balance(self.store, site["id"], True)
+            site_balance(self.store, site["id"], True)
+        self.assertEqual(self.store.read()["sites"][0]["last_balance"], latest)
+        self.assertFalse(self.store.read()["checkins"])
+
     def test_balance_redirect_does_not_forward_cookie_or_mark_as_signed(self):
         site = self.site()
         self.route("GET", "/api/user/self", {}, status=307, headers={"Location": self.base + "/trap"})
@@ -634,6 +655,10 @@ class CheckinTests(TemporaryStoreCase):
         self.route("GET", status, {"code": 0, "data": data})
         self.route("POST", claim, {"code": 0, "data": {"reward_amount": "0.75"}})
         self.assertEqual(site_balance(self.store, site["id"], allow_local=True)["amount"], 9.25)
+        cached = self.store.read()["sites"][0]["last_balance"]
+        self.assertEqual((cached["amount"], cached["unit"]), (9.25, "站内额度"))
+        self.assertIsNotNone(datetime.fromisoformat(cached["checked_at"]).tzinfo)
+        self.assertFalse(self.store.read()["checkins"])
         result, = self.manager.run(site["id"])["results"]
         self.assertEqual((result["status"], result["reward"]), ("success", 0.75))
         self.route("GET", status, {"code": 0, "data": {**data, "checked_in_today": True}})
