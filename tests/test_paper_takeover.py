@@ -167,7 +167,7 @@ class PaperTakeoverTests(unittest.TestCase):
     def test_figure_only_ignores_unavailable_experiment_routes_and_preserves_text(self):
         self.pm.research.configure({"task_type": "experiment", "policy": {"permission_mode": "workspace_read"}})
         self.actions = ["figures"]
-        stages = self.pm.get_template("method_paper")["stages"]
+        stages = self.pm.get_template("method_paper", legacy_method=True)["stages"]
         stages[1]["steps"][0].update(permission_mode="full_access", node_order=["app:antigravity"])
         stages[2]["steps"][0]["node_order"] = ["disabled"]
         self.execute(takeover_scopes=self.actions, stages=stages)

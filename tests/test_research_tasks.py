@@ -129,6 +129,64 @@ class ResearchTaskTests(unittest.TestCase):
         research.configure({"task_type": "polish", "policy": None})
         self.assertFalse(ResearchTasks(self.pm).policy("polish"))
 
+    def test_clean_catalog_and_upgrade_preserve_saved_task_ids_and_custom_purposes(self):
+        research = self.pm.research
+        entries = research.type_list()
+        self.assertEqual(len(entries), 13)
+        self.assertTrue(all(30 < len(entry["purpose"]) <= 600 for entry in entries))
+        self.assertEqual(research.data["policies"], {})
+        before = research.data.copy()
+        before.pop("catalog_version")
+        before.update(type_overrides={
+            "task_demo": {"name": "论文图设计", "category": "drawing", "permission_mode": "workspace_read", "purpose": ""},
+            "theory": {"name": "方案", "category": "research", "permission_mode": "workspace_read", "purpose": "保持我的要求"},
+        }, policies={"task_demo": {"node_order": ["demo"]}}, type_order=["task_demo", "theory"])
+        research.path.write_text(json.dumps(before), encoding="utf-8")
+        loaded = ResearchTasks(self.pm)
+        self.assertEqual(len(loaded.types()), 13)
+        self.assertEqual(list(loaded.types())[:2], ["task_demo", "theory"])
+        self.assertNotIn("figure_design", loaded.types())
+        self.assertEqual(loaded.purpose("theory"), "保持我的要求")
+        self.assertEqual(loaded.purpose("task_demo"), research.purpose("figure_design"))
+        self.assertEqual(loaded.skills("task_demo"), ["scientific-visualization"])
+        self.assertEqual(loaded.data["policies"], before["policies"])
+        self.assertEqual(json.loads(research.path.read_text(encoding="utf-8")), before)
+        loaded.configure({"type_definition": {"id": "task_demo", "name": "新图设计", "purpose": ""}})
+        restored = ResearchTasks(self.pm)
+        self.assertNotIn("figure_design", restored.types())
+        self.assertEqual(restored.purpose("task_demo"), "")
+        self.assertEqual(restored.preset_id("figure_design"), "task_demo")
+
+    def test_type_order_persists_across_rename_copy_new_types_and_guide(self):
+        research = self.pm.research
+        key = research.configure({"type_definition": {"name": "摘要校对"}})["task_type"]
+        research.configure({"task_type": key, "policy": {"instructions": "只检查摘要"}})
+        order = list(reversed(research.types()))
+        result = research.configure({"type_order": order})["research"]
+        self.assertEqual([t["id"] for t in result["types"]], order)
+        research.configure({"type_definition": {"id": key, "name": "摘要检查"}})
+        copy = research.configure({"type_definition": {"copy_from": key, "name": "英文检查"}})["task_type"]
+        new = research.configure({"type_definition": {"name": "排版检查"}})["task_type"]
+        self.pm.research = ResearchTasks(self.pm)
+        expected = order + [copy, new]
+        self.assertEqual(list(self.pm.research.types()), expected)
+        self.assertEqual(self.pm.research.type_list()[0]["name"], "摘要检查")
+        self.assertEqual([t["id"] for t in self.call("research_guide")["types"]], expected)
+        self.assertEqual(self.pm.research.policy(copy)["instructions"], "只检查摘要")
+
+    def test_type_order_rejects_stale_duplicate_unknown_and_mixed_updates(self):
+        research = self.pm.research
+        order = list(research.types())
+        before = research.path.read_bytes()
+        for value in (None, "review", order[:-1], order + ["unknown"], [*order[1:], "unknown"],
+                      [*order[1:], order[-1]], [*order[1:], {}]):
+            with self.subTest(order=value), self.assertRaises(ValueError):
+                research.configure({"type_order": value})
+        with self.assertRaises(ValueError):
+            research.configure({"type_order": order, "preferences": "ignored"})
+        self.assertEqual(research.path.read_bytes(), before)
+        self.assertEqual(list(research.types()), order)
+
     def test_create_copy_rename_and_dispatch_task_types_through_templates(self):
         research = self.pm.research
         def edit(**fields):

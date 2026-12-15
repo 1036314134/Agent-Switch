@@ -1428,7 +1428,7 @@
   function siteMethodLabel(site) {
     return ({ newapi: "NewAPI 签到接口", sign_in: "直接提交签到", anyrouter: isOfficialAnyRouter(site) ? "AnyRouter 每日签到" : "直接提交签到",
       agentrouter: "AgentRouter 官网登录签到", chatflows: "查询后领取 · ChatFlows 格式",
-      check_in: "查询后领取 · 轻享 AI 格式", wududu: "NewAPI 签到接口", "anyrouter-script": "现有五账号脚本" })[site.adapter] || site.adapter;
+      check_in: "查询后领取 · 轻享 AI 格式", wududu: "NewAPI 签到接口", "anyrouter-script": "现有签到脚本" })[site.adapter] || site.adapter;
   }
 
   function siteAuthLabel(site) {
@@ -2376,11 +2376,6 @@
     ["full_access", "完全访问（可在工作区外读写文件和执行命令，无需逐项审批）"],
   ];
   const saWorkspaceHelp = "写入会直接更改所选目录中的文件。选择正式仓库就会修改该仓库。系统不会复制整个工作区，取消或失败也不会自动回滚。";
-  const saWritingModeOptions = [
-    ["serial", "按章节串行撰稿"],
-    ["parallel", "先拟提纲，再按章节并行撰稿"],
-    ["single_pass", "一次完成整稿"],
-  ];
   const saWritingModeShortLabels = {
     serial: "串行撰稿",
     parallel: "并发撰稿",
@@ -3607,7 +3602,7 @@
 
     const domainField = field("公益站域名", "domain", {
       value: policyItem?.domain || "",
-      placeholder: "例如 agentrouter.org 或 api666.xyz（支持粘贴完整 URL 自动提取域名）",
+      placeholder: "例如 provider.example 或 api.example（支持粘贴完整 URL 自动提取域名）",
       required: true,
       full: true,
       help: policyItem?.node_count ? `将同步应用于该域名下的 ${policyItem.node_count} 个节点：${arr(policyItem.node_names).join("、")}` : undefined,
@@ -3813,7 +3808,7 @@
     ];
     const categoryField = field("任务分类", "task_category", { value: defaultCategory, options: saTaskCategoryOptions, required: true, full: true });
     const nodeField = field("目标节点", "node_id", { value: stalePrefillNode ? "__invalid__" : (prefill.node_id || ""), options: nodeOptions, full: true });
-    const excludeDomainsField = field("排除公益站域名（可选，逗号分隔）", "exclude_domains", { value: prefill.exclude_domains || "", placeholder: "例如 api666.xyz", full: true });
+    const excludeDomainsField = field("排除公益站域名（可选，逗号分隔）", "exclude_domains", { value: prefill.exclude_domains || "", placeholder: "例如 api.example", full: true });
     let skillsBox = null;
     if (availSkills.length) {
       const skGrid = el("div", "sa-cat-grid");
@@ -3986,7 +3981,7 @@
     return !!model && node.source_kind !== "app" && !(arr(node.available_models).length ? node.available_models : [node.model]).includes(model);
   }
 
-  function pipelineNodePicker(items, { title = "流水线节点", parentOrder, models, policy = false, requireSelection = false, requiresCommands = false, exclusive = false, onChange } = {}) {
+  function pipelineNodePicker(items, { title = "流水线节点", parentOrder, rule, policy = false, requireSelection = false, onChange } = {}) {
     const box = el("details", "sa-pipe-nodes full-width");
     if (policy) box.classList.add("rs-choice-picker");
     const summary = el("summary");
@@ -3995,21 +3990,46 @@
     if (policy) heading.append(helpButton("勾选节点后可调整顺序。用「复制」为同一节点指定其他模型。", title));
     else if (!parentOrder) heading.append(helpButton("勾选后只在所选节点内按顺序调度，各步骤可进一步缩小范围。", title));
     box.append(summary, list);
-    box.open = !parentOrder;
+    box.open = policy;
 
     function render() {
       const order = policy ? items.map(r => r.node_id) : items;
-      const modelAt = idx => policy ? items[idx].model : models?.[order[idx]] || "";
-      const routeText = () => policy ? policyLabel(items) : pipelineNodeNames(order, models);
+      const modelAt = idx => policy ? items[idx].model : "";
+      const rows = policyRows(rule);
+      const limits = new Set(rows.map(row => row.node_id));
       const nodes = new Map(subagentsState.pool.map((n) => [n.node_id, n]));
       const choices = parentOrder?.length ? parentOrder : [...nodes.keys()].filter(id => !policy || !inactiveChoice(id));
-      const invalid = parentOrder?.length && order.some((id) => !parentOrder.includes(id));
-      const fallback = requireSelection ? "尚未选择节点" : parentOrder ? "继承流水线" : "自动调度";
+      const invalid = parentOrder?.length && order.some(id => !parentOrder.includes(id));
+      const modelName = row => row.model || appModelLabel(nodes.get(row.node_id)?.model) || "节点默认";
       function updateSummary() {
-        const inactive = order.some((id, idx) => inactiveChoice(id, modelAt(idx)));
-        summary.replaceChildren(heading, el("span", "", routeText() || fallback));
-        if (exclusive) summary.append(tag("仅此节点", "warn"));
-        if (invalid || inactive) summary.append(tag(invalid ? "请核对范围" : "含未启用或不可用节点", "warn"));
+        if (policy) {
+          summary.replaceChildren(heading, el("span", "", policyLabel(items) || (requireSelection ? "尚未选择节点" : "自动调度")));
+          if (order.some((id, idx) => inactiveChoice(id, modelAt(idx)))) summary.append(tag("含未启用或不可用节点", "warn"));
+          return;
+        }
+        const requested = order.length ? order : arr(parentOrder);
+        const allowed = requested.filter(id => !limits.size || limits.has(id));
+        const active = limits.size ? rows.filter(row => !requested.length || allowed.includes(row.node_id)) :
+          allowed.map(node_id => ({ node_id }));
+        const priority = [...new Set(active.map(row => row.node_id))];
+        if (allowed.length && priority.some((id, i) => allowed[i] !== id)) {
+          active.sort((a, b) => allowed.indexOf(a.node_id) - allowed.indexOf(b.node_id));
+        }
+        const preview = el("span", "sa-node-preview");
+        if (!parentOrder) {
+          preview.textContent = order.length ? "限定 " + order.length + " 个节点" : "按任务类型选择";
+          preview.title = pipelineNodeNames(order);
+        } else {
+          preview.textContent = active.length ? policyLabel(active.map(row => ({ ...row, model: modelName(row) }))) : "沿用节点池";
+          preview.title = preview.textContent;
+        }
+        summary.replaceChildren(heading, preview);
+        if (invalid || (requested.length && !active.length)) {
+          preview.textContent = "节点范围不匹配";
+          preview.classList.add("warning-inline");
+        } else if (active.some(row => inactiveChoice(row.node_id, row.model))) {
+          summary.append(tag("含不可用节点", "warn"));
+        }
       }
       updateSummary();
       if (!box.open) return;
@@ -4017,8 +4037,8 @@
         const node = nodes.get(id);
         const name = node?.name || id;
         const selected = idx !== -1;
-        const noCommands = requiresCommands && node?.api_mode === "antigravity_app";
-        const reason = !node ? "已移出节点池" : parentOrder?.length && !choices.includes(id) ? "未在流水线中勾选" : noCommands ? "工作区模式禁用终端"
+        const excluded = limits.size && !limits.has(id);
+        const reason = !node ? "已移出节点池" : parentOrder?.length && !choices.includes(id) ? "未在流水线中勾选" : excluded ? "策略未选用"
           : node.unavailable_reason || (!node.enabled ? "未启用" : "");
         if (policy && selected && reason) {
           return append(el("div", "sa-priority-item"), el("span", "warning-inline", (idx + 1) + ". " + [name, modelAt(idx), reason].filter(Boolean).join(" · ")),
@@ -4030,32 +4050,30 @@
         }
         const cb = Object.assign(el("input"), {
           type: "checkbox", checked: selected,
-          disabled: exclusive || (!selected && (!node || noCommands || !!node.unavailable_reason || !node.enabled)),
+          disabled: !selected && (!node || excluded || !!node.unavailable_reason || !node.enabled),
         });
         cb.setAttribute("aria-label", name);
         cb.addEventListener("change", () => {
           if (cb.checked) items.push(policy ? { node_id: id, model: "" } : id);
-          else {
-            items.splice(idx, 1);
-            if (models) delete models[id];
-          }
+          else items.splice(idx, 1);
           render();
           onChange?.();
         });
         const cap = saPermLabels[node?.max_permission_mode];
         const info = [appModelLabel(node?.model), node?.domain, cap && "权限上限为" + cap, reason].filter(Boolean).join(" · ");
-        const row = append(el("div", "sa-priority-item" + (selected ? " is-selected" : "")),
-          append(el("label"), cb, selected ? tag(String(idx + 1), "purple") : null,
-            append(el("span"), el("strong", "", name), el("small", reason ? "warning-inline" : "", info))));
+        const models = rows.filter(r => r.node_id === id).map(modelName);
+        const label = append(el("label"), cb, selected ? tag(String(idx + 1), "purple") : null);
+        const nodeName = el("strong", "", name);
+        label.append(policy ? append(el("span"), nodeName, el("small", reason ? "warning-inline" : "", info)) : nodeName);
+        if (!policy && reason) label.append(tag(reason, "warn"));
+        else if (parentOrder) label.append(el("span", "sa-model-readonly", models.join(" / ") || appModelLabel(node.model) || "节点默认"));
+        const row = append(el("div", "sa-priority-item" + (selected ? " is-selected" : "")), label);
         if (selected) {
-          if (node && (models || policy)) row.append(pipelineModelPicker(node, modelAt(idx), model => {
-            if (policy) items[idx].model = model;
-            else if (model) models[id] = model;
-            else delete models[id];
+          if (node && policy) row.append(pipelineModelPicker(node, modelAt(idx), model => {
+            items[idx].model = model;
             updateSummary();
             onChange?.();
           }));
-          if (exclusive) return row;
           const actions = el("div", "sa-priority-actions");
           if (policy) {
             const copy = button("复制", () => {
@@ -4090,22 +4108,20 @@
       };
       const openGroups = new Set($$("details[open]", list).map(d => d.dataset.group));
       list.replaceChildren(...order.map(makeRow));
-      if (!exclusive) {
-        const available = choices.filter(id => !order.includes(id));
-        if (policy) {
-          for (const entry of groupedProviders(available.map(id => nodes.get(id)), "pool")) {
-            if (!entry.group) list.append(makeRow(entry.node_id));
-            else {
-              const group = el("details", "rs-choice-group");
-              group.dataset.group = entry.group.id;
-              group.open = openGroups.has(entry.group.id);
-              group.append(el("summary", "", entry.name + " · " + entry.routes.map(n => modelFamily(n.model)).join(" / ")),
-                ...entry.routes.map(n => makeRow(n.node_id)));
-              list.append(group);
-            }
+      const available = choices.filter(id => !order.includes(id) && (!limits.size || limits.has(id)));
+      if (policy) {
+        for (const entry of groupedProviders(available.map(id => nodes.get(id)), "pool")) {
+          if (!entry.group) list.append(makeRow(entry.node_id));
+          else {
+            const group = el("details", "rs-choice-group");
+            group.dataset.group = entry.group.id;
+            group.open = openGroups.has(entry.group.id);
+            group.append(el("summary", "", entry.name + " · " + entry.routes.map(n => modelFamily(n.model)).join(" / ")),
+              ...entry.routes.map(n => makeRow(n.node_id)));
+            list.append(group);
           }
-        } else list.append(...available.map(id => makeRow(id)));
-      }
+        }
+      } else list.append(...available.map(id => makeRow(id)));
       if (!list.childElementCount) list.append(el("small", "muted", "暂无可选节点"));
     }
     box.addEventListener("toggle", render);
@@ -4113,43 +4129,34 @@
     return box;
   }
 
-  const agyAppId = "app:antigravity";
-
-  function agyAccessIssue(order) {
-    const node = subagentsState.pool.find((n) => n.node_id === agyAppId && n.api_mode === "antigravity_app");
-    if (!node || node.unavailable_reason) return node?.unavailable_reason || "节点池中没有 Antigravity App。";
-    if (!node.enabled) return "请先在节点池启用 Antigravity App。";
-    if (node.max_permission_mode !== "full_access") return "如需单独执行，请先在「节点池 → Antigravity App → 策略」将最高允许权限设为完全访问。";
-    if (order.length && !order.includes(agyAppId)) return "请先在「流水线节点」中勾选 Antigravity App。";
-    return "";
+  function newTemplateStep(type, research) {
+    const rule = research.policies?.[type.id];
+    return {
+      module_id: "custom_task", task_type: type.id, title: type.name, preferred_protocol: "any",
+      permission_mode: rule?.permission_mode === "workspace_read" ? "workspace_read" : type.permission_mode,
+      custom_instructions: rule?.instructions || "", node_order: [],
+    };
   }
 
-  function validatePipelineNodes(order, stages, { method = false } = {}) {
-    stages.forEach((stage, idx) => {
-      for (const step of arr(stage.steps)) {
-        const ids = arr(step.node_order);
-        const label = `阶段 ${idx + 1}「${step.title || step.module_id}」`;
-        if (method && step.permission_mode === "full_access") {
-          if (ids.length !== 1 || ids[0] !== agyAppId) throw new Error(`${label}完全访问仅允许 Antigravity App 单独执行。`);
-        }
-        if (order.length && ids.some((id) => !order.includes(id))) {
-          throw new Error(`${label}包含流水线未勾选的节点，请调整选择。`);
-        }
-        for (const [id, model] of Object.entries(step.node_models || {})) {
-          const node = subagentsState.pool.find((n) => n.node_id === id);
-          if (!ids.includes(id)) throw new Error(`${label}的模型指定了未勾选的节点。`);
-          if (node && node.source_kind !== "app" && !(arr(node.available_models).length ? node.available_models : [node.model]).includes(model)) {
-            throw new Error(`${label}的节点「${node.name}」已无模型 ${model}，请重新选择。`);
-          }
-        }
-      }
+  function templateStages(tpl, research) {
+    const stages = arr(tpl?.stages);
+    if (!tpl?.from_task_types) return stages;
+    // The starter follows changes made on the policy tab until the first save.
+    return arr(research.types).map(type => ({ title: type.name, steps: [newTemplateStep(type, research)] }));
+  }
+
+  function templateFlow(stages, mode) {
+    const flow = el("ol", "sa-template-flow");
+    stages.forEach((st, idx) => {
+      const handoff = idx < stages.length - 1 && (mode === "stage_by_stage" || st.checkpoint_after);
+      const label = st.title || arr(st.steps).map(step => step.title).join(" + ");
+      const item = append(el("li"), el("span", "", idx + 1), el("strong", "", label));
+      if (st.parallel) item.append(tag("并行", "purple"));
+      if (handoff) item.append(el("b", "", "⏸"));
+      item.title = [label, st.parallel && "同阶段并行", handoff && "完成后交主 Agent"].filter(Boolean).join(" · ");
+      flow.append(item);
     });
-  }
-
-  function pipelineWritingMode(stages, defaultMode = "serial") {
-    const modes = new Set(arr(stages).flatMap((st) => arr(st.steps))
-      .filter((step) => step.module_id === "section_writer").map((step) => step.writing_mode || defaultMode));
-    return modes.size > 1 ? "by_step" : [...modes][0] || defaultMode;
+    return flow;
   }
 
   function isMethodPaper(config) {
@@ -4157,125 +4164,6 @@
   }
 
   const takeoverScopes = { auto: "智能接手", text: "文字精修", figures: "图片提升", experiments: "实验增强", review: "审稿返修" };
-  function methodSettings(tpl) {
-    const rounds = { type: "number", min: 1, max: 100, step: 1, required: true };
-    const git = Object.assign(el("input"), { type: "checkbox", name: "git_commit", checked: tpl.git_commit !== false });
-    return append(el("div", "sa-method-settings full-width"),
-      append(el("div", "sa-method-limits"),
-        field("实验轮数上限", "max_experiment_rounds", { ...rounds, value: tpl.max_experiment_rounds ?? 5,
-          help: "新论文验证集综合排名第一（含并列）后撰稿。审稿返修可补实验，达到轮数上限仍未通过时停止。" }),
-        field("审稿轮数上限", "max_review_rounds", { ...rounds, value: tpl.max_review_rounds ?? 3 }),
-        field("实验检查间隔（分钟）", "monitor_minutes", { ...rounds, max: 1440, value: tpl.monitor_minutes ?? 30 })),
-      append(el("label", "sa-method-commit"), git, document.createTextNode("当次任务明确授权后自动提交到本地 Git 仓库")));
-  }
-
-  function methodSettingsData(v) {
-    return {
-      workflow: "method_paper",
-      max_experiment_rounds: v.max_experiment_rounds ? Number(v.max_experiment_rounds) : undefined,
-      max_review_rounds: Number(v.max_review_rounds),
-      monitor_minutes: v.monitor_minutes ? Number(v.monitor_minutes) : undefined,
-      git_commit: v.git_commit === "on",
-    };
-  }
-
-  function methodAccessNotice(stages, editing = false) {
-    const nums = stages.flatMap((st, i) => st.steps?.[0]?.permission_mode === "full_access" ? [i + 1] : []);
-    const alert = el("div", "sa-method-access full-width");
-    alert.hidden = !nums.length;
-    if (nums.length) {
-      alert.append(el("strong", "", `第 ${nums.join("、")} 阶段由 Antigravity App 单独执行，拥有完全访问权限。`),
-        document.createTextNode("可在工作区外读写文件和执行命令，无需逐项审批。" + (editing ? "保存后，使用此模板时会沿用该授权方式。" : "")));
-    }
-    return alert;
-  }
-
-  function pipelineRouteSettings(tpl, order, stages) {
-    const editing = true;
-    const method = isMethodPaper(tpl);
-    const stepList = el("details", "sa-dispatch-iso");
-    let accessNotice = method && methodAccessNotice(stages, editing);
-    const alternateRoutes = new Map();
-
-    function stagePicker(st, index, step) {
-      const mod = arr(subagentsState.researchPipelines?.modules).find((m) => m.id === step.module_id);
-      const mode = !method && step.module_id === "section_writer" && saWritingModeShortLabels[step.writing_mode || tpl.default_writing_mode];
-      const name = method ? st.title : step.title || mod?.name || st.title;
-      const exclusive = method && step.permission_mode === "full_access";
-      const picker = pipelineNodePicker(step.node_order ??= [], {
-        title: [index + 1, name, mode, saPermLabels[step.permission_mode || mod?.default_permission]].filter(Boolean).join(" · "),
-        models: step.node_models ??= {}, parentOrder: order, exclusive,
-        requiresCommands: method && step.permission_mode === "workspace_write",
-      });
-      if (!method) return picker;
-
-      if (exclusive || step.permission_mode === "workspace_write") {
-        const issue = agyAccessIssue(order);
-        const select = el("select");
-        select.append(new Option("工作区修改", "workspace_write"), new Option("完全访问 · Antigravity App 单独执行", "full_access"));
-        select.value = step.permission_mode;
-        select.options[1].disabled = !!issue;
-        select.disabled = !!issue && !exclusive;
-        select.addEventListener("change", () => {
-          if (select.value === step.permission_mode) return;
-          // Keep the inactive mode's priorities and model choices out of the saved task.
-          const route = alternateRoutes.get(step) || { node_order: exclusive ? [] : [agyAppId], node_models: {} };
-          alternateRoutes.set(step, { node_order: step.node_order, node_models: step.node_models });
-          Object.assign(step, route, { permission_mode: select.value });
-          const next = stagePicker(st, index, step);
-          next.open = true;
-          picker.replaceWith(next);
-          $("select", next).focus();
-          const warning = methodAccessNotice(stages, editing);
-          accessNotice.replaceWith(warning);
-          accessNotice = warning;
-        });
-        const label = append(el("label", "sa-method-mode"), document.createTextNode("执行方式"), select);
-        $("summary", picker).after(label);
-        if (issue) label.after(el("div", "warning-inline", issue));
-      }
-      const notes = Object.assign(el("textarea"), {
-        value: step.custom_instructions || "", rows: 2, maxLength: 8000,
-        placeholder: "可补充数据来源、交付要求或验收标准",
-      });
-      notes.addEventListener("input", () => {
-        step.custom_instructions = notes.value;
-      });
-      picker.append(append(el("label", "sa-method-notes"), document.createTextNode(`${name}的补充要求`), notes));
-      return picker;
-    }
-
-    const renderSteps = () => {
-      const steps = stages.flatMap((st, index) => arr(st.steps).map((step) => stagePicker(st, index, step)));
-      const heading = el("summary", "", method ? "各阶段节点、模型和补充要求" : "各步骤节点、模型和优先顺序");
-      if (method && subagentsState.pool.some((n) => n.api_mode === "antigravity_app")) {
-        heading.append(helpButton("Antigravity App 运行命令时需要完全访问权限，且必须单独执行该阶段。", "阶段权限"));
-      }
-      stepList.replaceChildren(heading, ...steps);
-    };
-    renderSteps();
-    stepList.open = method || stages.some((st) => arr(st.steps).some((s) => arr(s.node_order).length));
-    const primary = pipelineNodePicker(order, { onChange: renderSteps });
-    if (method) primary.open = !!order.length;
-    return append(el("div", "sa-pipe-node-settings full-width"), primary, accessNotice, stepList);
-  }
-
-  function methodFlow(tpl) {
-    const stages = arr(tpl.stages);
-    const flow = el("ol", "sa-method-flow");
-    const names = ["路线论证", "实现与实验", "评估改进", "撰稿制图", "独立审稿", "返修补实验", "定稿"];
-    stages.forEach((st, idx) => {
-      const item = append(el("li"), el("span", "", idx + 1), document.createTextNode(names[idx] || st.title));
-      item.title = st.title;
-      if ([1, 2, 4, 5].includes(idx)) item.className = "is-loop";
-      flow.append(item);
-    });
-    return append(el("div", "sa-method-flow-wrap"), flow,
-      append(el("div", "sa-method-rules"),
-        el("span", "", `实验上限 ${tpl.max_experiment_rounds ?? 5} 轮`),
-        el("span", "", `审稿上限 ${tpl.max_review_rounds ?? 3} 轮`)));
-  }
-
   function methodHistory(pipe) {
     const decisions = {
       assessed: "现稿已评估", updated: "原稿已改进", verified: "实验已核验",
@@ -4365,7 +4253,8 @@
         field("权限上限", "permission_mode", { options: permissions, value: rule.inherit_permissions ? "" : rule.permission_mode || type.permission_mode, help: "实际权限仍受节点和步骤限制。完全访问允许操作工作区外文件。" }),
         field("推理强度", "effort", { options: [["", "沿用节点设置"], ["none", "无"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "很高"], ["max", "最高"]], value: rule.effort || "" }),
         field("同类任务并发上限", "max_parallel", { type: "number", min: 0, max: 16, step: 1, value: rule.max_parallel ?? 0, help: "跨项目合计。0 表示只受节点池限制。", full: true }),
-        field("给子代理的补充要求", "instructions", { type: "textarea", value: rule.instructions, full: true, placeholder: "例如，请逐条列出证据位置和需要修改的原句。" }),
+        field("附加要求", "instructions", { type: "textarea", value: rule.instructions, full: true,
+          help: "填写额外约束或指定技能，例如“调用 paper-workflow 技能”。临时派发时直接使用，模板选中类型时复制一份，可单独编辑或清空。", placeholder: "例如，请逐条列出证据位置和需要修改的原句。" }),
       );
     } else {
       grid.append(field("所有项目共用的协作要求", "preferences", { type: "textarea", value: research.preferences, full: true,
@@ -4514,7 +4403,7 @@
         options: ["workspace_read", "workspace_write"].map(key => [key, researchPermissions[key]]) }));
     }
     grid.append(field("任务用途", "purpose", { type: "textarea", full: true, value: type?.purpose,
-      placeholder: "例如 仅修改语法和表达，保留原文的主张及证据。", help: "主 Agent 根据用途选择任务类型。派工时也会将用途发给子代理。" }));
+      placeholder: "例如 仅修改语法和表达，保留原文的主张及证据。", help: "说明这类任务要做什么、交付什么。主 Agent 据此选择任务，模板和临时派发的子代理都会收到。具体约束可写在附加要求里。" }));
     $("input[name=name]", grid).maxLength = 60;
     $("textarea", grid).maxLength = 600;
     form.append(grid, footer);
@@ -4523,31 +4412,108 @@
       : type ? "修改名称和用途后，原有模板与节点设置会继续关联该类型。" : "保存类型后可以配置候选节点、模型和权限。", form);
   }
 
+  function enableTaskTypeSorting(rows, types) {
+    let source = -1;
+    const clearDrag = () => {
+      if (source < 0) return;
+      source = -1;
+      for (const row of rows.children) row.classList.remove("dragging", "drop-before", "drop-after");
+      if (subagentsState.researchPipelines?.research?.types !== types) renderResearchPipelines();
+    };
+    async function move(from, to, keyboard = false) {
+      if (from < 0 || from === to || to < 0 || to >= types.length || rows.ariaBusy === "true") return;
+      const order = types.map(type => type.id);
+      order.splice(to, 0, ...order.splice(from, 1));
+      rows.ariaBusy = "true";
+      try {
+        const res = await api("/api/subagents/research/settings", { type_order: order });
+        subagentsState.researchPipelines.research = res.research;
+        renderResearchPipelines();
+        if (keyboard && researchView.section === "policies") $$(".rs-policy-grip")[to]?.focus();
+      } catch (error) {
+        showError(error);
+      } finally {
+        rows.removeAttribute("aria-busy");
+      }
+    }
+    for (const [index, row] of [...rows.children].entries()) {
+      const grip = $(".rs-policy-grip", row);
+      grip.draggable = true;
+      grip.addEventListener("dragstart", event => {
+        if (rows.ariaBusy === "true") return event.preventDefault();
+        source = index;
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("application/x-agent-switch-task-index", String(index));
+        event.dataTransfer.setDragImage(grip.parentElement, grip.offsetWidth / 2, grip.parentElement.offsetHeight / 2);
+        row.classList.add("dragging");
+      });
+      grip.addEventListener("dragend", clearDrag);
+      grip.addEventListener("keydown", event => {
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        event.preventDefault();
+        move(index, index + (event.key === "ArrowUp" ? -1 : 1), true);
+      });
+      row.addEventListener("dragover", event => {
+        if (source < 0 || source === index) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        row.classList.add(source < index ? "drop-after" : "drop-before");
+      });
+      row.addEventListener("dragleave", event => {
+        if (!row.contains(event.relatedTarget)) row.classList.remove("drop-before", "drop-after");
+      });
+      row.addEventListener("drop", event => {
+        if (source < 0) return;
+        event.preventDefault();
+        move(source, index);
+        clearDrag();
+      });
+    }
+  }
+
+  function policyCandidateList(choices) {
+    if (!choices.length) return el("div", "", "沿用节点池");
+    const list = el("ol", "rs-policy-candidates");
+    for (const [index, choice] of choices.slice(0, 4).entries()) {
+      const node = subagentsState.pool.find(n => n.node_id === choice.node_id);
+      const model = choice.model || appModelLabel(node?.model) || "节点默认";
+      list.append(append(el("li", "", (index + 1) + "、"), el("span", "", node?.name || choice.node_id), " · " + model));
+    }
+    return list;
+  }
+
   function renderResearchPolicies(research) {
     const root = $("#rs-policies");
+    // Keep the drag source mounted while live pipeline events refresh the view.
+    if ($(".rs-policy.dragging", root)) return;
     const rows = el("div", "panel rs-policy-list");
-    for (const type of arr(research.types)) {
+    const types = arr(research.types);
+    for (const type of types) {
       const rule = research.policies?.[type.id];
       const choices = policyRows(rule);
-      const label = policyLabel(choices) || "沿用节点池";
       const unavailable = choices.filter(c => inactiveChoice(c.node_id, c.model)).length;
       const effort = ({ none: "无", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" })[rule?.effort];
       const meta = [(rule && !rule.inherit_permissions ? "上限 · " : "短任务 · ") + researchPermissions[rule?.permission_mode || type.permission_mode], effort && "推理" + effort,
-        rule?.max_parallel ? "并发 " + rule.max_parallel : "", rule?.instructions ? "有补充要求" : ""].filter(Boolean);
+        rule?.max_parallel ? "并发 " + rule.max_parallel : "", rule?.instructions ? "有附加要求" : ""].filter(Boolean);
       const edit = button("配置", () => editResearchPolicy(type), "button compact");
       edit.setAttribute("aria-label", "配置" + type.name);
       const rename = button("编辑", () => editTaskType(type), "button compact");
       const copy = button("复制", () => editTaskType(type, true), "button compact");
       rename.setAttribute("aria-label", "编辑类型 " + type.name);
       copy.setAttribute("aria-label", "复制类型 " + type.name);
-      const identity = append(el("div"), el("strong", "", type.name),
-        el("small", "", [rule ? "已配置" : "默认设置", type.builtin === false && "自定义"].filter(Boolean).join(" · ")));
+      const grip = button("", null, "rs-policy-grip");
+      grip.title = "拖动或使用上下方向键调整顺序";
+      grip.setAttribute("aria-label", "调整顺序 " + type.name);
+      grip.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown");
+      const identity = append(el("div"), el("strong", "", type.name), el("small", "", rule ? "已配置" : "默认设置"));
       identity.title = type.purpose || "";
       rows.append(append(el("div", "rs-policy"),
-        identity,
-        append(el("div"), el("span", "", label), unavailable ? tag(unavailable === choices.length ? "所选节点不可用" : "部分候选已失效", "warn") : null),
-        el("span", "rs-dim", meta.join(" · ")), append(el("div", "rs-policy-actions"), edit, rename, copy)));
+        append(el("div", "rs-policy-name"), grip, identity),
+        policyCandidateList(choices),
+        append(el("span", "rs-dim", meta.join(" · ")), unavailable ? tag(unavailable === choices.length ? "所选节点不可用" : "部分候选已失效", "warn") : null),
+        append(el("div", "rs-policy-actions"), edit, rename, copy)));
     }
+    enableTaskTypeSorting(rows, types);
     root.replaceChildren(append(el("div", "rs-row"), append(el("h2", "", "任务类型"),
       helpButton("节点范围和权限上限适用于临时任务和流程模板。未配置时，短任务使用默认权限，模板沿用各步骤的权限。", "节点策略说明")),
       append(el("div", "heading-actions"),
@@ -4742,23 +4708,12 @@
     const templates = arr(rp.templates);
     $("#sa-pipeline-new-method-button").hidden = !rp.method_paper_template || templates.some((t) => t.id === "method_paper");
     tplRoot.replaceChildren(...templates.map((tpl) => {
-      const method = isMethodPaper(tpl);
-      const card = el("article", "sa-tpl-card" + (method ? " is-method" : ""));
-      const hasWriter = arr(tpl.stages).some(stage => arr(stage.steps).some(step => step.module_id === "section_writer"));
-      const label = method ? "方法论文" : hasWriter ? saWritingModeShortLabels[pipelineWritingMode(tpl.stages, tpl.default_writing_mode)] || "分步撰稿" : "自定义流程";
-      const head = append(
-        el("div", "sa-tpl-head"),
+      const card = el("article", "sa-tpl-card");
+      const stages = templateStages(tpl, rp.research || {});
+      const mode = tpl.execution_mode || "autonomous";
+      const head = append(el("div", "sa-tpl-head"),
         append(el("h3", "", tpl.name), tpl.description && helpButton(tpl.description, "模板简介")),
-        tag(label, method ? "purple" : "neutral"),
-      );
-      const stages = arr(tpl.stages);
-      const chain = method ? methodFlow(tpl) : el("div", "sa-tpl-chain");
-      if (!method) stages.forEach((st, idx) => {
-        if (idx > 0) chain.append(el("span", "sa-tpl-arrow", "→"));
-        const codes = arr(st.steps).map((s) => s.module_code || s.module_id).join(st.parallel ? "+" : "/");
-        const handoff = idx < stages.length - 1 && (tpl.execution_mode === "stage_by_stage" || st.checkpoint_after);
-        chain.append(el("span", "sa-tpl-step-pill", `${codes} ${st.title.slice(0, 10)}` + (handoff ? " ⏸" : "")));
-      });
+        tag(saExecutionModes[mode] + " · " + stages.length + " 个阶段", "purple"));
       const actions = el("div", "sa-model-actions");
       actions.append(button("编辑模板", () => pipelineTemplateDialog(tpl), "button compact"));
       actions.append(button("复制", () => pipelineTemplateDialog({ ...tpl, id: undefined, name: `${tpl.name}（副本）` }), "button compact"));
@@ -4773,10 +4728,9 @@
         form.append(footer);
         openModal(`删除「${tpl.name}」？`, "删除模板会移除其中的自定义配置。已有运行记录和工作区文件将保留。", form, { warning: true });
       }, "button danger compact"));
-      const meta = method ? `每 ${tpl.monitor_minutes ?? 30} 分钟检查实验 · ${tpl.git_commit === false ? "自动提交已关闭" : "任务授权后本地提交"}` : `共 ${stages.length} 个阶段`;
-      const foot = append(el("div", "sa-tpl-foot"), el("small", "muted", `${saExecutionModes[tpl.execution_mode || "autonomous"]} · ${meta}`), actions);
-      const order = pipelineNodeNames(tpl.node_order);
-      return append(card, head, chain, method && methodAccessNotice(stages), order ? el("div", "sa-pipe-stage-meta", "节点优先顺序 · " + order) : null, foot);
+      const fullAccess = stages.some(st => arr(st.steps).some(step => step.permission_mode === "full_access"));
+      return append(card, head, templateFlow(stages, mode),
+        append(el("div", "sa-tpl-foot"), fullAccess && tag("含完全访问步骤", "warn"), actions));
     }));
 
     if (section !== "projects") return;
@@ -4963,7 +4917,7 @@
         let extra = "";
         if (s.module_id === "section_writer") extra = `（${saWritingModeShortLabels[s.writing_mode || cur.config?.writing_mode || "serial"]}）`;
         if (arr(s.node_order).length) extra += `（节点优先顺序 · ${pipelineNodeNames(s.node_order, s.node_models)}）`;
-        return `[${s.module_code || s.module_id}] ${s.title}${extra}`;
+        return s.module_id === "custom_task" ? s.title + extra : `[${s.module_code || s.module_id}] ${s.title}${extra}`;
       }).join(st.parallel ? "  ∥  " : "  →  ");
 
       const rightBtns = el("div", "sa-model-actions");
@@ -4979,7 +4933,7 @@
         el("strong", "", `阶段 ${idx + 1} · ${st.title}`),
         rightBtns,
       ));
-      if (stStatus !== "skipped") stCard.append(el("div", "sa-pipe-stage-meta", (method ? "节点与模型 · " : "模块组成 · ") + stepLabels));
+      if (stStatus !== "skipped") stCard.append(el("div", "sa-pipe-stage-meta", (method ? "节点与模型 · " : "任务 · ") + stepLabels));
       if (st.summary) stCard.append(el("div", "sa-pipe-stage-meta", `阶段摘要：${st.summary}`));
       if (arr(st.gate_notes).length) {
         stCard.append(el("div", "sa-pipe-stage-meta", `检查结果 · ${arr(st.gate_notes).join(" ； ")}`));
@@ -5017,254 +4971,210 @@
   }
 
   function pipelineTemplateDialog(existingTpl = null) {
+    const rp = subagentsState.researchPipelines;
+    const research = rp.research || {};
+    const types = arr(research.types);
+    if (!types.length) return toast("请先在节点策略中添加任务类型。", "warning");
+    const byId = new Map(types.map(type => [type.id, type]));
     const nodeOrder = [...arr(existingTpl?.node_order)];
-    const draftStages = structuredClone(arr(existingTpl?.stages));
-    const modeField = field("执行模式", "execution_mode", {
-      value: existingTpl?.execution_mode || "autonomous", options: Object.entries(saExecutionModes), required: true, full: true,
-      help: "自主执行时，主 Agent 静默等待整条流水线完成、中断或到达指定交接点。逐阶段交接时，每个阶段结束后由主 Agent 核对并决定下一步。",
-    });
-    if (isMethodPaper(existingTpl)) {
-      return pipelineTemplateForm(existingTpl, nodeOrder, draftStages, [
-        modeField,
-        methodSettings(existingTpl),
-        pipelineRouteSettings(existingTpl, nodeOrder, draftStages),
-      ]);
-    }
-    const modules = arr(subagentsState.researchPipelines?.modules);
-    const modOptions = (modules.length ? modules : [
-      { id: "lit_survey", code: "M1", name: "文献调研与对比矩阵" },
-      { id: "blueprint_spec", code: "M2", name: "方案构思与全文蓝图" },
-      { id: "code_experiment", code: "M3", name: "代码实现与实验跑数" },
-      { id: "data_audit", code: "M4", name: "代码与数据独立审计" },
-      { id: "section_writer", code: "M5", name: "分章节主笔撰稿" },
-      { id: "figure_builder", code: "M6", name: "双轨学术制图闭环" },
-      { id: "cross_review", code: "M7", name: "跨模型双盲审稿挑刺" },
-      { id: "typeset_archive", code: "M8", name: "返修定稿与满页排版归档" },
-      { id: "custom_task", code: "M9", name: "自定义扩展模块" },
-    ]).map((m) => [m.id, `${m.code} · ${m.name}`]);
-    const modNameMap = Object.fromEntries(modOptions.map(([id, label]) => [id, label.split(" · ")[1] || label]));
-
-    if (!draftStages.length) draftStages.push(
-      { title: "提炼蓝图与符号表", parallel: false, checkpoint_after: false, steps: [{ module_id: "blueprint_spec", title: "方案构思与全文蓝图", preferred_protocol: "any", writing_mode: "serial", max_repair_rounds: 0 }] },
-      { title: "串行分章节主笔撰稿", parallel: false, checkpoint_after: false, steps: [{ module_id: "section_writer", title: "分章节主笔撰稿", preferred_protocol: "any", writing_mode: "serial", max_repair_rounds: 1 }] },
-      { title: "跨模型双盲审稿挑刺", parallel: false, checkpoint_after: false, steps: [{ module_id: "cross_review", title: "跨模型双盲审稿挑刺", preferred_protocol: "any", review_mode: "dual_blind", max_repair_rounds: 0 }] },
-      { title: "返修收口与版本归档", parallel: false, checkpoint_after: false, steps: [{ module_id: "typeset_archive", title: "返修定稿与满页排版归档", preferred_protocol: "any", max_repair_rounds: 1 }] },
-    );
-
-    const builderBox = el("div", "sa-priority-box full-width");
-    const builderList = el("div", "sa-builder-list");
-    const writingDefault = field("默认主笔写作模式", "default_writing_mode", { value: existingTpl?.default_writing_mode || "serial", options: saWritingModeOptions });
-    const defaultSelect = $("select", writingDefault);
-    const modeSelect = $("select", modeField);
-
-    const renderBuilder = () => {
-      const perStage = modeSelect.value === "stage_by_stage";
-      builderList.replaceChildren(...draftStages.map((st, sIdx) => {
-        const stBox = el("div", "sa-builder-stage");
-        const titleInput = Object.assign(el("input"), { type: "text", value: st.title || "", placeholder: `阶段 ${sIdx + 1} 标题` });
-        titleInput.style.flex = "1";
-        titleInput.addEventListener("input", () => { st.title = titleInput.value; });
-
-        const cpCb = Object.assign(el("input"), { type: "checkbox", checked: perStage || Boolean(st.checkpoint_after), disabled: perStage });
-        cpCb.addEventListener("change", () => { st.checkpoint_after = cpCb.checked; });
-        const cpLabel = append(el("label", "sa-pool-toggle"), cpCb, document.createTextNode("完成后交主 Agent"));
-
-        const parCb = Object.assign(el("input"), { type: "checkbox", checked: Boolean(st.parallel) && arr(st.steps).length > 1, disabled: arr(st.steps).length < 2 });
-        parCb.addEventListener("change", () => { st.parallel = parCb.checked; });
-        const parLabel = append(el("label", "sa-pool-toggle"), parCb, document.createTextNode("同阶段并行"));
-
-        const stBtns = el("div", "sa-priority-actions");
-        const upBtn = button("↑", () => {
-          if (sIdx <= 0) return;
-          [draftStages[sIdx - 1], draftStages[sIdx]] = [draftStages[sIdx], draftStages[sIdx - 1]];
-          renderBuilder();
-        }, "button subtle compact");
-        upBtn.disabled = sIdx === 0;
-        const downBtn = button("↓", () => {
-          if (sIdx >= draftStages.length - 1) return;
-          [draftStages[sIdx], draftStages[sIdx + 1]] = [draftStages[sIdx + 1], draftStages[sIdx]];
-          renderBuilder();
-        }, "button subtle compact");
-        downBtn.disabled = sIdx === draftStages.length - 1;
-        const addStepBtn = button("＋ 同阶段模块", () => {
-          if (arr(st.steps).length >= 6) return;
-          st.steps.push({ module_id: "custom_task", title: "自定义扩展模块", preferred_protocol: "any", max_repair_rounds: 0 });
-          st.parallel = st.steps.length > 1;
-          renderBuilder();
-        }, "button subtle compact");
-        const delStBtn = button("移除阶段", () => {
-          if (draftStages.length <= 1) return;
-          draftStages.splice(sIdx, 1);
-          renderBuilder();
-        }, "button danger compact");
-        delStBtn.disabled = draftStages.length <= 1;
-        append(stBtns, sIdx < draftStages.length - 1 ? cpLabel : null, parLabel, addStepBtn, upBtn, downBtn, delStBtn);
-
-        stBox.append(append(el("div", "sa-builder-stage-head"), tag(`阶段 ${sIdx + 1}`, "purple"), titleInput, stBtns));
-
-        const stepsWrap = el("div", "sa-builder-steps");
-        arr(st.steps).forEach((step, kIdx) => {
-          const row = el("div", "sa-builder-step");
-          const modSel = el("select");
-          modOptions.forEach(([val, text]) => modSel.append(new Option(text, val)));
-          modSel.value = step.module_id || "section_writer";
-          modSel.addEventListener("change", () => {
-            // Normalized templates include the old module's permissions, category and gates.
-            const title = modNameMap[modSel.value] || modSel.value;
-            st.steps[kIdx] = {
-              step_id: step.step_id, module_id: modSel.value, title, preferred_protocol: "any",
-              node_order: step.node_order, node_models: step.node_models, custom_instructions: step.custom_instructions,
-              max_repair_rounds: step.max_repair_rounds,
-            };
-            if (st.steps.length === 1) st.title = title;
-            renderBuilder();
-          });
-
-          let modeControl;
-          if (step.module_id === "section_writer") {
-            modeControl = el("select");
-            [["serial", "串行逐章精写"], ["parallel", "多站并发撰稿"], ["single_pass", "单次整稿"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
-            modeControl.value = step.writing_mode || defaultSelect.value;
-            modeControl.addEventListener("change", () => { step.writing_mode = modeControl.value; });
-          } else if (step.module_id === "custom_task" && arr(subagentsState.researchPipelines.research?.types).length) {
-            modeControl = el("select");
-            modeControl.setAttribute("aria-label", "科研任务类型");
-            const types = subagentsState.researchPipelines.research.types;
-            types.forEach(t => modeControl.append(new Option(t.name, t.id)));
-            step.task_type ||= "custom";
-            modeControl.value = step.task_type;
-            step.permission_mode ||= types.find(t => t.id === step.task_type)?.permission_mode || "workspace_read";
-            modeControl.addEventListener("change", () => {
-              const type = types.find(t => t.id === modeControl.value);
-              step.task_type = type.id;
-              step.permission_mode = type.permission_mode;
-              delete step.task_category;
-              step.title = type.name;
-              renderBuilder();
-            });
-          } else if (step.module_id === "cross_review") {
-            modeControl = el("select");
-            [["dual_blind", "双模型盲审"], ["single", "单审稿人"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
-            modeControl.value = step.review_mode || "dual_blind";
-            modeControl.addEventListener("change", () => { step.review_mode = modeControl.value; });
-          } else if (step.module_id === "figure_builder") {
-            modeControl = el("select");
-            [["data_eps", "统计图 (.eps)"], ["concept_pptx", "架构图 (.pptx+.eps)"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
-            modeControl.value = step.figure_track || "data_eps";
-            modeControl.addEventListener("change", () => { step.figure_track = modeControl.value; });
-          } else {
-            modeControl = el("select");
-            [["0", "不自动返修"], ["1", "硬伤自动返修 1 轮"], ["2", "硬伤自动返修 2 轮"]].forEach(([v, t]) => modeControl.append(new Option(t, v)));
-            modeControl.value = String(step.max_repair_rounds ?? 0);
-            modeControl.addEventListener("change", () => { step.max_repair_rounds = Number(modeControl.value); });
-          }
-
-          const stepAct = el("div", "sa-priority-actions");
-          const noteRow = el("div", "sa-builder-note-row");
-          noteRow.hidden = !step.custom_instructions && step._noteOpen !== true;
-          const noteInput = Object.assign(el("input"), {
-            type: "text",
-            value: step.custom_instructions || "",
-            placeholder: `本环节专属提示词要求（例如重点公式、评测数据集或写作侧重，可选）…`,
-          });
-          noteInput.addEventListener("input", () => {
-            step.custom_instructions = noteInput.value.trim();
-            promptBtn.textContent = step.custom_instructions ? "收起要求 ✓" : "附加要求";
-          });
-          noteRow.append(noteInput);
-          const promptBtn = button(step.custom_instructions ? "收起要求 ✓" : "附加要求", () => {
-            step._noteOpen = noteRow.hidden;
-            noteRow.hidden = !noteRow.hidden;
-            if (!noteRow.hidden) noteInput.focus();
-          }, "button subtle compact");
-          stepAct.append(promptBtn);
-          if (st.steps.length > 1) {
-            stepAct.append(button("×", () => {
-              st.steps.splice(kIdx, 1);
-              if (st.steps.length < 2) st.parallel = false;
-              renderBuilder();
-            }, "button danger compact"));
-          }
-          append(row, modSel, modeControl, stepAct);
-          const permission = step.permission_mode || modules.find((m) => m.id === step.module_id)?.default_permission;
-          const picker = pipelineNodePicker(step.node_order ??= [], {
-            title: ["步骤节点", saPermLabels[permission]].filter(Boolean).join(" · "),
-            parentOrder: nodeOrder, models: step.node_models ??= {},
-          });
-          stepsWrap.append(row, picker, noteRow);
-        });
-        stBox.append(stepsWrap);
-        return stBox;
-      }));
-    };
-    modeSelect.addEventListener("change", renderBuilder);
-    let previousMode = defaultSelect.value;
-    defaultSelect.addEventListener("change", () => {
-      for (const step of draftStages.flatMap((st) => arr(st.steps))) {
-        if (step.module_id === "section_writer" && (!step.writing_mode || step.writing_mode === previousMode)) {
-          step.writing_mode = defaultSelect.value;
+    const stages = structuredClone(templateStages(existingTpl, research));
+    const newStage = () => ({ title: types[0].name, parallel: false, checkpoint_after: false, steps: [newTemplateStep(types[0], research)] });
+    if (!stages.length) stages.push(newStage());
+    for (const stage of stages) {
+      for (const step of stage.steps) {
+        delete step.node_models;
+        const type = byId.get(step.task_type);
+        if (type) {
+          step.title ||= type.name;
+          step.custom_instructions ??= research.policies?.[type.id]?.instructions || "";
         }
       }
-      previousMode = defaultSelect.value;
-      renderBuilder();
+    }
+    const mode = field("执行模式", "execution_mode", {
+      value: existingTpl?.execution_mode || "autonomous", options: Object.entries(saExecutionModes), required: true,
+      help: "自主执行时按流程连续推进，在指定阶段交接。逐阶段交接时，每个阶段结束后都交主 Agent 核对。",
     });
+    const modeSelect = $("select", mode);
+    const list = el("div", "sa-builder-list full-width");
+    const openNotes = new Set();
+    const openRoutes = new Set();
+    const limit = Math.max(20, types.length);
+
+    function renderStep(stage, step, index) {
+      const row = el("div", "sa-builder-step");
+      const type = byId.get(step.task_type);
+      const rule = research.policies?.[step.task_type];
+      const select = el("select");
+      select.setAttribute("aria-label", "科研任务类型");
+      select.required = true;
+      if (!type) select.append(new Option("请选择任务类型", ""));
+      for (const t of types) select.append(new Option(t.name, t.id));
+      select.value = type?.id || "";
+      select.addEventListener("change", () => {
+        const next = byId.get(select.value);
+        if (!next) return;
+        const replacement = newTemplateStep(next, research);
+        if (step.step_id) replacement.step_id = step.step_id;
+        if (stage.steps.length === 1 && (!stage.title || stage.title === type?.name || stage.title === step.title)) stage.title = next.name;
+        stage.steps[index] = replacement;
+        if (replacement.custom_instructions || openNotes.has(step)) openNotes.add(replacement);
+        renderBuilder();
+      });
+      const permission = el("select");
+      permission.setAttribute("aria-label", "步骤权限");
+      for (const key of ["workspace_read", "workspace_write", "full_access"]) {
+        if (key === "full_access" && step.permission_mode !== key) continue;
+        const option = new Option(saPermLabels[key], key);
+        option.disabled = key === "workspace_write" && !rule?.inherit_permissions && rule?.permission_mode === "workspace_read";
+        permission.append(option);
+      }
+      permission.value = step.permission_mode || type?.permission_mode || "workspace_read";
+      permission.addEventListener("change", () => {
+        step.permission_mode = permission.value;
+        renderBuilder();
+      });
+      const actions = el("div", "sa-priority-actions");
+      const notes = el("div", "sa-builder-note-row");
+      const text = Object.assign(el("textarea"), { rows: 3, maxLength: 8000, placeholder: "填写本步骤的附加要求", value: step.custom_instructions || "" });
+      text.setAttribute("aria-label", "附加要求");
+      const copy = button("重新复制策略要求", () => {
+        text.value = step.custom_instructions = rule.instructions;
+        updateNotes();
+        text.focus();
+      }, "button subtle compact");
+      const toggle = button("", () => {
+        if (openNotes.has(step)) openNotes.delete(step);
+        else openNotes.add(step);
+        updateNotes();
+        if (!notes.hidden) text.focus();
+      }, "button compact");
+      function updateNotes() {
+        notes.hidden = !openNotes.has(step);
+        toggle.setAttribute("aria-expanded", String(!notes.hidden));
+        toggle.textContent = notes.hidden ? (text.value.trim() ? "附加要求 ✓" : "附加要求") : "收起要求";
+        copy.hidden = !rule?.instructions || text.value === rule.instructions;
+      }
+      text.addEventListener("input", () => {
+        step.custom_instructions = text.value;
+        updateNotes();
+      });
+      updateNotes();
+      notes.append(text, copy);
+      actions.append(toggle);
+      if (stage.steps.length > 1) {
+        const remove = button("×", () => {
+          stage.steps.splice(index, 1);
+          if (stage.steps.length < 2) stage.parallel = false;
+          renderBuilder();
+        }, "button danger compact");
+        remove.setAttribute("aria-label", "移除任务");
+        actions.append(remove);
+      }
+      const picker = pipelineNodePicker(step.node_order ??= [], {
+        title: "节点与模型", parentOrder: nodeOrder, rule,
+      });
+      picker.open = openRoutes.has(step);
+      picker.addEventListener("toggle", () => picker.open ? openRoutes.add(step) : openRoutes.delete(step));
+      row.append(select, permission, actions);
+      const wrap = append(el("div", "sa-builder-task"), row, notes, picker);
+      if (step.permission_mode === "full_access") wrap.append(notice("完全访问允许在工作区外读写文件和执行命令。", "warning"));
+      return wrap;
+    }
+
+    function renderBuilder() {
+      const perStage = modeSelect.value === "stage_by_stage";
+      addStage.disabled = stages.length >= limit;
+      list.replaceChildren(...stages.map((stage, index) => {
+        const box = el("section", "sa-builder-stage");
+        const title = Object.assign(el("input"), {
+          type: "text", value: stage.title || "", maxLength: 120, placeholder: "阶段名称",
+        });
+        title.setAttribute("aria-label", "阶段 " + (index + 1) + " 名称");
+        title.addEventListener("input", () => { stage.title = title.value; });
+        const header = append(el("div", "sa-builder-stage-head"), tag("阶段 " + (index + 1), "purple"), title);
+        const controls = el("div", "sa-builder-controls");
+        function check(label, checked, disabled, onChange) {
+          const input = Object.assign(el("input"), { type: "checkbox", checked, disabled });
+          input.addEventListener("change", () => onChange(input.checked));
+          controls.append(append(el("label", "sa-pool-toggle"), input, document.createTextNode(label)));
+        }
+        if (index < stages.length - 1) {
+          check("完成后交主 Agent", perStage || !!stage.checkpoint_after, perStage, value => { stage.checkpoint_after = value; });
+        }
+        if (stage.steps.length > 1) check("同阶段并行", !!stage.parallel, false, value => { stage.parallel = value; });
+        const actions = el("div", "sa-priority-actions");
+        const add = button("＋ 同阶段任务", () => {
+          stage.steps.push(newTemplateStep(types[0], research));
+          stage.parallel = true;
+          renderBuilder();
+        }, "button subtle compact");
+        add.disabled = stage.steps.length >= 6;
+        actions.append(add);
+        for (const offset of [-1, 1]) {
+          const target = index + offset;
+          const move = button(offset < 0 ? "↑" : "↓", () => {
+            [stages[index], stages[target]] = [stages[target], stages[index]];
+            renderBuilder();
+            list.children[target].scrollIntoView({ block: "nearest" });
+          }, "button compact");
+          move.disabled = target < 0 || target >= stages.length;
+          move.setAttribute("aria-label", (offset < 0 ? "上移阶段 " : "下移阶段 ") + (index + 1));
+          actions.append(move);
+        }
+        const remove = button("移除阶段", () => {
+          stages.splice(index, 1);
+          renderBuilder();
+        }, "button danger compact");
+        remove.disabled = stages.length <= 1;
+        actions.append(remove);
+        controls.append(actions);
+        return append(box, header, controls, append(el("div", "sa-builder-steps"), stage.steps.map((step, i) => renderStep(stage, step, i))));
+      }));
+    }
+
+    const addStage = button("＋ 添加新阶段", () => {
+      stages.push(newStage());
+      renderBuilder();
+      list.lastElementChild.scrollIntoView({ block: "nearest" });
+      $("input", list.lastElementChild).select();
+    }, "button compact");
+    modeSelect.addEventListener("change", renderBuilder);
     renderBuilder();
 
-    builderBox.append(
-      append(
-        el("div", "sa-priority-head"),
-        el("strong", "", "流程阶段"),
-        button("＋ 添加新阶段", () => {
-          if (draftStages.length >= 20) return;
-          draftStages.push({ title: "新增阶段", parallel: false, checkpoint_after: false, steps: [{ module_id: "section_writer", title: "分章节主笔撰稿", preferred_protocol: "any", writing_mode: defaultSelect.value, max_repair_rounds: 1 }] });
-          renderBuilder();
-        }, "button compact"),
-      ),
-      builderList,
-    );
-
-    pipelineTemplateForm(existingTpl, nodeOrder, draftStages, [
-      modeField,
-      pipelineNodePicker(nodeOrder, { onChange: renderBuilder }),
-      builderBox,
-    ], writingDefault);
-  }
-
-  function pipelineTemplateForm(existingTpl, nodeOrder, draftStages, controls, writingDefault) {
-    const method = isMethodPaper(existingTpl);
-    const editing = existingTpl?.id && arr(subagentsState.researchPipelines?.templates).some((tpl) => tpl.id === existingTpl.id);
-    const { form, footer } = modalForm("保存流水线模板", async (formNode, modal) => {
-      const v = formObject(formNode);
-      validatePipelineNodes(nodeOrder, draftStages, { method });
+    const { form, footer } = modalForm("保存流水线模板", async (node, modal) => {
+      const v = formObject(node);
+      for (const [index, stage] of stages.entries()) {
+        for (const step of stage.steps) {
+          const label = "阶段 " + (index + 1) + "「" + step.title + "」";
+          const ids = arr(step.node_order);
+          if (nodeOrder.length && ids.some(id => !nodeOrder.includes(id))) throw new Error(label + "包含流水线未勾选的节点。");
+          const selected = ids.length ? ids : nodeOrder;
+          const allowed = policyRows(research.policies?.[step.task_type]);
+          if (allowed.length && selected.length && !allowed.some(r => selected.includes(r.node_id))) {
+            throw new Error(label + "与节点策略没有共同节点，请调整范围。");
+          }
+        }
+      }
       const res = await api("/api/subagents/pipelines/template/save", {
-        id: existingTpl?.id,
-        name: v.name.trim(),
-        description: v.description.trim(),
-        execution_mode: v.execution_mode,
-        ...(method ? methodSettingsData(v) : { default_writing_mode: v.default_writing_mode }),
-        node_order: nodeOrder,
-        stages: draftStages,
+        id: existingTpl?.id, name: v.name.trim(), description: v.description.trim(),
+        execution_mode: v.execution_mode, default_writing_mode: existingTpl?.default_writing_mode || "serial",
+        node_order: nodeOrder, stages,
       });
-      if (!subagentsState.researchPipelines) subagentsState.researchPipelines = {};
       subagentsState.researchPipelines.templates = arr(res.templates);
       modal.close();
       renderResearchPipelines();
       toast(res.message);
     });
-
-    const grid = append(
-      el("div", "form-grid"),
-      field("模板名称", "name", { value: existingTpl?.name || "我的自定义论文流水线", required: true, full: method }),
-      writingDefault,
-      field("模板简介（可选）", "description", { value: existingTpl?.description || "", placeholder: "简述该流水线适用的论文或实验场景", full: true }),
-      ...controls,
-    );
+    form.classList.add("sa-template-editor");
+    const primary = pipelineNodePicker(nodeOrder, { onChange: renderBuilder });
+    const grid = append(el("div", "form-grid"),
+      field("模板名称", "name", { value: existingTpl?.name || "", required: true, placeholder: "输入模板名称" }), mode,
+      field("模板简介（可选）", "description", { value: existingTpl?.description || "", full: true }),
+      primary,
+      append(el("div", "sa-priority-head full-width"), el("strong", "", "流程阶段"), addStage), list);
     append(form, grid, footer);
-    openModal(
-      editing ? `编辑流水线 · ${existingTpl.name}` : method ? "新建方法论文流水线" : "新建自定义科研流水线模板",
-      method ? "本地提交需由主 Agent 为每次任务单独登记授权。只提交申报的源码和文本，不推送到远端。" : "",
-      form,
-    );
+    const editing = existingTpl?.id && arr(rp.templates).some(tpl => tpl.id === existingTpl.id);
+    openModal(editing ? "编辑流水线 · " + existingTpl.name : "新建流程模板", "", form);
   }
 
   function openModal(title, description, content, { warning = false } = {}) {
@@ -5691,7 +5601,7 @@
     const statusPathField = field("状态接口路径", "status_path", { value: data.status_path || defaults?.status });
     const pagePathField = field("签到页面路径", "page_path", { value: data.page_path || defaults?.page });
     const resetField = field("每日重置时间", "reset_time", { type: "time", value: data.reset_time || defaults?.reset || "00:00" });
-    const scriptField = site?.adapter === "anyrouter-script" && pathField("现有脚本路径", "script_path", "anyrouter_script", { value: data.script_path, placeholder: "已有 AnyRouter 脚本目录中的 run.cjs", full: true, help: "沿用原脚本的五个账号与账本。仅在本机时间 08:00 后执行签到。" });
+    const scriptField = site?.adapter === "anyrouter-script" && pathField("现有脚本路径", "script_path", "anyrouter_script", { value: data.script_path, placeholder: "已有 AnyRouter 脚本目录中的 run.cjs", full: true, help: "沿用原脚本的账号与账本。仅在本机时间 08:00 后执行签到。" });
     const timezoneField = field("签到日时区", "timezone", { value: data.timezone || "Asia/Shanghai", required: true });
     append(grid, providerField, credentialField, usernameField, passwordField, scriptField, statusPathField,
       checkinPathField, pagePathField, timezoneField, resetField);

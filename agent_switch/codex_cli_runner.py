@@ -135,6 +135,22 @@ def discover_host_skills(*skill_roots: Path | None) -> list[dict]:
     return items
 
 
+def _usable_skill(src: Path) -> bool:
+    return bool(_SKILL_NAME_RE.fullmatch(src.name) and src.name.lower() not in BLOCKED_SUBAGENT_SKILLS
+                and (src / "SKILL.md").is_file())
+
+
+def with_skill_guidance(prompt: str, names: list[str], required: list[str]) -> str:
+    """Mention only selected native skills, without copying their paths or contents into the prompt."""
+    missing = [name for name in required if name not in names]
+    if missing:
+        raise ValueError("当前客户端无法使用任务要求的本地技能 " + "、".join(missing) + "，请检查安装目录或更换节点。")
+    optional = [name for name in names if name not in required]
+    if not optional:
+        return prompt
+    return prompt + "\n\n请在本次任务和已授权范围内按需使用本地技能 " + "、".join(optional) + "。"
+
+
 def stage_native_skills(skill_dirs: list[Path] | None, target_skills_root: Path) -> list[str]:
     """Mount selected host skills into an isolated CLI home's native skills/ folder without copying large assets."""
     if not skill_dirs:
@@ -144,13 +160,7 @@ def stage_native_skills(skill_dirs: list[Path] | None, target_skills_root: Path)
     for raw_src in skill_dirs:
         src = Path(raw_src)
         name = src.name
-        if (
-            name.startswith(".")
-            or not _SKILL_NAME_RE.fullmatch(name)
-            or name.lower() in BLOCKED_SUBAGENT_SKILLS
-            or not src.is_dir()
-            or not (src / "SKILL.md").is_file()
-        ):
+        if not _usable_skill(src):
             continue
         dst = target_skills_root / name
         if dst.exists() or dst.is_symlink():
@@ -177,7 +187,8 @@ def stage_native_skills(skill_dirs: list[Path] | None, target_skills_root: Path)
                 ignore_dangling_symlinks=True,
                 ignore=shutil.ignore_patterns("__pycache__", ".git", "node_modules", ".venv", ".pytest_cache"),
             )
-        staged.append(name)
+        if (dst / "SKILL.md").is_file():
+            staged.append(name)
     return staged
 
 
@@ -563,6 +574,7 @@ def run_codex_cli_direct(
     app_windows_sandbox: str = "",
     app_auth_store: str = "file",
     skill_dirs: list[Path] | None = None,
+    required_skills: list[str] | None = None,
     on_action=None,
     on_step=None,
     on_usage=None,
@@ -631,6 +643,13 @@ def run_codex_cli_direct(
                 base_url, model, norm_effort, workspace=work_cwd, windows_elevated_sandbox=elevated_sb,
             )
             config_path.write_text(config_text, encoding="utf-8")
+        else:
+            # Never mount or copy anything into the App's persistent login directory.
+            native_root = (Path(host_codex_home) / "skills").resolve()
+            staged_skills = [src.name for src in skill_dirs or []
+                             if src.parent.resolve() == native_root and _usable_skill(src)]
+        if required_skills is not None:
+            prompt = with_skill_guidance(prompt, staged_skills, required_skills)
         last_msg_path = tmp_root / "last_message.md"
 
         cmd = [
@@ -676,7 +695,7 @@ def run_codex_cli_direct(
         effort_note = ""
         if norm_effort:
             effort_note = f" · 强度：{norm_effort}" + (f"（由 {effort} 兼容映射）" if effort and effort.strip().lower() != norm_effort else "")
-        skills_note = f" · 原生挂载 Skill：{', '.join(staged_skills)}" if staged_skills else ""
+        skills_note = f" · 原生 Skill：{', '.join(staged_skills)}" if staged_skills else ""
         _emit_step(
             "model_call",
             "启动 Codex CLI 直连",

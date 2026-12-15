@@ -20,7 +20,7 @@ import uuid
 from .aggregation import MODEL_ID, model_list
 from .agy_runner import run_agy_direct
 from .app_nodes import AGY_MODEL, app_profile, find_app_commands, find_codex_app_command
-from .codex_cli_runner import BLOCKED_SUBAGENT_SKILLS, discover_host_skills, run_codex_cli_direct
+from .codex_cli_runner import BLOCKED_SUBAGENT_SKILLS, discover_host_skills, run_codex_cli_direct, with_skill_guidance
 from .codex_terminal_runner import run_codex_terminal_direct
 from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
@@ -335,6 +335,7 @@ def _check_node_domain_compliance(
     exclude_domains: list[str] | None = None,
     allowed_domains: list[str] | None = None,
     requested_skills: list[str] | None = None,
+    codex_missing_skills: list[str] | None = None,
     enforce_reserve: bool = True,
 ) -> str | None:
     domain = node.get("domain") or extract_node_domain(node.get("base_url", ""))
@@ -360,6 +361,8 @@ def _check_node_domain_compliance(
         return f"域名 {domain} 要求必须绑定本地工作区目录（workspace_dir）"
     if policy.get("disallow_skills") and requested_skills:
         return f"域名 {domain} 禁止挂载外部 Skill（本次请求挂载：{', '.join(requested_skills[:4])}）"
+    if node.get("api_mode") == "codex_app" and codex_missing_skills:
+        return "Codex App 的技能目录缺少 " + "、".join(codex_missing_skills)
     keywords = policy.get("blocked_keywords") or []
     if keywords:
         haystack = f"{title}\n{prompt}".lower()
@@ -1902,6 +1905,7 @@ class SubagentManager:
                      prompt: str = "",
                      exclude_domains: list[str] | None = None,
                      allowed_domains: list[str] | None = None,
+                     codex_missing_skills: list[str] | None = None,
                      requested_skills: list[str] | None = None) -> dict:
         exclude = exclude or set()
         req_rank = PERMISSION_RANK.get(min_permission, 0)
@@ -1938,6 +1942,7 @@ class SubagentManager:
                 exclude_domains=exclude_domains,
                 allowed_domains=allowed_domains,
                 requested_skills=requested_skills,
+                codex_missing_skills=codex_missing_skills,
                 enforce_reserve=False,
             )
             if violation:
@@ -1972,6 +1977,7 @@ class SubagentManager:
                 exclude_domains=exclude_domains,
                 allowed_domains=allowed_domains,
                 requested_skills=requested_skills,
+                codex_missing_skills=codex_missing_skills,
                 enforce_reserve=True,
             )
             if violation:
@@ -2157,6 +2163,7 @@ class SubagentManager:
               exclude_domains: list[str] | str | None = None,
               allowed_domains: list[str] | str | None = None,
               skills: list[str] | str | None = None,
+              required_skills: list[str] | None = None,
               permission_mode: str | None = None, workspace_dir: str | None = None,
               parent_id: str | None = None, client_source: str = "ui", pipeline_id: str | None = None,
               max_turns: int | None = None, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
@@ -2184,6 +2191,8 @@ class SubagentManager:
         cleaned_exclude_domains = _clean_domain_list(exclude_domains)
         cleaned_allowed_domains = _clean_domain_list(allowed_domains)
         resolved_skill_names, resolved_skill_paths = self._resolve_requested_skills(skills)
+        if required_skills and not set(required_skills).issubset(resolved_skill_names):
+            raise ValueError("请检查必需的本地 Skill 是否可用，每次最多挂载 8 个。")
         settings = self.get_settings()
         if not permission_mode or not str(permission_mode).strip():
             permission_mode = settings["default_permission_mode"]
@@ -2247,11 +2256,17 @@ class SubagentManager:
             "task_category": norm_category,
             "has_workspace": bool(resolved_workspace),
             "title": title,
-            "prompt": prompt,
+            "prompt": with_skill_guidance(prompt, resolved_skill_names, required_skills or []) if pipeline_id else prompt,
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
             "requested_skills": resolved_skill_names,
         }
+        if required_skills and self.codex_home:
+            # The desktop account uses its existing login home. Other runners mount selected skills.
+            app_root = (self.codex_home / "skills").resolve()
+            compliance_kwargs["codex_missing_skills"] = [
+                src.name for src in resolved_skill_paths if src.name in required_skills and src.parent != app_root
+            ]
         norm_pref_proto = str(preferred_protocol).strip().lower() if preferred_protocol and str(preferred_protocol).strip() else None
         if norm_pref_proto == "any":
             norm_pref_proto = None
@@ -2386,7 +2401,7 @@ class SubagentManager:
             iso_note = " · 输出隔离已开启"
         cat_note = f" · 分类：{TASK_CATEGORY_LABELS.get(norm_category, norm_category)}" if norm_category else ""
         ex_note = f" · 排除域名：{', '.join(cleaned_exclude_domains)}" if cleaned_exclude_domains else ""
-        sk_note = f" · 原生 Skill：{', '.join(resolved_skill_names)}" if resolved_skill_names else ""
+        sk_note = f" · 请求 Skill：{', '.join(resolved_skill_names)}" if resolved_skill_names else ""
         model_note = ""
         if requested_model and requested_model != chosen_model:
             model_note = f"（请求模型 {requested_model} 不在该站点可用列表，已适配为 {chosen_model}）"
@@ -2411,6 +2426,7 @@ class SubagentManager:
                 requested_tags=cleaned_tags,
                 compliance_kwargs=compliance_kwargs,
                 skill_dirs=resolved_skill_paths,
+                required_skills=required_skills,
                 task_category=norm_category,
             ),
             daemon=True,
@@ -2580,6 +2596,8 @@ class SubagentManager:
                      skill_dirs: list[Path] | None = None, model_pinned: bool = False) -> dict:
         with self.store.lock:
             node = self._require_execution_node(node, permission_mode)
+            if skill_dirs and (node.get("domain_policy") or {}).get("disallow_skills"):
+                raise ValueError(f"节点「{node['name']}」已禁止挂载外部 Skill，已停止此任务。")
             # A queued job may outlive a change to the provider's synced model list.
             if model_pinned and node["source_kind"] != "app" and model not in node["available_models"]:
                 raise ValueError(f"节点「{node['name']}」的指定模型「{model}」已移除，已停止派发。")
@@ -2649,6 +2667,7 @@ class SubagentManager:
             on_side_effect=on_side_effect,
         )
         if exec_state.get("pipeline_id"):
+            common_kwargs["required_skills"] = exec_state.get("required_skills") or []
             # Read again after waiting for a node. Scope device visibility to this process only.
             task_id = self.pipelines.get_pipeline(exec_state["pipeline_id"])["config"].get("task_id")
             if task_id:
@@ -2759,6 +2778,7 @@ class SubagentManager:
                      requested_tags: list[str] | None = None,
                      compliance_kwargs: dict | None = None,
                      skill_dirs: list[Path] | None = None,
+                     required_skills: list[str] | None = None,
                      task_category: str | None = None):
         overall_start = time.monotonic()
         final_status = "failed"
@@ -2795,7 +2815,7 @@ class SubagentManager:
                     self._cooldowns[target_node["node_id"]] = time.monotonic() + target_node["cooldown_seconds"]
                 self._broadcast("pool_updated", {"node_id": target_node["node_id"]})
 
-        exec_state = {"side_effect": False, "pipeline_id": pipeline_id}
+        exec_state = {"side_effect": False, "pipeline_id": pipeline_id, "required_skills": required_skills}
         current_node = node
         current_model = model
         current_effort = effort

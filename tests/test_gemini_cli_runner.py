@@ -153,7 +153,7 @@ class GeminiCliRunnerTests(unittest.TestCase):
         self.provider_id = "gemini-site-1"
         self.store.update(lambda s: s["providers"].append({
             "id": self.provider_id,
-            "name": "Anyrouter-Gemini",
+            "name": "Test-Gemini",
             "client": "antigravity",
             "protocol": "gemini",
             "base_url": "http://127.0.0.1:19997",

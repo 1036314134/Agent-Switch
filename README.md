@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本为 4.0.0。
+当前版本为 4.1.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 4.0.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版无需安装 Python。系统需为 Windows 10 / 11 x64，并安装 .NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+可从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载已发布的 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**，同目录的 `_internal` 必须保留。运行便携版无需安装 Python。系统需为 Windows 10 / 11 x64，并安装 .NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.0.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.1.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -49,7 +49,7 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
 | Subagent 调度（公益站池 + MCP） | 通过本机官方 CLI 直连已启用的 OpenAI（Codex CLI）/ Gemini（Gemini CLI）服务商，支持原生只读/修改/完全访问三档沙盒、站点保底保留额度、阻塞等待与 SSE 保活、按域名配置准入限制与纯原生直通、按需原生挂载本机 Skill、按策略切换模型与站点、同目录写保护与输出隔离 |
 | [科研流水线](docs/research-iteration.md) | 主 Agent 登记项目、按需派工并完成多轮论文迭代。按任务类型和模板约束节点，查看多项目进度、实验监督、版本与审稿问题 |
-| [方法论文自主科研](docs/method-paper.md) | 七阶段可选模板，支持已有论文接手、实验排名与核验、撰稿制图、独立审稿与补实验、定稿和获授权的本地提交 |
+| [方法论文自主科研](docs/method-paper.md) | 按节点策略中的任务类型生成可编辑阶段。接手现稿和显式选择旧版七阶段流程时，支持实验核验、审稿返修、定稿和获授权的本地提交 |
 | 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
 | 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、模型、供应商、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
 | 估价 | 内置可溯源的模型参考价，支持自定义报价。按输入、缓存读取、可核对的缓存写入及输出用量计算，调用详情显示估价依据 |
@@ -70,7 +70,11 @@ Codex App 更新后，Agent Switch 会在刷新节点池和派发任务时自动
 
 **连接 MCP 即可使用科研流水线，无需另装 Skill。** 升级后重新连接 MCP，让主会话获取新版工具和内置指南。在「Subagent 调度 → 科研流水线」设置协作偏好、节点策略和流程模板，然后在原工作区告诉主 Agent 目标。例如“用 Agent Switch 继续打磨这篇论文，优先处理上轮审稿意见，只用 CPU，明早 5 点收尾”。只有持有本次任务凭据的主 Agent 可以启动、接续和重试。软件提供进度、版本对照和中止操作。
 
-默认采用**自主执行**。主 Agent 通过 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。派工后主会话保持连接并静默等待，Agent Switch 连续推进已授权的阶段，直到完成、中断或需要交接。可派发独立复审、自定义多步骤流程，或用[七阶段模板接手已有论文](docs/method-paper.md#接手已有论文)。如需每个阶段都由主 Agent 审核，在「流程模板」中选择**逐阶段交接**。
+默认采用**自主执行**。主 Agent 通过 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。派工后主会话保持连接并静默等待，Agent Switch 连续推进已授权的阶段，直到完成、中断或需要交接。可派发独立复审、自定义多步骤流程，或[接手已有论文](docs/method-paper.md#接手已有论文)。如需每个阶段都由主 Agent 审核，在「流程模板」中选择**逐阶段交接**。
+
+新用户可以从 13 类任务和「方法论文自主科研」「图片增强」两条模板开始。安装包不携带个人节点、账号、密钥或签到配置。升级时继续使用本机保存的配置。
+
+在「节点策略」拖动任务名称左侧的手柄排序。所有流程模板都按此顺序列出任务类型。「方法论文自主科研」初始为每类任务生成一个阶段，保存后按编辑好的阶段执行。模型随当前节点策略更新。任务用途说明工作目标和交付内容，所有派工都会发送给子代理。选择任务类型时，模板会复制该类型的附加要求，可以修改或清空。按模板启动时使用模板保存的要求，临时派工优先使用节点策略中的要求。
 
 按任务类型、模板和步骤勾选节点并上下排序。临时派工和模板运行都受类型策略限制。主 Agent 可用 `node_order` 在允许范围内缩小候选集合。并行步骤轮流分配起始节点，同一工作目录的写任务排队。故障切换与重跑遵守原有范围，全部不可用时停止派发。未指定范围时由节点池调度。
 
@@ -86,7 +90,7 @@ Codex App 更新后，Agent Switch 会在刷新节点池和派发任务时自动
 - **工作区修改**直接编辑所选目录中的真实文件。选择正式仓库就会修改该仓库。任务不会创建项目副本，取消、失败或关闭本地自动提交也不会自动撤销编辑。需要隔离改动时，请选择预先准备的副本或独立 Git 工作树。
 - **完全访问**允许以当前 Windows 用户的权限免审批执行命令并读写工作区外的文件。
 
-Antigravity App 在两种工作区权限下只可使用相应的文件工具。方法论文的第 2、4、6、7 阶段需要运行命令。要让 Antigravity App 执行其中某个阶段，请先在节点策略中允许完全访问，再在该阶段的「执行方式」中手动选择「完全访问 · Antigravity App 单独执行」。只提高节点权限上限不会改变任务权限。第 1、3、5 阶段保持只读。
+Antigravity App 在两种工作区权限下只可使用相应的文件工具。旧版方法论文七阶段流程的第 2、4、6、7 阶段需要运行命令。要让 Antigravity App 单独执行这些阶段，须先获得相应授权，再通过 MCP [明确设置该步骤的权限和节点](docs/method-paper.md#节点与模型)。只提高节点权限上限不会改变任务权限。第 1、3、5 阶段保持只读。
 
 Subagent 的 OpenAI 兼容节点提供两种接口模式。在节点策略或独立公益站设置中选择 **Codex Exec CLI 直连（本地监听）**，任务通过 `codex exec` 在后台执行；选择 **Codex CLI 直连（可见终端，本地监听）**，Agent Switch 会在指定工作目录打开 Windows 控制台，启动交互式 `codex` 并自动提交任务。已有节点默认使用 Exec 模式。Gemini 节点使用本机 `gemini -o stream-json`。
 

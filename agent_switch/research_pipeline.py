@@ -74,7 +74,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "task_category": "research",
         "default_permission": "full_access",
         "preferred_protocol": "any",
-        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "auto_exclude_domains": ["agentrouter.org"],
         "recommended_skills": ["academic-research-suite"],
         "uses_code_workspace": False,
         "artifact_file": "01_literature_survey.md",
@@ -87,7 +87,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "task_category": "research",
         "default_permission": "workspace_read",
         "preferred_protocol": "openai",
-        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "auto_exclude_domains": ["agentrouter.org"],
         "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": False,
         "artifact_file": "02_blueprint.md",
@@ -126,7 +126,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "task_category": "writing",
         "default_permission": "workspace_write",
         "preferred_protocol": "any",
-        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "auto_exclude_domains": ["agentrouter.org"],
         "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": False,
         "artifact_file": "05_manuscript_draft.md",
@@ -139,7 +139,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "task_category": "drawing",
         "default_permission": "full_access",
         "preferred_protocol": "gemini",
-        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "auto_exclude_domains": ["agentrouter.org"],
         "recommended_skills": ["paper-workflow", "scientific-visualization"],
         "uses_code_workspace": False,
         "artifact_file": "06_figures_manifest.md",
@@ -165,7 +165,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "task_category": "writing",
         "default_permission": "full_access",
         "preferred_protocol": "any",
-        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "auto_exclude_domains": ["agentrouter.org"],
         "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": False,
         "artifact_file": "08_final_delivery.md",
@@ -178,7 +178,7 @@ ATOMIC_MODULES: dict[str, dict] = {
         "task_category": "general",
         "default_permission": "workspace_write",
         "preferred_protocol": "any",
-        "auto_exclude_domains": ["agentrouter.org", "api666.zzzcoding.org"],
+        "auto_exclude_domains": ["agentrouter.org"],
         "recommended_skills": [],
         "uses_code_workspace": False,
         "artifact_file": "09_custom_output.md",
@@ -331,10 +331,18 @@ def _validate_routes(stages: list[dict], order: list[str], enabled: set[str] | N
                 raise ValueError(f"「{step['title']}」所选节点均未启用或不可用，请检查调度池或调整节点顺序。")
 
 
-def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None) -> dict:
+def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None, *, template=False) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("流水线步骤配置必须是对象。")
+    types = types or research_tasks.TYPES
     mod_id = str(raw.get("module_id") or "").strip()
+    assignment = raw.get("task_type")
+    if mod_id in types:
+        if assignment and assignment != mod_id:
+            raise ValueError("步骤指定了两个不同的任务类型。")
+        assignment, mod_id = mod_id, "custom_task"
+    if not mod_id and assignment:
+        mod_id = "custom_task"
     if mod_id not in ATOMIC_MODULES:
         raise ValueError(f"未知的科研模块类型「{mod_id}」。可选：{', '.join(ATOMIC_MODULES)}。")
     meta = ATOMIC_MODULES[mod_id]
@@ -359,10 +367,11 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None) 
         repair_rounds = max(0, min(3, int(raw.get("max_repair_rounds", 0))))
     except (TypeError, ValueError):
         raise ValueError("自动返修轮数必须是 0 至 3 的整数。") from None
-    types = types or research_tasks.TYPES
-    assignment = research_tasks.task_type(mod_id, raw.get("task_type"), types)
-    _, category, permission = types[assignment]
-    typed = mod_id == "custom_task" and raw.get("task_type")
+    typed = mod_id == "custom_task" and assignment
+    assignment = research_tasks.task_type(mod_id, assignment, types)
+    name, category, permission = types[assignment]
+    if typed:
+        title = _clip(str(raw.get("title") or name).strip() or name, 100)
     perm = str(raw.get("permission_mode", permission if typed else meta["default_permission"])).strip()
     if perm not in research_tasks.PERMISSIONS:
         raise ValueError("请检查步骤权限，须为工作区只读、工作区修改或完全访问。")
@@ -378,13 +387,13 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None) 
         "module_id": mod_id,
         "task_type": assignment,
         "module_code": meta["code"],
-        "module_name": meta["name"],
+        "module_name": name if typed else meta["name"],
         "title": title,
         "task_category": cat,
         "permission_mode": perm,
         "preferred_protocol": pref_proto,
         "node_order": order,
-        "node_models": normalize_node_models(raw.get("node_models", {}), order),
+        **({} if template else {"node_models": normalize_node_models(raw.get("node_models", {}), order)}),
         "writing_mode": w_mode,
         "review_mode": r_mode,
         "figure_mode": f_mode,
@@ -397,11 +406,13 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None) 
     }
 
 
-def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial", *, workflow=None, types=None) -> list[dict]:
+def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial", *, workflow=None,
+                              types=None, template_policy=None) -> list[dict]:
     if not isinstance(raw_stages, list) or not raw_stages:
         raise ValueError("流水线至少需要包含 1 个阶段（Stage）。")
-    if len(raw_stages) > 20:
-        raise ValueError("单条流水线最多支持 20 个阶段。")
+    limit = max(20, len(types or {}))
+    if len(raw_stages) > limit:
+        raise ValueError(f"单条流水线最多支持 {limit} 个阶段。")
     out: list[dict] = []
     step_counter = 0
     for idx, st in enumerate(raw_stages):
@@ -409,8 +420,8 @@ def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "ser
             raise ValueError("阶段配置必须是对象。")
         raw_steps = st.get("steps")
         if not isinstance(raw_steps, list) or not raw_steps:
-            # Convenience shorthand: allow a stage dict that directly has module_id
-            if st.get("module_id"):
+            # A single task can be given directly on the stage.
+            if st.get("module_id") or st.get("task_type"):
                 raw_steps = [st]
             else:
                 raise ValueError(f"第 {idx + 1} 个阶段缺少步骤（steps）列表。")
@@ -418,7 +429,16 @@ def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "ser
             raise ValueError("单个阶段内最多支持 6 个并行步骤。")
         steps = []
         for s_item in raw_steps:
-            step = _normalize_step(s_item, step_counter, default_writing_mode, types)
+            step = _normalize_step(s_item, step_counter, default_writing_mode, types, template=template_policy is not None)
+            if workflow == method_paper.ID and idx == 5:
+                step["task_type"] = "writing"
+            if template_policy is not None:
+                rule = template_policy(step["task_type"])
+                if "custom_instructions" not in s_item:
+                    step["custom_instructions"] = rule.get("instructions", "")
+                if "permission_mode" not in s_item and step["module_id"] == "custom_task" and rule:
+                    step["permission_mode"] = min(step["permission_mode"], rule["permission_mode"],
+                                                  key=research_tasks.PERMISSIONS.index)
             # Some generic modules default to full access. Never infer it in a method-paper run.
             if (workflow == method_paper.ID and step["permission_mode"] == "full_access"
                     and s_item.get("permission_mode") != "full_access"):
@@ -530,20 +550,46 @@ class ResearchPipelineManager:
     # --- Modules & Templates ---
 
     def list_modules(self) -> list[dict]:
-        return [dict(v) for v in ATOMIC_MODULES.values()]
+        return self.research.type_list()
 
-    @staticmethod
-    def _method_template() -> dict:
-        tpl = method_paper.template()
-        tpl["stages"] = normalize_pipeline_stages(tpl["stages"], workflow=tpl["workflow"])
-        return tpl
+    def _method_template(self, previous=None) -> dict:
+        """Build the editable starter from the live catalog until the user saves it."""
+        previous = previous or {}
+        types = self.research.types()
+        # The retired seven-stage roles do not correspond to the new task types.
+        # Keep their settings for explicit legacy runs only.
+        stages = [{"task_type": key} for key in types]
+        stages = normalize_pipeline_stages(stages, types=types, template_policy=self.research.policy)
+        return {
+            "id": method_paper.ID, "name": previous.get("name") or "方法论文自主科研",
+            "description": previous.get("description", ""), "builtin": False, "from_task_types": True,
+            "node_order": normalize_node_order(previous.get("node_order", [])), "execution_mode": execution_mode(previous),
+            "default_writing_mode": "serial", "stages": stages,
+        }
+
+    def _template_stages(self, data, mode):
+        """Templates own their instructions and node limits. Model choices belong to the policy."""
+        return normalize_pipeline_stages(data.get("stages") or [], mode, workflow=data.get("workflow"),
+                                         types=self.research.types(), template_policy=self.research.policy)
+
+    def _saved_templates(self, settings) -> dict[str, dict]:
+        raw = settings.get("research_pipeline_templates")
+        if isinstance(raw, dict):
+            return dict(raw)
+        # A new profile gets only the task references. Existing libraries, even empty ones, win.
+        return {"figure_enhancement": {
+            "name": "图片增强",
+            "stages": [
+                {"title": "对图片进行设计", "steps": [{"task_type": self.research.preset_id("figure_design")}]},
+                {"title": "对图片进行绘制", "steps": [{"task_type": "figures"}]},
+            ],
+        }}
 
     def _custom_templates_map(self) -> dict[str, dict]:
         settings = self.store.read().get("settings", {})
-        raw = settings.get("research_pipeline_templates")
-        templates = dict(raw) if isinstance(raw, dict) else {}
+        templates = self._saved_templates(settings)
         if not settings.get("method_paper_removed") and method_paper.ID not in templates:
-            templates[method_paper.ID] = self._method_template()
+            templates[method_paper.ID] = method_paper.template()
         return templates
 
     def list_templates(self) -> list[dict]:
@@ -553,8 +599,10 @@ class ResearchPipelineManager:
             if not isinstance(raw, dict):
                 continue
             try:
-                stages = normalize_pipeline_stages(raw.get("stages") or [], raw.get("default_writing_mode") or "serial",
-                                                   workflow=raw.get("workflow"), types=self.research.types())
+                if raw.get("workflow") == method_paper.ID:
+                    customs.append({**self._method_template(raw), "id": tid, "updated_at": raw.get("updated_at")})
+                    continue
+                stages = self._template_stages(raw, raw.get("default_writing_mode") or "serial")
                 order = normalize_node_order(raw.get("node_order", []))
                 options = method_paper.options(raw, stages)
                 mode = execution_mode(raw)
@@ -576,8 +624,16 @@ class ResearchPipelineManager:
         customs.sort(key=lambda x: x["id"] != method_paper.ID)
         return customs
 
-    def get_template(self, template_id: str) -> dict:
+    def get_template(self, template_id: str, *, legacy_method=False) -> dict:
         tid = str(template_id or "").strip()
+        if legacy_method:
+            # The fixed result protocol is still needed for explicit takeovers and legacy callers.
+            raw = self._custom_templates_map().get(tid)
+            if raw and raw.get("workflow") != method_paper.ID:
+                raw = raw.get("legacy_method") or (method_paper.template() if tid == method_paper.ID else None)
+            if not raw:
+                raise ValueError("所选模板不支持旧版方法论文流程。")
+            return {**raw, "id": tid, "stages": self._template_stages(raw, "serial")}
         for item in self.list_templates():
             if item["id"] == tid:
                 return item
@@ -598,13 +654,10 @@ class ResearchPipelineManager:
         w_mode = str(data.get("default_writing_mode") or "serial").strip().lower()
         if w_mode not in WRITING_MODES:
             raise ValueError(f"默认写作模式仅支持 {', '.join(WRITING_MODES)}。")
-        stages = normalize_pipeline_stages(data.get("stages") or [], w_mode, workflow=data.get("workflow"),
-                                           types=self.research.types())
+        stages = self._template_stages(data, w_mode)
         order = normalize_node_order(data.get("node_order", []))
         _validate_routes(stages, order)
         opts = method_paper.options(data, stages)
-        if tid == method_paper.ID and not opts:
-            raise ValueError("方法论文模板必须保留 workflow=method_paper。")
         entry = {
             **opts,
             "id": tid,
@@ -617,8 +670,21 @@ class ResearchPipelineManager:
             "stages": stages,
             "updated_at": utc_now(),
         }
+
+        def save(state):
+            settings = state["settings"]
+            templates = settings["research_pipeline_templates"] = self._saved_templates(settings)
+            old = templates.get(tid, {})
+            legacy = old if old.get("workflow") == method_paper.ID else old.get("legacy_method")
+            if opts and old and not old.get("workflow"):
+                templates[tid] = {**old, "legacy_method": entry}
+            elif legacy and not opts:
+                templates[tid] = {**entry, "legacy_method": legacy}
+            else:
+                templates[tid] = entry
+
         with self.store.lock:
-            self.store.update(lambda s: s["settings"].setdefault("research_pipeline_templates", {}).__setitem__(tid, entry))
+            self.store.update(save)
         self.subagents._broadcast("pipeline_templates_updated", {"template_id": tid})
         return {
             "template": entry,
@@ -633,7 +699,8 @@ class ResearchPipelineManager:
 
         def remove(state):
             settings = state["settings"]
-            settings.get("research_pipeline_templates", {}).pop(tid, None)
+            templates = settings["research_pipeline_templates"] = self._saved_templates(settings)
+            templates.pop(tid, None)
             if tid == method_paper.ID:
                 settings["method_paper_removed"] = True
 
@@ -772,11 +839,46 @@ class ResearchPipelineManager:
         _reject_linked_ancestors(wp)
         return wp
 
-    def _filter_installed_skills(self, wanted: list[str]) -> list[str]:
-        if not wanted:
-            return []
+    def _pipeline_skills(self, recommended: list[str], instructions: str) -> tuple[list[str], list[str]]:
+        """Only consider installed skill names from task settings, never project files or child output."""
+        from .codex_cli_runner import BLOCKED_SUBAGENT_SKILLS
+
+        if not recommended and not instructions:
+            return [], []
         avail = {item["name"].lower(): item["name"] for item in self.subagents.list_available_skills()}
-        return [avail[s.lower()] for s in wanted if s.lower() in avail]
+        identifier = r"[a-zA-Z0-9][a-zA-Z0-9._-]*"
+        quoted = rf"""[`'"“「]?\$?{identifier}[`'"”」]?"""
+        names = rf"{quoted}(?:\s*(?:、|和|及)\s*{quoted})*"
+        directive = rf"(?:调用|使用|启用)\s*(?:本地)?(?:技能\s*[：:]?\s*({names})|\s*({names})\s*技能)"
+        requested, excluded = [], set()
+        for phrase in re.split(r"[，。！？；;\n]", instructions):
+            tokens = [n.rstrip(".").lower() for n in re.findall(identifier, phrase)]
+            if re.search(r"(?:不(?:要|得|可|必|需要|应|许)?|无需|勿|避免)\s*(?:再)?(?:调用|使用|启用)|禁止|禁用|\b(?:avoid|never|not)\b", phrase, re.I):
+                excluded.update(tokens)
+                continue
+            # Bare verbs such as “使用 CPU” are not declarations of missing skills.
+            if re.search(r"调用|使用|启用|技能|\b(?:use|invoke|skills?)\b", phrase, re.I):
+                requested.extend(k for k in tokens if k in avail)
+            for before, after in re.findall(directive, phrase):
+                requested.extend(n.rstrip(".").lower() for n in re.findall(identifier, before or after))
+            # Treat $skill-name as an explicit request, not money, math or shell syntax.
+            for match in re.finditer(r"(?<![a-zA-Z0-9_$\\])\$([a-zA-Z][a-zA-Z0-9._-]*)", phrase):
+                raw = match[1].rstrip(".")
+                if re.match(r"[:$\\/]|\s*=", phrase[match.end():]) or raw.upper() in os.environ:
+                    continue
+                if raw.lower() in avail or (raw.islower() and "_" not in raw and len(raw) > 1):
+                    requested.append(raw.lower())
+        required = []
+        for key in dict.fromkeys(requested):
+            if key in excluded:
+                continue
+            if key in BLOCKED_SUBAGENT_SKILLS:
+                raise ValueError(f"技能「{key}」禁止挂载到子代理。")
+            if key not in avail:
+                raise ValueError(f"本机未找到任务要求的技能「{key}」，请核对技能名称或安装目录。")
+            required.append(avail[key])
+        optional = [avail[s.lower()] for s in recommended if s.lower() in avail and s.lower() not in excluded]
+        return list(dict.fromkeys(required + optional)), required
 
     # --- Start, Resume, Wait, Cancel, Delete ---
 
@@ -806,14 +908,15 @@ class ResearchPipelineManager:
         template_name = "自定义临时流水线"
         default_w_mode = "serial"
         tpl = {}
+        legacy_method = data.get("workflow") == method_paper.ID or data.get("start_mode") == "existing"
         if isinstance(data.get("stages"), list) and data["stages"]:
             if template_id:
-                tpl = self.get_template(template_id)
+                tpl = self.get_template(template_id, legacy_method=legacy_method)
                 template_name = tpl["name"]
                 default_w_mode = tpl.get("default_writing_mode", "serial")
             raw_stages = data["stages"]
         else:
-            tpl = self.get_template(template_id or method_paper.ID)
+            tpl = self.get_template(template_id or method_paper.ID, legacy_method=legacy_method)
             template_id = tpl["id"]
             template_name = tpl["name"]
             default_w_mode = tpl.get("default_writing_mode", "serial")
@@ -839,8 +942,6 @@ class ResearchPipelineManager:
             if existing and index in (1, 2) and not method_paper.can_experiment(options):
                 continue
             for step in stage["steps"]:
-                if definition.get("workflow") == method_paper.ID and index == 5:
-                    step["task_type"] = "writing"
                 policy = self.research.policy(step["task_type"])
                 research_tasks.route(step, order, policy, inherited=bool(tpl and data.get("task_id")))
         required = stages_spec
@@ -1012,6 +1113,8 @@ class ResearchPipelineManager:
         pending = [stages[start_idx]] if config.get("start_mode") == "existing" else stages[start_idx:]
         for stage in pending:
             for step in stage["steps"]:
+                if pipe.get("template_id"):
+                    step["node_models"] = {}
                 research_tasks.route(step, order, self.research.policy(step.get("task_type")))
         _validate_routes(pending, order, {n["node_id"] for n in enabled_pool})
         if config.get("workflow") == method_paper.ID:
@@ -1257,16 +1360,26 @@ class ResearchPipelineManager:
             if pipeline_id in self._active_child_runs:
                 self._active_child_runs[pipeline_id].discard(run_id)
 
-    def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", **options):
+    def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", custom_instructions="", **options):
         with self.research.slot(task_type, cancel_ev) as policy:
             pipe = self.get_pipeline(pipeline_id)
             task_id = pipe["config"].get("task_id")
+            if pipe.get("template_id"):
+                # A saved step owns its instructions (even when cleared), never its model.
+                options["node_models"] = {}
+            else:
+                custom_instructions = policy.get("instructions") or custom_instructions
             if policy:
                 # Recheck the policy on later stages and queued children, including repairs.
                 research_tasks.route(options, [], policy)
                 if policy.get("node_order"):
                     options["node_choices"] = research_tasks.dispatch_choices(policy, options)
                 options["effort"] = policy.get("effort") or None
+            purpose = self.research.purpose(task_type)
+            if purpose:
+                options["prompt"] += "\n\n【任务用途】\n" + purpose
+            if custom_instructions:
+                options["prompt"] += "\n\n【本环节补充要求】\n" + custom_instructions
             if task_id:
                 task = self.research.get(task_id)
                 if task["status"] == "cancelled":
@@ -1275,8 +1388,11 @@ class ResearchPipelineManager:
                     raise ValueError("科研任务已暂停或结束，不能继续派工。")
                 project = self.research.data["projects"][task["project_id"]]
                 notes = [self.research.data["preferences"], project.get("conventions"), project.get("experiment_protocol"),
-                         task.get("resources"), task.get("focus"), self.research.purpose(task_type), policy.get("instructions")]
+                         task.get("resources"), task.get("focus")]
                 options["prompt"] += "\n\n你是本次科研子任务的执行者。仅完成指定范围，不再派发任务，不操作 Git。\n" + "\n".join(filter(None, notes))
+            recommended = self.research.skills(task_type) + (options.get("skills") or [])
+            options["skills"], options["required_skills"] = self._pipeline_skills(
+                recommended, purpose + "\n" + custom_instructions)
             return self._run_child(pipeline_id, cancel_ev, **options)
 
     def _run_child(
@@ -1299,13 +1415,13 @@ class ResearchPipelineManager:
         prefer_exclude_nodes: list[str] | None = None,
         exclude_domains: list[str] | None = None,
         skills: list[str] | None = None,
+        required_skills: list[str] | None = None,
         timeout_seconds: int = 900,
         parent_id: str | None = None,
         client_source: str = "ui",
     ) -> dict:
         if cancel_ev.is_set() or self._closing:
             raise PipelineCancelled()
-        safe_skills = self._filter_installed_skills(skills or [])
         spawn = partial(
             self.subagents.spawn, title=title, prompt=prompt, role=role, effort=effort, pipeline_id=pipeline_id,
             node_order=node_order, node_models=node_models, node_choices=node_choices, preferred_protocol=preferred_protocol,
@@ -1315,9 +1431,9 @@ class ResearchPipelineManager:
             timeout_seconds=timeout_seconds, output_isolation=False, requires_commands=requires_commands,
         )
         try:
-            run = spawn(skills=safe_skills)
+            run = spawn(skills=skills, required_skills=required_skills)
         except ValueError as exc:
-            if not safe_skills or "Skill" not in str(exc):
+            if required_skills or not skills or "Skill" not in str(exc):
                 raise
             run = spawn(skills=[])
         rid = run["id"]
@@ -1358,21 +1474,22 @@ class ResearchPipelineManager:
         specs: list[dict],
         *,
         task_type: str = "custom",
+        custom_instructions: str = "",
         node_order: list[str] | None = None,
         node_models: dict[str, str] | None = None,
         timeout_seconds: int = 900,
     ) -> list[dict]:
         if not specs:
             return []
+        dispatch = partial(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
+                           task_type=task_type, custom_instructions=custom_instructions, node_models=node_models)
         if len(specs) == 1:
-            return [self._spawn_and_wait_one(pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
-                                             task_type=task_type, node_order=node_order, node_models=node_models, **specs[0])]
+            return [dispatch(node_order=node_order, **specs[0])]
         results: list[dict | None] = [None] * len(specs)
         errors: list[BaseException] = []
         with ThreadPoolExecutor(max_workers=min(4, len(specs)), thread_name_prefix="pipe-par") as pool:
             fut_map = {
-                pool.submit(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
-                            task_type=task_type, node_order=self._parallel_order(node_order, idx), node_models=node_models, **sp): idx
+                pool.submit(dispatch, node_order=self._parallel_order(node_order, idx), **sp): idx
                 for idx, sp in enumerate(specs)
             }
             for fut in as_completed(fut_map):
@@ -1625,6 +1742,7 @@ class ResearchPipelineManager:
             inherited_before = sum(not s.get("node_order") for s in stage["steps"][:step_index])
             order = self._parallel_order(order, inherited_before)
         routing = {"node_order": order, "node_models": step.get("node_models"),
+                   "custom_instructions": step.get("custom_instructions", ""),
                    "task_type": step.get("task_type", research_tasks.MODULE_TYPES[step["module_id"]])}
         dispatch = partial(self._spawn_and_wait_one, pid, cancel_ev, **routing)
         dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, **routing)
@@ -1644,7 +1762,6 @@ class ResearchPipelineManager:
         timeout_sec = int(cfg.get("step_timeout_seconds") or 900)
         client_source = pipe.get("client_source") or "ui"
         shared_ctx = self._build_shared_context(pipe, artifacts)
-        extra_inst = f"\n\n【本环节补充要求】\n{step['custom_instructions']}" if step.get("custom_instructions") else ""
         artifact_path = pipeline_dir / meta["artifact_file"]
         step_runs: list[str] = []
         gate_notes: list[str] = []
@@ -1668,7 +1785,7 @@ class ResearchPipelineManager:
                     f"2. 保持句间、段间与章节间严密逻辑过渡，优先采用直接肯定陈述，避免“不是…而是…”句式、破折号滥用和生造缩写标签；\n"
                     f"3. 若已有前序草稿或双盲审稿意见，请逐条落实修改。\n\n"
                     + (f"【当前已有文稿内容（供改写参考）】\n{existing_draft}\n\n" if existing_draft else "")
-                    + shared_ctx + extra_inst
+                    + shared_ctx
                 )
                 r = dispatch(
                     title=f"[M5] 连贯主笔撰稿 · {manuscript_path.name}",
@@ -1708,7 +1825,7 @@ class ResearchPipelineManager:
                         f"输出要求：请将本章完整正文（{'LaTeX 源码，仅输出本章内容，不含 \\documentclass 外壳' if ext == '.tex' else 'Markdown 正文'}）写入文件 `{sec_file}`，同时在最终回复中直接给出本章正文。\n\n"
                         f"硬性红线：零杜撰数值与引用；全篇数学符号与方法模块名必须与蓝图及已写章节 100% 一致；避免 AI 腔调、破折号与“不是…而是…”反转句式。\n\n"
                         f"【已完稿前序章节衔接锚点】\n{prior_context}\n\n"
-                        + shared_ctx + extra_inst
+                        + shared_ctx
                     )
                     r = dispatch(
                         title=f"[M5 串行 {s_idx + 1}/{len(sections)}] {sec['label']}",
@@ -1742,7 +1859,7 @@ class ResearchPipelineManager:
                 self._save_pipeline_state(pid, current_action=f"M5 骨架先行：{anchor_sec['label']}")
                 anchor_prompt = (
                     f"你是论文首席方法主笔（M5 · 骨架先行阶段）。请先撰写核心骨架章节 **{anchor_sec['title']}**（{anchor_sec['guidance']}），锁定全篇统一的数学符号、模块名与形式化表达。\n"
-                    f"请将本章正文写入 `{anchor_file}`，并在最终回复中输出本章内容。\n\n" + shared_ctx + extra_inst
+                    f"请将本章正文写入 `{anchor_file}`，并在最终回复中输出本章内容。\n\n" + shared_ctx
                 )
                 r0 = dispatch(
                     title=f"[M5 骨架] {anchor_sec['label']}",
@@ -1778,7 +1895,7 @@ class ResearchPipelineManager:
                                 f"你是论文分章主笔（M5 · 多站并发撰稿）。请严格依据已锁定的方法骨架章与全局蓝图，撰写章节 **{msec['title']}**（{msec['guidance']}）。\n"
                                 f"请直接在最终回复中完整输出本章{' LaTeX 源码（不含 \\documentclass 外壳）' if ext == '.tex' else ' Markdown 正文'}，零废话、零杜撰数值。\n\n"
                                 f"【已锁定的方法骨架章（符号与术语基准）】\n{_clip(anchor_text, 6000)}\n\n"
-                                + shared_ctx + extra_inst
+                                + shared_ctx
                             ),
                             "task_category": "writing",
                             "permission_mode": "workspace_read",
@@ -1803,7 +1920,7 @@ class ResearchPipelineManager:
                     body_preview = "\n\n".join(f"### {s['title']}\n{_clip(written_map.get(s['key'], ''), 2500)}" for s in sections[:-1])
                     tail_prompt = (
                         f"你是论文统稿主笔（M5 · 摘要与结论收口）。请统揽已完成各章，撰写 **{tail_sec['title']}**（{tail_sec['guidance']}），写入 `{tail_file}` 并在最终回复中完整输出。\n\n"
-                        f"【已完成正文各章摘要】\n{body_preview}\n\n" + shared_ctx + extra_inst
+                        f"【已完成正文各章摘要】\n{body_preview}\n\n" + shared_ctx
                     )
                     rt = dispatch(
                         title=f"[M5 收口] {tail_sec['label']}",
@@ -1888,7 +2005,7 @@ class ResearchPipelineManager:
                 self._save_pipeline_state(pid, current_action="M6 学术图表脚本生成与渲染…")
                 p_fig = (
                     f"你是科研图表工程专家（M6）。请按「{track_desc}」及风格「{f_style}」，为当前论文规划并编写可复现绘图脚本，在 `{fig_dir}` 下生成最终图件，并将图件清单说明写入 `{artifact_path}`。\n\n"
-                    + shared_ctx + extra_inst
+                    + shared_ctx
                 )
                 r = dispatch(
                     title="[M6] 学术图表生成与渲染",
@@ -1917,7 +2034,7 @@ class ResearchPipelineManager:
                     prompt=(
                         f"你是学术视觉构图设计师（M6 Stage 1/3 Draft）。请针对当前论文蓝图与实验结果，制定精确的图表版式规范（含子图排布、色板色值、字号层级、坐标轴/模块框尺寸及对应数据来源）。\n"
                         f"- 制图轨道：{track_desc}\n- 指定风格：{f_style}\n"
-                        f"请在最终回复中完整输出该设计规范。\n\n" + shared_ctx + extra_inst
+                        f"请在最终回复中完整输出该设计规范。\n\n" + shared_ctx
                     ),
                     task_category="drawing",
                     permission_mode="workspace_read",
@@ -1939,7 +2056,7 @@ class ResearchPipelineManager:
                     role="PlotCoder",
                     prompt=(
                         f"你是科学可视化代码工程师（M6 Stage 2/3 Code）。请严格按照下方《图表版式设计规范》，编写可复现 Python 脚本（保存在 `{pipeline_dir}` 下）并在本地运行，将最终图件输出至 `{fig_dir}`（同时生成 `.png` 预览供下一阶段视觉复检）。若脚本运行报错请当场修复直至渲染成功。\n\n"
-                        f"【图表版式设计规范】\n{design_text}\n\n" + shared_ctx + extra_inst
+                        f"【图表版式设计规范】\n{design_text}\n\n" + shared_ctx
                     ),
                     task_category="drawing",
                     permission_mode=step["permission_mode"],
@@ -2004,7 +2121,7 @@ class ResearchPipelineManager:
                 f"2. 严格区分【实质硬伤（Blocking）】、【审稿人潜在攻击面】与【保守改进提示】，每条必须指明具体章节/段落/公式位置与依据，禁止空泛客套。"
                 f"{verdict_schema_hint}\n\n"
                 + (f"【当前论文手稿摘录】\n{draft_content}\n\n" if draft_content else "")
-                + shared_ctx + extra_inst
+                + shared_ctx
             )
             if r_mode == "single":
                 self._save_pipeline_state(pid, current_action="M7 审稿挑刺与硬伤核查中…")
@@ -2033,7 +2150,7 @@ class ResearchPipelineManager:
                     f"2. 按【实质硬伤】、【审稿攻击面】、【润色建议】三级给出带具体位置与证据的修改清单。"
                     f"{verdict_schema_hint}\n\n"
                     + (f"【当前论文手稿摘录】\n{draft_content}\n\n" if draft_content else "")
-                    + shared_ctx + extra_inst
+                    + shared_ctx
                 )
                 # Check how many compliant enabled nodes exist; if >=2 run concurrently, else run sequentially
                 compliant_count = sum(1 for n in self.subagents.list_pool() if n["enabled"]
@@ -2163,7 +2280,7 @@ class ResearchPipelineManager:
                         f"你是独立代码与实验数据审计官（M4 · 原生只读沙盒）。请全面审查 `{code_ws_dir}` 中的实现与实验结果文件：\n"
                         f"1. 检查是否存在训练/测试集信息泄漏、评测指标计算错误、硬编码作弊常数或未保存的实验口径偏差；\n"
                         f"2. 核对实验汇总报告中的全部数值是否均能在真实产出文件（CSV/JSON/Log）中找到一一对应来源。"
-                        f"{audit_schema}\n\n" + shared_ctx + extra_inst
+                        f"{audit_schema}\n\n" + shared_ctx
                     ),
                     task_category="coding",
                     permission_mode="workspace_read",
@@ -2233,7 +2350,7 @@ class ResearchPipelineManager:
                 f"1. 逐条核对并闭环解决双盲审稿报告（M7）中的全部实质硬伤与高价值改进项；\n"
                 f"2. 版面与行文收口：{page_rule}确保每段最后一行占有效行宽 ≥50%，消除孤行与大块留白，若本机安装了 LaTeX 工具链且文稿为 `.tex` 请编译生成最新 `.pdf`；\n"
                 f"3. 交付前确保零禁用词残留，并将本次精修逐条响应记录输出在最终回复中。\n\n"
-                + shared_ctx + extra_inst
+                + shared_ctx
             )
             r = dispatch(
                 title=f"[M8] 终稿返修与版面收口 · {manuscript_path.name}",
@@ -2318,15 +2435,23 @@ class ResearchPipelineManager:
             "lit_survey": ("Researcher", "你是高水平学术文献调研专家（M1）。请围绕研究主题检索并梳理顶会/顶刊正式发表文献（优先目标会议自身论文，非必要不引 arXiv 预印本），构建研究空白对比矩阵与经过核验的候选 BibTeX，输出完整调研报告。"),
             "blueprint_spec": ("Architect", "你是论文总设计师（M2）。请结合研究目标与工作区现有资产，制定《全文蓝图与统一数学符号表》：包含 1) 精确科学问题与核心贡献列表；2) 全篇强制统一的数学符号表（Notation Table）与方法模块标准命名；3) 各章节篇幅与逻辑承接蓝图；4) 计划图表与实验对照表。"),
             "code_experiment": ("Experimenter", f"你是科研算法与实验工程师（M3）。请在代码工作区 `{target_ws}` 中完成核心算法实现、基线对齐或实验脚本运行，并将真实实验配置、运行命令、结果路径与实测指标对比表完整整理到 `{artifact_path}` 及最终回复中（严禁伪造任何未实测数据）。"),
-            "custom_task": ("Worker", "请按以下自定义流水线环节要求高质量完成任务，并在最终回复中给出完整结果："),
         }
-        role_label, lead_prompt = role_map.get(mod_id, ("Worker", f"请执行模块 {meta['name']}："))
-        self._save_pipeline_state(pid, current_action=f"{meta['code']} {step['title']} 执行中…")
-        full_prompt = f"{lead_prompt}\n\n{shared_ctx}{extra_inst}"
+        if mod_id == "custom_task":
+            task_name = self.research.types()[routing["task_type"]][0]
+            names = dict.fromkeys([stage["title"], task_name, step["title"]])
+            title = " · ".join(name for name in names if name != meta["name"]) or task_name
+            role_label = "Worker"
+            lead_prompt = f"请完成第 {stage_idx + 1} 阶段「{stage['title']}」中的「{task_name}」任务，并在最终回复中给出完整结果。"
+            if step["title"] not in (meta["name"], stage["title"], task_name):
+                lead_prompt += f"\n具体任务为「{step['title']}」。"
+        else:
+            title = f"[{meta['code']}] {step['title']}"
+            role_label, lead_prompt = role_map[mod_id]
+        self._save_pipeline_state(pid, current_action=f"{title} 执行中…")
         r = dispatch(
-            title=f"[{meta['code']}] {step['title']}",
+            title=title,
             role=role_label,
-            prompt=full_prompt,
+            prompt=f"{lead_prompt}\n\n{shared_ctx}",
             task_category=step["task_category"],
             permission_mode=step["permission_mode"],
             workspace_dir=str(target_ws),
@@ -2350,7 +2475,7 @@ class ResearchPipelineManager:
             "run_ids": step_runs,
             "gate_notes": [],
             "warnings": False,
-            "summary": f"已完成 {meta['code']} {step['title']}（节点：{r.get('provider_name')}）。",
+            "summary": f"已完成 {title}（节点：{r.get('provider_name')}）。",
         }
 
     @staticmethod
@@ -2620,6 +2745,7 @@ class ResearchPipelineManager:
         run = self._spawn_and_wait_one(
             pid, cancel_ev, title=f"科研 {idx + 1}/7 · {stage['title']}", role=stage["stage_id"],
             task_type=step.get("task_type", research_tasks.MODULE_TYPES[step["module_id"]]),
+            custom_instructions=step.get("custom_instructions", ""),
             prompt=method_paper.task_prompt(pipe, idx), task_category=step["task_category"],
             permission_mode=step["permission_mode"], workspace_dir=str(code if idx in (1, 2) else ws),
             preferred_protocol=step["preferred_protocol"], node_order=order, prefer_exclude_nodes=avoid,

@@ -1,0 +1,193 @@
+"""Offline workers check native skill directories during a real pipeline dispatch."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from agent_switch.codex_terminal_runner import run_codex_terminal_direct
+from agent_switch.storage import Store
+from agent_switch.subagents import SubagentManager
+from tests.test_subagents import MemoryCipher
+
+
+WORKER = r'''
+import json, os, sys
+from pathlib import Path
+client, *args = sys.argv[1:]
+prompt = sys.stdin.buffer.read().decode("utf-8")
+if client == "antigravity":
+    home = Path(next(x.split("=", 1)[1] for x in args if x.startswith("--gemini_dir="))) / "config"
+    prompt = json.loads(prompt)["message"]["content"]
+elif client == "gemini":
+    home = Path(os.environ["GEMINI_CLI_HOME"]) / ".gemini"
+else:
+    home = Path(os.environ["CODEX_HOME"])
+skills = sorted(p.parent.name for p in (home / "skills").glob("*/SKILL.md") if p.read_text() == "private fixture")
+record = {"prompt": prompt, "home": str(home), "skills": skills}
+Path(__file__).with_name(client + ".json").write_text(json.dumps(record), encoding="utf-8")
+if client == "antigravity":
+    print(json.dumps({"event":"result", "result":{"status":"SUCCESS", "response":"ok"}}))
+elif client == "gemini":
+    print(json.dumps({"type":"message", "role":"assistant", "content":"ok", "delta":True}))
+    print(json.dumps({"type":"result", "status":"success"}))
+else:
+    print(json.dumps({"type":"item.completed", "item":{"type":"agent_message","text":"ok"}}))
+    print(json.dumps({"type":"turn.completed"}))
+'''
+
+
+class PipelineSkillTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "codex"
+        self.home.mkdir()
+        (self.home / "auth.json").write_text("{}")
+        self.work = self.root / "project"
+        self.work.mkdir()
+        script = self.root / "worker.py"
+        script.write_text(WORKER, encoding="utf-8")
+        cmd = [sys.executable, str(script)]
+        agents = self.agents = SubagentManager(
+            Store(self.root / "state", cipher=MemoryCipher()), Mock(), "http://127.0.0.1:0",
+            allow_local_upstream=True, codex_home=self.home, gemini_home=self.root / "gemini",
+            codex_command=cmd + ["cli"], gemini_command=cmd + ["gemini"],
+        )
+        self.addCleanup(agents.close)
+        agents.app_commands = {name: cmd + [name] for name in ("codex", "antigravity")}
+        self.pm = agents.pipelines
+        self.nodes = []
+        for i, (name, protocol) in enumerate((("codex", "openai"), ("gemini", "gemini"))):
+            ep = agents.save_endpoint({
+                "name": "Worker" + str(i), "protocol": protocol, "api_mode": name + "_cli",
+                "base_url": f"http://127.0.0.1:{8100 + i}", "api_key": "test", "model": "test",
+                "max_permission_mode": "workspace_write", "enabled": True,
+            })["endpoint"]
+            self.nodes.append("endpoint:" + ep["id"])
+
+    def install(self, name, *, gemini=False):
+        skill = (self.root / "gemini/config" if gemini else self.home) / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("private fixture")
+        return skill
+
+    def dispatch(self, nodes, *, status="completed", **data):
+        pipe = self.pm.start_pipeline({"workspace_dir": str(self.work), "topic": "test", "node_order": nodes, **data})
+        done = self.pm.wait_pipeline(pipe["id"], timeout_seconds=15)
+        self.assertEqual(done["status"], status, done["error_message"])
+        return done
+
+    def capture(self, client):
+        record = json.loads((self.root / (client + ".json")).read_text("utf-8"))
+        self.assertNotIn("private fixture", record["prompt"])
+        if client != "codex":
+            self.assertFalse(Path(record["home"]).exists())
+        return record
+
+    def test_template_skills_reach_parallel_cli_homes_and_omit_missing_skills(self):
+        root = self.install("paper-workflow")
+        self.install("extra-tool", gemini=True)
+        self.install("research-iteration")
+        self.install("unrelated")
+        tid = self.pm.save_template({"name": "Example", "stages": [{"parallel": True, "steps": [
+            {"task_type": "review", "custom_instructions": "调用 extra-tool 技能。"},
+            {"module_id": "blueprint_spec"},
+        ]}]})["template"]["id"]
+        self.dispatch(self.nodes, template_id=tid)
+        first, second = self.capture("cli"), self.capture("gemini")
+        self.assertEqual(first["skills"], ["extra-tool", "paper-workflow"])
+        self.assertIn(self.pm.research.purpose("review"), first["prompt"])
+        self.assertIn("paper-workflow", first["prompt"])
+        self.assertEqual(first["prompt"].count("extra-tool"), 1)
+        self.assertEqual(second["skills"], ["paper-workflow"])
+        self.assertNotIn("academic-research-suite", second["prompt"])
+        self.assertTrue((root / "SKILL.md").is_file())
+
+    def test_temporary_steps_use_policy_and_desktop_native_directories(self):
+        self.install("scientific-visualization")
+        self.install("extra-tool", gemini=True)
+        nodes = ["app:codex", "app:antigravity"]
+        for node in nodes:
+            self.agents.update_pool_node({"node_id": node, "enabled": True, "max_permission_mode": "workspace_read"})
+        self.pm.research.configure({"task_type": "review", "policy": {"instructions": "使用 $extra-tool"}})
+        self.dispatch(nodes, stages=[{"parallel": True, "steps": [{"task_type": "figure_design"}, {"task_type": "review"}]}])
+        codex, agy = self.capture("codex"), self.capture("antigravity")
+        self.assertEqual(Path(codex["home"]), self.home)
+        self.assertIn("scientific-visualization", codex["prompt"])
+        self.assertEqual(agy["skills"], ["extra-tool"])
+        self.assertIn("使用 $extra-tool", agy["prompt"])
+        blocked = self.dispatch(nodes[:1], stages=[{"task_type": "review"}], status="failed")
+        self.assertIn("extra-tool", blocked["error_message"])
+        routed = self.dispatch(nodes, stages=[{"task_type": "review"}])
+        self.assertEqual(self.agents.get_run(routed["child_run_ids"][0])["node_id"], "app:antigravity")
+        self.assertEqual([p.name for p in (self.home / "skills").iterdir()], ["scientific-visualization"])
+
+    def test_negative_instructions_exclude_auto_suggestions(self):
+        self.install("paper-workflow")
+        self.install("helper")
+        self.dispatch(self.nodes[:1], stages=[{
+            "task_type": "review", "custom_instructions": "不要调用 paper-workflow 技能，使用 helper 技能。",
+        }])
+        record = self.capture("cli")
+        self.assertEqual(record["skills"], ["helper"])
+        self.assertEqual(record["prompt"].count("paper-workflow"), 1)
+
+    def test_missing_or_blocked_explicit_skills_stop_before_launch(self):
+        self.install("helper")
+        self.install("research-iteration")
+        for text in ("调用 missing-skill 技能", "调用技能 missing-skill", "$missing-skill",
+                     "调用 helper、missing-skill 技能", "使用技能：`missing-skill`"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "未找到.*missing-skill"):
+                self.pm._pipeline_skills([], text)
+        for text in ("调用 research-iteration 技能", "$research-iteration"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "禁止挂载"):
+                self.pm._pipeline_skills([], text)
+        failed = self.dispatch(self.nodes, stages=[{"task_type": "review",
+                                                  "custom_instructions": "调用 missing-skill 技能"}], status="failed")
+        self.assertIn("missing-skill", failed["error_message"])
+        self.assertEqual(failed["child_run_ids"], [])
+        self.assertFalse((self.root / "cli.json").exists())
+
+    def test_prose_numbers_environment_and_math_are_not_skills(self):
+        for text in ("使用 CPU 并检查 GPU 变量", "Use the English title and figure labels.",
+                     "每次收取 $12.50，最多 $100", "$env:PATH 和 $CODEX_HOME、$HOME、${VAR}、$work_dir",
+                     "公式 $x$ 或 $alpha$。", "禁止调用技能 missing-skill。无需使用 $missing-skill。"):
+            with self.subTest(text=text):
+                self.assertEqual(self.pm._pipeline_skills(["absent"], text), ([], []))
+
+    def test_site_restrictions_drop_only_optional_skills(self):
+        self.install("paper-workflow")
+        self.agents.save_domain_policy({"domain": "127.0.0.1", "disallow_skills": True})
+        self.dispatch(self.nodes[:1], stages=[{"task_type": "writing"}])
+        capture = self.capture("cli")
+        self.assertEqual(capture["skills"], [])
+        self.assertNotIn("paper-workflow", capture["prompt"])
+        failed = self.dispatch(self.nodes, stages=[{"task_type": "writing", "custom_instructions": "调用 paper-workflow"}],
+                               status="failed")
+        self.assertIn("禁止挂载", failed["error_message"])
+
+    @unittest.skipUnless(os.name == "nt", "Visible terminal is Windows only")
+    def test_terminal_uses_the_isolated_home_without_opening_a_console(self):
+        skill = self.install("paper-workflow")
+        def check(args, *, env, **kwargs):
+            home = Path(env["CODEX_HOME"])
+            self.assertNotEqual(home, self.home)
+            self.assertTrue((home / "skills/paper-workflow/SKILL.md").is_file())
+            self.assertIn("paper-workflow", args[-1])
+            self.assertNotIn("private fixture", args[-1])
+            return Mock()
+
+        monitor = Mock(status="completed", final_text="ok", usage=None, poll=lambda: [])
+        with (patch("agent_switch.codex_terminal_runner.subprocess.Popen", side_effect=check),
+              patch("agent_switch.codex_terminal_runner.CodexRolloutMonitor", return_value=monitor)):
+            res = run_codex_terminal_direct(
+                codex_command=[sys.executable], base_url="http://127.0.0.1:0", api_key="secret", model="test",
+                effort="", prompt="test", permission_mode="workspace_read", workspace_dir=str(self.work),
+                timeout_seconds=10, cancel_event=threading.Event(), closing_check=lambda: False, node_name="Test",
+                skill_dirs=[skill], required_skills=[], runtime_root=self.root / "runs")
+        self.assertFalse(res["failed"])

@@ -53,7 +53,7 @@ class MethodPaperTests(unittest.TestCase):
         self.node = "endpoint:" + ep["id"]
         self.request = {"topic": "fixture research", "workspace_dir": str(self.ws),
                         "code_workspace_dir": str(self.code), "git_commit": False,
-                        "template_id": "method_paper", "manuscript_format": "markdown"}
+                        "template_id": "method_paper", "workflow": "method_paper", "manuscript_format": "markdown"}
         self.enterContext(patch("agent_switch.subagents.run_codex_cli_direct", side_effect=self._worker))
         self.pm._run_banlist_gate = Mock(return_value={"ran": True, "passed": True})
         self.calls = []
@@ -116,14 +116,18 @@ class MethodPaperTests(unittest.TestCase):
         self.agents.update_pool_node({"node_id": AGY, "enabled": True, "max_permission_mode": limit})
         return self.enterContext(patch("agent_switch.subagents.run_agy_direct", side_effect=self._worker))
 
-    def test_explicit_antigravity_permissions_and_models_round_trip_per_stage(self):
+    def test_explicit_antigravity_permissions_and_policy_models_in_legacy_workflow(self):
         agy = self._enable_antigravity()
-        tpl = self.pm.get_template("method_paper")
+        tpl = self.pm.get_template("method_paper", legacy_method=True)
         tpl["node_order"] = [AGY]
         for number in (2, 4, 6, 7):
             tpl["stages"][number - 1]["steps"][0].update(
                 permission_mode="full_access", node_order=[AGY], node_models={AGY: f"model-{number}"})
         self.pm.save_template(tpl)
+        for key in ("experiment", "writing", "final"):
+            self.pm.research.configure({"task_type": key, "policy": {
+                "node_order": [AGY], "node_models": {AGY: f"model-{key}"}, "permission_mode": "full_access",
+            }})
         self.decisions = ["feasible", "ready", "first", "draft", "accept", "revised", "final"]
         pipe = self.execute()
         self.assertEqual(pipe["status"], "completed", pipe["error_message"])
@@ -133,7 +137,7 @@ class MethodPaperTests(unittest.TestCase):
             self.assertEqual(call.kwargs["permission_mode"], "full_access" if command_stage else "workspace_read")
             self.assertEqual(Path(call.kwargs["workspace_dir"]), self.code if number in (2, 3) else self.ws)
             if command_stage:
-                self.assertEqual(call.kwargs["model"], f"model-{number}")
+                self.assertEqual(call.kwargs["model"], "model-" + pipe["stages"][number - 1]["steps"][0]["task_type"])
             run = self.agents.get_run(pipe["stages"][number - 1]["run_ids"][0])
             self.assertEqual(run["node_order"], [AGY])
             self.assertEqual(run["requires_commands"], command_stage)
@@ -146,7 +150,7 @@ class MethodPaperTests(unittest.TestCase):
             (2, None, [AGY]), (7, "invalid", [AGY]), (2, "workspace_write", [AGY]),
             (2, "full_access", []), (4, "full_access", [self.node]), (6, "full_access", [AGY, self.node]),
         ):
-            stages = self.pm.get_template("method_paper")["stages"]
+            stages = self.pm.get_template("method_paper", legacy_method=True)["stages"]
             step = stages[number - 1]["steps"][0]
             step["node_order"] = order
             if mode is None:
@@ -161,7 +165,7 @@ class MethodPaperTests(unittest.TestCase):
     def test_antigravity_cap_rechecked_at_start_and_resume_without_failover(self):
         agy = self._enable_antigravity("workspace_write")
         self.agents.update_pool_node({"node_id": self.node, "max_permission_mode": "full_access"})
-        stages = self.pm.get_template("method_paper")["stages"]
+        stages = self.pm.get_template("method_paper", legacy_method=True)["stages"]
         stages[0]["steps"][0]["node_order"] = [self.node]
         stages[1]["steps"][0].update(permission_mode="full_access", node_order=[AGY])
         with self.assertRaises(ValueError):
@@ -187,8 +191,11 @@ class MethodPaperTests(unittest.TestCase):
     def test_both_loops_and_review_supplement_return_to_open_revision(self):
         self.decisions = ["feasible", "ready", "improve", "monitor", "first", "draft",
                           "revise", "supplement", "ready", "first", "revised", "accept", "revised", "final"]
-        stages = self.pm.get_template("method_paper")["stages"]
+        stages = self.pm.get_template("method_paper", legacy_method=True)["stages"]
         stages[4]["steps"][0].update(node_order=[self.node], node_models={self.node: "pinned"})
+        self.pm.research.configure({"task_type": "review", "policy": {
+            "node_order": [self.node], "node_models": {self.node: "pinned"},
+        }})
         pipe = self.execute(stages=stages)
         self.assertEqual(pipe["status"], "completed", pipe["error_message"])
         self.assertEqual(pipe["config"]["execution_mode"], "autonomous")

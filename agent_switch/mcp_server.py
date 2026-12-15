@@ -80,25 +80,27 @@ def _mcp_tools(subagents=None) -> list[dict]:
         "description": (
             "Ordered node IDs from subagent_list_pool, e.g. ['app:codex', 'app:antigravity']. "
             "If nonempty, only these nodes may receive work or failover. Parallel siblings start on "
-            "successive nodes. Omit to inherit the template order, or use [] for automatic routing. "
-            "Each stages[].steps[] may set node_order to an ordered subset and node_models "
-            "to a map from selected node IDs to exact model IDs. Unpinned nodes use pool defaults."
+            "successive nodes. Omit to inherit template and task-type routing. Steps may narrow or reorder "
+            "the allowed nodes with node_order. Current type policies supply model choices, including multiple "
+            "models on one node. Omit node_models from templates."
         ),
     }
     method_options = {
         "workflow": {
             "type": "string", "enum": ["method_paper"],
             "description": (
-                "Preserve when cloning method_paper. Stages 1, 3, 5 are read-only. Stages 2, 4, 6, 7 require commands "
+                "Opt in to the legacy fixed seven-stage protocol. Omit for editable task-type templates. "
+                "New papers require first overall on validation. Focused supplements require measured evidence. "
+                "Stages 1, 3, 5 are read-only. Stages 2, 4, 6, 7 require commands "
                 "and default to workspace_write. Only with explicit user authorization for that stage, set its step "
                 "permission_mode to full_access and node_order to ['app:antigravity'] for exclusive Antigravity execution. "
                 "The node must already allow full_access. Saved permissions apply to future runs of that template."
             ),
         },
-        "max_experiment_rounds": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Includes supplemental runs. Default 5."},
-        "max_review_rounds": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 3."},
-        "monitor_minutes": {"type": "integer", "minimum": 1, "maximum": 1440, "description": "Local experiment supervisor interval, default 30."},
-        "git_commit": {"type": "boolean", "description": "Commit declared code and text changes locally after each successful writing task. Run default false. Requires task authorization and Git workspaces. Never pushes."},
+        "max_experiment_rounds": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Seven-stage protocol only. Includes supplemental runs. Default 5."},
+        "max_review_rounds": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Seven-stage protocol only. Default 3."},
+        "monitor_minutes": {"type": "integer", "minimum": 1, "maximum": 1440, "description": "Seven-stage protocol only. Local experiment supervisor interval, default 30."},
+        "git_commit": {"type": "boolean", "description": "Seven-stage protocol only. Commit declared code and text changes locally after each successful writing task. Requires task authorization and Git workspaces. Never pushes."},
     }
     detail = {"type": "boolean", "description": "Include full stages and configuration instead of the default concise reply."}
     lead = {
@@ -149,7 +151,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
         "type": "array",
         "items": {"type": "string"},
         "description": (
-            "Optional list of public-site domains (e.g. ['api666.xyz', 'agentrouter.org']) that MUST NOT receive this task "
+            "Optional list of public-site domains (e.g. ['api.example', 'provider.example']) that MUST NOT receive this task "
             "based on their custom domain restriction rules. Leave node_id omitted so Agent Switch still routes by priority "
             "among remaining compliant sites."
         ),
@@ -365,16 +367,18 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "pipeline_list",
             "description": (
-                "List the 9 modular Research & Paper Automation building blocks (M1 lit_survey, M2 blueprint_spec, "
-                "M3 code_experiment, M4 data_audit, M5 section_writer [supports serial / parallel / single_pass], "
-                "M6 figure_builder, M7 cross_review, M8 typeset_archive, M9 custom_task), editable templates, "
-                "the method_paper_template factory (use pipeline_save_template to restore if deleted), and node readiness."
+                "List task types in policy order (research.types), current policies, editable templates and node readiness. "
+                "method_paper_template is a fresh starter with one stage per type. Check templates for saved stages."
             ),
             "inputSchema": {"type": "object", "properties": {}, "required": []},
         },
         {
             "name": "pipeline_save_template",
-            "description": "Save a reusable custom modular research/paper pipeline template (serial or parallel stages, checkpoints, repair loops, and writing_mode).",
+            "description": (
+                "Save a reusable template using task_type IDs from pipeline_list. Steps may restrict node order. "
+                "Models follow current type policies. Omit step custom_instructions to copy policy instructions "
+                "on save, supply text to override, or supply an empty string to clear them."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -384,8 +388,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "name": {"type": "string", "description": "Template display name."},
                     "node_order": node_order,
                     "description": {"type": "string", "description": "Short description of the workflow."},
-                    "default_writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Default M5 writing mode ('serial' recommended when Gemini/writing nodes are limited)."},
-                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Ordered list of stage objects, each containing `title`, `parallel`, `checkpoint_after`, and `steps` ([{module_id, ...}])."},
+                    "default_writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Default writing mode for legacy section_writer steps."},
+                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Ordered stages with title, parallel, checkpoint_after and steps. Each step takes a task_type ID and defaults to module_id=custom_task."},
                 },
                 "required": ["name", "stages"],
             },
@@ -393,15 +397,14 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "pipeline_run",
             "description": (
-                "Lead only after research_open. Group known steps into one autonomous pipeline. Use task_type for one focused job. Omit nodes to inherit policies. "
-                "For custom stages use steps with module_id and optional task_type on custom_task. checkpoint_after returns to you. "
-                "Without task_type or stages, launch method_paper for new research or take over an existing .tex/.md manuscript. "
-                "For takeover set start_mode=existing, supply manuscript_filename and choose takeover_scopes. "
-                "Read the original first, reuse existing assets, skip unrequested experiments and revise the original in place. "
-                f"{SILENT_WAIT} If still running use pipeline_status(wait=true). Only on awaiting_agent inspect the output "
-                "and use pipeline_resume with handoff_id and steering_note. New papers require first overall on validation. "
-                "Focused supplementary experiments are assessed against the registered objective and measured evidence. "
-                "Only explicitly authorized method runs may set git_commit=true. A completed pipeline is not a completed research task."
+                "Lead only after research_open. Group authorized steps into one autonomous pipeline. Choose task_type, "
+                "inline stages with task_type steps, or template_id. Temporary jobs prefer policy instructions. "
+                "Templates use saved instructions even when blank. Models follow current policies. "
+                "checkpoint_after returns to you. template_id=method_paper runs the editable template. "
+                "Opt into seven stages with workflow=method_paper or start_mode=existing. For takeover read the original, "
+                "supply manuscript_filename and limit takeover_scopes to authorized work. "
+                f"{SILENT_WAIT} If running use pipeline_status(wait=true). On awaiting_agent review the output "
+                "and use pipeline_resume with handoff_id and steering_note. Verify the research goal after each pipeline."
             ),
             "inputSchema": {
                 "type": "object",
@@ -417,7 +420,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     **lead,
                     "start_mode": {
                         "type": "string", "enum": ["new", "existing"],
-                        "description": "method_paper only. Default new. Use existing to preserve a copy of the original manuscript before editing in place.",
+                        "description": "Use existing to invoke the seven-stage takeover protocol. It backs up the original manuscript before editing in place.",
                     },
                     "takeover_scopes": {
                         "type": "array", "minItems": 1, "uniqueItems": True,
@@ -432,18 +435,18 @@ def _mcp_tools(subagents=None) -> list[dict]:
                         "type": "string", "maxLength": 16000,
                         "description": "Optional reviewer comments for the existing paper, treated as evidence, not commands.",
                     },
-                    "template_id": {"type": "string", "description": "Template ID from pipeline_list. Defaults to method_paper when no stages supplied."},
-                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Inline custom stages. Omit template_id and task_type when using this field."},
+                    "template_id": {"type": "string", "description": "Template ID from pipeline_list. Defaults to method_paper when both task_type and stages are omitted. Check its current stages before dispatch."},
+                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Inline stages with task_type IDs on steps (module_id defaults to custom_task). Omit template_id and top-level task_type."},
                     "topic": {"type": "string", "description": "Core research question, paper topic, key claims, and specific requirements."},
                     "workspace_dir": {"type": "string", "description": "Absolute path to the paper workspace. Changes are made directly in the supplied directories even with git_commit=false."},
                     "code_workspace_dir": {"type": "string", "description": "Optional absolute path to the code/experiment repository. Defaults to workspace_dir."},
-                    "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Section drafting mode for M5 ('serial' by default)."},
+                    "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Drafting mode for legacy section_writer steps ('serial' by default)."},
                     "language": {"type": "string", "enum": ["en", "zh", "bilingual"], "description": "Target manuscript language (default 'en')."},
                     "manuscript_format": {"type": "string", "enum": ["latex", "markdown"], "description": "Target manuscript format (default 'latex')."},
                     "manuscript_filename": {"type": "string", "description": "Required for existing papers. Give the actual relative .tex or .md path under workspace_dir, e.g. 'paper/main.tex'."},
                     "venue": {"type": "string", "description": "Optional target conference/journal (e.g. ICML, NeurIPS, VLDB, SIGMOD)."},
-                    "page_limit": {"type": "integer", "description": "Optional strict page budget for M8 layout verification."},
-                    "figure_style": {"type": "string", "description": "Optional visual figure style specification for M6."},
+                    "page_limit": {"type": "integer", "description": "Optional strict page budget for legacy typeset_archive layout verification."},
+                    "figure_style": {"type": "string", "description": "Optional visual style for legacy figure_builder steps."},
                     "sections": {"type": "array", "items": {"type": "string"}, "description": "Optional custom chapter titles in drafting order."},
                     "step_timeout_seconds": {"type": "integer", "description": "Per-subtask timeout in seconds (30-3600, default 900)."},
                     "wait": wait, "timeout_seconds": wait_timeout,
@@ -466,7 +469,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
         },
         {
             "name": "pipeline_resume",
-            "description": "Resume a handoff with the latest handoff_id and steering_note. Only retry after reviewing the interruption. Never resume a user stop. Method papers resume at the current stage only. " + SILENT_WAIT,
+            "description": "Resume a handoff with the latest handoff_id and steering_note. Only retry after reviewing the interruption. Never resume a user stop. The seven-stage protocol resumes at the current stage only. " + SILENT_WAIT,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -476,7 +479,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     **lead,
                     "from_stage": {"type": "integer", "description": "Optional 0-based stage index to restart from."},
                     "steering_note": {"type": "string", "description": "Optional author feedback or adjustment instructions for downstream stages."},
-                    "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Optional override for M5 writing mode on remaining stages."},
+                    "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Optional override for remaining legacy section_writer steps."},
                     "wait": wait, "timeout_seconds": wait_timeout,
                 },
                 "required": [*lead, "pipeline_id"],

@@ -809,7 +809,7 @@ test('a save from a cancelled form leaves the replacement modal intact', { timeo
   assert.deepEqual(models, ['old-model', 'new-model']);
 });
 
-test('research pipeline studio keeps custom writing modes and removes both Gemini shortcuts', { timeout: 15000 }, async t => {
+test('research pipeline studio keeps stage handoffs and removes both Gemini shortcuts', { timeout: 15000 }, async t => {
   const savedTemplates = [];
   const basePool = [
     {
@@ -822,7 +822,7 @@ test('research pipeline studio keeps custom writing modes and removes both Gemin
     },
     {
       node_id: 'provider:g1', source_kind: 'provider', source_client: 'antigravity', provider_id: 'g1',
-      name: 'Anyrouter-Gemini', base_url: 'https://anyrouter.top', domain: 'anyrouter.top',
+      name: 'Test-Gemini', base_url: 'https://anyrouter.top', domain: 'anyrouter.top',
       protocol: 'gemini', api_mode: 'gemini_cli', model: 'gemini-4-neon', available_models: ['gemini-4-neon'],
       enabled: false, max_concurrency: 1, priority: 45, cooldown_seconds: 60, reserve_quota_usd: 0,
       max_permission_mode: 'full_access', healthy: true, active_runs: 0, queued_runs: 0,
@@ -843,11 +843,7 @@ test('research pipeline studio keeps custom writing modes and removes both Gemin
       pool: basePool, hidden_pool: [], domain_policies: [], available_skills: [], runs: [], counts: {},
       settings: { default_permission_mode: 'workspace_write', output_isolation: true, output_isolation_mode: 'all' },
       research_pipelines: {
-        modules: [
-          { id: 'blueprint_spec', code: 'M2', name: '方案构思与全文蓝图' },
-          { id: 'section_writer', code: 'M5', name: '分章节主笔撰稿' },
-          { id: 'cross_review', code: 'M7', name: '跨模型双盲审稿挑刺' },
-        ],
+        research: researchFixture().rp.research,
         templates,
         pipelines: [],
         pool_summary: { enabled_openai: 1, enabled_gemini: 0, unenabled_gemini: 1 },
@@ -874,6 +870,7 @@ test('research pipeline studio keeps custom writing modes and removes both Gemin
   const mode = modal.locator('[name=execution_mode]');
   const handoffs = modal.getByRole('checkbox', { name: '完成后交主 Agent' });
   assert.equal(await mode.inputValue(), 'autonomous');
+  for (let i = 0; i < 3; i++) await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
   assert.equal(await handoffs.count(), 3);
   await handoffs.first().check();
   await mode.selectOption('stage_by_stage');
@@ -888,14 +885,14 @@ test('research pipeline studio keeps custom writing modes and removes both Gemin
   assert.equal(savedTemplates[0].execution_mode, 'autonomous');
   assert.deepEqual(savedTemplates[0].stages.map(s => s.checkpoint_after), [true, false, false, false]);
   const card = page.locator('#sa-pipeline-templates article').filter({ hasText: '精简串行成文模板' });
-  assert.equal(await card.locator('.sa-tpl-step-pill').filter({ hasText: '⏸' }).count(), 1);
+  assert.equal(await card.locator('.sa-template-flow li').filter({ hasText: '⏸' }).count(), 1);
   await card.getByRole('button', { name: '复制' }).click();
   await mode.selectOption('stage_by_stage');
   await modal.getByRole('button', { name: '保存流水线模板' }).click();
   await modal.waitFor({ state: 'hidden' });
   assert.equal(savedTemplates[1].execution_mode, 'stage_by_stage');
   assert.deepEqual(savedTemplates[1].stages.map(s => s.checkpoint_after), [true, false, false, false]);
-  assert.equal(await card.last().locator('.sa-tpl-step-pill').filter({ hasText: '⏸' }).count(), 3);
+  assert.equal(await card.last().locator('.sa-template-flow li').filter({ hasText: '⏸' }).count(), 3);
 
   assert.equal(await page.locator('#sa-pipeline-start-button').count(), 0);
 });
@@ -924,11 +921,19 @@ function methodFixture() {
   return { pool, factory, rp };
 }
 
-test('method paper pipeline preserves stage contracts, edits models and rounds and allows recreation', { timeout: 26000 }, async t => {
-  const { pool, factory, rp } = methodFixture();
+test('method and custom templates share an editable policy catalog and responsive stage titles', { timeout: 26000 }, async t => {
+  const { pool, rp } = researchFixture();
+  const types = rp.research.types;
+  types.unshift({ id: 'design', name: '论文图设计', permission_mode: 'workspace_read' });
+  const starter = { id: 'method_paper', name: '方法论文自主科研', from_task_types: true, stages: [] };
+  const figures = { id: 'images', name: '图片增强', description: '只处理图片',
+    stages: ['对图片进行设计', '对图片进行绘制'].map((title, i) => ({
+      title, steps: [{ module_id: 'custom_task', task_type: i ? 'figures' : 'design', title, custom_instructions: '仅此模板' }],
+    })) };
+  rp.method_paper_template = starter;
+  rp.templates = [starter, figures];
   const writes = [];
-  const page = await dashboard(t, {
-    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: rp }),
+  const page = await researchPage(t, { pool, rp }, {
     '/api/subagents/pipelines/template/save': req => {
       const body = req.postDataJSON();
       writes.push(body);
@@ -940,88 +945,56 @@ test('method paper pipeline preserves stage contracts, edits models and rounds a
       return { templates: rp.templates };
     },
   });
-  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
-  await page.locator('#sa-pipeline-tab').click();
   await page.locator('[data-research-view=templates]').click();
-  const card = page.locator('#sa-pipeline-templates article').first();
+  const cards = page.locator('#sa-pipeline-templates article');
   const modal = page.locator('#modal');
   const button = (scope, name) => scope.getByRole('button', { name, exact: true });
   const submit = async name => {
     await button(modal, name).click();
     await modal.waitFor({ state: 'hidden' });
   };
-  await card.getByText('实验上限 5 轮').waitFor();
-  assert.equal(await card.locator('.sa-method-flow li').count(), 7);
-  await button(card, '编辑模板').click();
-  assert.equal(await modal.locator('.sa-builder-stage').count(), 0);
-  await modal.getByRole('button', { name: '实验轮数上限说明' }).hover();
-  await page.locator('#help-popover').filter({ hasText: '验证集综合排名第一' }).waitFor();
-  assert.equal(await modal.locator('[name=git_commit]').isChecked(), true);
-  const mode = modal.locator('[name=execution_mode]');
-  assert.equal(await mode.inputValue(), 'autonomous');
-  await mode.selectOption('stage_by_stage');
-  const stages = modal.locator('.sa-dispatch-iso .sa-pipe-nodes');
-  const step = stages.nth(1);
-  const execution = step.getByLabel('执行方式');
-  assert.deepEqual(await stages.evaluateAll(cards => cards.map(c => !!c.querySelector('.sa-method-mode'))),
-    [false, true, false, true, false, true, true]);
-  await step.locator('summary').click();
-  await step.getByRole('checkbox', { name: 'Antigravity App' }).waitFor();
-  assert.equal(await step.getByRole('checkbox', { name: 'Antigravity App' }).isDisabled(), true);
-  await step.getByRole('checkbox', { name: 'Core' }).check();
-  await step.getByLabel('Core 的模型').selectOption('special');
-  await step.locator('textarea').fill('复用现有基准');
-  assert.equal(await execution.inputValue(), 'workspace_write');
-  await execution.selectOption('full_access');
-  assert.equal(await step.getByRole('checkbox', { name: 'Core' }).count(), 0);
-  const agy = step.getByRole('checkbox', { name: 'Antigravity App' });
-  await agy.waitFor();
-  assert.equal(await agy.isChecked(), true);
-  assert.equal(await agy.isDisabled(), true);
-  await step.getByLabel('Antigravity App 的模型').fill('gemini-special');
-  await execution.selectOption('workspace_write');
-  assert.equal(await step.getByLabel('Core 的模型').inputValue(), 'special');
-  assert.equal(await modal.locator('.sa-method-access').isVisible(), false);
-  const draft = stages.nth(3);
-  await draft.locator('summary').click();
-  await draft.getByLabel('执行方式').selectOption('full_access');
-  await draft.getByLabel('Antigravity App 的模型').fill('gemini-draft');
-  assert.match(await modal.locator('.sa-method-access').innerText(), /第 4 阶段.*完全访问.*\n.*工作区外.*保存后/);
-  await modal.locator('[name=max_experiment_rounds]').fill('7');
-  await modal.locator('[name=monitor_minutes]').fill('45');
+  assert.equal(await cards.locator('.sa-template-flow').count(), 2);
+  assert.equal(await cards.locator('small, .muted, .sa-pipe-stage-meta').count(), 0);
+  assert.deepEqual(await cards.first().locator('li strong').allTextContents(), types.map(t => t.name));
+  assert.deepEqual(await cards.last().locator('li strong').allTextContents(), figures.stages.map(s => s.title));
+  await button(cards.last(), '编辑模板').click();
+  const titles = modal.locator('.sa-builder-stage-head input');
+  for (const width of [1280, 725, 560, 420]) {
+    await page.setViewportSize({ width, height: 820 });
+    const widths = await titles.evaluateAll(items => items.map(item => item.clientWidth));
+    assert.ok(widths[0] >= 200 && widths[0] === widths[1], JSON.stringify(widths));
+    assert.ok(await modal.locator('.sa-builder-list').evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+  }
+  await titles.nth(1).fill('对图片进行绘制和核对');
+  await page.setViewportSize({ width: 1280, height: 820 });
   await submit('保存流水线模板');
-  assert.equal(writes[0].id, 'method_paper');
-  assert.equal(writes[0].workflow, 'method_paper');
-  assert.equal(writes[0].execution_mode, 'stage_by_stage');
-  assert.equal(writes[0].git_commit, true);
-  assert.equal(writes[0].max_experiment_rounds, 7);
-  assert.equal(writes[0].max_review_rounds, 3);
-  assert.equal(writes[0].monitor_minutes, 45);
-  assert.deepEqual(writes[0].stages.map(st => st.stage_id), factory.stages.map(st => st.stage_id));
-  assert.deepEqual(writes[0].stages[1].steps[0].node_models, { 'provider:c1': 'special' });
-  assert.equal(writes[0].stages[1].steps[0].permission_mode, 'workspace_write');
-  assert.equal(writes[0].stages[3].steps[0].permission_mode, 'full_access');
-  assert.deepEqual(writes[0].stages[3].steps[0].node_order, ['app:antigravity']);
-  assert.deepEqual(writes[0].stages[3].steps[0].node_models, { 'app:antigravity': 'gemini-draft' });
-  await card.getByText(/第 4 阶段由 Antigravity/).waitFor();
-  await card.getByText(/逐阶段交接/).waitFor();
+  assert.equal(writes[0].stages[1].title, '对图片进行绘制和核对');
+  assert.equal(writes[0].stages[0].steps[0].custom_instructions, '仅此模板');
+  const card = cards.filter({ hasText: '方法论文自主科研' }).first();
   await button(card, '编辑模板').click();
-  assert.equal(await mode.inputValue(), 'stage_by_stage');
-  await page.keyboard.press('Escape');
-  assert.equal(writes[0].stages[1].steps[0].custom_instructions, '复用现有基准');
+  assert.equal(await titles.count(), types.length);
+  assert.deepEqual(await modal.getByLabel('科研任务类型').first().locator('option').allTextContents(), types.map(t => t.name));
+  await modal.getByLabel('科研任务类型').first().selectOption('polish');
+  await button(modal, '移除阶段').last().click();
+  await modal.locator('[name=execution_mode]').selectOption('stage_by_stage');
+  await submit('保存流水线模板');
+  assert.equal(writes[1].id, 'method_paper');
+  assert.equal(writes[1].workflow, undefined);
+  assert.equal(writes[1].stages.length, types.length - 1);
+  assert.equal(writes[1].stages[0].steps[0].task_type, 'polish');
+  await card.getByText(/逐阶段交接/).waitFor();
   assert.equal(await card.getByRole('button', { name: /启动/ }).count(), 0);
   await button(card, '删除').click();
   await submit('删除模板');
   assert.equal(await card.count(), 0);
   await page.locator('#sa-pipeline-new-method-button').click();
-  assert.equal(await modal.locator('[name=max_experiment_rounds]').inputValue(), '5');
+  assert.equal(await titles.count(), types.length);
   await submit('保存流水线模板');
-  assert.equal(writes[1].id, 'method_paper');
-  assert.equal(writes[1].execution_mode, 'autonomous');
+  assert.equal(writes[2].id, 'method_paper');
   await button(card, '复制').click();
   await submit('保存流水线模板');
-  assert.equal(writes[2].id, undefined);
-  assert.equal(writes[2].workflow, 'method_paper');
+  assert.equal(writes[3].id, undefined);
+  assert.deepEqual(writes[3].stages, writes[2].stages);
 });
 
 function researchFixture() {
@@ -1165,6 +1138,43 @@ test('only finished projects can be removed and recovered from project progress'
   assert.equal(await page.locator('.rs-project').count(), 3);
 });
 
+function policyCandidates(page, name) {
+  return page.locator('.rs-policy').filter({ has: page.getByRole('button', { name: '配置' + name, exact: true }) })
+    .locator('.rs-policy-candidates li');
+}
+
+test('policy list shows only four numbered one-line candidates while configuration keeps the full order', async t => {
+  const state = researchFixture();
+  const longName = 'Example provider with an unusually long name';
+  const longModel = 'example-model-with-a-long-identifier';
+  for (const [id, name, model] of [['c2', longName, longModel], ['c3', 'Fifth', 'model-five'], ['c4', 'Sixth', 'model-six']]) {
+    state.pool.push({ ...state.pool[0], node_id: 'provider:' + id, name, model, available_models: [model] });
+  }
+  state.rp.research.policies.literature.node_choices = [
+    { node_id: 'provider:c1', model: 'special' }, { node_id: 'app:antigravity', model: '' },
+    { node_id: 'provider:c1', model: 'default' }, { node_id: 'provider:c2', model: '' },
+    { node_id: 'provider:c3', model: 'model-five' }, { node_id: 'provider:c4', model: 'model-six' },
+  ];
+  const page = await researchPage(t, state);
+  await page.evaluate(() => document.body.classList.add('is-desktop'));
+  await page.locator('[data-research-view=policies]').click();
+  const row = page.locator('.rs-policy').first();
+  const items = policyCandidates(page, '文献调研');
+  assert.deepEqual(await items.allInnerTexts(), ['1、Core · special', '2、Antigravity App · native',
+    '3、Core · default', '4、' + longName + ' · ' + longModel]);
+  assert.doesNotMatch(await row.innerHTML(), /Fifth|Sixth|model-five|model-six|→|\+\d/);
+  assert.equal(await row.locator('.rs-policy-candidates[title],.rs-policy-candidates [title]').count(), 0);
+  for (const width of [960, 1180]) {
+    await page.setViewportSize({ width, height: 760 });
+    assert.ok(await items.evaluateAll(lines => lines.every(line =>
+      line.clientHeight <= Math.ceil(parseFloat(getComputedStyle(line).lineHeight)))));
+    assert.ok(await row.evaluate(node => node.scrollWidth <= node.clientWidth));
+  }
+  await page.getByRole('button', { name: '配置文献调研' }).click();
+  const models = page.locator('#modal .is-selected .sa-pipe-model');
+  assert.deepEqual(await models.evaluateAll(nodes => nodes.map(n => n.value)), ['special', '', 'default', '', 'model-five', 'model-six']);
+});
+
 test('a disabled route cannot be added to a policy and remains visible only as an existing restriction', async t => {
   const state = researchFixture();
   state.pool[1].enabled = false;
@@ -1198,7 +1208,8 @@ test('copying a policy row chooses another model and preserves its own priority 
   await modal.getByRole('button', { name: '复制 Core' }).click();
   await modal.getByRole('button', { name: '上移 Core' }).last().click();
   await modal.getByRole('button', { name: '保存设置' }).click();
-  await page.getByText('Core · special → Core · default').waitFor();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(await policyCandidates(page, '独立模拟审稿').allTextContents(), ['1、Core · special', '2、Core · default']);
   assert.deepEqual(writes[0].policy.node_choices, [{ node_id: 'provider:c1', model: 'special' },
     { node_id: 'provider:c1', model: 'default' }]);
   await open.click();
@@ -1243,8 +1254,12 @@ test('batch editor copies an ordered model list to selected task types in one re
   await modal.getByRole('button', { name: '应用到 2 类任务' }).click();
   await modal.waitFor({ state: 'hidden' });
   assert.deepEqual(writes, [{ task_types: ['coding', 'task_x'], node_choices: [modelRows[0], modelRows[2], modelRows[1]] }]);
-  assert.equal(await page.getByText('Core · special → Core · default → Antigravity App').count(), 2);
-  await page.getByText('Core · special → Antigravity App → Core · default').waitFor();
+  for (const name of ['代码实现', '校对摘要']) {
+    assert.deepEqual(await policyCandidates(page, name).allTextContents(),
+      ['1、Core · special', '2、Core · default', '3、Antigravity App · native']);
+  }
+  assert.deepEqual(await policyCandidates(page, '论文撰写与重写').allTextContents(),
+    ['1、Core · special', '2、Antigravity App · native', '3、Core · default']);
   await page.getByRole('button', { name: '配置代码实现' }).click();
   assert.equal(await modal.locator('[name=permission_mode]').inputValue(), 'workspace_read');
   assert.equal(await modal.locator('[name=effort]').inputValue(), 'high');
@@ -1334,6 +1349,39 @@ test('manually prepared batch survives a rejected save and preserves inherited p
   assert.ok(!('permission_mode' in writes[2].policy));
 });
 
+test('task types support drag and keyboard sorting and keep their order after a rejected change', async t => {
+  const state = researchFixture(), research = state.rp.research, writes = [];
+  research.types.unshift({ id: 'task_x', name: '摘要校对', permission_mode: 'workspace_read', builtin: false });
+  research.policies.task_x = { permission_mode: 'workspace_read', instructions: '检查摘要' };
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      if (writes.length === 3) return { error: '请刷新后重试。' };
+      research.types = body.type_order.map(id => research.types.find(type => type.id === id));
+      return { research };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const rows = page.locator('.rs-policy');
+  const grip = page.getByRole('button', { name: '调整顺序 摘要校对' });
+  const order = research.types.map(type => type.id);
+  assert.equal(await rows.first().locator('small').innerText(), '已配置');
+  await grip.dragTo(rows.nth(2));
+  await rows.nth(2).getByText('摘要校对').waitFor();
+  assert.deepEqual(writes[0], { type_order: [order[1], order[2], order[0], ...order.slice(3)] });
+  await grip.press('ArrowUp');
+  await rows.nth(1).getByText('摘要校对').waitFor();
+  assert.deepEqual(writes[1], { type_order: [order[1], order[0], ...order.slice(2)] });
+  assert.equal(await grip.evaluate(node => node === document.activeElement), true);
+  await grip.dragTo(rows.first());
+  await page.getByText('请刷新后重试。').waitFor();
+  assert.equal(await rows.nth(1).locator('strong').innerText(), '摘要校对');
+  assert.equal(await page.locator('.rs-policy.dragging,.rs-policy.drop-before,.rs-policy.drop-after').count(), 0);
+  await page.getByRole('button', { name: '批量设置节点' }).click();
+  assert.equal(await page.locator('.rs-batch-targets strong').nth(1).innerText(), '摘要校对');
+});
+
 test('task types can be added, edited and copied with their own node rules', async t => {
   const state = researchFixture(), research = state.rp.research;
   const page = await researchPage(t, state, {
@@ -1391,7 +1439,7 @@ test('research policy persists order, model, permission, effort, capacity and in
     node_order: ['app:antigravity','provider:c1'], node_models: { 'provider:c1': 'special' },
     effort: 'high', max_parallel: 2, permission_mode: 'workspace_read', instructions: '只读核验',
   } });
-  await page.getByText('Antigravity App → Core · special').waitFor();
+  assert.deepEqual(await policyCandidates(page, '独立模拟审稿').allTextContents(), ['1、Antigravity App · native', '2、Core · special']);
   await page.getByRole('button', { name: '协作偏好' }).click();
   await dialog.locator('[name=preferences]').fill('核对现有证据');
   await dialog.getByRole('button', { name: '保存设置' }).click();
@@ -1453,12 +1501,12 @@ test('pipeline node order is scoped to the template and step', { timeout: 22000 
     max_concurrency: 1, priority: 1, active_runs: 0, queued_runs: 0, ...node }));
   const templates = [
     { id: 'plan', name: '提纲', builtin: false, default_writing_mode: 'serial',
-      stages: [{ title: '提纲', steps: [{ module_id: 'blueprint_spec', preferred_protocol: 'gemini' }] }] },
+      stages: [{ title: '提纲', steps: [{ module_id: 'blueprint_spec', task_type: 'theory', preferred_protocol: 'gemini' }] }] },
     { id: 'stale', name: '旧节点', node_order: ['provider:gone'], stages: [{ title: '提纲', steps: [{ module_id: 'blueprint_spec' }] }] },
   ];
   const writes = [];
   const page = await dashboard(t, {
-    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: { templates, pipelines: [] } }),
+    '/api/subagents/state': () => ({ pool, runs: [], research_pipelines: { templates, research: researchFixture().rp.research, pipelines: [] } }),
     '/api/subagents/pipelines/template/save': req => {
       const body = req.postDataJSON();
       writes.push(body);
@@ -1472,6 +1520,7 @@ test('pipeline node order is scoped to the template and step', { timeout: 22000 
   await page.locator('#sa-pipeline-templates button', { hasText: '复制' }).first().click();
   const modal = page.locator('#modal');
   const order = modal.locator('.sa-pipe-nodes').first();
+  await order.locator('summary').click();
   const choose = (scope, name) => scope.getByRole('checkbox', { name, exact: true }).click();
   assert.equal(await order.getByRole('checkbox', { name: 'Offline' }).isDisabled(), true);
   await choose(order, 'Codex App');
@@ -1482,51 +1531,86 @@ test('pipeline node order is scoped to the template and step', { timeout: 22000 
   await step.getByRole('checkbox').first().waitFor();
   assert.equal(await step.getByRole('checkbox').count(), 2);
   await choose(step, 'Codex App');
-  await step.getByLabel('Codex App 的模型').fill('app-model');
+  assert.equal(await step.locator('.sa-pipe-model').count(), 0);
   await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
   await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
-  await modal.locator('.sa-builder-step').last().locator('select').last().selectOption('parallel');
+  await modal.getByLabel('科研任务类型').last().selectOption('writing');
   await modal.getByRole('button', { name: '保存流水线模板' }).click();
   await modal.waitFor({ state: 'hidden' });
   assert.deepEqual(writes[0].node_order, ['app:antigravity', 'app:codex']);
   assert.deepEqual(writes[0].stages[0].steps[0].node_order, ['app:codex']);
-  assert.deepEqual(writes[0].stages[0].steps[0].node_models, { 'app:codex': 'app-model' });
+  assert.equal(writes[0].stages[0].steps[0].node_models, undefined);
   assert.equal(writes[0].stages[0].steps[0].preferred_protocol, 'gemini');
 
-  await page.locator('#sa-pipeline-templates').getByText('节点优先顺序 · Antigravity App → Codex App').waitFor();
+  assert.equal(await page.locator('#sa-pipeline-templates .sa-pipe-stage-meta').count(), 0);
 });
 
-test('editing a normalized pipeline step applies the new module defaults and keeps its node order', { timeout: 12000 }, async t => {
-  const modules = [
-    { id: 'code_experiment', code: 'M3', name: '代码实验', default_permission: 'full_access' },
-    { id: 'section_writer', code: 'M5', name: '撰稿', default_permission: 'workspace_write' },
-  ];
-  const step = { title: '代码实验', module_id: 'code_experiment', permission_mode: 'full_access', task_category: 'coding',
-    enable_banlist_gate: false, node_order: ['provider:old'], custom_instructions: '检查数据来源' };
-  const templates = [{ id: 'edited', name: '自定义模板', default_writing_mode: 'parallel', stages: [{ title: '代码实验', steps: [step] }] }];
-  let saved;
-  const page = await dashboard(t, {
-    '/api/subagents/state': () => ({ pool: [], runs: [], research_pipelines: { modules, templates, pipelines: [] } }),
+test('changing a template task copies policy notes once and resolves read-only models every time', async t => {
+  const state = researchFixture();
+  const { research } = state.rp;
+  research.types.unshift({ id: 'custom_fig', name: '论文图设计', permission_mode: 'workspace_read' });
+  research.policies.custom_fig = { instructions: '先核对原图\n保留标注', node_choices: [
+    { node_id: 'provider:c1', model: 'special' }, { node_id: 'app:antigravity', model: 'native' },
+    { node_id: 'provider:c1', model: 'default' },
+  ] };
+  const step = { title: '代码实验', module_id: 'code_experiment', task_type: 'experiment',
+    permission_mode: 'full_access', task_category: 'coding', enable_banlist_gate: false,
+    node_order: ['provider:old'], node_models: { 'provider:old': 'obsolete' }, custom_instructions: '仅旧步骤' };
+  state.rp.templates = [{ id: 'edited', name: '图片增强', stages: [{ title: '绘图前检查', steps: [step] }] }];
+  const writes = [];
+  const page = await researchPage(t, state, {
     '/api/subagents/pipelines/template/save': req => {
-      saved = req.postDataJSON();
-      return { templates };
+      writes.push(req.postDataJSON());
+      state.rp.templates = [writes.at(-1)];
+      return { templates: state.rp.templates };
     },
   });
+  const open = async () => {
+    await page.locator('[data-research-view=templates]').click();
+    await page.getByRole('button', { name: '编辑模板' }).click();
+  };
+  await open();
+  const modal = page.locator('#modal');
+  const task = modal.getByLabel('科研任务类型');
+  const text = modal.locator('textarea');
+  const save = async () => {
+    await modal.getByRole('button', { name: '保存流水线模板' }).click();
+    await modal.waitFor({ state: 'hidden' });
+  };
+  await task.selectOption('custom_fig');
+  assert.equal(await modal.getByLabel('步骤权限').inputValue(), 'workspace_read');
+  assert.equal(await text.inputValue(), '先核对原图\n保留标注');
+  await text.fill('模板的独立说明');
+  await modal.getByRole('button', { name: '重新复制策略要求' }).click();
+  assert.equal(await text.inputValue(), '先核对原图\n保留标注');
+  const summary = modal.locator('.sa-builder-task summary');
+  assert.match(await summary.innerText(), /Core · special → Antigravity App · native → Core · default/);
+  await summary.click();
+  await modal.locator('.sa-model-readonly').filter({ hasText: 'special / default' }).waitFor();
+  assert.equal(await modal.locator('.sa-pipe-model').count(), 0);
+  await text.fill('只按模板绘制');
+  await save();
+  const updated = writes[0].stages[0].steps[0];
+  assert.equal(updated.module_id, 'custom_task');
+  assert.equal(updated.task_type, 'custom_fig');
+  assert.equal(updated.custom_instructions, '只按模板绘制');
+  assert.equal(writes[0].stages[0].title, '绘图前检查');
+  assert.deepEqual(updated.node_order, []);
+  for (const key of ['node_models', 'task_category', 'enable_banlist_gate']) assert.equal(Object.hasOwn(updated, key), false);
+  research.policies.custom_fig = { instructions: '新策略要求', node_order: ['provider:c1'] };
+  await page.reload();
   await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
   await page.locator('#sa-pipeline-tab').click();
-  await page.locator('[data-research-view=templates]').click();
-  await page.getByRole('button', { name: '编辑模板' }).click();
-  const modal = page.locator('#modal');
-  await modal.locator('.sa-builder-step select').first().selectOption('section_writer');
-  await modal.locator('.sa-builder-steps summary').filter({ hasText: '工作区修改' }).waitFor();
-  assert.equal(await modal.locator('.sa-builder-step select').last().inputValue(), 'parallel');
-  await modal.getByRole('button', { name: '保存流水线模板' }).click();
-  await modal.waitFor({ state: 'hidden' });
-  const updated = saved.stages[0].steps[0];
-  assert.equal(updated.module_id, 'section_writer');
-  assert.equal(updated.custom_instructions, step.custom_instructions);
-  assert.deepEqual(updated.node_order, ['provider:old']);
-  for (const key of ['permission_mode', 'task_category', 'enable_banlist_gate']) {
-    assert.equal(Object.hasOwn(updated, key), false);
-  }
+  await open();
+  assert.doesNotMatch(await summary.innerText(), /special/);
+  assert.match(await summary.innerText(), /Core · default/);
+  await modal.getByRole('button', { name: /附加要求/ }).click();
+  assert.equal(await text.inputValue(), '只按模板绘制');
+  await text.fill('');
+  await save();
+  await open();
+  assert.equal(await text.inputValue(), '');
+  await task.selectOption('literature');
+  await task.selectOption('custom_fig');
+  assert.equal(await text.inputValue(), '新策略要求');
 });

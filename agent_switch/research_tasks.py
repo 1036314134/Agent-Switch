@@ -22,20 +22,46 @@ BEIJING = timezone(timedelta(hours=8))
 # Label, category, default permission for a short standalone assignment.
 TYPES = {
     "literature": ("文献调研", "research", "workspace_read"),
-    "theory": ("研究方案与理论推导", "research", "workspace_read"),
+    "theory": ("研究方案规划", "research", "workspace_read"),
     "coding": ("代码实现", "coding", "workspace_write"),
     "experiment": ("实验运行", "coding", "workspace_write"),
     "audit": ("实验结果核验", "research", "workspace_read"),
     "writing": ("论文撰写与重写", "writing", "workspace_write"),
+    "theory_extension": ("丰富理论", "general", "workspace_write"),
     "polish": ("论文语言润色", "writing", "workspace_write"),
-    "figures": ("论文制图", "drawing", "workspace_write"),
+    "figure_design": ("论文图设计", "drawing", "workspace_read"),
+    "figures": ("论文图绘制", "drawing", "workspace_write"),
     "review": ("独立模拟审稿", "research", "workspace_read"),
     "final": ("排版与最终核验", "writing", "workspace_write"),
     "custom": ("其他科研任务", "general", "workspace_read"),
 }
 TYPE_PURPOSES = {
-    "writing": "撰写新内容、大段改写、调整结构或重组论证。",
-    "polish": "在保留原意、论据、数据和结论范围的前提下，改善语言、语法和行文衔接。",
+    "literature": "围绕研究问题检索并核对原始论文，比较相关工作的假设、方法、数据和局限。列出可追溯的出处，指出哪些证据支持研究动机、哪些问题仍未解决。区分原文结论和自己的推断。",
+    "theory": "根据研究目标和已有证据明确问题、假设与评价标准。比较可行方案及其代价，给出推荐方案、关键机制、对照实验和能否定假设的结果，列明实施所需的数据与资源。",
+    "coding": "依据已确认的方案检查现有代码、数据接口和运行环境，在授权范围内实现所需功能。用小规模样例或针对性测试核验关键逻辑和边界条件，交付改动说明、复现命令和实际测试结果。",
+    "experiment": "按获准的实验方案核对数据划分、参数、随机种子、资源和停止条件。执行指定实验，保存配置、日志与原始结果，汇总完成情况、异常和可复现的运行命令。严格遵守验证集和测试集的使用范围。",
+    "audit": "从原始结果、日志和评估代码复核数据划分、指标定义、统计方式与对照条件，抽查关键数值并与表图和正文逐项核对。给出证据位置、差异及其影响，说明哪些结论可以成立、哪些仍缺证据。",
+    "writing": "依据现有材料和已核实的结果撰写或重组指定章节。说明研究问题、方法为何有效及证据支持到什么程度，统一符号、术语和引用。保留作者的事实与结论边界，对缺少依据的内容明确标出待核实处。",
+    "theory_extension": "检查方法中的定义、假设和推导，找出需要解释的关键机制。补全必要的中间步骤，说明结论的适用条件，并用边界情形或反例检验。将可证明的性质、直观解释和待验证猜想分开表述。",
+    "polish": "保留原意、数据、引用和结论范围，逐段改善语法、措辞和句间衔接。统一术语与时态，删去重复和含混表达。遇到可能改变技术含义的歧义，单独列出供作者确认。",
+    "figure_design": "阅读图所在章节，提炼读者应从图中看出的核心关系。根据已有方法或数据设计构图、阅读顺序、标注和视觉编码，给出可供绘制的分区草图说明、所需素材、尺寸和图注要点。",
+    "figures": "根据设计方案、方法定义或核实过的原始数据绘制论文图。核对箭头、坐标、单位、图例和数值，在目标版面尺寸下检查遮挡与可读性。按要求交付可编辑源文件、导出图和必要的复现说明。",
+    "review": "以独立审稿人的视角检查贡献、技术正确性、实验公平性、可复现性和论证完整性。对照原文指出主要优点和问题，按影响排序，给出具体位置、判断依据及可验证的修改建议。",
+    "final": "依照目标投稿规范检查版式、页数、匿名要求、图表、公式、引用和附件。编译并逐页查看最终文件，修复授权范围内的问题，再次核对输出，列出交付文件和仍需作者确认的事项。",
+    "custom": "根据本次委派明确目标、可用材料、操作边界和验收条件。在授权范围内完成指定工作，交付可核对的结果和依据。遇到缺失输入或需要额外授权的操作，说明影响并交回主代理决定。",
+}
+TYPE_SKILLS = {
+    "literature": ("academic-research-suite",),
+    "theory": ("academic-research-suite",),
+    "experiment": ("paper-workflow",),
+    "audit": ("paper-workflow",),
+    "writing": ("paper-workflow",),
+    "theory_extension": ("paper-workflow",),
+    "polish": ("paper-workflow",),
+    "figure_design": ("scientific-visualization",),
+    "figures": ("scientific-visualization",),
+    "review": ("paper-workflow",),
+    "final": ("paper-workflow",),
 }
 MODULE_TYPES = {
     "lit_survey": "literature", "blueprint_spec": "theory", "code_experiment": "experiment",
@@ -150,7 +176,8 @@ def route(step, order, policy, *, inherited=False):
         raise ValueError(f"「{step['title']}」选择了许可范围以外的节点，请检查任务类型、模板与本次指定范围。")
     if selected and order and not set(selected).issubset(order) and not inherited:
         raise ValueError(f"「{step['title']}」选择了流水线范围以外的节点，请调整节点顺序。")
-    pins = {**(step.get("node_models") or {}), **(policy.get("node_models") or {})}
+    # A policy node with no model deliberately uses the pool default.
+    pins = (policy if limits else step).get("node_models") or {}
     if selected or limits:
         step["node_order"] = allowed
     step["node_models"] = {n: pins[n] for n in allowed if n in pins}
@@ -187,9 +214,7 @@ def policy_choices(policy):
 
 def dispatch_choices(policy, options):
     order = options["node_order"]
-    pins = options.get("node_models") or {}
-    choices = [dict(c, model=c["model"] or pins.get(c["node_id"], ""))
-               for c in policy_choices(policy) if c["node_id"] in order]
+    choices = [c for c in policy_choices(policy) if c["node_id"] in order]
     # Preserve interleaving (A1, B, A2) unless the lead or parallel stage changed node priority.
     if list(dict.fromkeys(c["node_id"] for c in choices)) != order:
         choices.sort(key=lambda c: order.index(c["node_id"]))
@@ -212,6 +237,15 @@ class ResearchTasks:
             # The former writing policy covered both tasks. Do not widen it on upgrade.
             if "type_overrides" not in saved and "writing" in self.data["policies"]:
                 self.data["policies"].setdefault("polish", deepcopy(self.data["policies"]["writing"]))
+            # Reuse earlier user-defined IDs so saved policies and template steps stay connected.
+            if not saved.get("catalog_version"):
+                for key, entry in self.data["type_overrides"].items():
+                    for preset in ("theory_extension", "figure_design"):
+                        if key not in TYPES and entry["name"] == TYPES[preset][0]:
+                            entry["preset"] = preset
+                    if not entry.get("purpose"):
+                        entry.pop("purpose", None)
+        self.data["catalog_version"] = 1
 
     def signal(self):
         with self.changed:
@@ -227,11 +261,24 @@ class ResearchTasks:
     def types(self):
         types = TYPES.copy()
         for key, entry in self.data["type_overrides"].items():
+            if "preset" in entry:
+                types.pop(entry["preset"], None)
             types[key] = (entry["name"], entry["category"], entry["permission_mode"])
-        return types
+        # Keep new types visible even when the saved order predates them.
+        ordered = {key: types[key] for key in self.data.get("type_order", []) if key in types}
+        return ordered | types
+
+    def preset_id(self, preset):
+        return next((key for key, entry in self.data["type_overrides"].items()
+                     if entry.get("preset") == preset), preset)
 
     def purpose(self, key):
-        return self.data["type_overrides"].get(key, {}).get("purpose", TYPE_PURPOSES.get(key, ""))
+        entry = self.data["type_overrides"].get(key, {})
+        return entry.get("purpose", TYPE_PURPOSES.get(entry.get("preset", key), ""))
+
+    def skills(self, key):
+        preset = self.data["type_overrides"].get(key, {}).get("preset", key)
+        return list(TYPE_SKILLS.get(preset, ()))
 
     def type_list(self):
         with self.lock:
@@ -258,9 +305,11 @@ class ResearchTasks:
             if category not in ("research", "coding", "writing", "drawing", "general") or permission not in PERMISSIONS[:2]:
                 raise ValueError("请检查站点任务类别及默认工作区权限。")
         key = key or "task_" + uuid.uuid4().hex[:12]
+        previous = data["type_overrides"].get(key, {})
         data["type_overrides"][key] = {
+            **({"preset": previous["preset"]} if "preset" in previous else {}),
             "name": name, "category": category, "permission_mode": permission,
-            "purpose": _text(entry, "purpose", 600),
+            "purpose": _text(entry, "purpose", 600) if "purpose" in entry else self.purpose(source or key),
         }
         if source and source in data["policies"]:
             data["policies"][key] = deepcopy(data["policies"][source])
@@ -344,6 +393,15 @@ class ResearchTasks:
     def configure(self, args):
         with self.lock:
             data = deepcopy(self.data)
+            if "type_order" in args:
+                order = args["type_order"]
+                types = self.types()
+                if (set(args) != {"type_order"} or not isinstance(order, list) or len(order) != len(types)
+                        or not all(isinstance(key, str) for key in order) or set(order) != set(types)):
+                    raise ValueError("任务类型顺序须包含全部当前类型且不可重复。请刷新后重试。")
+                data["type_order"] = order.copy()
+                self._commit(data)
+                return {"research": self.snapshot(), "message": "任务类型顺序已保存。"}
             if "task_types" in args or "node_choices" in args or "use_pool" in args:
                 return self._batch_routes(data, args)
             if "type_definition" in args:
