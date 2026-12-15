@@ -1,0 +1,30 @@
+# Agent Switch 科研流水线
+
+本指南由 Agent Switch 通过 MCP 提供，无需安装专用 Skill。只有主会话可以登记、派工、接续、重试和验收。子节点只执行获派步骤。用户仅要求讨论、评估或查进度时，不启动科研任务。
+
+## 接手项目
+
+1. 读项目规则和已有资产。用 `research_status(workspace_dir=论文工作区绝对路径)` 查项目，再按 `task_id` 查版本、审稿意见、原作业和在途流水线。先核实主稿、代码、数据与实验授权，避免重复派工。工作区间的私有资料、修改和结果分开处理。
+2. 活动任务由持有 `task_id` 和 `lead_key` 的原主会话接续。凭据丢失时回原会话查找，或由用户中止旧任务。私钥只放在主控工具参数中，禁止发给子节点或写入文件、进度与回复。
+3. 新任务用 `research_open(workspace_dir=..., goal=...)` 登记。可提供 `name, venue, kind, language, manuscript_filename, code_workspace_dir, conventions, experiment_protocol` 和本次的 `resources, focus, stop_condition, deadline`。按北京时间核对跨日截止时间。重新确认本次边界，旧授权不沿用。仅用 CPU 时设 `cpu_only=true`，主会话及外部作业也要遵守。解除限制时同步资源要求和开关。用户明确允许本地提交才设 `allow_git_commit=true`，推送与投稿另需授权。
+
+## 一次派发，静默等待
+
+1. 派工前确定目标、输入、产物、证据要求和停止条件。将已授权且顺序明确的工作合为一条流水线。默认 `execution_mode="autonomous"`，由 Agent Switch 传递前序结果并运行后续阶段。沿用已选模板的模式和显式检查点。确需逐阶段判断时选 `stage_by_stage`。整条流水线之外的下一轮由主 Agent 决定。
+2. 单条用 `pipeline_run(wait=true)` 或 `pipeline_resume(wait=true)`。派发后立即暂停主模型，保持会话和工具连接。等待期间不并行改稿、检索、编译、查看子节点、定时汇报或另开工作。除用户新指令外，等到完成、失败、中止、明确交接、授权变化或截止事件再决策。
+3. **外层调用也必须阻塞。** 若宿主支持 `yield_time_ms`，发起等待和取回结果均选足够长的时长，例如 1200000 毫秒或宿主允许的最大值。若返回运行中的工具句柄，长等待原句柄。不要用毫秒级短等待、固定间隔轮询或独立定时唤醒。支持工具内部循环时，在同一次工具执行中续等正常超时，遇到事件、用户中止或断线即退出。
+4. 仅等待超时且仍在运行时，用原 ID 调用 `pipeline_status(pipeline_id=..., wait=true)` 续等，不重派。只有用户要求快照或断线恢复时才用 `wait=false` 查询一次。断线先核实原作业和状态，不自动重启。
+5. 并行工作优先用同一阶段的 `parallel=true`，只并行互不干扰的步骤。确需同时派发多条独立流水线时才用 `wait=false`，派完立即 `research_wait(pipeline_ids=[...])` 等任一事件，移出已处理的 ID 并继续阻塞。单独派发的子节点用 `subagent_wait(run_ids=[...])`，不用 `subagent_status` 循环检查。外部实验使用本地监督，保留作业标识。
+
+## 选择任务
+
+- 派工、接续、取消、上报和多条等待都带 `task_id`、`lead_key`。默认省略节点与模型，继承配置。可用 `pipeline_list` 查模板和策略。不得擅自改模板、扩大候选范围或提升权限。
+- 一个问题用 `task_type` 和 `topic`。按返回的 `types` 选任务 ID。撰写或大段重写用 `writing`，保留原意的润色用 `polish`。独立审稿、审计优先用 `permission_mode="workspace_read"`。只提供授权材料，不让子节点操作 Git 或再次派工。
+- 自定义 `stages` 可在各步骤使用 `module_id="custom_task"` 和 `task_type`。例如一次派发 `[{"title":"证据核验","steps":[{"module_id":"custom_task","task_type":"audit","permission_mode":"workspace_read"}]},{"title":"独立复审","steps":[{"module_id":"custom_task","task_type":"review","permission_mode":"workspace_read"}]}]`。仅在必须由主 Agent 处理结果后才能继续时设 `checkpoint_after=true`。
+- 完整方法论文用 `template_id="method_paper"`。接手现稿传 `start_mode="existing"`、相对主稿路径和明确的 `takeover_scopes`。未获准实验时只在 `text, figures, review` 中选，不能用 `auto`。未获提交授权时保持 `git_commit=false`。写作、绘图、实验可按项目需要使用已有专业工具。
+
+## 收到事件
+
+- `awaiting_agent` 时核对 `last_result`、实际文件、证据和授权。需要接续时用 `pipeline_resume`，传 `pipeline_id`、本次一次性 `handoff_id` 和具体 `steering_note`。常规决策由主 Agent 处理。需要用户授权时用 `research_update(status="waiting_user", action=具体问题)` 并询问，答复后恢复 `status="lead"`。
+- 失败先区分节点故障、证据变化、轮数上限与科学目标未达成。核实已写入的文件和独立作业，再决定修复、重试或结束。用户中止后不再派工或自动恢复。截止后禁止新开和重跑，用 `research_wait(drain=true, ...)` 等在途工作收尾。独立作业和监视器另行核对。
+- 完成或带警告完成时验收实际结果，逐条核对审稿意见与可复现证据。项目允许且仍有实质改进空间时再规划下一轮。用 `research_update` 记录重要变化、版本、产物、完整未解决问题和必要的 `pipeline_id`，用户改变要求时同步约束。全部解决时传 `issues=[]`。按既定停止条件收尾，所有在途工作结束并核对最终交付后用 `status="completed"` 与 `summary` 结束科研任务。

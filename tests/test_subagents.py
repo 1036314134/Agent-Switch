@@ -485,6 +485,10 @@ class SubagentTests(unittest.TestCase):
         code, init = self._mcp("initialize", {"protocolVersion": "2025-03-26"})
         self.assertEqual(code, 200)
         self.assertEqual(init["result"]["serverInfo"]["name"], "agent-switch-subagents")
+        self.assertIn("research_guide", init["result"]["instructions"])
+        self.assertIn("yield_time_ms", init["result"]["instructions"])
+        _, guide = self._mcp("tools/call", {"name": "research_guide", "arguments": {}})
+        self.assertIn("stage_by_stage", json.loads(guide["result"]["content"][0]["text"])["skill"])
 
         code, notif = self._mcp("notifications/initialized", {}, req_id=None)
         self.assertEqual(code, 202)

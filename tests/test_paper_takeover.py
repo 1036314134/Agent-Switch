@@ -130,7 +130,7 @@ class PaperTakeoverTests(unittest.TestCase):
             json.dumps({"run_id": run_id, "event_id": "done", "state": "complete"}), "utf-8")
 
     def execute(self, *, expected="completed", **overrides):
-        done = run_method_stages(self.pm, {**self.request, **overrides}, first_only=expected == "awaiting_agent")
+        done = run_method_stages(self.pm, {**self.request, **overrides})
         self.assertEqual(done["status"], expected, done["error_message"])
         return done
 
@@ -138,7 +138,7 @@ class PaperTakeoverTests(unittest.TestCase):
         self.figures = []
         opened = self.pm.research.open({**self.request, "goal": "Take over"}, "codex")
         credentials = {k: opened[k] for k in ("task_id", "lead_key")}
-        self.request.update(credentials)
+        self.request.update(credentials, execution_mode="stage_by_stage")
         first, err = self.mcp._dispatch_tool("pipeline_run", self.request, "codex")
         self.assertFalse(err, first)
         self.assertEqual(first["status"], "awaiting_agent")
@@ -253,7 +253,7 @@ class PaperTakeoverTests(unittest.TestCase):
         self.assertIn("复审", failed["error_message"])
 
     def test_changed_original_backup_blocks_the_next_dispatch(self):
-        first = self.execute(expected="awaiting_agent")
+        first = self.execute(expected="awaiting_agent", execution_mode="stage_by_stage")
         backup = Path(first["artifacts"]["original_manuscript_path"])
         backup.write_bytes(b"not the original")
         self.pm.resume_pipeline(first["id"], handoff_id=first["artifacts"]["research"]["handoff_id"])
@@ -261,6 +261,52 @@ class PaperTakeoverTests(unittest.TestCase):
         self.assertEqual(failed["status"], "failed")
         self.assertIn("原稿备份", failed["error_message"])
         self.assertEqual(self.calls, [1])
+
+    def test_autonomous_takeover_rechecks_permissions_and_requires_explicit_recovery(self):
+        def restrict_writing(result):
+            self.pm.research.configure({"task_type": "writing", "policy": {"permission_mode": "workspace_read"}})
+
+        self.on_stage[1] = restrict_writing
+        failed = self.execute(expected="failed", takeover_scopes=["text"])
+        self.assertEqual(self.calls, [1])
+        self.assertEqual(failed["current_stage_idx"], 3)
+        self.assertIn("权限上限", failed["error_message"])
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.pm.research.configure({"task_type": "writing", "policy": None})
+        self.pm.resume_pipeline(failed["id"])
+        done = self.pm.wait_pipeline(failed["id"], timeout_seconds=30)
+        self.assertEqual(done["status"], "completed", done["error_message"])
+        self.assertEqual(self.calls, [1, 4, 5, 6, 7])
+
+    def test_waiting_for_user_interrupts_autonomous_takeover_before_first_edit(self):
+        opened = self.pm.research.open({**self.request, "goal": "Take over"}, "codex")
+        credentials = {k: opened[k] for k in ("task_id", "lead_key")}
+        release = threading.Event()
+
+        def pause(result):
+            self.pm.research.update({**credentials, "status": "waiting_user", "action": "Confirm scope"}, "codex")
+            release.wait(10)
+
+        self.on_stage[1] = pause
+        try:
+            paused, err = self.mcp._dispatch_tool("pipeline_run", {**self.request, **credentials}, "codex")
+            self.assertFalse(err, paused)
+            self.assertEqual(paused["wait_reason"], "waiting_user")
+            self.assertFalse(paused["timed_out"])
+        finally:
+            release.set()
+        plan = self.pm.wait_pipeline(paused["id"], timeout_seconds=30)
+        self.assertEqual(plan["status"], "awaiting_agent")
+        self.assertEqual(self.calls, [1])
+        self.assertEqual(self.main.read_bytes(), self.original)
+        resume = {**credentials, "pipeline_id": plan["id"], "handoff_id": plan["artifacts"]["research"]["handoff_id"]}
+        _, err = self.mcp._dispatch_tool("pipeline_resume", resume, "codex")
+        self.assertTrue(err)
+        self.pm.research.update({**credentials, "status": "lead"}, "codex")
+        done, err = self.mcp._dispatch_tool("pipeline_resume", resume, "codex")
+        self.assertFalse(err, done)
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(self.calls, [1, 4, 5, 6, 7])
 
     def test_unreported_out_of_scope_changes_stop_before_review(self):
         for scope, protected in (("text", self.fig), ("figures", self.main)):

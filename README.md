@@ -1,12 +1,12 @@
 # Agent Switch
 
-当前版本为 3.1.0。
+当前版本为 3.2.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
 ## 启动
 
-从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 3.1.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版无需安装 Python。系统需为 Windows 10 / 11 x64，并安装 .NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
+从 [GitHub Releases](https://github.com/1036314134/Agent-Switch/releases/latest) 下载 Windows x64 便携 ZIP，解压整个目录，双击 **Agent Switch.exe**。从本仓库构建的程序位于 `dist\Agent Switch 3.2.0\Agent Switch.exe`，同目录的 `_internal` 必须保留。运行便携版无需安装 Python。系统需为 Windows 10 / 11 x64，并安装 .NET Framework 4.6.2 或更新版本，以及 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)。WebView2 是内嵌网页运行库，管理界面不会占用浏览器标签页。
 
 点击窗口的关闭按钮会隐藏到系统托盘，代理和已开启的自动签到、宽带重拨会继续运行。从托盘菜单退出程序会停止这些服务。如果托盘不可用，关闭窗口会直接退出。官方账号登录仍按客户端自身流程打开授权页面。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 3.1.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 3.2.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -62,9 +62,9 @@ Codex App 更新后，Agent Switch 会在刷新节点池和派发任务时自动
 
 在节点「策略」中设置后台模型、思考强度、并发上限和权限。Codex 默认读取 App 配置。Antigravity 配置只有内部编号时，首次使用预填 `gemini-4-neon` 和 `high`，可改为账号支持的其他模型和档位。清空模型后优先读取可识别的客户端默认模型，缺少时使用官方后台默认值。设置仅影响之后派发的子任务，不会改动桌面主会话，也不会跟随某个对话临时切换的模型。
 
-**从 2.x 升级后请重新连接 MCP，让主会话获取新版工具。** 在「Subagent 调度 → 科研流水线」设置协作偏好、节点策略和流程模板，再在原工作区告诉主 Agent 目标。例如“继续打磨这篇论文，优先处理上轮审稿意见，只用 CPU，明早 5 点收尾”。主 Agent 可以自己处理，也可以按需派工。启动和接续仅由持有本次任务凭据的主 Agent 通过 MCP 完成。软件提供进度、版本对照和中止操作。
+**连接 MCP 即可使用科研流水线，无需另装 Skill。** 升级后重新连接 MCP，让主会话获取新版工具和内置指南。在「Subagent 调度 → 科研流水线」设置协作偏好、节点策略和流程模板，然后在原工作区告诉主 Agent 目标。例如“用 Agent Switch 继续打磨这篇论文，优先处理上轮审稿意见，只用 CPU，明早 5 点收尾”。只有持有本次任务凭据的主 Agent 可以启动、接续和重试。软件提供进度、版本对照和中止操作。
 
-主 Agent 可用 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。可以派发一次只读复审、自定义多步骤流程，或使用[七阶段模板接手已有论文](docs/method-paper.md#接手已有论文)。压缩包附带供主客户端选用的 `skills/research-iteration`。
+默认采用**自主执行**。主 Agent 通过 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。派工后主会话保持连接并静默等待，Agent Switch 连续推进已授权的阶段，直到完成、中断或需要交接。可派发独立复审、自定义多步骤流程，或用[七阶段模板接手已有论文](docs/method-paper.md#接手已有论文)。如需每个阶段都由主 Agent 审核，在「流程模板」中选择**逐阶段交接**。
 
 按任务类型、模板和步骤勾选节点并上下排序。临时派工和模板运行都受类型策略限制。主 Agent 可用 `node_order` 在允许范围内缩小候选集合。并行步骤轮流分配起始节点，同一工作目录的写任务排队。故障切换与重跑遵守原有范围，全部不可用时停止派发。未指定范围时由节点池调度。
 
@@ -84,7 +84,7 @@ Antigravity App 在两种工作区权限下只可使用相应的文件工具。�
 
 Subagent 的 OpenAI 兼容节点提供两种接口模式。在节点策略或独立公益站设置中选择 **Codex Exec CLI 直连（本地监听）**，任务通过 `codex exec` 在后台执行；选择 **Codex CLI 直连（可见终端，本地监听）**，Agent Switch 会在指定工作目录打开 Windows 控制台，启动交互式 `codex` 并自动提交任务。已有节点默认使用 Exec 模式。Gemini 节点使用本机 `gemini -o stream-json`。
 
-两种 Codex 模式都使用所选节点的服务地址、模型和独立配置目录，并保留 Codex CLI 最多 5 次原生断点重试；后台模式在单站点重试耗尽后会将故障节点置入冷却，并按站点优先级切换至下一健康站点。自动路由优先按站点健康状态、空闲槽位与优先级选择公益站，再匹配该站点支持的模型。主 Agent 可用 `subagent_spawn(wait=false)` 立即获取 `run_id`，随后通过 `subagent_status` 读取任务状态和结果。「成员监控」同步显示执行进度。可见终端模式从本次会话记录中识别工具调用及所派任务的完成事件；CLI 如显示启动确认，可在终端处理。任务完成后即可读取结果，终端保留本轮输出，按 Enter 可关闭窗口。若提前关闭终端且没有完成记录，任务会显示失败。
+两种 Codex 模式都使用所选节点的服务地址、模型和独立配置目录，并保留 Codex CLI 最多 5 次原生断点重试；后台模式在单站点重试耗尽后会将故障节点置入冷却，并按站点优先级切换至下一健康站点。自动路由优先按站点健康状态、空闲槽位与优先级选择公益站，再匹配该站点支持的模型。单独派发子节点时使用 `subagent_spawn(wait=true)` 静默等待。并发派工后用 `subagent_wait(run_ids=[...])` 一起等待，超时沿用原 ID。「成员监控」同步显示执行进度。可见终端模式从本次会话记录中识别工具调用及所派任务的完成事件；CLI 如显示启动确认，可在终端处理。任务完成后即可读取结果，终端保留本轮输出，按 Enter 可关闭窗口。若提前关闭终端且没有完成记录，任务会显示失败。
 
 任务长度超过 Windows 启动参数可容纳的范围时，Agent Switch 通过临时 UTF-8 文件交付完整任务。工作区修改模式会在所选目录中创建 `.agent-switch-task-*.txt`，以便 Codex 的沙箱读取；任务结束时清理该文件。
 

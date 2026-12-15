@@ -209,7 +209,7 @@ class ResearchGitTests(unittest.TestCase):
         manager = self._pipeline_manager()
         manuscript = self.ws / "draft.md"
         manuscript.write_bytes(b"Original draft")
-        params = {"template_id": "method_paper", "topic": "Polish",
+        params = {"template_id": "method_paper", "topic": "Polish", "execution_mode": "stage_by_stage",
                   "workspace_dir": str(self.ws), "start_mode": "existing",
                   "takeover_scopes": ["text"], "manuscript_filename": "draft.md"}
         with self.assertRaisesRegex(ValueError, "自动提交"):
@@ -276,7 +276,7 @@ class ResearchGitTests(unittest.TestCase):
 
         manager._spawn_and_wait_one = Mock(side_effect=worker)
         pid = manager.start_pipeline({
-            "template_id": "method_paper", "git_commit": True, "topic": "synthetic test",
+            "template_id": "method_paper", "git_commit": True, "topic": "synthetic test", "execution_mode": "stage_by_stage",
             "workspace_dir": str(self.ws), "code_workspace_dir": str(code),
         }, client_source="codex")["id"]
         self.assertTrue(manager._done_events[pid].wait(30))

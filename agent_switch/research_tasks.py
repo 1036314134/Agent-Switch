@@ -493,7 +493,9 @@ class ResearchTasks:
             data["tasks"][task["id"]] = task
             self._commit(data)
             return {"task_id": task["id"], "lead_key": key, "task": _view(task), "project": deepcopy(project),
-                    "preferences": data["preferences"], "next": "保留 lead_key，仅主 Agent 使用。按需派工，流水线完成后继续判断总目标。"}
+                    "preferences": data["preferences"],
+                    "next": "仅主 Agent 保管 lead_key。将确定的步骤合并到一条流水线，派工后用 wait=true 静默等待。"
+                            "外层工具也应长时间阻塞，避免短轮询、并行改稿和定时汇报。收到结果或中断后再判断下一步。"}
 
     def status(self, args):
         with self.lock:
@@ -563,7 +565,7 @@ class ResearchTasks:
                                                 and args.get("from_stage") is None):
                     raise ValueError("已到截止时间。仅可完成当前流水线的正常交接，不能新开或重跑。")
                 if args.get("auto_continue"):
-                    raise ValueError("本地自动推进已停用，请由主 Agent 逐次交接。")
+                    raise ValueError("不支持 auto_continue。请由主 Agent 用 execution_mode 选择单条流水线的执行模式。")
             yield task, self.data["projects"][task["project_id"]]
 
     def prepare(self, args, task, project):
@@ -608,12 +610,33 @@ class ResearchTasks:
         ids = args.get("pipeline_ids")
         if not isinstance(ids, list) or not 1 <= len(ids) <= 100 or not all(isinstance(i, str) and i for i in ids):
             raise ValueError("请提供本任务内 1 至 100 个流水线 ID。")
+        task = self.get(args.get("task_id"))
+        _check_owner(task, args, source)
+        return self._wait_for_pipelines(task["id"], ids, timeout, drain=args.get("drain", False))
+
+    def wait_one(self, pipe, timeout, *, drain=False):
+        """A pipeline snapshot may be read without an owner key. Never return task data here."""
+        pid = pipe["id"]
+        task_id = pipe["config"].get("task_id")
+        if not task_id or task_id not in self.data["tasks"]:
+            current = self.pipelines.wait_pipeline(pid, timeout_seconds=timeout)
+            return current, "timeout" if current["status"] in BUSY else None
+        ready, task, timed_out = self._wait_for_pipelines(task_id, [pid], timeout, drain=drain)
+        if ready:
+            return ready[0], None
+        current = self.pipelines.get_pipeline(pid)
+        if task["status"] != "lead":
+            return current, task["status"]
+        if task["expired"] and not drain:
+            return current, "deadline"
+        return current, "timeout" if timed_out else "interrupted"
+
+    def _wait_for_pipelines(self, task_id, ids, timeout, *, drain):
         end = time.monotonic() + timeout
         while True:
             with self.changed:
                 before = self.generation
-            task = self.get(args.get("task_id"))
-            _check_owner(task, args, source)
+            task = self.get(task_id)
             ready = []
             for pid in dict.fromkeys(ids):
                 pipe = self.pipelines.get_pipeline(pid)
@@ -624,8 +647,8 @@ class ResearchTasks:
             left = end - time.monotonic()
             until = remaining(task)
             if (ready or task["status"] != "lead" or left <= 0 or self.pipelines._closing
-                    or (until <= 0 and not args.get("drain"))):
-                return ready, _view(task), left <= 0
+                    or (until <= 0 and not drain)):
+                return ready, _view(task), not ready and left <= 0
             with self.changed:
                 if self.generation == before:
                     self.changed.wait(min(left, until if until > 0 else left))

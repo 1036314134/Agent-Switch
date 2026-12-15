@@ -410,11 +410,31 @@ test('research pipeline studio keeps custom writing modes and removes both Gemin
   // Create a custom pipeline template
   await page.locator('#sa-pipeline-new-tpl-button').click();
   const modal = page.locator('#modal');
+  const mode = modal.locator('[name=execution_mode]');
+  const handoffs = modal.getByRole('checkbox', { name: '完成后交主 Agent' });
+  assert.equal(await mode.inputValue(), 'autonomous');
+  assert.equal(await handoffs.count(), 3);
+  await handoffs.first().check();
+  await mode.selectOption('stage_by_stage');
+  assert.ok(await handoffs.evaluateAll(items => items.every(box => box.disabled && box.checked)));
+  await mode.selectOption('autonomous');
+  assert.deepEqual(await handoffs.evaluateAll(items => items.map(box => box.checked)), [true, false, false]);
   await modal.locator('input[name=name]').fill('精简串行成文模板');
   await modal.getByRole('button', { name: '保存流水线模板' }).click();
   await modal.waitFor({ state: 'hidden' });
   assert.equal(savedTemplates.length, 1);
   assert.equal(savedTemplates[0].default_writing_mode, 'serial');
+  assert.equal(savedTemplates[0].execution_mode, 'autonomous');
+  assert.deepEqual(savedTemplates[0].stages.map(s => s.checkpoint_after), [true, false, false, false]);
+  const card = page.locator('#sa-pipeline-templates article').filter({ hasText: '精简串行成文模板' });
+  assert.equal(await card.locator('.sa-tpl-step-pill').filter({ hasText: '⏸' }).count(), 1);
+  await card.getByRole('button', { name: '复制' }).click();
+  await mode.selectOption('stage_by_stage');
+  await modal.getByRole('button', { name: '保存流水线模板' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(savedTemplates[1].execution_mode, 'stage_by_stage');
+  assert.deepEqual(savedTemplates[1].stages.map(s => s.checkpoint_after), [true, false, false, false]);
+  assert.equal(await card.last().locator('.sa-tpl-step-pill').filter({ hasText: '⏸' }).count(), 3);
 
   assert.equal(await page.locator('#sa-pipeline-start-button').count(), 0);
 });
@@ -474,6 +494,9 @@ test('method paper pipeline preserves stage contracts, edits models and rounds a
   await button(card, '编辑模板').click();
   assert.equal(await modal.locator('.sa-builder-stage').count(), 0);
   assert.equal(await modal.locator('[name=git_commit]').isChecked(), true);
+  const mode = modal.locator('[name=execution_mode]');
+  assert.equal(await mode.inputValue(), 'autonomous');
+  await mode.selectOption('stage_by_stage');
   const stages = modal.locator('.sa-dispatch-iso .sa-pipe-nodes');
   const step = stages.nth(1);
   const execution = step.getByLabel('执行方式');
@@ -506,6 +529,7 @@ test('method paper pipeline preserves stage contracts, edits models and rounds a
   await submit('保存流水线模板');
   assert.equal(writes[0].id, 'method_paper');
   assert.equal(writes[0].workflow, 'method_paper');
+  assert.equal(writes[0].execution_mode, 'stage_by_stage');
   assert.equal(writes[0].git_commit, true);
   assert.equal(writes[0].max_experiment_rounds, 7);
   assert.equal(writes[0].max_review_rounds, 3);
@@ -517,6 +541,10 @@ test('method paper pipeline preserves stage contracts, edits models and rounds a
   assert.deepEqual(writes[0].stages[3].steps[0].node_order, ['app:antigravity']);
   assert.deepEqual(writes[0].stages[3].steps[0].node_models, { 'app:antigravity': 'gemini-draft' });
   await card.getByText(/第 4 阶段由 Antigravity/).waitFor();
+  await card.getByText(/逐阶段交接/).waitFor();
+  await button(card, '编辑模板').click();
+  assert.equal(await mode.inputValue(), 'stage_by_stage');
+  await page.keyboard.press('Escape');
   assert.equal(writes[0].stages[1].steps[0].custom_instructions, '复用现有基准');
   assert.equal(await card.getByRole('button', { name: /启动/ }).count(), 0);
   await button(card, '删除').click();
@@ -526,6 +554,7 @@ test('method paper pipeline preserves stage contracts, edits models and rounds a
   assert.equal(await modal.locator('[name=max_experiment_rounds]').inputValue(), '5');
   await submit('保存流水线模板');
   assert.equal(writes[1].id, 'method_paper');
+  assert.equal(writes[1].execution_mode, 'autonomous');
   await button(card, '复制').click();
   await submit('保存流水线模板');
   assert.equal(writes[2].id, undefined);
@@ -563,7 +592,7 @@ function researchFixture() {
         protocol: { method: 'A', benchmark: '公开数据集', metric: 'MAE', aggregation: 'mean', direction: 'min', baselines: ['B'] },
         rank: 2, history: [{ stage: 2, round: 1, decision: 'ready', summary: '首轮实验完成', model: 'special', node_id: 'provider:c1', rank: 2, commits: ['1234567890ab'] },
           { stage: 3, round: 1, decision: 'improve', summary: '优化计算方法', commits: [] }] } } },
-    { id: 'pb', title: '迁移实验核验', status: 'running', current_stage_idx: 3, config: { ...body, task_id: 'b1' }, stages, current_action: '核查实证数据与论文引用',
+    { id: 'pb', title: '迁移实验核验', status: 'running', current_stage_idx: 3, config: { ...body, task_id: 'b1', execution_mode: 'autonomous' }, stages, current_action: '核查实证数据与论文引用',
       artifacts: { research: { actions: ['experiments'], protocol: { objective: '验证泛化', checks: ['迁移误差', '训练耗时'] }, history: [{ stage: 3, decision: 'verified' }] } } },
     { id: 'pc', title: '独立审稿', status: 'completed', config: { task_id: 'a2' }, stages: [stages[0]], current_action: '审稿意见已交回', created_at: '2030-01-03T01:20:07Z' },
   ];
@@ -586,6 +615,8 @@ test('projects isolate pipelines, show handoffs, revision changes, prior work an
   });
   const detail = page.locator('#sa-pipeline-detail');
   await detail.getByText('待主 Agent 决策').waitFor();
+  await detail.getByText('逐阶段交接', { exact: true }).waitFor();
+  assert.equal(await detail.getByText('完成后交主 Agent').count(), 6);
   assert.equal(await page.locator('#sa-dispatch-button').isVisible(), false);
   await detail.getByText('original/draft.md').waitFor();
   await detail.getByText('Git 1234567890').waitFor();
@@ -602,12 +633,47 @@ test('projects isolate pipelines, show handoffs, revision changes, prior work an
   await page.locator('.rs-task').getByRole('heading', { name: '历史任务' }).waitFor();
   assert.equal(await page.locator('#rs-pipelines').isVisible(), false);
   await page.locator('.rs-project').filter({ hasText: '时序数据综述' }).click();
+  await detail.getByText('自主执行', { exact: true }).waitFor();
+  assert.equal(await detail.getByText('完成后交主 Agent').count(), 0);
   await detail.getByText('迁移误差、训练耗时').waitFor();
   await detail.getByText('实验已核验').waitFor();
   assert.equal(await detail.getByText('第 2 名 · 共 2 种方法').count(), 0);
   assert.equal(await page.locator('.sa-pipe-item').count(), 1);
   await page.locator('.rs-project').filter({ hasText: '缺失值重建' }).click();
   await page.getByText('请回到主会话处理授权。').waitFor();
+});
+
+test('autonomous custom pipelines show explicit handoffs and pending permission without a resume button', async t => {
+  const state = researchFixture();
+  state.rp.research.tasks[0].status = 'waiting_user';
+  Object.assign(state.rp.pipelines[0], {
+    config: { task_id: 'a2', execution_mode: 'autonomous' }, artifacts: {}, current_stage_idx: 1, completed_stages: 1,
+    stages: ['复核', '修订', '审读'].map((title, i) => ({
+      title, status: i ? 'pending' : 'completed', checkpoint_after: i === 0,
+    })),
+  });
+  const page = await researchPage(t, state);
+  const detail = page.locator('#sa-pipeline-detail');
+  await detail.getByText('自主执行', { exact: true }).waitFor();
+  assert.equal(await detail.getByText('完成后交主 Agent').count(), 1);
+  await page.getByText('请回到主会话处理授权。').waitFor();
+  assert.doesNotMatch(await detail.innerText(), /无需手动确认/);
+  assert.equal(await detail.getByRole('button', { name: /启动|继续执行|确认检查点|重跑/ }).count(), 0);
+});
+
+test('built-in pipeline help explains silent waits, handoffs and reconnection without a local skill', async t => {
+  const state = researchFixture();
+  const page = await researchPage(t, state);
+  await page.locator('#rs-guide').click();
+  const help = page.locator('#modal .rs-guide');
+  assert.match(await help.innerText(), /无需另装 Skill/);
+  assert.match(await help.innerText(), /静默等待.*交接点.*逐阶段交接/);
+  await help.getByRole('button', { name: '知道了' }).click();
+  await page.locator('#sa-mcp-tab').click();
+  const guide = await page.locator('#sa-mcp-guide').innerText();
+  assert.match(guide, /无需另装 Skill/);
+  assert.match(guide, /pipeline_status\(wait=true\).*research_wait/);
+  assert.match(guide, /断线后回到原会话接续/);
 });
 
 test('only finished projects can be removed and recovered from project progress', async t => {

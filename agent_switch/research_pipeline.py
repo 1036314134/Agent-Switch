@@ -25,6 +25,7 @@ from .subagent_isolation import safe_file_token
 from .telemetry import utc_now
 
 
+EXECUTION_MODES = ("autonomous", "stage_by_stage")
 WRITING_MODES = ("serial", "parallel", "single_pass")
 WRITING_MODE_LABELS = {
     "serial": "串行逐章精写（单写作节点友好，上下文前后承接最稳）",
@@ -280,6 +281,15 @@ def _validated_verdict(text: str, tag_name: str, allowed: tuple[str, ...]) -> di
     if not all(isinstance(issue, str) and issue.strip() for issue in issues):
         return None
     return {"verdict": verdict, "blocking_issues": [issue.strip() for issue in issues]}
+
+
+def execution_mode(data: dict, *, stored: bool = False) -> str:
+    # Never expand an existing method run's authority when loading a pre-upgrade record.
+    legacy = stored and data.get("workflow") == method_paper.ID
+    mode = data.get("execution_mode", "stage_by_stage" if legacy else "autonomous")
+    if mode not in EXECUTION_MODES:
+        raise ValueError("execution_mode 仅支持 autonomous 或 stage_by_stage。")
+    return mode
 
 
 def normalize_node_order(value) -> list[str]:
@@ -547,6 +557,7 @@ class ResearchPipelineManager:
                                                    workflow=raw.get("workflow"), types=self.research.types())
                 order = normalize_node_order(raw.get("node_order", []))
                 options = method_paper.options(raw, stages)
+                mode = execution_mode(raw)
             except ValueError:
                 continue
             customs.append({
@@ -556,6 +567,7 @@ class ResearchPipelineManager:
                 "description": _clip(str(raw.get("description") or ""), 240),
                 "builtin": False,
                 "node_order": order,
+                "execution_mode": mode,
                 "default_writing_mode": raw.get("default_writing_mode") if raw.get("default_writing_mode") in WRITING_MODES else "serial",
                 "stages": stages,
                 "updated_at": raw.get("updated_at"),
@@ -599,6 +611,7 @@ class ResearchPipelineManager:
             "name": name,
             "description": desc,
             "builtin": False,
+            "execution_mode": execution_mode(data),
             "default_writing_mode": w_mode,
             "node_order": order,
             "stages": stages,
@@ -679,6 +692,9 @@ class ResearchPipelineManager:
         # Keep the dashboard independent of the last-40 detailed pipeline cache.
         query = """SELECT id, title, status, current_action, current_stage_idx, created_at, finished_at,
                    error_message, client_source, json_extract(config_json, '$.task_id') AS task_id,
+                   COALESCE(json_extract(config_json, '$.execution_mode'),
+                            CASE WHEN json_extract(config_json, '$.workflow') = 'method_paper'
+                                 THEN 'stage_by_stage' ELSE 'autonomous' END) AS execution_mode,
                    json_array_length(stages_json) AS stage_count,
                    json_extract(artifacts_json, '$.research.experiment_pending') AS experiment_pending
                    FROM pipelines WHERE json_valid(config_json) AND json_valid(stages_json)
@@ -758,7 +774,7 @@ class ResearchPipelineManager:
         if "stages" in data and (not isinstance(data["stages"], list) or not data["stages"]):
             raise ValueError("自定义流水线必须提供非空阶段列表。")
         if data.get("auto_continue"):
-            raise ValueError("本地自动推进已停用，请由主 Agent 逐次交接。")
+            raise ValueError("不支持 auto_continue，请在启动时使用 execution_mode 选择执行方式。")
         enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
         if not enabled_pool:
             raise ValueError("Subagent 调度池中尚无已启用的节点，请先勾选至少一个可用节点。")
@@ -792,6 +808,7 @@ class ResearchPipelineManager:
         if tpl and "workflow" in data and data["workflow"] != tpl.get("workflow"):
             raise ValueError("运行模式与所选模板不一致。")
         definition = {**tpl, **data}
+        mode = execution_mode(definition)
         stages_spec = normalize_pipeline_stages(raw_stages, default_w_mode, workflow=definition.get("workflow"),
                                                 types=self.research.types())
         order = normalize_node_order(data.get("node_order", tpl.get("node_order", [])))
@@ -888,6 +905,7 @@ class ResearchPipelineManager:
 
         config = {
             **options,
+            "execution_mode": mode,
             "node_order": order,
             "task_id": data.get("task_id"),
             "writing_mode": writing_mode,
@@ -972,6 +990,21 @@ class ResearchPipelineManager:
         worker.start()
         return pipe_obj
 
+    def _validate_pending_stages(self, pipe, start_idx):
+        """Recheck live policies and command permissions before a handoff or automatic transition."""
+        config, stages = pipe["config"], pipe["stages"]
+        enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
+        order = config.get("node_order") or []
+        pending = [stages[start_idx]] if config.get("start_mode") == "existing" else stages[start_idx:]
+        for stage in pending:
+            for step in stage["steps"]:
+                research_tasks.route(step, order, self.research.policy(step.get("task_type")))
+        _validate_routes(pending, order, {n["node_id"] for n in enabled_pool})
+        if config.get("workflow") == method_paper.ID:
+            method_paper.options(config, stages)
+            if not pipe["artifacts"]["research"].get("experiment_pending"):
+                method_paper.validate_command_nodes([stages[start_idx]], order, enabled_pool)
+
     def resume_pipeline(
         self,
         pipeline_id: str,
@@ -995,6 +1028,7 @@ class ResearchPipelineManager:
             raise ValueError("该流水线没有可执行的阶段。")
 
         config = dict(pipe["config"] or {})
+        config["execution_mode"] = execution_mode(config, stored=True)
         is_method = config.get("workflow") == method_paper.ID
         if is_method:
             if pipe["status"] not in ("awaiting_agent", "failed", "cancelled"):
@@ -1036,17 +1070,7 @@ class ResearchPipelineManager:
             if not (0 <= start_idx < len(stages)):
                 raise ValueError(f"起始阶段编号需在 0 至 {len(stages) - 1} 之间。")
 
-        enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
-        order = config.get("node_order") or []
-        pending = [stages[start_idx]] if config.get("start_mode") == "existing" else stages[start_idx:]
-        for stage in pending:
-            for step in stage["steps"]:
-                research_tasks.route(step, order, self.research.policy(step.get("task_type")))
-        _validate_routes(pending, order, {n["node_id"] for n in enabled_pool})
-        if is_method:
-            method_paper.options(config, stages)
-            if not state.get("experiment_pending"):
-                method_paper.validate_command_nodes([stages[start_idx]], order, enabled_pool)
+        self._validate_pending_stages(pipe, start_idx)
         note = str(steering_note or "").strip()
         if note:
             notes = list(config.get("steering_notes") or [])
@@ -1233,6 +1257,8 @@ class ResearchPipelineManager:
                 task = self.research.get(task_id)
                 if task["status"] == "cancelled":
                     raise PipelineCancelled()
+                if task["status"] != "lead":
+                    raise ValueError("科研任务已暂停或结束，不能继续派工。")
                 project = self.research.data["projects"][task["project_id"]]
                 notes = [self.research.data["preferences"], project.get("conventions"), project.get("experiment_protocol"),
                          task.get("resources"), task.get("focus"), self.research.purpose(task_type), policy.get("instructions")]
@@ -2660,7 +2686,21 @@ class ResearchPipelineManager:
             self._save_pipeline_state(pid, stages_json=pipe["stages"], artifacts_json=artifacts,
                                       current_action=state["phase"])
 
+    def _requires_handoff(self, cfg):
+        if execution_mode(cfg, stored=True) == "stage_by_stage":
+            return True
+        task_id = cfg.get("task_id")
+        return bool(task_id and self.research.get(task_id)["status"] == "waiting_user")
+
     def _run_method_paper(self, pipe, idx, cancel_ev):
+        # A single worker retains ownership until a real handoff, interruption or completion.
+        while True:
+            idx = self._run_method_stage(pipe, idx, cancel_ev)
+            if idx is None:
+                return
+            self._validate_pending_stages(pipe, idx)
+
+    def _run_method_stage(self, pipe, idx, cancel_ev) -> int | None:
         pid, cfg, stages = pipe["id"], pipe["config"], pipe["stages"]
         artifacts = pipe["artifacts"]
         state = artifacts["research"]
@@ -2708,7 +2748,7 @@ class ResearchPipelineManager:
                 status = "failed"
                 action = state["phase"] = f"已达到 {count} 轮{label}上限"
                 error = f"{action}，保留已有成果，未定稿。调整预算后可另行启动。"
-        if status == "running":
+        if status == "running" and self._requires_handoff(cfg):
             state["handoff_id"] = uuid.uuid4().hex
             status = "awaiting_agent"
             action = f"等待主 Agent 派发第 {idx + 1} 阶段 · {state['phase']}"
@@ -2727,6 +2767,7 @@ class ResearchPipelineManager:
                                   finished_at=utc_now() if done or error else None)
         if done:
             self._notify_complete(pipe)
+        return idx if status == "running" else None
 
     def _notify_complete(self, pipe):
         if self.subagents.get_settings().get("notify_on_complete") and callable(self.subagents._on_notify):
@@ -2841,7 +2882,7 @@ class ResearchPipelineManager:
                 )
 
                 # Old unbound records keep their stored status. New handoffs belong to the lead.
-                if stage.get("checkpoint_after") and idx + 1 < len(stages):
+                if idx + 1 < len(stages) and (stage.get("checkpoint_after") or self._requires_handoff(pipe["config"])):
                     managed = pipe["config"].get("task_id")
                     if managed:
                         artifacts["handoff_id"] = uuid.uuid4().hex

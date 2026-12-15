@@ -76,11 +76,8 @@ try {
 
     Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $bundle 'README.md')
     Copy-Item -LiteralPath (Join-Path $projectRoot 'requirements-desktop.txt') -Destination (Join-Path $bundle 'requirements-desktop.txt')
-    $skillSource = Assert-WorkspacePath (Join-Path $projectRoot 'agent_switch\skills\research-iteration')
-    $skillTarget = Assert-WorkspacePath (Join-Path $bundle 'skills\research-iteration')
-    New-Item -ItemType Directory -Path (Join-Path $skillTarget 'agents') -Force | Out-Null
-    foreach ($entry in @('SKILL.md', 'agents\openai.yaml')) {
-        Copy-Item -LiteralPath (Assert-WorkspacePath (Join-Path $skillSource $entry)) -Destination (Join-Path $skillTarget $entry)
+    if (-not (Test-Path -LiteralPath (Join-Path $bundle '_internal\agent_switch\research_guide.md') -PathType Leaf)) {
+        throw 'Missing embedded MCP research guide.'
     }
     $bundleDocs = Assert-WorkspacePath (Join-Path $bundle 'docs')
     New-Item -ItemType Directory -Path $bundleDocs -Force | Out-Null

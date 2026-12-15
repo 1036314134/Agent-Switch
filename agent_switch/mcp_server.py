@@ -15,7 +15,7 @@ import uuid
 
 import tomlkit
 
-from . import __version__, research_tasks
+from . import __version__, research_pipeline, research_tasks
 from .codex_cli_shim import default_cli_seed_config, sync_shared_codex_assets
 from .storage import atomic_write, decode_snapshot, file_snapshot
 from .subagents import DEFAULT_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, TASK_CATEGORIES
@@ -32,6 +32,22 @@ DEVIN_SAFE_WAIT_SEC = 45
 SPAWN_DEDUP_TTL_SEC = 900.0
 SPAWN_DEDUP_RECENT_WINDOW_SEC = 30.0
 MCP_SSE_HEARTBEAT_SEC = 10.0
+# Leave time for the response to reach Codex before its transport timeout.
+PIPELINE_WAIT_SECONDS = CODEX_MCP_TOOL_TIMEOUT_SEC - 60
+SILENT_WAIT = (
+    "After dispatch keep wait=true and suspend the lead AND the outer tool call. "
+    "Use long blocking waits, including the host's yield_time_ms. Do not poll, "
+    "run parallel lead work or send periodic updates. On timeout continue with the same ID."
+)
+
+
+def _blocking_wait(name: str, args: dict) -> bool:
+    if name in ("subagent_wait", "research_wait"):
+        return True
+    if name == "pipeline_status" and not args.get("pipeline_id"):
+        return False
+    return (name in ("subagent_spawn", "subagent_spawn_batch", "pipeline_run", "pipeline_resume", "pipeline_status")
+            and args.get("wait", True))
 
 
 def _default_devin_home() -> Path:
@@ -43,6 +59,22 @@ def _default_devin_home() -> Path:
 
 
 def _mcp_tools(subagents=None) -> list[dict]:
+    execution = {
+        "type": "string", "enum": list(research_pipeline.EXECUTION_MODES),
+        "description": (
+            "Inherit the template when omitted. New workflows default to autonomous. "
+            "Run all authorized stages until completion, interruption or an explicit checkpoint. "
+            "Use stage_by_stage only for a lead decision after each stage."
+        ),
+    }
+    wait = {
+        "type": "boolean", "default": True,
+        "description": "Keep true. Use false only for an explicitly requested snapshot or parallel dispatch followed by research_wait.",
+    }
+    wait_timeout = {
+        "type": "integer", "minimum": 1, "maximum": 3600,
+        "description": f"Blocking wait only. Default {PIPELINE_WAIT_SECONDS}s, capped by client. Timeout does not stop work.",
+    }
     node_order = {
         "type": "array", "items": {"type": "string"}, "uniqueItems": True,
         "description": (
@@ -152,7 +184,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
         else ""
     )
     return [
-        research_tool("research_guide", "Read the built-in research-iteration skill before autonomous paper work. Only the lead agent may dispatch.", {}),
+        research_tool("research_guide", "Read Agent Switch's built-in pipeline instructions before paper work. No external skill required. Only the lead agent may dispatch.", {}),
         research_tool("research_status", "Recover the project's defaults and tasks by exact paper workspace, or get one task's history, issues, versions and pipeline IDs. Check before opening.", {
             "workspace_dir": text, "task_id": text,
         }),
@@ -166,8 +198,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
         research_tool("research_update", "Lead: report meaningful changes, update constraints, record a verified revision or close the overall task. waiting_user is for actual user authorization only. Completing needs summary and no pending pipelines.", {
             **lead, **progress, "pipeline_id": text, "status": {"type": "string", "enum": ["lead", "waiting_user", "completed", "cancelled"]},
         }, lead),
-        research_tool("research_wait", "Wait silently for ANY listed pipeline to hand off, finish or fail, or for the deadline. Remove handled IDs. If expired, set drain=true to wait for the last in-flight work.", {
-            **lead, "pipeline_ids": {**strings, "minItems": 1}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        research_tool("research_wait", "Suspend until ANY pipeline hands off, finishes, stops or reaches the deadline. Remove handled IDs. If expired, use drain=true for in-flight work. Keep the outer call blocked too.", {
+            **lead, "pipeline_ids": {**strings, "minItems": 1}, "timeout_seconds": wait_timeout,
             "drain": {"type": "boolean"},
         }, (*lead, "pipeline_ids")),
         {
@@ -196,9 +228,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "Routing is SUITABILITY-FIRST, THEN SITE-PRIORITY: evaluate which domains suit this task, set `task_category` "
                 "(and `exclude_domains` if a site's custom rules forbid the task), and leave `node_id` and `model` omitted "
                 "by default. Mount `skills` ONLY when needed (uses official CLI skill directory discovery). "
-                "ZERO-TOKEN SILENT WAIT & AUTO-RESUME: NEVER poll `subagent_status` in a loop. Keep `wait=true` (blocks silently "
-                "with 0 main-agent token cost and SSE keepalive until finished, then resumes your turn immediately), OR dispatch "
-                "multiple tasks with `wait=false` and call `subagent_wait(wait_all_active=true)` ONCE to block until ALL subagents complete. "
+                f"{SILENT_WAIT} For independent concurrent tasks, dispatch together then block on subagent_wait(run_ids=[...]). "
                 "Output isolation is configurable: set `output_isolation=false` when you want full prose/analysis returned directly "
                 "rather than a 240-char code-change summary (domains configured for native pass-through automatically omit the "
                 "`<DELIVERY_SUMMARY_JSON>` prompt suffix while still archiving raw output locally)."
@@ -221,7 +251,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "permission_mode": permission,
                     "workspace_dir": {"type": "string", "description": "Absolute path to the workspace. Required for workspace_write and optional for full_access."},
                     "parent_run_id": {"type": "string", "description": "Optional parent run_id to nest this subagent in the monitor tree."},
-                    "wait": {"type": "boolean", "description": "If true (default), silently wait at 0 token cost until completion and return result immediately. Set false ONLY when dispatching multiple tasks before a single subagent_wait barrier."},
+                    "wait": {"type": "boolean", "default": True, "description": "Suspend until completion. Set false only for concurrent tasks followed by subagent_wait."},
                     "timeout_seconds": {"type": "integer", "description": "Per-step execution timeout in seconds (15-3600, default 600)."},
                     "allow_failover": {"type": "boolean", "description": "Switch to the next healthy compliant site if the chosen site's model fails (default true for background CLI modes)."},
                     "output_isolation": {"type": "boolean", "description": "Summarize outputs and quarantine logs locally. This does not isolate workspace edits. Set false to return the full response."},
@@ -242,8 +272,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "(do NOT duplicate-dispatch to sites that forbid concurrency). "
                 "Parallel execution is best for `research` (read-only analysis) or disjoint `workspace_dir`s; mutating tasks "
                 "targeting the same `workspace_dir` automatically serialize to protect Git working tree integrity. "
-                "Keep `wait=true` (default) to silently wait at 0 main-agent token cost until ALL tasks in the batch finish, "
-                "then resume your turn automatically with all results."
+                f"Wait for all results. {SILENT_WAIT}"
             ),
             "inputSchema": {
                 "type": "object",
@@ -291,7 +320,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
             "description": (
                 "Inspect one-shot status/summary of one run (run_id), a list (run_ids), or a task tree (root_id). "
                 "DO NOT call this tool repeatedly in a polling loop to wait for running tasks — use `subagent_wait` instead "
-                "so the main agent waits silently at 0 token cost until all subagents complete."
+                "so the main agent waits silently until all subagents complete."
             ),
             "inputSchema": {
                 "type": "object",
@@ -309,9 +338,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "subagent_wait",
             "description": (
-                "Zero-token all-done barrier: silently suspend until ALL specified `run_ids` (or ALL currently active subagents "
-                "when `wait_all_active=true` / `run_ids` omitted) finish executing, then return all results at once so the main "
-                "agent immediately resumes downstream work."
+                "Silently suspend until ALL specified run_ids finish. Omit run_ids to wait for all active subagents. "
+                "Keep the outer call blocked too. On timeout wait again on the same IDs."
             ),
             "inputSchema": {
                 "type": "object",
@@ -351,6 +379,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Optional template ID when updating a custom template."},
+                    "execution_mode": execution,
                     **method_options,
                     "name": {"type": "string", "description": "Template display name."},
                     "node_order": node_order,
@@ -364,14 +393,13 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "pipeline_run",
             "description": (
-                "Lead only after research_open. Prefer task_type + topic for focused work. Omit nodes to inherit policies. "
+                "Lead only after research_open. Group known steps into one autonomous pipeline. Use task_type for one focused job. Omit nodes to inherit policies. "
                 "For custom stages use steps with module_id and optional task_type on custom_task. checkpoint_after returns to you. "
                 "Without task_type or stages, launch method_paper for new research or take over an existing .tex/.md manuscript. "
                 "For takeover set start_mode=existing, supply manuscript_filename and choose takeover_scopes. "
                 "Read the original first, reuse existing assets, skip unrequested experiments and revise the original in place. "
-                "For method_paper, you are the lead. Keep wait=true. On awaiting_agent inspect last_result and dispatch "
-                "the proposed next stage via pipeline_resume with handoff_id and steering_note, without waiting for a human. "
-                "If still running, use pipeline_status(wait=true). New papers require first overall on validation. "
+                f"{SILENT_WAIT} If still running use pipeline_status(wait=true). Only on awaiting_agent inspect the output "
+                "and use pipeline_resume with handoff_id and steering_note. New papers require first overall on validation. "
                 "Focused supplementary experiments are assessed against the registered objective and measured evidence. "
                 "Only explicitly authorized method runs may set git_commit=true. A completed pipeline is not a completed research task."
             ),
@@ -380,6 +408,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                 "properties": {
                     "detail": detail,
                     "title": {"type": "string", "description": "Optional pipeline run title."},
+                    "execution_mode": execution,
                     "task_type": {"type": "string",
                                   "description": "One short assignment. Use an ID from research_guide.types or research_status.types, including user-defined types. Use writing for drafting and substantial rewriting, polish for language-only edits preserving meaning."},
                     "permission_mode": permission,
@@ -417,29 +446,27 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "figure_style": {"type": "string", "description": "Optional visual figure style specification for M6."},
                     "sections": {"type": "array", "items": {"type": "string"}, "description": "Optional custom chapter titles in drafting order."},
                     "step_timeout_seconds": {"type": "integer", "description": "Per-subtask timeout in seconds (30-3600, default 900)."},
-                    "wait": {"type": "boolean", "description": "Wait silently until pipeline finishes or pauses at a checkpoint (default true)."},
-                    "timeout_seconds": {"type": "integer", "description": "Wait timeout in seconds (default 1800, max 3600)."},
+                    "wait": wait, "timeout_seconds": wait_timeout,
                 },
                 "required": [*lead, "topic"],
             },
         },
         {
             "name": "pipeline_status",
-            "description": "Inspect one or recent pipelines. Set wait=true with pipeline_id to suspend until the next handoff or completion. On awaiting_agent continue with pipeline_resume.",
+            "description": "With pipeline_id, block by default until a handoff, completion, interruption or deadline. Do not poll. For a requested snapshot use wait=false. Omit pipeline_id to list pipelines.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "detail": detail,
                     "pipeline_id": {"type": "string", "description": "Pipeline ID to inspect or wait on."},
-                    "wait": {"type": "boolean", "description": "If true and pipeline is active, silently wait until completion/checkpoint (default false)."},
-                    "timeout_seconds": {"type": "integer", "description": "Silent wait timeout in seconds when wait=true."},
+                    "wait": wait, "timeout_seconds": wait_timeout,
                 },
                 "required": [],
             },
         },
         {
             "name": "pipeline_resume",
-            "description": "Dispatch the next stage using the latest handoff_id and your steering_note. Keep wait=true, repeat on awaiting_agent. Method papers resume at the current stage only. Custom linear workflows may also restart from a chosen stage.",
+            "description": "Resume a handoff with the latest handoff_id and steering_note. Only retry after reviewing the interruption. Never resume a user stop. Method papers resume at the current stage only. " + SILENT_WAIT,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -450,8 +477,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "from_stage": {"type": "integer", "description": "Optional 0-based stage index to restart from."},
                     "steering_note": {"type": "string", "description": "Optional author feedback or adjustment instructions for downstream stages."},
                     "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Optional override for M5 writing mode on remaining stages."},
-                    "wait": {"type": "boolean", "description": "Wait silently until completion or next checkpoint (default true)."},
-                    "timeout_seconds": {"type": "integer", "description": "Wait timeout in seconds (default 1800)."},
+                    "wait": wait, "timeout_seconds": wait_timeout,
                 },
                 "required": [*lead, "pipeline_id"],
             },
@@ -1040,16 +1066,33 @@ class SubagentMCP:
         if detail:
             out.update(pipe)
         out["task_id"] = pipe["config"].get("task_id")
+        out["execution_mode"] = research_pipeline.execution_mode(pipe["config"], stored=True)
         out["all_done"] = not active and pipe["status"] not in research_tasks.HANDOFF
         if pipe["status"] in research_tasks.HANDOFF and pipe["config"].get("workflow") != "method_paper":
             out["handoff_id"] = pipe["artifacts"].get("handoff_id")
             out["next_stage"] = pipe["stages"][pipe["current_stage_idx"]]["title"]
-            out["resume_hint"] = "Lead: review the previous output, then pipeline_resume with task_id, lead_key, pipeline_id and handoff_id."
+            out["resume_hint"] = "Lead: verify the previous output and permissions before pipeline_resume with task_id, lead_key, pipeline_id, handoff_id and wait=true."
         if out["all_done"] and out["task_id"]:
             out["next"] = "Verify the outcome and remaining issues. Reassess the goal and deadline; use research_update to report or close."
         if active:
-            out["resume_hint"] = f"Still running. Continue silent waiting via pipeline_status(pipeline_id='{pid}', wait=true)."
+            out["resume_hint"] = (f"Block on pipeline_status(pipeline_id='{pid}', wait=true) or research_wait for several IDs. "
+                                  "Keep the outer tool blocked. Do not poll, start other work or redispatch.")
         return out
+
+    def _pipeline_result(self, pipe, args, wait_seconds, *, drain=False):
+        reason = None
+        if wait_seconds:
+            pipe, reason = self.subagents.pipelines.research.wait_one(pipe, wait_seconds, drain=drain)
+        result = self._pipeline_reply(pipe, detail=args.get("detail"))
+        if reason and pipe["status"] in research_tasks.BUSY:
+            result["wait_reason"] = reason
+            result["timed_out"] = reason == "timeout"
+            if reason == "deadline":
+                result["resume_hint"] = ("Deadline reached. Do not start or retry. Wait for in-flight work with "
+                                         f"research_wait(pipeline_ids=['{pipe['id']}'], drain=true) and the lead credentials.")
+            elif reason != "timeout":
+                result["resume_hint"] = "Stop dispatching. Check the task state and respect any stop or pending authorization."
+        return result
 
     def _dispatch_tool(self, name: str, args: dict, client_source: str) -> tuple[dict, bool]:
         args = args if isinstance(args, dict) else {}
@@ -1277,9 +1320,20 @@ class SubagentMCP:
                 return _compact_run(run, include_result=False), False
 
             if name == "research_guide":
-                path = Path(__file__).resolve().parent / "skills" / "research-iteration" / "SKILL.md"
+                # Keep the original response field for clients that already read it.
+                path = Path(__file__).with_name("research_guide.md")
                 return {"skill": path.read_text(encoding="utf-8"),
                         "types": self.subagents.pipelines.research.type_list()}, False
+
+            wait_seconds = None
+            if name in ("pipeline_run", "pipeline_status", "pipeline_resume", "research_wait"):
+                if "wait" in args and type(args["wait"]) is not bool:
+                    raise ValueError("wait 必须为布尔值。")
+                if _blocking_wait(name, args):
+                    seconds = args.get("timeout_seconds", PIPELINE_WAIT_SECONDS)
+                    if type(seconds) is not int or not 1 <= seconds <= 3600:
+                        raise ValueError("等待时长 timeout_seconds 必须是 1 至 3600 的整数。")
+                    wait_seconds = self._effective_wait_seconds(client_source, min(seconds, PIPELINE_WAIT_SECONDS))
 
             if name.startswith("research_"):
                 tasks = self.subagents.pipelines.research
@@ -1290,16 +1344,22 @@ class SubagentMCP:
                 if name == "research_status":
                     return tasks.status(args), False
                 if name == "research_wait":
-                    seconds = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
-                    ready, task, timeout = tasks.wait(args, client_source, seconds)
+                    ready, task, timeout = tasks.wait(args, client_source, wait_seconds)
                     events = []
                     for pipe in ready:
                         result = self._pipeline_reply(pipe)
-                        event = {k: result[k] for k in ("id", "status", "current_action", "handoff_id", "next_stage",
+                        event = {k: result[k] for k in ("id", "status", "execution_mode", "current_action", "handoff_id", "next_stage",
                                                         "error_message", "all_done", "last_result") if k in result}
                         event["pipeline_dir"] = pipe["artifacts"].get("pipeline_dir")
                         events.append(event)
-                    return {"task": task, "events": events, "timed_out": timeout}, False
+                    reply = {"task": task, "events": events, "timed_out": timeout}
+                    if task["status"] != "lead":
+                        reply["resume_hint"] = "Respect the current task status. Do not start or retry work."
+                    elif task["expired"] and not args.get("drain"):
+                        reply["resume_hint"] = "No new runs or retries. Wait for remaining IDs via research_wait(drain=true)."
+                    elif timeout:
+                        reply["resume_hint"] = "Continue blocking on research_wait with the same pending IDs. Do not redispatch."
+                    return reply, False
 
             if name == "pipeline_list":
                 listing = self.subagents.pipelines.snapshot()
@@ -1313,7 +1373,6 @@ class SubagentMCP:
                 return {"template": res["template"], "message": res["message"]}, False
 
             if name == "pipeline_run":
-                wait = args.get("wait", True)
                 pm = self.subagents.pipelines
                 with pm.research.dispatch(args, client_source) as (task, project):
                     request = pm.research.prepare(args, task, project)
@@ -1321,40 +1380,32 @@ class SubagentMCP:
                         client_source, name, args,
                         lambda: [pm.start_pipeline(request, client_source=client_source)],
                     )
-                pipe = created[0]
-                if wait:
-                    wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
-                    pipe = self.subagents.pipelines.wait_pipeline(pipe["id"], timeout_seconds=wait_sec)
-                return self._pipeline_reply(pipe, detail=args.get("detail")), pipe["status"] == "failed"
+                result = self._pipeline_result(created[0], args, wait_seconds)
+                return result, result["status"] == "failed"
 
             if name == "pipeline_status":
                 pid = str(args.get("pipeline_id") or "").strip()
                 if pid:
-                    if args.get("wait", False):
-                        wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
-                        pipe = self.subagents.pipelines.wait_pipeline(pid, timeout_seconds=wait_sec)
-                    else:
-                        pipe = self.subagents.pipelines.get_pipeline(pid)
-                    return self._pipeline_reply(pipe, detail=args.get("detail")), False
+                    pipe = self.subagents.pipelines.get_pipeline(pid)
+                    return self._pipeline_result(pipe, args, wait_seconds), False
                 pipes = self.subagents.pipelines.summaries()
                 active = [p for p in pipes if p["status"] in (*research_tasks.BUSY, *research_tasks.HANDOFF)]
                 return {"active_count": len(active), "pipelines": active + [p for p in pipes[:20] if p not in active]}, False
 
             if name == "pipeline_resume":
                 pid = str(args.get("pipeline_id") or "").strip()
-                wait = args.get("wait", True)
                 pm = self.subagents.pipelines
-                with pm.research.dispatch(args, client_source, pipe=pm.get_pipeline(pid)):
+                with pm.research.dispatch(args, client_source, pipe=pm.get_pipeline(pid)) as (task, _):
+                    # A normal handoff may finish after the cutoff. The lead already knows it expired.
+                    drain = research_tasks.remaining(task) <= 0
                     pipe = pm.resume_pipeline(
                         pid, from_stage=args.get("from_stage"),
                         steering_note=str(args.get("steering_note") or ""),
                         writing_mode=args.get("writing_mode"), handoff_id=args.get("handoff_id"),
                         client_source=client_source,
                     )
-                if wait:
-                    wait_sec = self._effective_wait_seconds(client_source, args.get("timeout_seconds") or DEFAULT_WAIT_TIMEOUT_SECONDS)
-                    pipe = self.subagents.pipelines.wait_pipeline(pid, timeout_seconds=wait_sec)
-                return self._pipeline_reply(pipe, detail=args.get("detail")), pipe["status"] == "failed"
+                result = self._pipeline_result(pipe, args, wait_seconds, drain=drain)
+                return result, result["status"] == "failed"
 
             if name == "pipeline_cancel":
                 pm = self.subagents.pipelines
@@ -1465,9 +1516,9 @@ class SubagentMCP:
                     "protocolVersion": client_proto if client_proto in ("2024-11-05", "2025-03-26", "2025-06-18") else MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "agent-switch-subagents", "version": __version__},
-                    "instructions": ("For ongoing paper iteration consult research_guide and research_status first. "
-                                     "Only the lead agent may open a research task and dispatch pipelines. "
-                                     "Never start work for a request to discuss or review a plan."),
+                    "instructions": ("For paper iteration read research_guide and research_status first. No external skill required. "
+                                     "Only the lead may open a task, dispatch, resume or retry. Never launch on a discussion request. "
+                                     "Group authorized steps into one autonomous pipeline. " + SILENT_WAIT),
                 },
             })
             return
@@ -1486,11 +1537,7 @@ class SubagentMCP:
             accept_hdr = (handler.headers.get("Accept") or "").lower()
             meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
             progress_token = meta.get("progressToken")
-            is_blocking_wait = (
-                tool_name in ("subagent_wait", "research_wait")
-                or (tool_name in ("subagent_spawn", "subagent_spawn_batch", "pipeline_run", "pipeline_resume") and tool_args.get("wait", True))
-                or (tool_name == "pipeline_status" and bool(tool_args.get("wait", False)))
-            )
+            is_blocking_wait = _blocking_wait(tool_name, tool_args)
             client_source = self._detect_client(handler)
             use_sse = (
                 is_blocking_wait

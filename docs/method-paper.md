@@ -1,6 +1,6 @@
 # 方法论文自主科研
 
-在 Codex、Antigravity 或 Devin 中与主 Agent 确定研究方向、可用资产、评价口径和资源上限。随后由主 Agent 阅读每项结果，给下一个子任务补充要求。Agent Switch 负责派发、等待、核对实验排名和保存进度。正常推进时无需人工逐步确认。
+在 Codex、Antigravity 或 Devin 中与主 Agent 确定研究方向、可用资产、评价口径和资源上限。默认由 Agent Switch 根据每一步的结果和核验条件推进后续阶段，主 Agent 保持在线并静默等待整条流水线。需要每步复核时，可在模板中选择「逐阶段交接」。
 
 ## 从零开始
 
@@ -65,6 +65,7 @@
   "task_id": "<本次任务编号>",
   "lead_key": "<本次主控凭据>",
   "template_id": "method_paper",
+  "execution_mode": "autonomous",
   "start_mode": "existing",
   "topic": "仅精修第 3 节并重绘图 2，保留数据和方法定义，不启动实验。",
   "takeover_scopes": ["text", "figures"],
@@ -78,6 +79,8 @@
 ## 交接与恢复
 
 在「Subagent 调度 → 节点池」启用必要节点。在「科研流水线 → 流程模板」编辑「方法论文自主科研」，设置各阶段的节点顺序、模型和补充要求。模板可复制。后续派工仍要符合「节点策略」的当前限制。
+
+省略 `execution_mode` 时沿用模板。传入 `autonomous` 或 `stage_by_stage` 仅对本次运行生效。自主执行保留验证集排名、原稿保护、审稿回路和实验轮数上限。收到截止事件后用 `research_wait(drain=true, ...)` 等在途流水线收尾。需要新增授权时先停止派发，核对用户答复后再接续。
 
 | 返回状态 | 主 Agent 的操作 |
 | --- | --- |

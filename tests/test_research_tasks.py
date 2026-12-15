@@ -100,7 +100,13 @@ class ResearchTaskTests(unittest.TestCase):
         for tool in ("pipeline_run", "pipeline_resume", "pipeline_cancel", "research_update", "research_wait"):
             self.assertTrue({"task_id", "lead_key"}.issubset(tools[tool]["required"]))
             self.assertNotIn("auto_continue", tools[tool]["properties"])
-        self.assertIn("research_open", self.call("research_guide")["skill"])
+        for name in ("pipeline_run", "pipeline_save_template"):
+            self.assertEqual(tools[name]["properties"]["execution_mode"]["enum"], ["autonomous", "stage_by_stage"])
+        for name in ("pipeline_run", "pipeline_resume", "pipeline_status"):
+            self.assertTrue(tools[name]["properties"]["wait"]["default"])
+        guide = self.call("research_guide")["skill"]
+        for term in ("research_open", "autonomous", "stage_by_stage", "yield_time_ms", "research_wait", "wait=true"):
+            self.assertIn(term, guide)
         self.assertNotIn("enum", tools["pipeline_run"]["properties"]["task_type"])
         self.assertIn("polish", {t["id"] for t in self.call("research_guide")["types"]})
 
@@ -205,6 +211,30 @@ class ResearchTaskTests(unittest.TestCase):
         self.assertEqual(full["stages"][1]["steps"][0]["permission_mode"], "workspace_write")
         self.assertEqual(pipe["next_stage"], "Write")
         self.assertEqual(full["handoff_id"], pipe["handoff_id"])
+
+    def test_linear_template_can_pause_at_every_stage_or_run_continuously(self):
+        template = {"name": "Review steps", "execution_mode": "stage_by_stage", "stages": [
+            {"module_id": "custom_task", "title": title, "task_type": task_type}
+            for title, task_type in (("Audit", "audit"), ("Read", "review"), ("Check", "review"))]}
+        self.call("pipeline_save_template", {**template, "execution_mode": "invalid"}, fails=True)
+        saved = self.call("pipeline_save_template", template)["template"]
+        request = {**self.lead, "template_id": saved["id"], "topic": "Verify evidence"}
+        pipe = self.call("pipeline_run", request)
+        seen = set()
+        for number in (1, 2):
+            self.assertEqual(pipe["status"], "awaiting_agent")
+            self.assertEqual(len(self.calls), number)
+            self.assertNotIn(pipe["handoff_id"], seen)
+            seen.add(pipe["handoff_id"])
+            pipe = self.call("pipeline_resume", {**self.lead, "pipeline_id": pipe["id"],
+                                                 "handoff_id": pipe["handoff_id"]})
+        self.assertEqual(pipe["status"], "completed")
+        self.assertEqual(len(self.calls), 3)
+        done = self.call("pipeline_run", {**request, "execution_mode": "autonomous", "detail": True})
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["config"]["execution_mode"], "autonomous")
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(self.pm.get_template(saved["id"])["execution_mode"], "stage_by_stage")
 
     def test_previous_handoffs_survive_more_than_forty_runs(self):
         first = self.checkpoint()
@@ -483,7 +513,8 @@ class ResearchTaskTests(unittest.TestCase):
         resume = {**self.lead, "pipeline_id": pipe["id"], "handoff_id": pipe["handoff_id"]}
         self.call("pipeline_resume", {**resume, "from_stage": 0}, fails=True)
         self.assertTrue(self.check()["task"]["expired"])
-        self.call("pipeline_resume", resume)
+        done = self.call("pipeline_resume", resume)
+        self.assertEqual(done["status"], "completed")
         self.call("pipeline_resume", {**self.lead, "pipeline_id": pipe["id"]}, fails=True)
         self.assertEqual(len(self.calls), 2)
 
@@ -495,6 +526,62 @@ class ResearchTaskTests(unittest.TestCase):
         for invalid in ("明天25点", "今天5:61", "2030-01-01", "未来某天"):
             with self.assertRaises(ValueError):
                 parse_deadline(invalid, now)
+
+    def test_wait_timeout_uses_same_pipeline_and_snapshot_is_explicit(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def block(**kwargs):
+            gate.wait(15)
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = block
+        self.start("invalid timeout", timeout_seconds=-1, fails=True)
+        self.start("invalid wait", wait="false", fails=True)
+        self.assertEqual(self.check()["pipelines"], [])
+        result = self.start("slow", timeout_seconds=1)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["wait_reason"], "timeout")
+        self.assertEqual(result["execution_mode"], "autonomous")
+        pid = result["id"]
+        self.assertIn(pid, result["resume_hint"])
+        with patch.object(self.pm.research, "wait_one", wraps=self.pm.research.wait_one) as block_wait:
+            snap = self.call("pipeline_status", {"pipeline_id": pid, "wait": False})
+            self.assertFalse(snap["all_done"])
+            block_wait.assert_not_called()
+            gate.set()
+            done = self.call("pipeline_status", {"pipeline_id": pid})
+            block_wait.assert_called_once()
+            self.assertEqual(done["status"], "completed")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.check()["pipelines"]), 1)
+
+    def test_single_wait_reacts_to_live_deadline_then_drains(self):
+        gate = threading.Event()
+        entered = threading.Event()
+        self.addCleanup(gate.set)
+
+        def block(**kwargs):
+            entered.set()
+            gate.wait(15)
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = block
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(self.start, "deadline")
+            try:
+                self.assertTrue(entered.wait(8))
+                self.assertFalse(pending.done())
+                self.call("research_update", {**self.lead, "deadline": "2001-01-01T03:00:00+08:00"})
+                result = pending.result(timeout=5)
+                self.assertEqual(result["wait_reason"], "deadline")
+                self.assertFalse(result["timed_out"])
+                self.assertIn("drain=true", result["resume_hint"])
+            finally:
+                gate.set()
+        drained = self.call("research_wait", {**self.lead, "pipeline_ids": [result["id"]], "drain": True})
+        self.assertEqual(drained["events"][0]["status"], "completed")
+        self.assertEqual(len(self.calls), 1)
 
     def test_wait_any_can_drain_and_wakes_on_deadline(self):
         gate = threading.Event()

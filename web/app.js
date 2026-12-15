@@ -1854,6 +1854,7 @@
     parallel: "并发撰稿",
     single_pass: "整稿连贯",
   };
+  const saExecutionModes = { autonomous: "自主执行", stage_by_stage: "逐阶段交接" };
   const saPipelineStatusMeta = {
     pending: ["等待启动", "neutral"],
     running: ["正在运行", "purple"],
@@ -2766,10 +2767,11 @@
     ];
     guide.replaceChildren(
       el("h3", "", "在 Codex / Devin / Antigravity 中如何调度子任务与科研流水线"),
-      el("p", "", "在主会话说“用 Agent Switch 持续迭代当前论文”。主 Agent 读取 research_guide、核对 research_status，再用 research_open 登记目标，按需调用 pipeline_run。"),
+      el("p", "", "接入 MCP 后无需另装 Skill。在主会话说“用 Agent Switch 持续迭代当前论文”。主 Agent 读取 research_guide、核对 research_status，再用 research_open 登记目标，按需调用 pipeline_run。"),
       el("p", "", "接手已有论文时，在 pipeline_run 中设置 start_mode 为 existing，manuscript_filename 填写主稿相对路径。takeover_scopes 可单选 auto，或组合 text、figures、experiments 和 review。"),
       append(el("div", "sa-mcp-tools"), ...toolTags.map((t) => tag(t, t.startsWith("pipeline_") ? "good" : "purple"))),
-      el("p", "", "主 Agent 使用 wait=true 静默等待。收到 awaiting_agent 后，主 Agent 核对结果，带上任务凭据、pipeline_id、handoff_id 和后续要求调用 pipeline_resume。等待超时时可用 pipeline_status 继续等待。请保持客户端与 Agent Switch 连接，断开的会话需要重新接入。"),
+      el("p", "", "默认自主执行。主 Agent 派工后用 wait=true 静默等待整条流水线完成、中断或到达交接点。等待超时后，对原流水线调用 pipeline_status(wait=true) 续等。多条流水线用 research_wait 等待任一条返回。"),
+      el("p", "", "收到 awaiting_agent 后，主 Agent 核对结果，带上任务凭据、pipeline_id、handoff_id 和后续要求调用 pipeline_resume。请保持客户端与 Agent Switch 连接，断线后回到原会话接续。"),
     );
   }
 
@@ -3800,10 +3802,11 @@
   function researchGuide() {
     const content = el("div", "rs-guide");
     for (const [title, body] of [
-      ["1　连接主 Agent", "在「客户端接入」连接 Codex、Antigravity 或 Devin。升级后重新连接 MCP，让客户端获取新工具。"],
+      ["1　连接主 Agent", "在「客户端接入」连接 Codex、Antigravity 或 Devin。MCP 已内置科研指南，无需另装 Skill。升级后请重新连接 MCP。"],
       ["2　选择可用节点", "先在节点池启用账号，再在「节点策略」设置各类任务的候选节点和顺序。未限定时使用节点池策略。"],
       ["3　在主会话说明目标", "例如“用 Agent Switch 持续迭代当前论文，目标 TII，仅用 CPU，明早 5 点收尾”。主 Agent 自行判断是否派工，短任务也能使用节点策略。"],
-      ["4　随时在对话中调整", "主 Agent 可直接工作，或等待子代理交回结果。待主 Agent 决策时无需操作。只有“等待用户授权”需要你回到原会话处理。"],
+      ["4　选择交接方式", "默认自主执行。主 Agent 派工后静默等待，Agent Switch 连续推进各阶段，直到流水线完成、中断、需要授权或到达指定交接点。若每个阶段都需要主 Agent 复核，在「流程模板」选择「逐阶段交接」。"],
+      ["调整任务", "可随时在主会话补充要求。显示“待主 Agent 决策”时由主 Agent 核对并接续。显示“等待用户授权”时请回到原会话处理。"],
       ["截止与中断", "到点停止新开和重跑，进行中的流水线可正常交接收尾。保持主会话和本机服务在线。断开后回到原对话继续，丢失主控凭据时先中止旧任务再重新登记。"],
     ]) content.append(el("h3", "", title), el("p", "", body));
     content.append(button("知道了", closeModal, "button primary"));
@@ -4245,7 +4248,8 @@
       if (!method) stages.forEach((st, idx) => {
         if (idx > 0) chain.append(el("span", "sa-tpl-arrow", "→"));
         const codes = arr(st.steps).map((s) => s.module_code || s.module_id).join(st.parallel ? "+" : "/");
-        chain.append(el("span", "sa-tpl-step-pill", `${codes} ${st.title.slice(0, 10)}` + (st.checkpoint_after ? " ⏸" : "")));
+        const handoff = idx < stages.length - 1 && (tpl.execution_mode === "stage_by_stage" || st.checkpoint_after);
+        chain.append(el("span", "sa-tpl-step-pill", `${codes} ${st.title.slice(0, 10)}` + (handoff ? " ⏸" : "")));
       });
       const actions = el("div", "sa-model-actions");
       actions.append(button("编辑模板", () => pipelineTemplateDialog(tpl), "button compact"));
@@ -4262,7 +4266,7 @@
         openModal(`删除「${tpl.name}」？`, "删除模板会移除其中的自定义配置。已有运行记录和工作区文件将保留。", form);
       }, "button danger compact"));
       const meta = method ? `每 ${tpl.monitor_minutes ?? 30} 分钟检查实验 · ${tpl.git_commit === false ? "自动提交已关闭" : "任务授权后本地提交"}` : `共 ${stages.length} 个阶段`;
-      const foot = append(el("div", "sa-tpl-foot"), el("small", "muted", meta), actions);
+      const foot = append(el("div", "sa-tpl-foot"), el("small", "muted", `${saExecutionModes[tpl.execution_mode || "autonomous"]} · ${meta}`), actions);
       const order = pipelineNodeNames(tpl.node_order);
       return append(card, head, chain, method && methodAccessNotice(stages), order ? el("div", "sa-pipe-stage-meta", "节点优先顺序 · " + order) : null, foot);
     }));
@@ -4322,6 +4326,8 @@
     const isRunning = ["pending", "running", "cancelling"].includes(cur.status);
     const isWaitingConfirm = cur.status === "waiting_confirm";
     const method = isMethodPaper(cur.config);
+    // Old method-paper runs handed off at each stage. Saved templates use the new default.
+    const executionMode = cur.config?.execution_mode || (method ? "stage_by_stage" : "autonomous");
     const existing = method && cur.config.start_mode === "existing";
     const awaitingAgent = cur.status === "awaiting_agent";
     const research = cur.artifacts?.research || {};
@@ -4358,6 +4364,7 @@
 
     const facts = [
       ["当前进度", `${existing ? "已处理 " : ""}${cur.completed_stages || 0} / ${cur.stage_count || arr(cur.stages).length} 阶段 · ${cur.current_action || "—"}`],
+      ["执行模式", cur.config?.auto_continue ? "旧版记录" : saExecutionModes[executionMode]],
       ["节点优先顺序", pipelineNodeNames(cur.config?.node_order) || (arr(cur.stages).some(stage => arr(stage.steps).some(s => arr(s.node_order).length)) ? "按各步骤的节点策略" : "沿用节点池")],
       ["论文外层工作区", cur.workspace_dir || "—"],
       ["内层代码实验仓", cur.code_workspace_dir || "复用外层目录"],
@@ -4369,7 +4376,6 @@
       facts.splice(1, 0,
         ["实验轮次", cur.stages?.[1]?.status === "skipped" ? "已跳过" : `${research.experiment_round ?? 0} / ${cur.config.max_experiment_rounds} · 每 ${cur.config.monitor_minutes} 分钟检查`],
         ["审稿轮次", `${research.review_round ?? 0} / ${cur.config.max_review_rounds}`],
-        ["调度方式", cur.config.auto_continue ? "旧版记录" : "主 Agent 逐项派工"],
         ["Git 本地自动提交", cur.config.git_commit ? "已启用" : "已关闭"]);
       const protocol = research.protocol;
       if (protocol?.checks) facts.splice(3, 0,
@@ -4412,7 +4418,9 @@
     if (research.experiment_pending === "monitor") {
       parts.push(notice("中止流水线会停止等待和后续派工。独立运行的实验和监视器需要单独管理。", "warning"));
     }
-    if (awaitingAgent && cur.config?.task_id) parts.push(notice("下一步由主 Agent 核对结果并派工，无需手动确认。若会话断开，请回到原对话接续。"));
+    if (awaitingAgent && cur.config?.task_id && selectedTask?.status !== "waiting_user") {
+      parts.push(notice("下一步由主 Agent 核对结果并派工，无需手动确认。若会话断开，请回到原对话接续。"));
+    }
     if (isWaitingConfirm || (awaitingAgent && !cur.config?.task_id)) parts.push(notice("这是旧版检查点。请主 Agent 核对已有产物，在新任务中接续。"));
     if (method) parts.push(...methodHistory(cur));
     parts.push(el("h4", "sa-section-title", method ? "阶段与产物" : "各阶段与产物"));
@@ -4441,7 +4449,10 @@
       const rightBtns = el("div", "sa-model-actions");
       rightBtns.append(tag(bLabel, bKind));
       if (method && stStatus !== "skipped" && st.steps?.[0]?.permission_mode === "full_access") rightBtns.append(tag("完全访问", "warn"));
-      if (st.checkpoint_after) rightBtns.append(tag("完成后交主 Agent", "purple"));
+      if (stStatus !== "skipped" && idx < cur.stages.length - 1 &&
+          (st.checkpoint_after || (executionMode === "stage_by_stage" && !cur.config?.auto_continue))) {
+        rightBtns.append(tag("完成后交主 Agent", "purple"));
+      }
 
       stCard.append(append(
         el("div", "sa-pipe-stage-head"),
@@ -4488,8 +4499,13 @@
   function pipelineTemplateDialog(existingTpl = null) {
     const nodeOrder = [...arr(existingTpl?.node_order)];
     const draftStages = structuredClone(arr(existingTpl?.stages));
+    const modeField = field("执行模式", "execution_mode", {
+      value: existingTpl?.execution_mode || "autonomous", options: Object.entries(saExecutionModes), required: true, full: true,
+      help: "自主执行时，主 Agent 静默等待整条流水线完成、中断或到达指定交接点。逐阶段交接时，每个阶段结束后由主 Agent 核对并决定下一步。",
+    });
     if (isMethodPaper(existingTpl)) {
       return pipelineTemplateForm(existingTpl, nodeOrder, draftStages, [
+        modeField,
         methodSettings(existingTpl),
         pipelineRouteSettings(existingTpl, nodeOrder, draftStages),
       ]);
@@ -4519,15 +4535,17 @@
     const builderList = el("div", "sa-builder-list");
     const writingDefault = field("默认主笔写作模式", "default_writing_mode", { value: existingTpl?.default_writing_mode || "serial", options: saWritingModeOptions });
     const defaultSelect = $("select", writingDefault);
+    const modeSelect = $("select", modeField);
 
     const renderBuilder = () => {
+      const perStage = modeSelect.value === "stage_by_stage";
       builderList.replaceChildren(...draftStages.map((st, sIdx) => {
         const stBox = el("div", "sa-builder-stage");
         const titleInput = Object.assign(el("input"), { type: "text", value: st.title || "", placeholder: `阶段 ${sIdx + 1} 标题` });
         titleInput.style.flex = "1";
         titleInput.addEventListener("input", () => { st.title = titleInput.value; });
 
-        const cpCb = Object.assign(el("input"), { type: "checkbox", checked: Boolean(st.checkpoint_after) });
+        const cpCb = Object.assign(el("input"), { type: "checkbox", checked: perStage || Boolean(st.checkpoint_after), disabled: perStage });
         cpCb.addEventListener("change", () => { st.checkpoint_after = cpCb.checked; });
         const cpLabel = append(el("label", "sa-pool-toggle"), cpCb, document.createTextNode("完成后交主 Agent"));
 
@@ -4560,7 +4578,7 @@
           renderBuilder();
         }, "button danger compact");
         delStBtn.disabled = draftStages.length <= 1;
-        append(stBtns, cpLabel, parLabel, addStepBtn, upBtn, downBtn, delStBtn);
+        append(stBtns, sIdx < draftStages.length - 1 ? cpLabel : null, parLabel, addStepBtn, upBtn, downBtn, delStBtn);
 
         stBox.append(append(el("div", "sa-builder-stage-head"), tag(`阶段 ${sIdx + 1}`, "purple"), titleInput, stBtns));
 
@@ -4659,6 +4677,7 @@
         return stBox;
       }));
     };
+    modeSelect.addEventListener("change", renderBuilder);
     let previousMode = defaultSelect.value;
     defaultSelect.addEventListener("change", () => {
       for (const step of draftStages.flatMap((st) => arr(st.steps))) {
@@ -4685,6 +4704,7 @@
     );
 
     pipelineTemplateForm(existingTpl, nodeOrder, draftStages, [
+      modeField,
       pipelineNodePicker(nodeOrder, { onChange: renderBuilder }),
       builderBox,
     ], writingDefault);
@@ -4700,6 +4720,7 @@
         id: existingTpl?.id,
         name: v.name.trim(),
         description: v.description.trim(),
+        execution_mode: v.execution_mode,
         ...(method ? methodSettingsData(v) : { default_writing_mode: v.default_writing_mode }),
         node_order: nodeOrder,
         stages: draftStages,

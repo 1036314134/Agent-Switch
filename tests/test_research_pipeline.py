@@ -422,11 +422,13 @@ class ResearchPipelineTests(unittest.TestCase):
         self.assertEqual([t["id"] for t in plist["templates"]], ["method_paper"])
         method = plist["templates"][0]
         self.assertFalse(method["builtin"])
+        self.assertEqual(method["execution_mode"], "autonomous")
         self.assertEqual(len(method["stages"]), 7)
         pm = self.app.subagents.pipelines
-        saved = pm.save_template({**method, "name": "改名", "max_review_rounds": 4})
+        saved = pm.save_template({**method, "name": "改名", "max_review_rounds": 4, "execution_mode": "stage_by_stage"})
         self.assertEqual(saved["template"]["id"], "method_paper")
         self.assertEqual(pm.get_template("method_paper")["max_review_rounds"], 4)
+        self.assertEqual(pm.get_template("method_paper")["execution_mode"], "stage_by_stage")
         self.assertEqual(pm.delete_template("method_paper")["templates"], [])
         self.assertEqual(pm.list_templates(), [])
         with self.assertRaisesRegex(ValueError, "未找到"):
@@ -443,6 +445,7 @@ class ResearchPipelineTests(unittest.TestCase):
         })
         self.assertEqual(code, 200)
         cid = saved["template"]["id"]
+        self.assertEqual(saved["template"]["execution_mode"], "autonomous")
         self.assertEqual([t["id"] for t in pm.list_templates()], [cid])
         pm.save_template(plist["method_paper_template"])
         self.assertEqual([t["id"] for t in pm.list_templates()], ["method_paper", cid])

@@ -32,7 +32,7 @@ def template() -> dict:
     return {
         "id": ID, "workflow": ID, "name": "方法论文自主科研", "builtin": False,
         "description": "从零开始或接手已有论文。按需完善文字、图片和实验，独立审稿后返修与定稿。",
-        "node_order": [], "default_writing_mode": "serial", **DEFAULTS,
+        "node_order": [], "execution_mode": "autonomous", "default_writing_mode": "serial", **DEFAULTS,
         "stages": [
             {"stage_id": key, "title": title, "steps": [{
                 "step_id": key, "module_id": module, "title": title, "task_category": category,
@@ -315,7 +315,7 @@ def task_prompt(pipe: dict, idx: int) -> str:
     existing = cfg.get("start_mode") == "existing"
     focused = existing and "checks" in state.get("protocol", {})
     parts = [
-        f"方法论文任务 {idx + 1}/7 · {stage['title']}。仅执行本阶段，完成后交还主代理。",
+        f"方法论文任务 {idx + 1}/7 · {stage['title']}。仅执行本阶段，完成后将结果交回流水线。",
         f"研究目标与授权范围\n{pipe['topic']}",
         f"论文目录 {pipe['workspace_dir']}，代码目录 {code}，主稿 {artifacts['manuscript_path']}。",
         f"语种 {cfg['language']}，格式 {cfg['manuscript_format']}，投稿目标 {cfg['venue'] or '未指定'}，"
