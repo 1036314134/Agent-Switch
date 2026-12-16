@@ -592,6 +592,22 @@ class ResearchPipelineManager:
         return normalize_pipeline_stages(data.get("stages") or [], mode, workflow=data.get("workflow"),
                                          types=self.research.types(), template_policy=self.research.policy)
 
+    def _upgrade_method_stages(self, stages):
+        """Only upgrade the former review → final sequence in an editable method template."""
+        tasks = [[step["task_type"] for step in stage["steps"]] for stage in stages]
+        if any("revision" in group for group in tasks) or len(stages) >= max(20, len(self.research.types())):
+            return
+        for i in range(1, len(stages)):
+            if tasks[i - 1] != ["review"] or tasks[i] != ["final"]:
+                continue
+            if stages[i]["steps"][0]["permission_mode"] == "workspace_read":
+                return
+            revision = {"stage_id": "stage_revision", "step_id": "step_revision", "task_type": "revision"}
+            stages.insert(i, self._template_stages({"stages": [revision]}, "serial")[0])
+            for index, stage in enumerate(stages):
+                stage["index"] = index
+            return
+
     def _saved_templates(self, settings) -> dict[str, dict]:
         raw = settings.get("research_pipeline_templates")
         if isinstance(raw, dict):
@@ -617,6 +633,8 @@ class ResearchPipelineManager:
                     customs.append({**self._method_template(raw), "id": tid, "updated_at": raw.get("updated_at")})
                     continue
                 stages = self._template_stages(raw, raw.get("default_writing_mode") or "serial")
+                if tid == method_paper.ID and not raw.get("revision_configured"):
+                    self._upgrade_method_stages(stages)
                 routing = _route_fields(raw)
                 options = method_paper.options(raw, stages)
                 mode = execution_mode(raw)
@@ -717,6 +735,9 @@ class ResearchPipelineManager:
                 templates[tid] = {**entry, "legacy_method": legacy}
             else:
                 templates[tid] = entry
+            if tid == method_paper.ID and not opts:
+                # A user saving without the revision stage has intentionally omitted it.
+                templates[tid] = {**templates[tid], "revision_configured": True}
 
         with self.store.lock:
             self.store.update(save)

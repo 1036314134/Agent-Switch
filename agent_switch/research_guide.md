@@ -20,6 +20,7 @@
 
 - 派工、接续、取消、上报和多条等待都带 `task_id`、`lead_key`。先用 `pipeline_list` 查模板和策略，按 `research.types` 中的 ID 选择步骤。默认省略节点，按需用 `node_order` 限定允许的节点和顺序。模型默认继承类型策略。关联同一模型方案的任务自动同步候选顺序，各自保留权限和附加要求。模板或步骤已手动指定模型时，在策略允许范围内按保存的顺序尝试，同一节点的不同模型可穿插排列。不得擅自改模板、扩大候选范围或提升权限。
 - 一个问题用 `task_type` 和 `topic`。按返回的 `types` 选任务 ID。撰写或大段重写用 `writing`，保留原意的润色用 `polish`。独立审稿、审计优先用 `permission_mode="workspace_read"`。只提供授权材料，不让子节点操作 Git 或再次派工。
+- 需要落实审稿意见时用 `revision`。已有意见时在 `topic` 中提供意见原文或文件路径、目标稿件和修改范围。需要先审后改时，将 `review`、`revision` 分成前后两个阶段，按需再接 `final`。返修一次后继续下一阶段，未解决的意见交主 Agent 判断。只要求审稿时保持只读。
 - 临时组合多步时传 `stages`。每步指定 `task_type` 即可，`module_id` 默认为 `custom_task`。例如一次派发 `[{"title":"证据核验","steps":[{"task_type":"audit","permission_mode":"workspace_read"}]},{"title":"独立复审","steps":[{"task_type":"review","permission_mode":"workspace_read"}]}]`。临时派工优先采用节点策略的当前附加要求。仅在必须由主 Agent 处理结果后才能继续时设 `checkpoint_after=true`。
 - 按模板派发时传 `template_id`，省略顶层 `task_type` 和 `stages`。步骤采用模板中保存的附加要求，清空后保持为空。`template_id="method_paper"` 运行可编辑的「方法论文自主科研」，初始按类型顺序每类一个阶段，保存后按用户设置执行。派工前核对全部阶段与授权范围。
 - 专项任务按实际模板库匹配「实验结果增强」「参考文献更新」「单个章节重写」「理论保证增强」或「图片增强」。在 `topic` 中写清输入文件、目标范围和验收条件。实验要说明数据使用范围及预算，改写要唯一定位章节或段落，制图要标明图号与输出要求。

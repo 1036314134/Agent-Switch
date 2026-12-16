@@ -396,6 +396,48 @@ class NativeClientTests(unittest.TestCase):
         self.assertTrue(cli.status()["shim"]["enabled"])
         self.assertNotIn("error", cli.status()["shim"])
 
+    def test_agy_cli_mcp_initializes_blank_files_and_restores_exact_bytes(self):
+        path = self.app.antigravity.cli.home / "config/mcp_config.json"
+        path.parent.mkdir(parents=True)
+        for raw in (b"", b" \n\t", b"\xef\xbb\xbf\r\n"):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                status = self.app.mcp.integration_status()
+                self.assertEqual(status["antigravity_cli"]["state"], "not_configured")
+                self.assertEqual(path.read_bytes(), raw)
+                result = self.app.post("/api/subagents/mcp/configure", {"client": "antigravity_cli", "enable": True})
+                self.assertEqual(result["status"]["antigravity_cli"]["state"], "connected")
+                entry = json.loads(path.read_bytes())["mcpServers"]["agent-switch-subagents"]
+                self.assertEqual(entry["url"], self.app.mcp.endpoint_url())
+                self.assertFalse((self.root / ".gemini/config/mcp_config.json").exists())
+                backup = self.store.read()["backups"][-1]
+                self.assertEqual(backup["kind"], "antigravity-cli-mcp")
+                self.restore({"backup_id": backup["id"]})
+                self.assertEqual(path.read_bytes(), raw)
+
+    def test_agy_cli_mcp_refuses_damaged_config_without_overwriting(self):
+        path = self.app.antigravity.cli.home / "config/mcp_config.json"
+        path.parent.mkdir(parents=True)
+        for raw in (b"{", b"\xff", b"[]", b'{"mcpServers":[]}', b'{"mcpServers":{},"mcpServers":{}}'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertEqual(self.app.mcp.integration_status()["antigravity_cli"]["state"], "unreadable")
+                with self.assertRaisesRegex(ValueError, "mcp_config.json"):
+                    self.app.post("/api/subagents/mcp/configure", {"client": "antigravity_cli", "enable": True})
+                self.assertEqual(path.read_bytes(), raw)
+
+    def test_agy_cli_mcp_recognizes_native_http_entries(self):
+        path = self.app.antigravity.cli.home / "config/mcp_config.json"
+        path.parent.mkdir(parents=True)
+        native = {"serverUrl": self.app.mcp.endpoint_url(), "disabled": False}
+        other = {"command": "example"}
+        for disabled, expected in ((False, "connected"), (True, "disabled")):
+            native["disabled"] = disabled
+            path.write_text(json.dumps({"mcpServers": {"agent-switch-subagents": native, "other": other}}))
+            self.assertEqual(self.app.mcp.integration_status()["antigravity_cli"]["state"], expected)
+        self.app.post("/api/subagents/mcp/configure", {"client": "antigravity_cli", "enable": False})
+        self.assertEqual(json.loads(path.read_bytes())["mcpServers"], {"other": other})
+
     def test_agy_cli_terminal_and_mcp_are_independent_of_default_paths(self):
         manager = self.app.antigravity
         self.install_agy()

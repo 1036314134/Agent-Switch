@@ -59,6 +59,42 @@ class PipelinePolicyDispatchTests(unittest.TestCase):
                     if i > 1:
                         self.assertNotIn(f"checked-result-{i - 2}", child["prompt"])
 
+    def test_revision_follows_review_in_new_and_upgraded_method_templates(self):
+        template = self.pm.get_template("method_paper")
+        def types(item):
+            return [stage["steps"][0]["task_type"] for stage in item["stages"]]
+
+        self.assertEqual(types(template)[-4:], ["review", "revision", "final", "custom"])
+        old = {**template, "stages": [s for s in template["stages"]
+                                     if s["steps"][0]["task_type"] not in ("revision", "custom")]}
+        old["stages"][-2]["steps"][0].update(custom_instructions="检查可复现性", node_order=["a"])
+        self.pm.store.update(lambda s: s["settings"].update(research_pipeline_templates={
+            "method_paper": old, "separate": {**old, "id": "separate"}}))
+        before = self.pm.store.path.read_bytes()
+        self.pm.research.configure({"task_type": "revision", "policy": {"node_order": ["b"]}})
+        loaded = self.pm.get_template("method_paper")
+        self.assertEqual(types(loaded), types(template)[:-1])
+        self.assertEqual([s["index"] for s in loaded["stages"]], list(range(13)))
+        self.assertEqual(types(self.pm.get_template("separate")), types(old))
+        self.assertEqual(self.pm.store.path.read_bytes(), before)
+        self.child.side_effect = [{"id": str(i), "result_text": "审稿指出缺少对照" if t == "review" else t}
+                                  for i, t in enumerate(types(loaded))]
+        children = self.dispatch(template_id="method_paper")
+        self.assertEqual(len(children), 13)
+        review, revision, final = children[-3:]
+        self.assertEqual(review["node_order"], ["a"])
+        self.assertIn("检查可复现性", review["prompt"])
+        self.assertEqual(review["permission_mode"], "workspace_read")
+        self.assertEqual(revision["node_order"], ["b"])
+        self.assertEqual(revision["permission_mode"], "workspace_write")
+        self.assertIn("审稿指出缺少对照", revision["prompt"])
+        self.assertIn("逐条核实", revision["prompt"])
+        self.assertIn("排版与最终核验", final["prompt"])
+        self.pm.save_template(loaded)
+        self.assertEqual(types(self.pm.get_template("method_paper")), types(loaded))
+        self.pm.save_template(old)
+        self.assertEqual(types(self.pm.get_template("method_paper")), types(old))
+
     def test_starter_tracks_live_types_until_saved_and_preserves_legacy_takeover(self):
         legacy = method_paper.template()
         legacy["stages"][5]["steps"][0].update(node_order=["b"], custom_instructions="旧版返修")

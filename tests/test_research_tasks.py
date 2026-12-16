@@ -132,7 +132,7 @@ class ResearchTaskTests(unittest.TestCase):
     def test_clean_catalog_and_upgrade_preserve_saved_task_ids_and_custom_purposes(self):
         research = self.pm.research
         entries = research.type_list()
-        self.assertEqual(len(entries), 13)
+        self.assertEqual(len(entries), 14)
         self.assertTrue(all(30 < len(entry["purpose"]) <= 600 for entry in entries))
         self.assertEqual(research.data["policies"], {})
         before = research.data.copy()
@@ -143,7 +143,7 @@ class ResearchTaskTests(unittest.TestCase):
         }, policies={"task_demo": {"node_order": ["demo"]}}, type_order=["task_demo", "theory"])
         research.path.write_text(json.dumps(before), encoding="utf-8")
         loaded = ResearchTasks(self.pm)
-        self.assertEqual(len(loaded.types()), 13)
+        self.assertEqual(len(loaded.types()), 14)
         self.assertEqual(list(loaded.types())[:2], ["task_demo", "theory"])
         self.assertNotIn("figure_design", loaded.types())
         self.assertEqual(loaded.purpose("theory"), "保持我的要求")
@@ -158,6 +158,30 @@ class ResearchTaskTests(unittest.TestCase):
         self.assertEqual(restored.preset_id("figure_design"), "task_demo")
         self.assertEqual(restored.group_id("task_demo"), "figures")
 
+    def test_revision_upgrade_respects_writing_routes_and_saved_order_only_once(self):
+        research = self.pm.research
+        plan = research.configure({"route_plan": {"name": "写作模型", "task_types": ["writing"],
+            "node_choices": [{"node_id": self.nodes[1], "model": "pinned"}]}})["route_plan_id"]
+        research.configure({"task_type": "writing", "policy": {
+            "instructions": "仅用于起草", "permission_mode": "full_access"}})
+        old = json.loads(research.path.read_text(encoding="utf-8"))
+        old.update(catalog_version=1, type_order=["polish", "review", "final", "writing"])
+        research.path.write_text(json.dumps(old), encoding="utf-8")
+        loaded = self.pm.research = ResearchTasks(self.pm)
+        self.assertEqual(json.loads(research.path.read_text(encoding="utf-8")), old)
+        self.assertEqual(list(loaded.types())[:5], ["polish", "review", "revision", "final", "writing"])
+        self.assertEqual(loaded.types()["revision"], ("依据审稿意见返修", "writing", "workspace_write"))
+        self.assertEqual(loaded.skills("revision"), ["paper-workflow"])
+        self.assertEqual(loaded.policy("revision")["route_plan_id"], plan)
+        self.assertEqual(loaded.policy("revision")["permission_mode"], "workspace_write")
+        self.assertEqual(loaded.policy("writing"), old["policies"]["writing"])
+        self.start("修订第 3 节", task_type="revision")
+        self.assertEqual(self.calls[-1]["node_name"], "Worker1")
+        self.assertEqual(self.calls[-1]["model"], "pinned")
+        self.assertNotIn("仅用于起草", self.calls[-1]["prompt"])
+        loaded.configure({"task_type": "revision", "policy": None})
+        self.assertFalse(ResearchTasks(self.pm).policy("revision"))
+
     def test_display_groups_preserve_all_types_site_categories_and_custom_order(self):
         research = self.pm.research
         original = research.types()
@@ -171,7 +195,7 @@ class ResearchTaskTests(unittest.TestCase):
             "literature": "research", "theory": "research", "theory_extension": "research",
             "coding": "experiments", "experiment": "experiments", "audit": "experiments",
             "writing": "writing", "polish": "writing", "figures": "figures", "figure_design": "figures",
-            "review": "review", "final": "review", "custom": "",
+            "review": "review", "revision": "review", "final": "review", "custom": "",
         })
         copied = research.configure({"type_definition": {"copy_from": "audit", "name": "复核"}})["task_type"]
         self.assertEqual(research.group_id(copied), "experiments")

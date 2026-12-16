@@ -32,6 +32,7 @@ TYPES = {
     "figure_design": ("论文图设计", "drawing", "workspace_read"),
     "figures": ("论文图绘制", "drawing", "workspace_write"),
     "review": ("独立模拟审稿", "research", "workspace_read"),
+    "revision": ("依据审稿意见返修", "writing", "workspace_write"),
     "final": ("排版与最终核验", "writing", "workspace_write"),
     "custom": ("其他科研任务", "general", "workspace_read"),
 }
@@ -41,7 +42,7 @@ TYPE_GROUPS = {
     "experiments": ("代码与实验", ("coding", "experiment", "audit")),
     "writing": ("论文写作", ("writing", "polish")),
     "figures": ("论文制图", ("figure_design", "figures")),
-    "review": ("审核与交付", ("review", "final")),
+    "review": ("审核与交付", ("review", "revision", "final")),
 }
 ROUTE_FIELDS = ("node_order", "node_models", "node_choices")
 TYPE_PURPOSES = {
@@ -56,6 +57,7 @@ TYPE_PURPOSES = {
     "figure_design": "阅读图所在章节，提炼读者应从图中看出的核心关系。根据已有方法或数据设计构图、阅读顺序、标注和视觉编码，给出可供绘制的分区草图说明、所需素材、尺寸和图注要点。",
     "figures": "根据设计方案、方法定义或核实过的原始数据绘制论文图。核对箭头、坐标、单位、图例和数值，在目标版面尺寸下检查遮挡与可读性。按要求交付可编辑源文件、导出图和必要的复现说明。",
     "review": "以独立审稿人的视角检查贡献、技术正确性、实验公平性、可复现性和论证完整性。对照原文指出主要优点和问题，按影响排序，给出具体位置、判断依据及可验证的修改建议。",
+    "revision": "阅读上一阶段或用户提供的完整审稿意见，对照原稿和原始证据逐条核实。在授权范围内修订稿件，核对相关论述、图表和引用的一致性。逐条说明修改位置和依据，对未采纳或需要补充证据的意见说明原因。缺少意见时请报告，不自行编造意见或启动新实验。",
     "final": "依照目标投稿规范检查版式、页数、匿名要求、图表、公式、引用和附件。编译并逐页查看最终文件，修复授权范围内的问题，再次核对输出，列出交付文件和仍需作者确认的事项。",
     "custom": "根据本次委派明确目标、可用材料、操作边界和验收条件。在授权范围内完成指定工作，交付可核对的结果和依据。遇到缺失输入或需要额外授权的操作，说明影响并交回主代理决定。",
 }
@@ -70,6 +72,7 @@ TYPE_SKILLS = {
     "figure_design": ("scientific-visualization",),
     "figures": ("scientific-visualization",),
     "review": ("paper-workflow",),
+    "revision": ("paper-workflow",),
     "final": ("paper-workflow",),
 }
 MODULE_TYPES = {
@@ -300,7 +303,19 @@ class ResearchTasks:
                             entry["preset"] = preset
                     if not entry.get("purpose"):
                         entry.pop("purpose", None)
-        self.data["catalog_version"] = 1
+            if saved.get("catalog_version", 0) < 2:
+                order = self.data.get("type_order", [])
+                if "review" in order and "revision" not in order:
+                    order.insert(order.index("review") + 1, "revision")
+                # Start within the existing writing policy, without carrying over drafting instructions.
+                policies = self.data["policies"]
+                if "writing" in policies and "revision" not in policies:
+                    revision = deepcopy(policies["writing"])
+                    revision.pop("instructions", None)
+                    if revision.get("permission_mode") != "workspace_read":
+                        revision["permission_mode"] = "workspace_write"
+                    policies["revision"] = revision
+        self.data["catalog_version"] = 2
         self._sync_plans(self.data)
 
     def signal(self):

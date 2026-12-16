@@ -3393,6 +3393,7 @@
       const item = {...client, info: mcp[client.key] || {}};
       const stateMap = {
         connected: ["已接入", "good"],
+        disabled: ["已禁用", "neutral"],
         needs_update: ["地址已变更，请更新", "warn"],
         unreadable: ["配置文件格式异常", "bad"],
         not_configured: ["未接入", "neutral"],

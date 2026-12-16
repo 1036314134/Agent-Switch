@@ -1,6 +1,6 @@
 # Agent Switch
 
-当前版本为 4.2.0。
+当前版本为 4.2.1。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.1" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -74,7 +74,7 @@ Codex App 更新后，Agent Switch 会在刷新节点池和派发任务时自动
 
 默认采用**自主执行**。主 Agent 通过 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。派工后主会话保持连接并静默等待，Agent Switch 连续推进已授权的阶段，直到完成、中断或需要交接。可派发独立复审、自定义多步骤流程，或[接手已有论文](docs/method-paper.md#接手已有论文)。如需每个阶段都由主 Agent 审核，在「流程模板」中选择**逐阶段交接**。
 
-新用户可从 13 类任务和 6 条可编辑模板开始。除「方法论文自主科研」外，还有「实验结果增强」「参考文献更新」「单个章节重写」「理论保证增强」和「图片增强」。安装包不携带个人节点、账号、密钥或签到配置。升级时保留本机已保存的模板库。
+新用户可从 14 类任务和 6 条可编辑模板开始。「方法论文自主科研」在独立模拟审稿后安排一次「依据审稿意见返修」，随后排版与最终核验。另有「实验结果增强」「参考文献更新」「单个章节重写」「理论保证增强」和「图片增强」五条专项模板。安装包不携带个人节点、账号、密钥或签到配置。升级时保留本机已保存的模板库。
 
 「节点策略」把任务分为研究与理论、代码与实验、论文写作、论文制图、审核与交付五组，另将「其他科研任务」单独列在末尾。点「调整任务顺序」可拖动手柄或用上下方向键排序。任务选择菜单按组显示，组内沿用保存的顺序。「方法论文自主科研」初始按总顺序为每类任务生成一个阶段，保存后按编辑好的阶段执行。
 
@@ -215,6 +215,8 @@ AnyRouter 公布的模型 ID 包括 `gemini-4-neon` 和 `gemini-4-carbon`，主�
 在「Antigravity CLI」启用服务商或恢复官方连接后，直接在新终端输入 `agy`，也可以点击「启动 agy」。App 可以保持 Google 登录，CLI 单独使用中转站，反过来也可以。两端都用官方连接时，共用 Windows 当前的 Google 登录。
 
 启动需要支持原生 Gateway 和 `--gemini_dir` 的 [Antigravity CLI](https://antigravity.google/docs/getting-started/)。程序自动查找已安装的 `agy.exe` 和本地工具目录，也可在启动时指定路径。独立配置和会话保存在 Agent Switch 数据目录的 `antigravity\cli` 下。切换后请新开 CLI 会话。
+
+在「Subagent 调度 → 客户端接入」选择「一键接入 Antigravity CLI」。首次启动留下的空白 `mcp_config.json` 会在接入时初始化，App 配置保持独立。重新打开终端后可用 `agy mcp list` 确认 `agent-switch-subagents` 已启用。
 
 CLI 默认跟随模型的思考强度。可在启动窗口按需选择，或在会话里用 [`/effort`](https://antigravity.google/docs/cli/commands/effort/) 调整。指定模型不支持的档位会导致启动失败。服务商里的「调度思考强度」只用于 Subagent 调度。
 

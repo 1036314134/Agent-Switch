@@ -16,6 +16,7 @@ import uuid
 import tomlkit
 
 from . import __version__, research_pipeline, research_tasks
+from .antigravity_config import _invalid_constant, _unique_object
 from .codex_cli_shim import default_cli_seed_config, sync_shared_codex_assets
 from .storage import atomic_write, decode_snapshot, file_snapshot
 from .subagents import DEFAULT_TIMEOUT_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, TASK_CATEGORIES
@@ -56,6 +57,22 @@ def _default_devin_home() -> Path:
         return (Path(appdata) if appdata else Path.home() / "AppData" / "Roaming") / "devin"
     xdg = os.environ.get("XDG_CONFIG_HOME")
     return (Path(xdg) if xdg else Path.home() / ".config") / "devin"
+
+
+def _antigravity_mcp_config(raw: bytes) -> dict:
+    # agy can create a zero-byte mcp_config.json on the first launch.
+    try:
+        text = raw.decode("utf-8-sig")
+        data = json.loads(text.strip() or "{}", object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+        if not isinstance(data, dict):
+            raise ValueError()
+    except (ValueError, RecursionError):
+        raise ValueError("Antigravity mcp_config.json 无法解析，已停止修改。") from None
+    if data.get("mcpServers") is None:
+        data["mcpServers"] = {}
+    if not isinstance(data["mcpServers"], dict):
+        raise ValueError("Antigravity mcp_config.json 中的 mcpServers 必须是 JSON 对象。")
+    return data
 
 
 def _mcp_tools(subagents=None) -> list[dict]:
@@ -413,7 +430,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "title": {"type": "string", "description": "Optional pipeline run title."},
                     "execution_mode": execution,
                     "task_type": {"type": "string",
-                                  "description": "One short assignment. Use an ID from research_guide.types or research_status.types, including user-defined types. Use writing for drafting and substantial rewriting, polish for language-only edits preserving meaning."},
+                                  "description": "One short assignment. Use an ID from research_guide.types or research_status.types, including user-defined types. Use writing for drafting and substantial rewriting, polish for language-only edits preserving meaning, revision to address reviewer feedback in the manuscript."},
                     "permission_mode": permission,
                     "node_order": node_order,
                     **method_options,
@@ -664,18 +681,20 @@ class SubagentMCP:
         if not path.exists():
             return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (ValueError, OSError, UnicodeError):
+            data = _antigravity_mcp_config(path.read_bytes())
+        except (ValueError, OSError):
             return {"configured": False, "matches_origin": False, "path": str(path), "state": "unreadable"}
-        entry = (data.get("mcpServers") or {}).get(ANTIGRAVITY_MCP_KEY)
-        if not isinstance(entry, dict) or not entry.get("url"):
+        entry = data["mcpServers"].get(ANTIGRAVITY_MCP_KEY)
+        # The native agy mcp command serializes HTTP entries using serverUrl.
+        url = (entry.get("url") or entry.get("serverUrl")) if isinstance(entry, dict) else None
+        if not url:
             return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
-        matches = entry.get("url") == expected
+        matches = url == expected
         return {
             "configured": True,
             "matches_origin": matches,
             "path": str(path),
-            "state": "connected" if matches else "needs_update",
+            "state": "disabled" if entry.get("disabled") else "connected" if matches else "needs_update",
         }
 
     def _read_devin_state(self) -> dict:
@@ -774,23 +793,10 @@ class SubagentMCP:
         kind = "antigravity-cli-mcp" if cli else "antigravity-mcp"
         label = "Antigravity CLI" if cli else "Antigravity App"
         with self.store.lock:
-            raw = path.read_bytes() if path.exists() else None
-            if raw is not None:
-                try:
-                    data = json.loads(raw.decode("utf-8-sig"))
-                    if not isinstance(data, dict):
-                        raise ValueError()
-                except (ValueError, UnicodeError):
-                    raise ValueError("Antigravity mcp_config.json 无法解析，已停止修改。") from None
-            else:
-                data = {}
+            raw = path.read_bytes() if path.exists() else b""
+            data = _antigravity_mcp_config(raw)
             self.store.backup(kind, {"path": str(path), "mcp_config_json": file_snapshot(path)})
-            servers = data.get("mcpServers")
-            if servers is None:
-                servers = {}
-                data["mcpServers"] = servers
-            if not isinstance(servers, dict):
-                raise ValueError("Antigravity mcp_config.json 中的 mcpServers 必须是 JSON 对象。")
+            servers = data["mcpServers"]
             if enable:
                 servers[ANTIGRAVITY_MCP_KEY] = {"url": self.endpoint_url()}
             else:
