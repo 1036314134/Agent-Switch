@@ -1,6 +1,6 @@
 # Agent Switch
 
-当前版本为 4.2.1。
+当前版本为 4.2.2。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.1" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.2" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -79,6 +79,8 @@ Codex App 更新后，Agent Switch 会在刷新节点池和派发任务时自动
 「节点策略」把任务分为研究与理论、代码与实验、论文写作、论文制图、审核与交付五组，另将「其他科研任务」单独列在末尾。点「调整任务顺序」可拖动手柄或用上下方向键排序。任务选择菜单按组显示，组内沿用保存的顺序。「方法论文自主科研」初始按总顺序为每类任务生成一个阶段，保存后按编辑好的阶段执行。
 
 新建模板、添加任务或更换任务类型时，默认勾选当前范围内全部可用模型，顺序跟随节点策略。在「流水线节点」或步骤的「节点与模型」中可逐个取消勾选，用上下箭头调整尝试顺序。「恢复全选」会重新跟随当前策略。选择任务类型时，模板会复制该类型的附加要求，可以修改或清空。按模板启动时使用模板保存的要求，临时派工优先使用节点策略中的要求。所有派工都会附上任务用途。
+
+在「节点策略 → 配置 → Skill 与子模块」选择本机 Skill 和需要阅读的 Markdown 文件。模板步骤默认跟随当前策略，可单独修改或恢复跟随。默认推荐和可选项缺失时自动跳过。选择「必须使用」后，派工前检查文件，步骤完成前核验每份文件的阅读回执。详见[科研流水线](docs/research-iteration.md#skill-与子模块)。
 
 按任务类型、模板和步骤勾选节点并上下排序。临时派工和模板运行都受类型策略限制。主 Agent 可用 `node_order` 在允许范围内缩小候选集合。并行步骤轮流分配起始节点，同一工作目录的写任务排队。故障切换与重跑遵守原有范围，全部不可用时停止派发。未指定范围时由节点池调度。
 

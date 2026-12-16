@@ -66,6 +66,36 @@ class ResearchTaskTests(unittest.TestCase):
     def check(self, **kwargs):
         return self.call("research_status", {"task_id": self.lead["task_id"], **kwargs})
 
+    def test_skill_policy_round_trip_is_independent_of_routes_permissions_and_plan_changes(self):
+        research = self.pm.research
+        types = {t["id"]: t["recommended_skills"] for t in research.type_list()}
+        self.assertEqual(types["revision"], ["paper-workflow"])
+        self.assertEqual(types["coding"], [])
+        policy = {"node_order": self.nodes[1:2], "node_models": {self.nodes[1]: "pinned"},
+                  "permission_mode": "workspace_read", "effort": "high", "max_parallel": 2,
+                  "instructions": "Keep sources"}
+        skills = [{"name": "example", "required": True, "modules": ["guides/entry.md"]}]
+        research.configure({"task_type": "writing", "policy": policy})
+        research.configure({"task_type": "writing", "policy": {"skill_bindings": skills}})
+        self.assertEqual(ResearchTasks(self.pm).policy("writing"), {**policy, "skill_bindings": skills})
+        research.configure({"task_type": "writing", "policy": {"effort": "low"}})
+        self.assertEqual(research.policy("writing")["skill_bindings"], skills)
+        research.configure({"task_type": "writing", "policy": {"skill_bindings": None}})
+        self.assertEqual(research.policy("writing"), {**policy, "effort": "low"})
+        plan = research.configure({"route_plan": {"name": "Reviewers", "task_types": ["review"],
+            "node_choices": [{"node_id": self.nodes[1]}]}})["route_plan_id"]
+        research.configure({"task_type": "review", "policy": {"skill_bindings": []}})
+        self.assertEqual(research.policy("review")["route_plan_id"], plan)
+        research.configure({"task_types": ["review"], "use_pool": True})
+        self.assertEqual(ResearchTasks(self.pm).policy("review")["skill_bindings"], [])
+        before = research.path.read_bytes()
+        invalid = [{"name": "example", "modules": ["../private.md"]}]
+        with self.assertRaises(ValueError):
+            research.configure({"task_type": "review", "policy": {"skill_bindings": invalid}})
+        self.assertEqual(research.path.read_bytes(), before)
+        with self.assertRaises(ValueError):
+            self.pm.save_template({"name": "Bad", "stages": [{"task_type": "review", "skill_bindings": invalid}]})
+
     def checkpoint(self):
         return self.call("pipeline_run", {**self.lead, "topic": "verify", "stages": [
             {"module_id": "custom_task", "title": "Audit", "task_type": "audit",

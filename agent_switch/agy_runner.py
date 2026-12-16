@@ -12,7 +12,7 @@ import time
 
 from .codex_cli_runner import (
     MAX_EVENT_LINE_BYTES, MAX_EVENT_LOG_BYTES, MAX_STDERR_BYTES,
-    _detect_http_status, _kill_process_tree, build_cli_env, stage_native_skills, unlink_staged_skills, with_skill_guidance,
+    _detect_http_status, _kill_process_tree, build_cli_env, prepare_worker_skills, unlink_staged_skills,
 )
 from .subagent_isolation import write_quarantine_file
 from .telemetry import count
@@ -78,6 +78,7 @@ def run_agy_direct(
     cpu_only: bool = False,
     skill_dirs: list[Path] | None = None,
     required_skills: list[str] | None = None,
+    skill_check=None,
     on_action=None,
     on_step=None,
     on_usage=None,
@@ -127,9 +128,7 @@ def run_agy_direct(
 
         skills = home / "config" / "skills"
         try:
-            staged = stage_native_skills(skill_dirs, skills)
-            if required_skills is not None:
-                prompt = with_skill_guidance(prompt, staged, required_skills)
+            staged, prompt = prepare_worker_skills(prompt, skill_dirs, required_skills, skills, skill_check)
             label = model if model and model != "app-default" else "默认模型"
             _notify(on_action, f"启动 Antigravity · {node_name} ({label})")
             _notify(on_step, "model_call", "启动 Antigravity CLI",

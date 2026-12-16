@@ -36,6 +36,75 @@ class PipelinePolicyDispatchTests(unittest.TestCase):
         self.assertIn(result["status"], ("completed", "completed_with_warnings"), result.get("error_message"))
         return [call.kwargs for call in self.child.call_args_list]
 
+    def test_skill_inheritance_is_live_and_step_selection_can_override_clear_or_reset(self):
+        self.pm.subagents.list_available_skills = Mock(return_value=[
+            {"name": "paper-workflow"}, {"name": "extra-tool"}])
+        first = [{"name": "paper-workflow", "required": True, "modules": ["06-review/MODULE.md"]}]
+        second = [{"name": "extra-tool", "required": False, "modules": ["notes.md"]}]
+        research = self.pm.research
+        research.configure({"task_type": "review", "policy": {"skill_bindings": first}})
+        step = {"task_type": "review"}
+        saved = self.pm.save_template({"name": "Review", "stages": [
+            step, step, {**step, "skill_bindings": first}, {**step, "skill_bindings": []}
+        ]})["template"]
+        self.assertIsNone(saved["stages"][0]["steps"][0].get("skill_bindings"))
+
+        def change_policy(*args, **kwargs):
+            if self.child.call_count == 1:
+                research.configure({"task_type": "review", "policy": {"skill_bindings": second}})
+            return self.child.return_value
+
+        self.child.side_effect = change_policy
+        initial, live, overridden, disabled = self.dispatch(template_id=saved["id"])
+        for child in (initial, overridden):
+            self.assertEqual(child["skill_bindings"], first)
+            self.assertEqual(child["required_skills"], ["paper-workflow"])
+        self.assertEqual(live["skill_bindings"], second)
+        self.assertEqual(live["skills"], ["extra-tool"])
+        self.assertEqual(live["required_skills"], [])
+        self.assertEqual(disabled["skills"], [])
+        self.assertNotIn("skill_bindings", disabled)
+        saved["stages"][2]["steps"][0]["skill_bindings"] = None
+        self.pm.save_template(saved)
+        self.assertEqual(self.dispatch(template_id=saved["id"])[2]["skill_bindings"], second)
+        self.assertEqual(self.dispatch(stages=[{**step, "skill_bindings": first}])[0]["skill_bindings"], first)
+
+    def test_uninstalled_optional_skills_do_not_block_and_required_skills_stop_before_dispatch(self):
+        step = {"task_type": "writing"}
+        missing = {"name": "missing-tool", "modules": ["example.md"]}
+        self.pm.subagents.list_available_skills = Mock(return_value=[])
+        for child in self.dispatch(stages=[step, {**step, "skill_bindings": [missing]}]):
+            self.assertEqual(child["skills"], [])
+            self.assertNotIn("skill_bindings", child)
+        self.child.reset_mock()
+        self.pm.research.configure({"task_type": "writing", "policy": {
+            "skill_bindings": [{**missing, "required": True}]}})
+        pipe = self.pm.start_pipeline({**self.request, "stages": [step]})
+        result = self.pm.wait_pipeline(pipe["id"], timeout_seconds=10)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("missing-tool", result["error_message"])
+        self.child.assert_not_called()
+
+    def test_skill_selections_preserve_explicit_instructions_and_parallel_review_overrides(self):
+        self.pm.subagents.list_available_skills = Mock(return_value=[
+            {"name": "paper-workflow"}, {"name": "optional"}, {"name": "other"}])
+        task = {"task_type": "review", "custom_instructions": "调用 paper-workflow 技能。"}
+        self.assertEqual(self.dispatch(stages=[{**task, "skill_bindings": []}])[0]["required_skills"],
+                         ["paper-workflow"])
+        skill = {"name": "paper-workflow", "required": False, "modules": ["06-review/MODULE.md"]}
+        saved = self.pm.save_template({"name": "Review", "stages": [{
+            "module_id": "cross_review", "custom_instructions": "调用 paper-workflow 技能。不要使用 optional 技能。",
+            "skill_bindings": [skill, {"name": "optional"}],
+        }]})["template"]
+        children = self.dispatch(template_id=saved["id"])
+        self.assertEqual(len(children), 2)
+        for child in children:
+            self.assertEqual(child["skills"], ["paper-workflow"])
+            self.assertEqual(child["required_skills"], ["paper-workflow"])
+            self.assertEqual(child["skill_bindings"], [{**skill, "required": True}])
+        with self.assertRaisesRegex(ValueError, "必需技能"):
+            self.pm._pipeline_skills([], "禁用 paper-workflow 技能。", [{**skill, "required": True}])
+
     def test_focused_templates_pass_results_between_paper_and_code_workspaces(self):
         code = Path(self.request["workspace_dir"]).parent / "code"
         code.mkdir()

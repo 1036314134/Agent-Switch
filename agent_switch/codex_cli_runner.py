@@ -192,6 +192,26 @@ def stage_native_skills(skill_dirs: list[Path] | None, target_skills_root: Path)
     return staged
 
 
+def prepare_worker_skills(prompt, skill_dirs, required_skills, root, skill_check=None, *, app_home=None):
+    if app_home is None:
+        staged = stage_native_skills(skill_dirs, root)
+    else:
+        # The App's login home must remain untouched. Only its own skills are eligible.
+        native_root = (Path(app_home) / "skills").resolve()
+        staged = [src.name for src in skill_dirs or []
+                  if src.parent.resolve() == native_root and _usable_skill(src)]
+    if required_skills is not None:
+        prompt = with_skill_guidance(prompt, staged, required_skills)
+    if skill_check:
+        # The native skills directory may contain junctions into the user's installation.
+        copies = root.parent / "required_reading"
+        for src in skill_dirs or []:
+            if src.name in staged and src.name in skill_check.required:
+                skill_check.copy_skill(src, copies / src.name)
+        prompt = skill_check.prompt(prompt, copies, staged)
+    return staged, prompt
+
+
 def unlink_staged_skills(target_skills_root: Path):
     """Safely detach junction/symlink skill mounts before temporary directory cleanup."""
     if not target_skills_root.exists() and not target_skills_root.is_symlink():
@@ -575,6 +595,7 @@ def run_codex_cli_direct(
     app_auth_store: str = "file",
     skill_dirs: list[Path] | None = None,
     required_skills: list[str] | None = None,
+    skill_check=None,
     on_action=None,
     on_step=None,
     on_usage=None,
@@ -626,15 +647,16 @@ def run_codex_cli_direct(
     skills_root = codex_home / "skills"
     config_path = codex_home / "config.toml"
     try:
-        staged_skills = []
         if not workspace_dir:
             work_cwd = tmp_root / "empty_workspace"
             work_cwd.mkdir(parents=True, exist_ok=True)
         else:
             work_cwd = Path(workspace_dir)
+        staged_skills, prompt = prepare_worker_skills(
+            prompt, skill_dirs, required_skills, skills_root, skill_check,
+            app_home=host_codex_home if use_app_login else None)
         if not use_app_login:
             codex_home.mkdir(parents=True, exist_ok=True)
-            staged_skills = stage_native_skills(skill_dirs, skills_root)
             elevated_sb = (
                 permission_mode == "workspace_write"
                 and prepare_windows_elevated_sandbox(codex_home, cmd_prefix, host_codex_home=host_codex_home)
@@ -643,13 +665,6 @@ def run_codex_cli_direct(
                 base_url, model, norm_effort, workspace=work_cwd, windows_elevated_sandbox=elevated_sb,
             )
             config_path.write_text(config_text, encoding="utf-8")
-        else:
-            # Never mount or copy anything into the App's persistent login directory.
-            native_root = (Path(host_codex_home) / "skills").resolve()
-            staged_skills = [src.name for src in skill_dirs or []
-                             if src.parent.resolve() == native_root and _usable_skill(src)]
-        if required_skills is not None:
-            prompt = with_skill_guidance(prompt, staged_skills, required_skills)
         last_msg_path = tmp_root / "last_message.md"
 
         cmd = [

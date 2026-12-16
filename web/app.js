@@ -4377,14 +4377,169 @@
     return box;
   }
 
+  function skillModuleList(binding, files, update) {
+    const panel = el("div", "rs-skill-modules");
+    const selected = new Set(binding.modules);
+    const available = new Set(files);
+    const paths = [...new Set([...selected, ...files])];
+    const list = el("div", "rs-module-list");
+    const search = Object.assign(el("input"), { type: "search", placeholder: "搜索子模块路径" });
+    search.setAttribute("aria-label", "搜索 " + binding.name + " 子模块");
+    search.hidden = paths.length < 8;
+    search.addEventListener("keydown", event => { if (event.key === "Enter") event.preventDefault(); });
+    search.addEventListener("input", render);
+    function render() {
+      const query = search.value.trim().toLowerCase();
+      const matches = paths.filter(path => path.toLowerCase().includes(query));
+      list.replaceChildren();
+      // Some research suites contain over a thousand Markdown files.
+      function more(start) {
+        const batch = matches.slice(start, start + 60);
+        for (const path of batch) {
+          const check = Object.assign(el("input"), { type: "checkbox", checked: selected.has(path) });
+          check.setAttribute("aria-label", path);
+          check.addEventListener("change", () => {
+            if (check.checked && selected.size >= 16) {
+              check.checked = false;
+              return toast("每个 Skill 最多选择 16 个子模块。", "warning");
+            }
+            if (check.checked) selected.add(path);
+            else selected.delete(path);
+            update([...selected]);
+          });
+          list.append(append(el("label", "field-inline"), check, el("span", "", path),
+            !available.has(path) && tag("未找到", "warn")));
+        }
+        if (start + batch.length < matches.length) list.append(button("显示更多子模块", (_, b) => {
+          b.remove();
+          more(start + batch.length);
+        }, "button subtle compact"));
+      }
+      if (matches.length) more(0);
+      else list.append(el("span", "rs-dim", "没有匹配的子模块"));
+    }
+    render();
+    return append(panel, search, list);
+  }
+
+  function researchSkillPicker(type, target, { policy, expanded } = {}) {
+    const inTemplate = !!expanded;
+    const recommended = arr(type?.recommended_skills).map(name => ({ name, required: false, modules: [] }));
+    const defaults = policy?.skill_bindings ?? recommended;
+    const available = new Map(subagentsState.availableSkills.map(skill => [skill.name.toLowerCase(), skill]));
+    const box = el("div", "rs-skills full-width");
+    const body = el("div", "rs-skill-body");
+    const preview = el("span");
+    const toggle = button("", () => {
+      if (body.hidden) expanded?.add(target);
+      else expanded?.delete(target);
+      show(!body.hidden);
+    }, "rs-skill-toggle");
+    toggle.append(el("strong", "", "Skill 与子模块"), preview);
+    const help = helpButton("每个任务最多选 8 个 Skill。每个 Skill 包含 SKILL.md，还可选 16 个子模块。必需项缺失或无法核实阅读时会停止该步骤，可选项不可用时跳过。任务用途和附加要求中明确指定的技能仍然生效。", "Skill 设置说明");
+    const reset = button(inTemplate ? "恢复跟随节点策略" : "恢复自动推荐", () => set(null), "button subtle compact");
+    const clear = button("清空 Skill", () => set([]), "button subtle compact");
+    const list = el("div", "rs-skill-list");
+    body.append(append(el("div", "rs-skill-tools"), reset, clear), list);
+    box.append(append(el("div", "rs-skill-head"), toggle, help), body);
+    function selected() { return target.skill_bindings ?? defaults; }
+    function summarize() {
+      const rows = selected();
+      const custom = target.skill_bindings != null;
+      const source = custom ? "单独设置" : inTemplate ? "跟随节点策略" : "自动推荐";
+      const names = rows.map(r => r.name + (r.required ? "（必需）" : "（可选）"));
+      const missing = rows.filter(r => {
+        const info = available.get(r.name.toLowerCase());
+        return !info || arr(r.modules).some(path => !arr(info.modules).includes(path));
+      });
+      const blocked = missing.some(r => r.required);
+      const summary = source + " · " + (names.join("、") || "未选择");
+      preview.textContent = (blocked ? "缺少必需项 · " : missing.length ? "将跳过缺失的可选项 · " : "") + summary;
+      preview.classList.toggle("warning-inline", blocked);
+      preview.title = preview.textContent;
+      reset.hidden = !custom;
+      clear.hidden = custom && !rows.length;
+    }
+    function set(rows) {
+      target.skill_bindings = rows;
+      summarize();
+      render();
+    }
+    function render() {
+      const bound = new Map(selected().map(s => [s.name.toLowerCase(), s]));
+      const keys = [...new Set([...bound.keys(), ...available.keys()])];
+      list.replaceChildren();
+      if (!keys.length) list.append(el("span", "rs-dim", "本机未安装可用 Skill，默认可直接运行。"));
+      for (const key of keys) {
+        const info = available.get(key);
+        const row = bound.get(key);
+        const name = row?.name || info.name;
+        const mode = el("select");
+        mode.setAttribute("aria-label", name + " 使用方式");
+        mode.append(new Option("不使用", "off"), new Option("可选", "optional"), new Option("必须使用", "required"));
+        mode.value = !row ? "off" : row.required ? "required" : "optional";
+        mode.addEventListener("change", () => {
+          if (!row && bound.size >= 8) {
+            mode.value = "off";
+            return toast("每个任务最多选择 8 个 Skill。", "warning");
+          }
+          if (mode.value === "off") bound.delete(key);
+          else bound.set(key, { name, required: mode.value === "required", modules: bound.get(key)?.modules || [] });
+          set([...bound.values()]);
+          $$("select", list).find(input => input.getAttribute("aria-label") === name + " 使用方式")?.focus();
+        });
+        const title = el("strong", "", name);
+        title.title = info?.description || name;
+        const line = append(el("div", "rs-skill-line"), title, !info && tag("未安装", "warn"), mode);
+        const item = append(el("div", "rs-skill-item"), line);
+        const files = arr(info?.modules);
+        if (row && (files.length || row.modules.length)) {
+          let modules;
+          const browse = button("", () => {
+            if (!modules) {
+              modules = skillModuleList(row, files, paths => {
+                bound.set(key, { ...row, modules: paths });
+                target.skill_bindings = [...bound.values()];
+                summarize();
+                count();
+              });
+              item.append(modules);
+            } else modules.hidden = !modules.hidden;
+            browse.setAttribute("aria-expanded", String(!modules.hidden));
+          }, "button compact");
+          function count() {
+            const paths = bound.get(key).modules;
+            browse.textContent = "子模块 · " + paths.length;
+            browse.title = paths.join("\n") || "选择要读取的 Markdown 文件";
+            browse.classList.toggle("warning-inline", paths.some(path => !files.includes(path)));
+          }
+          count();
+          browse.setAttribute("aria-label", name + " 子模块");
+          browse.setAttribute("aria-expanded", "false");
+          line.insertBefore(browse, mode);
+        }
+        list.append(item);
+      }
+    }
+    function show(hidden) {
+      body.hidden = hidden;
+      toggle.setAttribute("aria-expanded", String(!hidden));
+      if (!hidden) render();
+    }
+    summarize();
+    show(!expanded?.has(target));
+    return box;
+  }
+
   function editResearchPolicy(type) {
     const research = subagentsState.researchPipelines.research || {};
     const rule = research.policies?.[type?.id] || {};
     const choices = policyRows(rule);
+    const skills = { skill_bindings: rule.skill_bindings };
     const { form, footer } = modalForm("保存设置", async (node, modal) => {
       const v = formObject(node);
       const body = type ? { task_type: type.id, policy: {
-        ...(v.route_plan_id ? { route_plan_id: v.route_plan_id } : policyRoute(choices)), instructions: v.instructions,
+        ...(v.route_plan_id ? { route_plan_id: v.route_plan_id } : policyRoute(choices)), ...skills, instructions: v.instructions,
         max_parallel: Number(v.max_parallel), effort: v.effort, permission_mode: v.permission_mode || undefined,
       } } : { preferences: v.preferences };
       const res = await api("/api/subagents/research/settings", body);
@@ -4429,6 +4584,7 @@
         picker, permission,
         field("推理强度", "effort", { options: [["", "沿用节点设置"], ["none", "无"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "很高"], ["max", "最高"]], value: rule.effort || "" }),
         field("同类任务并发上限", "max_parallel", { type: "number", min: 0, max: 16, step: 1, value: rule.max_parallel ?? 0, help: "跨项目合计。0 表示只受节点池限制。", full: true }),
+        researchSkillPicker(type, skills),
         field("附加要求", "instructions", { type: "textarea", value: rule.instructions, full: true,
           help: "填写额外约束或指定技能，例如“调用 paper-workflow 技能”。临时派发时直接使用，模板选中类型时复制一份，可单独编辑或清空。", placeholder: "例如，请逐条列出证据位置和需要修改的原句。" }),
       );
@@ -4439,7 +4595,7 @@
     }
     if (type && research.policies?.[type.id]) {
       footer.prepend(button("恢复默认", () => confirmResearch("恢复「" + type.name + "」默认设置",
-        "取消这一类型的节点、模型、权限上限、并发和额外要求。后续派工将沿用节点池、模板及任务指定的范围。",
+        "取消这一类型的节点、模型、技能、权限上限、并发和额外要求。后续派工将沿用节点池、模板及任务指定的范围。",
         "恢复默认", "/api/subagents/research/settings", { task_type: type.id, policy: null }), "button compact"));
     }
     form.append(grid, footer);
@@ -4731,7 +4887,8 @@
       const unavailable = choices.filter(c => inactiveChoice(c.node_id, c.model)).length;
       const effort = ({ none: "无", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" })[rule?.effort];
       const meta = [(rule && !rule.inherit_permissions ? "上限 · " : "短任务 · ") + researchPermissions[rule?.permission_mode || type.permission_mode], effort && "推理" + effort,
-        rule?.max_parallel ? "并发 " + rule.max_parallel : "", rule?.instructions ? "有附加要求" : ""].filter(Boolean);
+        rule?.max_parallel ? "并发 " + rule.max_parallel : "", rule?.instructions ? "有附加要求" : "",
+        rule?.skill_bindings != null && "Skill " + rule.skill_bindings.length].filter(Boolean);
       const edit = button("配置", () => editResearchPolicy(type), "button compact");
       edit.setAttribute("aria-label", "配置" + type.name);
       const rename = button("编辑", () => editTaskType(type), "button compact");
@@ -5261,6 +5418,7 @@
     const list = el("div", "sa-builder-list full-width");
     const openNotes = new Set();
     const openRoutes = new Set();
+    const openSkills = new WeakSet();
     // A temporary blank list lets the user pick a few models from scratch.
     // Untouched routes stay live and follow the current policy on every launch.
     const cleared = new WeakSet();
@@ -5403,6 +5561,7 @@
         if (stage.steps.length === 1 && (!stage.title || stage.title === type?.name || stage.title === step.title)) stage.title = next.name;
         stage.steps[index] = replacement;
         if (replacement.custom_instructions || openNotes.has(step)) openNotes.add(replacement);
+        if (openSkills.has(step)) openSkills.add(replacement);
         renderBuilder();
       });
       const permission = el("select");
@@ -5457,7 +5616,8 @@
       }
       const picker = templatePicker(step);
       row.append(select, permission, actions);
-      const wrap = append(el("div", "sa-builder-task"), row, notes, picker);
+      const wrap = append(el("div", "sa-builder-task"), row, notes, picker,
+        researchSkillPicker(type, step, { policy: rule, expanded: openSkills }));
       if (step.permission_mode === "full_access") wrap.append(notice("完全访问允许在工作区外读写文件和执行命令。", "warning"));
       return wrap;
     }

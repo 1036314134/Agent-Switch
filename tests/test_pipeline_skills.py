@@ -9,13 +9,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_switch.codex_terminal_runner import run_codex_terminal_direct
+from agent_switch.skill_bindings import SkillReadCheck
 from agent_switch.storage import Store
 from agent_switch.subagents import SubagentManager
 from tests.test_subagents import MemoryCipher
 
 
 WORKER = r'''
-import json, os, sys
+import json, os, re, sys
 from pathlib import Path
 client, *args = sys.argv[1:]
 prompt = sys.stdin.buffer.read().decode("utf-8")
@@ -28,14 +29,27 @@ else:
     home = Path(os.environ["CODEX_HOME"])
 skills = sorted(p.parent.name for p in (home / "skills").glob("*/SKILL.md") if p.read_text() == "private fixture")
 record = {"prompt": prompt, "home": str(home), "skills": skills}
+answer = "ok"
+if "【必读 Skill】" in prompt:
+    files = [Path(s) for s in prompt.split("【必读 Skill】")[-1].splitlines()[1:] if s.strip()]
+    assert all(p.is_absolute() and p.suffix.lower() == ".md" for p in files)
+    receipts = []
+    for file in files:
+        raw = file.read_text(encoding="utf-8")
+        assert raw.startswith("private fixture")
+        receipts.append(re.search(r"AS-READ-[0-9a-f]{16}", raw).group(0))
+    record["files"] = [str(f) for f in files]
+    if "skip-last" in prompt:
+        receipts.pop()
+    answer += "\n" + " ".join(receipts)
 Path(__file__).with_name(client + ".json").write_text(json.dumps(record), encoding="utf-8")
 if client == "antigravity":
-    print(json.dumps({"event":"result", "result":{"status":"SUCCESS", "response":"ok"}}))
+    print(json.dumps({"event":"result", "result":{"status":"SUCCESS", "response":answer}}))
 elif client == "gemini":
-    print(json.dumps({"type":"message", "role":"assistant", "content":"ok", "delta":True}))
+    print(json.dumps({"type":"message", "role":"assistant", "content":answer, "delta":True}))
     print(json.dumps({"type":"result", "status":"success"}))
 else:
-    print(json.dumps({"type":"item.completed", "item":{"type":"agent_message","text":"ok"}}))
+    print(json.dumps({"type":"item.completed", "item":{"type":"agent_message","text":answer}}))
     print(json.dumps({"type":"turn.completed"}))
 '''
 
@@ -89,6 +103,20 @@ class PipelineSkillTests(unittest.TestCase):
             self.assertFalse(Path(record["home"]).exists())
         return record
 
+    def test_empty_installation_can_run_a_template_and_an_optional_override(self):
+        self.assertEqual(self.agents.list_available_skills(), [])
+        tid = self.pm.save_template({"name": "No installation", "stages": [
+            {"task_type": "writing"},
+            {"task_type": "review", "skill_bindings": [{"name": "missing", "modules": ["review.md"]}]},
+        ]})["template"]["id"]
+        result = self.dispatch(self.nodes[:1], template_id=tid)
+        self.assertEqual(len(result["child_run_ids"]), 2)
+        for rid in result["child_run_ids"]:
+            run = self.agents.get_run(rid)
+            self.assertEqual(run["skills"], [])
+            self.assertEqual(run["result_text"], "ok")
+        self.assertNotIn("missing", self.capture("cli")["prompt"])
+
     def test_template_skills_reach_parallel_cli_homes_and_omit_missing_skills(self):
         root = self.install("paper-workflow")
         self.install("extra-tool", gemini=True)
@@ -137,6 +165,63 @@ class PipelineSkillTests(unittest.TestCase):
         self.assertEqual(record["skills"], ["helper"])
         self.assertEqual(record["prompt"].count("paper-workflow"), 1)
 
+    def test_required_documents_reach_each_runner_and_do_not_leak_into_results(self):
+        source = self.install("paper-workflow")
+        doc = source / "review/MODULE.md"
+        doc.parent.mkdir()
+        doc.write_text("private fixture module")
+        bindings = [{"name": source.name, "required": True, "modules": ["review/MODULE.md"]}]
+        self.pm.research.configure({"task_type": "review", "policy": {"skill_bindings": bindings}})
+        self.assertEqual(self.agents.snapshot()["available_skills"][0]["modules"], ["review/MODULE.md"])
+        for name, node in zip(("cli", "gemini", "codex", "antigravity"), [*self.nodes, "app:codex", "app:antigravity"]):
+            with self.subTest(client=name):
+                if node.startswith("app:"):
+                    self.agents.update_pool_node({"node_id": node, "enabled": True, "max_permission_mode": "workspace_read"})
+                result = self.dispatch([node], stages=[{"task_type": "review"}])
+                run = self.agents.get_run(result["child_run_ids"][0])
+                self.assertEqual(run["result_text"], "ok")
+                self.assertEqual(run["skill_bindings"], bindings)
+                self.assertTrue(any("已核验" in s["title"] and "review/MODULE.md" in s["detail"]
+                                    for s in run["steps"]))
+                self.assertNotIn("AS-READ-", str(run["result_text"]))
+                record = self.capture(name)
+                self.assertNotRegex(record["prompt"], r"AS-READ-[0-9a-f]{16}")
+                self.assertEqual(len(record["files"]), 2)
+                self.assertFalse(any(Path(f).exists() for f in record["files"]))
+                self.assertEqual(doc.read_text(), "private fixture module")
+                self.assertEqual((source / "SKILL.md").read_text(), "private fixture")
+
+    def test_missing_receipt_stops_the_pipeline_and_missing_optional_module_does_not(self):
+        source = self.install("paper-workflow")
+        (source / "rules.md").write_text("private fixture rules")
+        binding = {"name": source.name, "required": True, "modules": ["rules.md"]}
+        step = {"task_type": "review", "skill_bindings": [binding], "custom_instructions": "skip-last"}
+        failed = self.dispatch(self.nodes, stages=[step, {"task_type": "writing"}], status="failed")
+        self.assertIn("rules.md", failed["error_message"])
+        self.assertIn("阅读回执", failed["error_message"])
+        self.assertEqual(len(failed["child_run_ids"]), 1)
+        self.assertFalse((self.root / "gemini.json").exists())
+        binding["modules"] = ["missing.md"]
+        absent = self.dispatch(self.nodes, stages=[step], status="failed")
+        self.assertEqual(absent["child_run_ids"], [])
+        self.assertIn("missing.md", absent["error_message"])
+        binding["required"] = False
+        self.dispatch(self.nodes[:1], stages=[step])
+        self.assertNotIn("missing.md", self.capture("cli")["prompt"])
+
+    def test_receipts_are_attempt_specific_and_empty_answers_fail(self):
+        src = self.install("tool")
+        checks = []
+        for i in range(2):
+            check = SkillReadCheck([{"name": src.name, "required": True, "modules": []}])
+            check.copy_skill(src, self.root / str(i))
+            checks.append(check)
+        marker = next(iter(checks[0].receipts.values()))
+        with self.assertRaisesRegex(ValueError, "未收到"):
+            checks[1].verify("ok\n" + marker)
+        with self.assertRaisesRegex(ValueError, "缺少任务结果"):
+            checks[0].verify(marker)
+
     def test_missing_or_blocked_explicit_skills_stop_before_launch(self):
         self.install("helper")
         self.install("research-iteration")
@@ -174,12 +259,17 @@ class PipelineSkillTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Visible terminal is Windows only")
     def test_terminal_uses_the_isolated_home_without_opening_a_console(self):
         skill = self.install("paper-workflow")
+        reading = SkillReadCheck([{"name": skill.name, "required": True, "modules": []}])
         def check(args, *, env, **kwargs):
             home = Path(env["CODEX_HOME"])
             self.assertNotEqual(home, self.home)
             self.assertTrue((home / "skills/paper-workflow/SKILL.md").is_file())
             self.assertIn("paper-workflow", args[-1])
             self.assertNotIn("private fixture", args[-1])
+            copy = Path(args[-1].splitlines()[-1])
+            self.assertNotEqual(copy.resolve(), (skill / "SKILL.md").resolve())
+            self.assertEqual((home / "skills/paper-workflow/SKILL.md").read_text(), "private fixture")
+            monitor.final_text = "ok\n" + copy.read_text().splitlines()[-1]
             return Mock()
 
         monitor = Mock(status="completed", final_text="ok", usage=None, poll=lambda: [])
@@ -189,5 +279,6 @@ class PipelineSkillTests(unittest.TestCase):
                 codex_command=[sys.executable], base_url="http://127.0.0.1:0", api_key="secret", model="test",
                 effort="", prompt="test", permission_mode="workspace_read", workspace_dir=str(self.work),
                 timeout_seconds=10, cancel_event=threading.Event(), closing_check=lambda: False, node_name="Test",
-                skill_dirs=[skill], required_skills=[], runtime_root=self.root / "runs")
+                skill_dirs=[skill], required_skills=[skill.name], skill_check=reading, runtime_root=self.root / "runs")
         self.assertFalse(res["failed"])
+        self.assertEqual(reading.verify(res["text"]), "ok")

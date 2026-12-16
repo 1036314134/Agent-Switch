@@ -733,6 +733,29 @@ main:has(.switch-page:not([hidden])) { background: var(--paper); }
 .rs-plan-preview .rs-policy-candidates li,.rs-plan-preview .rs-policy-candidates span{white-space:normal;overflow-wrap:anywhere;max-width:none;display:block}
 .rs-plan-preview .rs-policy-candidates span{display:inline}
 .rs-policy-picker{min-width:0}
+.rs-skills{min-width:0;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px;color:var(--sub)}
+.sa-builder-task .rs-skills{padding:7px 0 0;border:0;border-top:1px solid var(--line);border-radius:0}
+.rs-skill-head,.rs-skill-line,.rs-skill-tools{display:flex;align-items:center;gap:8px}
+.rs-skill-toggle{display:flex;align-items:center;gap:8px;min-width:0;flex:1;padding:0;border:0;background:transparent;text-align:left;line-height:1.6;color:var(--ink)}
+.rs-skill-toggle:before{content:"▸";color:var(--sub)}
+.rs-skill-toggle[aria-expanded=true]:before{transform:rotate(90deg)}
+.rs-skill-toggle strong{white-space:nowrap;font-weight:600}
+.rs-skill-toggle span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--purple)}
+.rs-skills .warning-inline{color:var(--amber)}
+.rs-skill-tools,.rs-skill-line{flex-wrap:wrap}
+.rs-skill-tools{justify-content:flex-end}
+.rs-skill-item{padding:7px 0}
+.rs-skill-item+.rs-skill-item{border-top:1px solid var(--line)}
+.rs-skill-line strong{flex:1 1 120px;overflow-wrap:anywhere;font-weight:550;color:var(--ink)}
+.rs-skills .rs-skill-line select{width:112px;min-width:0;font-size:14px;padding:5px 8px}
+.rs-skills .rs-skill-line select:focus-visible{outline-offset:1px}
+.rs-skills .button[aria-expanded=true]{color:var(--purple);background:var(--purple-soft)}
+.rs-skill-modules{margin-top:8px;padding:8px;border-radius:8px;background:var(--bg)}
+.rs-skill-modules input[type=search]{width:100%;padding:6px 9px;margin-bottom:6px}
+.rs-module-list{display:grid;grid-template-columns:minmax(0,1fr);max-height:min(30vh,220px);overflow:auto;padding:0 6px}
+.rs-module-list label.field-inline{padding:5px 0;cursor:pointer;overflow-wrap:anywhere;font-size:14px}
+.rs-module-list input{cursor:pointer;accent-color:var(--purple)}
+.rs-module-list input:checked+span{color:var(--purple);font-weight:550}
 #modal:has(.rs-batch-form){width:min(942px,calc(100vw - 48px))}
 .rs-batch-grid{display:grid;grid-template-columns:minmax(230px,1fr) minmax(0,2fr);gap:20px;align-items:start}
 .rs-batch-left,.rs-batch-right{min-width:0}

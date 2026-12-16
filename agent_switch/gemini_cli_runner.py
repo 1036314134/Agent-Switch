@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from .codex_cli_runner import build_cli_env, stage_native_skills, unlink_staged_skills, with_skill_guidance
+from .codex_cli_runner import build_cli_env, prepare_worker_skills, unlink_staged_skills
 from .subagent_isolation import write_quarantine_file
 from .telemetry import count
 
@@ -238,6 +238,7 @@ def run_gemini_cli_direct(
     gemini_command: list[str] | str | None = None,
     skill_dirs: list[Path] | None = None,
     required_skills: list[str] | None = None,
+    skill_check=None,
     on_action=None,
     on_step=None,
     on_usage=None,
@@ -287,9 +288,7 @@ def run_gemini_cli_direct(
     system_settings_path = tmp_root / "system_settings.json"
     try:
         gemini_dot_dir.mkdir(parents=True, exist_ok=True)
-        staged_skills = stage_native_skills(skill_dirs, skills_root)
-        if required_skills is not None:
-            prompt = with_skill_guidance(prompt, staged_skills, required_skills)
+        staged_skills, prompt = prepare_worker_skills(prompt, skill_dirs, required_skills, skills_root, skill_check)
         if not workspace_dir:
             work_cwd = tmp_root / "empty_workspace"
             work_cwd.mkdir(parents=True, exist_ok=True)

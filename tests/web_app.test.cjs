@@ -1167,11 +1167,157 @@ function researchFixture() {
 }
 
 async function researchPage(t, state, handlers = {}) {
-  const page = await dashboard(t, { '/api/subagents/state': () => ({ pool: state.pool, runs: [], research_pipelines: state.rp }), ...handlers });
+  const page = await dashboard(t, { '/api/subagents/state': () => ({
+    pool: state.pool, runs: [], available_skills: state.skills || [], research_pipelines: state.rp,
+  }), ...handlers });
   await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
   await page.locator('#sa-pipeline-tab').click();
   return page;
 }
+
+test('research Skill picker saves required and optional skills, filters modules and restores recommendations', async t => {
+  const state = researchFixture(), r = state.rp.research;
+  const modules = Array.from({ length: 1200 }, (_, i) => 'tasks/' + i + '/MODULE.md');
+  state.skills = [{ name: 'research-suite', modules }, { name: 'helper' }];
+  r.types.find(t => t.id === 'review').recommended_skills = ['research-suite'];
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      r.policies.review = req.postDataJSON().policy;
+      return { research: r };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const modal = page.locator('#modal');
+  const open = async () => {
+    await page.getByRole('button', { name: '配置独立模拟审稿' }).click();
+    await modal.locator('.rs-skill-toggle').click();
+  };
+  const save = async () => {
+    await modal.getByRole('button', { name: '保存设置' }).click();
+    await modal.waitFor({ state: 'hidden' });
+  };
+  await open();
+  const mode = modal.getByLabel('research-suite 使用方式');
+  assert.equal(await mode.inputValue(), 'optional');
+  assert.match(await modal.locator('.rs-skill-toggle').innerText(), /自动推荐/);
+  await mode.selectOption('required');
+  await modal.getByLabel('helper 使用方式').selectOption('optional');
+  await modal.getByRole('button', { name: 'research-suite 子模块' }).click();
+  const rows = modal.locator('.rs-module-list label');
+  assert.equal(await rows.count(), 60);
+  await rows.first().click();
+  const search = modal.getByRole('searchbox');
+  await search.fill('1199');
+  await search.press('Enter');
+  assert.equal(await rows.count(), 1);
+  await rows.first().click();
+  await save();
+  assert.deepEqual(r.policies.review.skill_bindings, [
+    { name: 'research-suite', required: true, modules: [modules[0], modules[1199]] },
+    { name: 'helper', required: false, modules: [] },
+  ]);
+  await open();
+  assert.equal(await mode.inputValue(), 'required');
+  await modal.getByRole('button', { name: 'research-suite 子模块' }).click();
+  assert.equal(await rows.locator('input:checked').count(), 2);
+  await modal.getByRole('button', { name: '清空 Skill' }).click();
+  await save();
+  assert.deepEqual(r.policies.review.skill_bindings, []);
+  await open();
+  await modal.getByRole('button', { name: '恢复自动推荐' }).click();
+  assert.equal(await mode.inputValue(), 'optional');
+  await save();
+  assert.equal(r.policies.review.skill_bindings, null);
+});
+
+test('template Skill settings inherit, override and reset without changing the task policy', async t => {
+  const state = researchFixture(), r = state.rp.research;
+  const file = 'submodule/' + 'very-long-'.repeat(10) + 'MODULE.md';
+  state.skills = [{ name: 'paper-workflow', modules: [file] }];
+  const original = [{ name: 'paper-workflow', required: true, modules: [file] }];
+  r.policies.literature.skill_bindings = original;
+  const page = await researchPage(t, state, {
+    '/api/subagents/pipelines/template/save': req => {
+      state.rp.templates = [{ ...req.postDataJSON(), id: 'saved' }];
+      return { templates: state.rp.templates };
+    },
+  });
+  await page.locator('[data-research-view=templates]').click();
+  await page.locator('#sa-pipeline-new-tpl-button').click();
+  const modal = page.locator('#modal');
+  const save = async () => {
+    await modal.getByRole('button', { name: '保存流水线模板' }).click();
+    await modal.waitFor({ state: 'hidden' });
+    return state.rp.templates[0].stages[0].steps[0];
+  };
+  const edit = page.getByRole('button', { name: '编辑模板' });
+  const toggle = modal.locator('.rs-skill-toggle');
+  const mode = modal.getByLabel('paper-workflow 使用方式');
+  await modal.locator('[name=name]').fill('Skill 测试');
+  assert.match(await toggle.innerText(), /跟随节点策略.*paper-workflow（必需）/);
+  assert.equal((await save()).skill_bindings, undefined);
+  await edit.click();
+  await toggle.click();
+  await modal.getByRole('button', { name: 'paper-workflow 子模块' }).click();
+  const check = modal.getByRole('checkbox', { name: file });
+  assert.ok(await check.isChecked());
+  await page.setViewportSize({ width: 420, height: 750 });
+  assert.ok(await modal.locator('.sa-builder-list').evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+  await check.uncheck();
+  await mode.selectOption('optional');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  assert.deepEqual((await save()).skill_bindings, [{ name: 'paper-workflow', required: false, modules: [] }]);
+  await edit.click();
+  await toggle.click();
+  assert.equal(await mode.inputValue(), 'optional');
+  await modal.getByRole('button', { name: '恢复跟随节点策略' }).click();
+  assert.equal(await mode.inputValue(), 'required');
+  assert.equal((await save()).skill_bindings, null);
+  await edit.click();
+  await toggle.click();
+  await modal.getByRole('button', { name: '清空 Skill' }).click();
+  assert.deepEqual((await save()).skill_bindings, []);
+  await edit.click();
+  await toggle.click();
+  assert.equal(await mode.inputValue(), 'off');
+  await modal.getByLabel('科研任务类型').selectOption('writing');
+  assert.match(await toggle.innerText(), /跟随节点策略.*未选择/);
+  await modal.getByLabel('科研任务类型').selectOption('literature');
+  assert.equal(await mode.inputValue(), 'required');
+  assert.equal((await save()).skill_bindings, undefined);
+});
+
+test('missing local Skills leave defaults usable and preserve previously saved requirements', async t => {
+  const state = researchFixture(), r = state.rp.research;
+  const saved = [{ name: 'missing', required: true, modules: ['chapter/MODULE.md'] }];
+  r.policies.review = { skill_bindings: saved };
+  r.types.find(t => t.id === 'review').recommended_skills = ['missing'];
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      r.policies.review = req.postDataJSON().policy;
+      return { research: r };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const modal = page.locator('#modal');
+  await page.getByRole('button', { name: '配置代码实现' }).click();
+  await modal.locator('.rs-skill-toggle').click();
+  await modal.getByText(/本机未安装可用 Skill/).waitFor();
+  await modal.getByText('取消', { exact: true }).click();
+  await page.getByRole('button', { name: '配置独立模拟审稿' }).click();
+  await modal.locator('.rs-skill-toggle').click();
+  assert.match(await modal.locator('.rs-skill-toggle').innerText(), /缺少必需项/);
+  await modal.getByText('未安装', { exact: true }).waitFor();
+  await modal.getByRole('button', { name: 'missing 子模块' }).click();
+  assert.ok(await modal.getByRole('checkbox', { name: 'chapter/MODULE.md' }).isChecked());
+  await modal.getByRole('button', { name: '保存设置' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(r.policies.review.skill_bindings, saved);
+  await page.getByRole('button', { name: '配置独立模拟审稿' }).click();
+  await modal.locator('.rs-skill-toggle').click();
+  await modal.getByRole('button', { name: '恢复自动推荐' }).click();
+  assert.match(await modal.locator('.rs-skill-toggle').innerText(), /将跳过缺失的可选项/);
+});
 
 test('projects isolate pipelines, show handoffs, revision changes, prior work and targeted verification', async t => {
   const state = researchFixture();

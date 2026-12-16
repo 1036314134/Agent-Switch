@@ -20,6 +20,7 @@ import uuid
 
 from . import method_paper, paper_assets, research_tasks, research_templates
 from .research_git import ResearchGit
+from .skill_bindings import normalize_skill_bindings
 from .storage import atomic_write
 from .subagent_isolation import safe_file_token
 from .telemetry import utc_now
@@ -401,6 +402,7 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None, 
     if cat not in ("coding", "research", "writing", "drawing", "general"):
         cat = meta["task_category"]
     custom_instructions = str(raw.get("custom_instructions") or "").strip()[:8000]
+    bindings = normalize_skill_bindings(raw.get("skill_bindings"))
     routing = _route_fields(raw)
     return {
         "step_id": step_id,
@@ -423,6 +425,7 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None, 
         "enable_version_archive": bool(raw.get("enable_version_archive", mod_id == "typeset_archive")),
         "max_repair_rounds": repair_rounds,
         "custom_instructions": custom_instructions,
+        **({"skill_bindings": bindings} if bindings is not None else {}),
     }
 
 
@@ -895,10 +898,14 @@ class ResearchPipelineManager:
         _reject_linked_ancestors(wp)
         return wp
 
-    def _pipeline_skills(self, recommended: list[str], instructions: str) -> tuple[list[str], list[str]]:
+    def _pipeline_skills(self, recommended: list[str], instructions: str,
+                         skill_bindings: list[dict] | None = None) -> tuple[list[str], list[str]]:
         """Only consider installed skill names from task settings, never project files or child output."""
         from .codex_cli_runner import BLOCKED_SUBAGENT_SKILLS
 
+        # Explicit selections replace automatic suggestions, including when deliberately empty.
+        if skill_bindings is not None:
+            recommended = [item["name"] for item in skill_bindings]
         if not recommended and not instructions:
             return [], []
         avail = {item["name"].lower(): item["name"] for item in self.subagents.list_available_skills()}
@@ -906,7 +913,8 @@ class ResearchPipelineManager:
         quoted = rf"""[`'"“「]?\$?{identifier}[`'"”」]?"""
         names = rf"{quoted}(?:\s*(?:、|和|及)\s*{quoted})*"
         directive = rf"(?:调用|使用|启用)\s*(?:本地)?(?:技能\s*[：:]?\s*({names})|\s*({names})\s*技能)"
-        requested, excluded = [], set()
+        mandatory = [item["name"].lower() for item in skill_bindings or [] if item["required"]]
+        requested, excluded = mandatory.copy(), set()
         for phrase in re.split(r"[，。！？；;\n]", instructions):
             tokens = [n.rstrip(".").lower() for n in re.findall(identifier, phrase)]
             if re.search(r"(?:不(?:要|得|可|必|需要|应|许)?|无需|勿|避免)\s*(?:再)?(?:调用|使用|启用)|禁止|禁用|\b(?:avoid|never|not)\b", phrase, re.I):
@@ -927,6 +935,8 @@ class ResearchPipelineManager:
         required = []
         for key in dict.fromkeys(requested):
             if key in excluded:
+                if key in mandatory:
+                    raise ValueError(f"任务要求禁止使用必需技能「{key}」，请核对技能配置和任务说明。")
                 continue
             if key in BLOCKED_SUBAGENT_SKILLS:
                 raise ValueError(f"技能「{key}」禁止挂载到子代理。")
@@ -1430,7 +1440,7 @@ class ResearchPipelineManager:
                 self._active_child_runs[pipeline_id].discard(run_id)
 
     def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", custom_instructions="",
-                            parallel_index=0, **options):
+                            skill_bindings=None, parallel_index=0, **options):
         with self.research.slot(task_type, cancel_ev) as policy:
             pipe = self.get_pipeline(pipeline_id)
             task_id = pipe["config"].get("task_id")
@@ -1466,8 +1476,16 @@ class ResearchPipelineManager:
                          task.get("resources"), task.get("focus")]
                 options["prompt"] += "\n\n你是本次科研子任务的执行者。仅完成指定范围，不再派发任务，不操作 Git。\n" + "\n".join(filter(None, notes))
             recommended = self.research.skills(task_type) + (options.get("skills") or [])
+            # Inherited steps follow policy changes even while queued. Keep explicit overrides on the step.
+            bindings = normalize_skill_bindings(policy.get("skill_bindings") if skill_bindings is None else skill_bindings)
             options["skills"], options["required_skills"] = self._pipeline_skills(
-                recommended, purpose + "\n" + custom_instructions)
+                recommended, purpose + "\n" + custom_instructions, bindings)
+            if bindings:
+                selected = {b["name"].lower(): b for b in bindings}
+                active = [{**selected[name.lower()], "name": name, "required": name in options["required_skills"]}
+                          for name in options["skills"] if name.lower() in selected]
+                if active:
+                    options["skill_bindings"] = active
             return self._run_child(pipeline_id, cancel_ev, **options)
 
     def _run_child(
@@ -1491,6 +1509,7 @@ class ResearchPipelineManager:
         exclude_domains: list[str] | None = None,
         skills: list[str] | None = None,
         required_skills: list[str] | None = None,
+        skill_bindings: list[dict] | None = None,
         timeout_seconds: int = 900,
         parent_id: str | None = None,
         client_source: str = "ui",
@@ -1506,7 +1525,8 @@ class ResearchPipelineManager:
             timeout_seconds=timeout_seconds, output_isolation=False, requires_commands=requires_commands,
         )
         try:
-            run = spawn(skills=skills, required_skills=required_skills)
+            run = spawn(skills=skills, required_skills=required_skills,
+                        **({"skill_bindings": skill_bindings} if skill_bindings else {}))
         except ValueError as exc:
             if required_skills or not skills or "Skill" not in str(exc):
                 raise
@@ -1550,6 +1570,7 @@ class ResearchPipelineManager:
         *,
         task_type: str = "custom",
         custom_instructions: str = "",
+        skill_bindings: list[dict] | None = None,
         node_order: list[str] | None = None,
         node_models: dict[str, str] | None = None,
         node_choices: list[dict] | None = None,
@@ -1558,7 +1579,8 @@ class ResearchPipelineManager:
         if not specs:
             return []
         dispatch = partial(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
-                           task_type=task_type, custom_instructions=custom_instructions, node_models=node_models,
+                           task_type=task_type, custom_instructions=custom_instructions, skill_bindings=skill_bindings,
+                           node_models=node_models,
                            **({"node_choices": node_choices} if node_choices else {}))
         if len(specs) == 1:
             return [dispatch(node_order=node_order, **specs[0])]
@@ -1841,6 +1863,7 @@ class ResearchPipelineManager:
             order = cfg.get("node_order") or []
         routing = {"node_order": order, "node_models": {} if step.get("inherit_plan_order") else step.get("node_models"),
                    "custom_instructions": step.get("custom_instructions", ""),
+                   "skill_bindings": step.get("skill_bindings"),
                    "task_type": step.get("task_type", research_tasks.MODULE_TYPES[step["module_id"]])}
         if choices:
             routing["node_choices"] = choices
@@ -2847,6 +2870,7 @@ class ResearchPipelineManager:
             pid, cancel_ev, title=f"科研 {idx + 1}/7 · {stage['title']}", role=stage["stage_id"],
             task_type=step.get("task_type", research_tasks.MODULE_TYPES[step["module_id"]]),
             custom_instructions=step.get("custom_instructions", ""),
+            skill_bindings=step.get("skill_bindings"),
             prompt=method_paper.task_prompt(pipe, idx), task_category=step["task_category"],
             permission_mode=step["permission_mode"], workspace_dir=str(code if idx in (1, 2) else ws),
             preferred_protocol=step["preferred_protocol"], node_order=order, prefer_exclude_nodes=avoid,

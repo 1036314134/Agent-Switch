@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from .skill_bindings import normalize_skill_bindings
 from .storage import atomic_write
 from .telemetry import utc_now
 
@@ -362,7 +363,8 @@ class ResearchTasks:
     def type_list(self):
         with self.lock:
             return [{"id": key, "name": name, "category": category, "permission_mode": permission,
-                     "purpose": self.purpose(key), "builtin": key in TYPES, "group_id": self.group_id(key)}
+                     "purpose": self.purpose(key), "builtin": key in TYPES, "group_id": self.group_id(key),
+                     "recommended_skills": self.skills(key)}
                     for key, (name, category, permission) in self.types().items()]
 
     def _edit_type(self, data, entry):
@@ -478,6 +480,7 @@ class ResearchTasks:
             policy.update(deepcopy(routes))
             policies[name] = policy
             if (not policy.get("route_plan_id") and not policy.get("node_order") and policy.get("inherit_permissions")
+                    and policy.get("skill_bindings") is None
                     and not any(policy.get(k) for k in ("instructions", "effort", "max_parallel"))):
                 policies.pop(name)
 
@@ -569,6 +572,7 @@ class ResearchTasks:
                     data["policies"].pop(name, None)
                 elif isinstance(policy, dict):
                     old = data["policies"].get(name, {})
+                    bindings = normalize_skill_bindings(policy.get("skill_bindings", old.get("skill_bindings")))
                     inline = any(field in policy for field in ROUTE_FIELDS)
                     plan_id = policy.get("route_plan_id", "" if inline else old.get("route_plan_id", ""))
                     if plan_id != "":
@@ -579,11 +583,11 @@ class ResearchTasks:
                             self._policy_routes(plan, {})
                         routes = {"route_plan_id": plan_id}
                     else:
-                        routes = self._policy_routes(old if not inline and old.get("route_plan_id") else policy, old)
-                    previous = old if plan_id or old.get("route_plan_id") else {}
-                    permission = policy.get("permission_mode", previous.get("permission_mode", types[name][2]))
-                    effort = policy.get("effort", previous.get("effort", ""))
-                    limit = policy.get("max_parallel", previous.get("max_parallel", 0))
+                        routes = self._policy_routes(policy if inline else old, old)
+                    # Updating a skill selection must not reset models, permissions or other policy fields.
+                    permission = policy.get("permission_mode", old.get("permission_mode", types[name][2]))
+                    effort = policy.get("effort", old.get("effort", ""))
+                    limit = policy.get("max_parallel", old.get("max_parallel", 0))
                     if permission not in PERMISSIONS or effort not in ("", "none", "low", "medium", "high", "xhigh", "max"):
                         raise ValueError("请检查任务权限或推理强度。")
                     if type(limit) is not int or not 0 <= limit <= 16:
@@ -591,9 +595,11 @@ class ResearchTasks:
                     data["policies"][name] = {
                         **routes,
                         "permission_mode": permission, "effort": effort, "max_parallel": limit,
-                        "instructions": _text(policy, "instructions", 4000) if "instructions" in policy else previous.get("instructions", ""),
+                        "instructions": _text(policy, "instructions", 4000) if "instructions" in policy else old.get("instructions", ""),
+                        **({"skill_bindings": bindings} if bindings is not None else {}),
                     }
-                    if (old.get("inherit_permissions") or (plan_id and not old)) and "permission_mode" not in policy:
+                    inherit = old.get("inherit_permissions") or (not old and (plan_id or "skill_bindings" in policy))
+                    if inherit and "permission_mode" not in policy:
                         data["policies"][name]["inherit_permissions"] = True
                 else:
                     raise ValueError("任务策略需要对象。")

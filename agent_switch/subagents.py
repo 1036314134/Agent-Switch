@@ -27,6 +27,7 @@ from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
 from .research_pipeline import ResearchPipelineManager, normalize_node_models, normalize_node_order
 from .research_tasks import available_choice, normalize_node_choices
+from .skill_bindings import SkillReadCheck, available_modules, normalize_skill_bindings, resolve_bindings
 from .subagent_isolation import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     QUARANTINE_POLICY_NOTICE,
@@ -1117,7 +1118,7 @@ class SubagentManager:
             roots.extend([self.gemini_home / "skills", self.gemini_home / "config" / "skills"])
         return discover_host_skills(*roots)
 
-    def _resolve_requested_skills(self, raw_skills) -> tuple[list[str], list[Path]]:
+    def _resolve_requested_skills(self, raw_skills, *, optional=()) -> tuple[list[str], list[Path]]:
         names = _clean_skill_names(raw_skills)
         if not names:
             return [], []
@@ -1131,6 +1132,8 @@ class SubagentManager:
                 raise ValueError(f"技能「{req}」属于主代理管理或系统内部工具，禁止挂载到子代理。")
             matched = by_lower.get(low)
             if not matched:
+                if low in optional:
+                    continue
                 avail_names = ", ".join(item["name"] for item in available) or "无"
                 raise ValueError(f"未找到本机可用 Skill「{req}」（当前可挂载：{avail_names}）。")
             resolved_names.append(matched["name"])
@@ -1634,6 +1637,7 @@ class SubagentManager:
         data["exclude_domains"] = _clean_domain_list(routing_obj.get("exclude_domains", []))
         data["allowed_domains"] = _clean_domain_list(routing_obj.get("allowed_domains", []))
         data["skills"] = _clean_skill_names(routing_obj.get("skills", []))
+        data["skill_bindings"] = routing_obj.get("skill_bindings", [])
         data["preferred_protocol"] = routing_obj.get("preferred_protocol")
         data["node_order"] = routing_obj.get("node_order", [])
         data["node_models"] = routing_obj.get("node_models", {})
@@ -1772,6 +1776,7 @@ class SubagentManager:
             exclude_domains=orig.get("exclude_domains"),
             allowed_domains=orig.get("allowed_domains"),
             skills=orig.get("skills"),
+            skill_bindings=orig.get("skill_bindings"),
             permission_mode=orig.get("permission_mode") or "none",
             workspace_dir=orig.get("workspace_dir"),
             parent_id=orig.get("parent_id"),
@@ -1852,7 +1857,7 @@ class SubagentManager:
             "hidden_pool": hidden_pool,
             "provider_groups": self.store.read()["settings"].get("provider_groups", {}),
             "domain_policies": self.list_domain_policies(),
-            "available_skills": self.list_available_skills(),
+            "available_skills": [{**s, "modules": available_modules(s["path"])} for s in self.list_available_skills()],
             "runs": runs_data["runs"],
             "settings": self.get_settings(),
             "research_pipelines": self.pipelines.snapshot(),
@@ -2166,6 +2171,7 @@ class SubagentManager:
               allowed_domains: list[str] | str | None = None,
               skills: list[str] | str | None = None,
               required_skills: list[str] | None = None,
+              skill_bindings: list[dict] | None = None,
               permission_mode: str | None = None, workspace_dir: str | None = None,
               parent_id: str | None = None, client_source: str = "ui", pipeline_id: str | None = None,
               max_turns: int | None = None, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
@@ -2192,7 +2198,17 @@ class SubagentManager:
             raise ValueError(f"任务分类仅支持 {', '.join(TASK_CATEGORIES)}。")
         cleaned_exclude_domains = _clean_domain_list(exclude_domains)
         cleaned_allowed_domains = _clean_domain_list(allowed_domains)
-        resolved_skill_names, resolved_skill_paths = self._resolve_requested_skills(skills)
+        requested = normalize_skill_bindings(skill_bindings) or []
+        optional = {b["name"].lower() for b in requested if not b["required"]}
+        resolved_skill_names, resolved_skill_paths = self._resolve_requested_skills(skills, optional=optional)
+        bindings = resolve_bindings(requested, resolved_skill_paths)
+        if optional:
+            skipped = optional - {b["name"].lower() for b in bindings}
+            resolved_skill_paths = [p for p in resolved_skill_paths if p.name.lower() not in skipped]
+            resolved_skill_names = [p.name for p in resolved_skill_paths]
+        if bindings:
+            required_skills = list(dict.fromkeys([*(required_skills or []),
+                                                  *(b["name"] for b in bindings if b["required"])]))
         if required_skills and not set(required_skills).issubset(resolved_skill_names):
             raise ValueError("请检查必需的本地 Skill 是否可用，每次最多挂载 8 个。")
         settings = self.get_settings()
@@ -2254,11 +2270,13 @@ class SubagentManager:
             if not live_order:
                 raise ValueError("所选节点或模型均不可用，已停止派发。")
         requested_effort = str(effort).strip() if effort is not None and str(effort).strip() else None
+        skill_notes = [f"{b['name']}/{m}" for b in bindings for m in b["modules"]]
+        selection = with_skill_guidance(prompt, resolved_skill_names, required_skills or []) if pipeline_id else prompt
         compliance_kwargs = {
             "task_category": norm_category,
             "has_workspace": bool(resolved_workspace),
             "title": title,
-            "prompt": with_skill_guidance(prompt, resolved_skill_names, required_skills or []) if pipeline_id else prompt,
+            "prompt": "\n".join([selection, *skill_notes]),
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
             "requested_skills": resolved_skill_names,
@@ -2366,6 +2384,7 @@ class SubagentManager:
             "exclude_domains": cleaned_exclude_domains,
             "allowed_domains": cleaned_allowed_domains,
             "skills": resolved_skill_names,
+            "skill_bindings": bindings,
             "preferred_protocol": norm_pref_proto,
         }
         now = utc_now()
@@ -2429,6 +2448,7 @@ class SubagentManager:
                 compliance_kwargs=compliance_kwargs,
                 skill_dirs=resolved_skill_paths,
                 required_skills=required_skills,
+                skill_bindings=bindings,
                 task_category=norm_category,
             ),
             daemon=True,
@@ -2681,6 +2701,15 @@ class SubagentManager:
                     common_kwargs["prompt"] += "\n本次任务仅允许 CPU。请勿启用显卡或提交 GPU 作业。"
         if mode != "antigravity_app":
             common_kwargs.update(base_url=node["base_url"], api_key=api_key)
+        bindings = exec_state.get("skill_bindings") or []
+        # A retry on another node needs new copies and independent receipts.
+        check = SkillReadCheck(bindings)
+        if bindings:
+            common_kwargs["skill_check"] = check
+        if check.required:
+            common_kwargs["required_skills"] = exec_state["required_skills"]
+            on_step("status", "等待 Skill 阅读回执",
+                    "\n".join(f"{name}/{m}" for name, modules in check.required.items() for m in modules))
         if mode == "antigravity_app":
             cli_result = run_agy_direct(**common_kwargs, agy_command=self.app_commands["antigravity"])
         elif mode == "codex_app":
@@ -2703,6 +2732,16 @@ class SubagentManager:
         usage_obj = cli_result.get("usage")
         if isinstance(usage_obj, dict):
             on_usage(usage_obj)
+
+        if check.required and not cli_result.get("failed"):
+            try:
+                cli_result["text"] = check.verify(cli_result.get("text") or "")
+            except ValueError as exc:
+                # The worker may have edited files. Never silently replay an unverified turn.
+                self._record_telemetry(node, model, effort, usage_obj, elapsed_ms, "error", None,
+                                       "skill_receipt_missing", usage_source=usage_src)
+                raise UpstreamCallError(str(exc), http_status=None, retryable=False) from None
+            on_step("status", "Skill 阅读回执已核验", "\n".join(check.receipts))
 
         if cli_result.get("failed"):
             http_status = cli_result.get("http_status")
@@ -2781,6 +2820,7 @@ class SubagentManager:
                      compliance_kwargs: dict | None = None,
                      skill_dirs: list[Path] | None = None,
                      required_skills: list[str] | None = None,
+                     skill_bindings: list[dict] | None = None,
                      task_category: str | None = None):
         overall_start = time.monotonic()
         final_status = "failed"
@@ -2817,7 +2857,8 @@ class SubagentManager:
                     self._cooldowns[target_node["node_id"]] = time.monotonic() + target_node["cooldown_seconds"]
                 self._broadcast("pool_updated", {"node_id": target_node["node_id"]})
 
-        exec_state = {"side_effect": False, "pipeline_id": pipeline_id, "required_skills": required_skills}
+        exec_state = {"side_effect": False, "pipeline_id": pipeline_id, "required_skills": required_skills,
+                      "skill_bindings": skill_bindings}
         current_node = node
         current_model = model
         current_effort = effort

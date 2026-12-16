@@ -12,7 +12,7 @@ import time
 from .codex_cli_runner import (
     _clip, _kill_process_tree, _redact_secret, build_cli_env,
     build_direct_codex_config, find_codex_command, prepare_windows_elevated_sandbox,
-    PROVIDER_KEY_ENV, stage_native_skills, unlink_staged_skills, with_skill_guidance,
+    PROVIDER_KEY_ENV, prepare_worker_skills, unlink_staged_skills,
 )
 from .codex_rollout_monitor import CodexRolloutMonitor
 from .terminal_readback import finish_visible_console
@@ -107,6 +107,7 @@ def run_codex_terminal_direct(
     codex_command: list[str] | str | None = None, host_codex_home: Path | None = None,
     skill_dirs: list[Path] | None = None,
     required_skills: list[str] | None = None,
+    skill_check=None,
     on_action=None, on_step=None, on_usage=None, on_side_effect=None,
 ) -> dict:
     """Run an interactive CLI in a fresh Windows console, without shell or stdio redirection."""
@@ -133,9 +134,7 @@ def run_codex_terminal_direct(
         home.mkdir()
         skills_root = home / "skills"
         cleanup.callback(unlink_staged_skills, skills_root)
-        staged_skills = stage_native_skills(skill_dirs, skills_root)
-        if required_skills is not None:
-            prompt = with_skill_guidance(prompt, staged_skills, required_skills)
+        staged_skills, prompt = prepare_worker_skills(prompt, skill_dirs, required_skills, skills_root, skill_check)
         workspace = Path(workspace_dir).resolve() if workspace_dir else task_dir / "empty_workspace"
         if not workspace_dir:
             workspace.mkdir()
