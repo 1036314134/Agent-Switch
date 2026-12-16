@@ -419,15 +419,27 @@ class ResearchPipelineTests(unittest.TestCase):
         plist, is_err = self._mcp_tool("pipeline_list", {})
         self.assertFalse(is_err)
         self.assertEqual(plist["modules"], plist["research"]["types"])
-        self.assertEqual([t["id"] for t in plist["templates"]], ["method_paper", "figure_enhancement"])
+        focused = {
+            "figure_enhancement": ["figure_design", "figures", "figures"],
+            "theory_enhancement": ["theory_extension", "review", "writing"],
+            "experiment_enhancement": ["audit", "theory", "coding", "experiment", "audit"],
+            "reference_update": ["literature", "literature", "writing", "final"],
+            "section_rewrite": ["review", "writing", "polish"],
+        }
+        self.assertEqual([t["id"] for t in plist["templates"]], ["method_paper", *focused])
         figures = plist["templates"][1]
-        self.assertEqual([s["steps"][0]["task_type"] for s in figures["stages"]], ["figure_design", "figures"])
+        for template in plist["templates"][1:]:
+            self.assertTrue(template["description"])
+            self.assertEqual([s["steps"][0]["task_type"] for s in template["stages"]], focused[template["id"]])
+            self.assertTrue(all(s["steps"][0]["custom_instructions"] for s in template["stages"]))
         for item in plist["templates"]:
             self.assertFalse(item["node_order"])
+            self.assertNotIn("node_choices", item)
             for stage in item["stages"]:
                 for step in stage["steps"]:
                     self.assertFalse(step["node_order"])
                     self.assertNotIn("node_models", step)
+                    self.assertNotIn("node_choices", step)
         method = plist["templates"][0]
         self.assertFalse(method["builtin"])
         self.assertEqual(method["execution_mode"], "autonomous")
@@ -440,8 +452,9 @@ class ResearchPipelineTests(unittest.TestCase):
         self.assertEqual(len(pm.get_template("method_paper")["stages"]), 2)
         self.assertEqual(pm.get_template("method_paper")["execution_mode"], "stage_by_stage")
         self.assertEqual(pm.get_template("figure_enhancement"), figures)
-        self.assertEqual([t["name"] for t in pm.delete_template("method_paper")["templates"]], ["图片增强"])
-        self.assertEqual(pm.delete_template("figure_enhancement")["templates"], [])
+        self.assertEqual([t["id"] for t in pm.delete_template("method_paper")["templates"]], list(focused))
+        for tid in focused:
+            pm.delete_template(tid)
         self.assertEqual(pm.list_templates(), [])
         with self.assertRaisesRegex(ValueError, "未找到"):
             pm.get_template("preset_full_paper")

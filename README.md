@@ -1,6 +1,6 @@
 # Agent Switch
 
-当前版本为 4.1.0。
+当前版本为 4.2.0。
 
 Windows 桌面账号、公益签到与 Agent 调用管理工具。中文界面运行在独立窗口中，支持系统托盘。Python 后端默认只监听 `127.0.0.1:19876`。涉及 AnyRouter 或 AgentRouter 的浏览器操作另需本机 Chrome、Node.js 和 Playwright，支持复用 Codex 附带的 Node.js 和 Playwright。
 
@@ -28,7 +28,7 @@ py -3.13 -m venv .venv
 # 仅运行本地服务供调试，不创建桌面窗口，不接触默认 Codex 配置
 .\.venv\Scripts\python.exe -m agent_switch --data-dir .runtime\test --codex-home .runtime\codex --headless
 # 生成桌面目录和可选便携压缩包
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.1.0" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.0" -Zip
 ```
 
 `--headless` 保留命令行调试方式，`--no-browser` 是其兼容别名。命令行服务按 `Ctrl+C` 退出。切换后 Codex 配置会引用此端口，改变端口后需重新预览并应用服务商切换。
@@ -45,12 +45,14 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 | 定时签到 | 在「公益签到 → 自动签到」设置每日时间，跟随 Windows 本机时区。默认关闭，软件运行期间生效 |
 | 校园网断线重拨 | 在「设置与恢复」开启宽带断线重拨，选择 Windows 已保存的 PPPoE 宽带连接和检测间隔。默认关闭，开启后在托盘中也能工作 |
 | Antigravity 官方多账号 | Windows 指定凭据条目快照、切换前备份、回存更新后的凭据、运行中拒绝切换 |
-| Antigravity CLI 第三方 | 使用官方 Gemini API 模式、每服务商独立配置目录、仅子进程环境变量；需要已安装 `agy` CLI |
+| Antigravity CLI | 独立目录和模型设置，与 App 共用服务商列表。可单独选择 Google 登录、OpenAI 或 Gemini 网关。检测到 `agy.exe` 后，终端命令 `agy` 默认使用独立配置 |
 | Antigravity 桌面第三方 | App 2.15.0+ 原生 Gateway；OpenAI / Gemini 服务商切换、本地转发或客户端直连、官方连接恢复和加密备份 |
+| Claude CLI | 切换 Claude Code 的 Anthropic Messages 服务商、认证方式和各系列模型，支持恢复官方连接 |
+| DeepSeek Harness | 安装前即可配置服务商和默认模型，支持 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages |
 | Subagent 调度（公益站池 + MCP） | 通过本机官方 CLI 直连已启用的 OpenAI（Codex CLI）/ Gemini（Gemini CLI）服务商，支持原生只读/修改/完全访问三档沙盒、站点保底保留额度、阻塞等待与 SSE 保活、按域名配置准入限制与纯原生直通、按需原生挂载本机 Skill、按策略切换模型与站点、同目录写保护与输出隔离 |
 | [科研流水线](docs/research-iteration.md) | 主 Agent 登记项目、按需派工并完成多轮论文迭代。按任务类型和模板约束节点，查看多项目进度、实验监督、版本与审稿问题 |
 | [方法论文自主科研](docs/method-paper.md) | 按节点策略中的任务类型生成可编辑阶段。接手现稿和显式选择旧版七阶段流程时，支持实验核验、审稿返修、定稿和获授权的本地提交 |
-| 调用记录 | OpenAI / Gemini 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
+| 调用记录 | OpenAI、Gemini 和 Anthropic 本地流式代理，记录模型、强度、token、状态及耗时，不保存对话正文 |
 | 历史用量 | 启动后自动同步 Codex 活动与归档会话（含 JSONL.ZST），以及 Antigravity 已导出的 JSONL 转录。支持按时间、模型、供应商、来源和状态筛选、全库搜索、分页与当前页 CSV 导出 |
 | 估价 | 内置可溯源的模型参考价，支持自定义报价。按输入、缓存读取、可核对的缓存写入及输出用量计算，调用详情显示估价依据 |
 
@@ -58,7 +60,7 @@ powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 
 
 打开「设置与恢复 → 界面主题」即可切换布局，选择会自动保存在本机。默认的「晴岚」使用侧栏和服务商卡片。「夜航」使用深色紧凑导航，在总览显示 Token 用量趋势。「橘调」使用顶部导航，左侧选择服务商，右侧查看详情。
 
-在「客户端显示」中可分别开关 Codex App、Codex CLI 和 Antigravity 的入口。隐藏客户端会同时收起导航、总览和 MCP 接入页的对应入口，保留已有配置、连接、调度节点和调用记录。全部隐藏后，可以从总览或设置重新开启。将指针移到标题旁的问号上或用 Tab 键选中它，即可查看说明。
+在「客户端显示」中可分别开关 Codex App、Codex CLI、Antigravity App、Antigravity CLI、Claude CLI 和 DeepSeek Harness 的入口。隐藏客户端会同时收起导航、总览和已有的 MCP 接入入口，保留配置、连接、调度节点和调用记录。全部隐藏后，可以从总览或设置重新开启。将指针移到标题旁的问号上或用 Tab 键选中它，即可查看说明。
 
 ### App 子代理与流水线节点
 
@@ -72,13 +74,15 @@ Codex App 更新后，Agent Switch 会在刷新节点池和派发任务时自动
 
 默认采用**自主执行**。主 Agent 通过 `research_guide` 读取[持续迭代指南](docs/research-iteration.md)，用 `research_status` 核对历史后登记本次任务。派工后主会话保持连接并静默等待，Agent Switch 连续推进已授权的阶段，直到完成、中断或需要交接。可派发独立复审、自定义多步骤流程，或[接手已有论文](docs/method-paper.md#接手已有论文)。如需每个阶段都由主 Agent 审核，在「流程模板」中选择**逐阶段交接**。
 
-新用户可以从 13 类任务和「方法论文自主科研」「图片增强」两条模板开始。安装包不携带个人节点、账号、密钥或签到配置。升级时继续使用本机保存的配置。
+新用户可从 13 类任务和 6 条可编辑模板开始。除「方法论文自主科研」外，还有「实验结果增强」「参考文献更新」「单个章节重写」「理论保证增强」和「图片增强」。安装包不携带个人节点、账号、密钥或签到配置。升级时保留本机已保存的模板库。
 
-在「节点策略」拖动任务名称左侧的手柄排序。所有流程模板都按此顺序列出任务类型。「方法论文自主科研」初始为每类任务生成一个阶段，保存后按编辑好的阶段执行。模型随当前节点策略更新。任务用途说明工作目标和交付内容，所有派工都会发送给子代理。选择任务类型时，模板会复制该类型的附加要求，可以修改或清空。按模板启动时使用模板保存的要求，临时派工优先使用节点策略中的要求。
+「节点策略」把任务分为研究与理论、代码与实验、论文写作、论文制图、审核与交付五组，另将「其他科研任务」单独列在末尾。点「调整任务顺序」可拖动手柄或用上下方向键排序。任务选择菜单按组显示，组内沿用保存的顺序。「方法论文自主科研」初始按总顺序为每类任务生成一个阶段，保存后按编辑好的阶段执行。
+
+新建模板、添加任务或更换任务类型时，默认勾选当前范围内全部可用模型，顺序跟随节点策略。在「流水线节点」或步骤的「节点与模型」中可逐个取消勾选，用上下箭头调整尝试顺序。「恢复全选」会重新跟随当前策略。选择任务类型时，模板会复制该类型的附加要求，可以修改或清空。按模板启动时使用模板保存的要求，临时派工优先使用节点策略中的要求。所有派工都会附上任务用途。
 
 按任务类型、模板和步骤勾选节点并上下排序。临时派工和模板运行都受类型策略限制。主 Agent 可用 `node_order` 在允许范围内缩小候选集合。并行步骤轮流分配起始节点，同一工作目录的写任务排队。故障切换与重跑遵守原有范围，全部不可用时停止派发。未指定范围时由节点池调度。
 
-多类任务要使用相同的节点和模型顺序时，在「科研流水线 → 节点策略」点[批量设置节点](docs/research-iteration.md#批量设置节点)。勾选任务后可手动排序，或套用已有任务的顺序。保存后各类任务仍保留自己的权限、推理强度、并发上限和补充要求。
+多类任务可在「科研流水线 → 节点策略」共用[模型方案](docs/research-iteration.md#模型方案)。修改方案会同步所有关联任务的节点、模型和尝试顺序。权限、推理强度、并发上限和附加要求分别保存。只需复制一次时，可在「批量设置节点」选择已有任务的顺序并独立使用。
 
 在「节点池 → 合并服务商」勾选同一服务商的多条线路，例如 AnyRouter 的 GPT 和 Gemini，填写合并名称。展开卡片可分别调整每条线路的模型、权限和「允许调用」。在「管理合并」可修改成员或拆分。合并保留各线路的地址、密钥和原有策略，也不会自动启用节点。
 
@@ -121,7 +125,7 @@ Subagent 的 OpenAI 兼容节点提供两种接口模式。在节点策略或独
 
 第三方服务商默认直连。直连时，Codex 从本机 `config.toml` 读取服务商密钥，不写入自定义 `model_catalog_json`，以保留 Codex 原生系统提示词。需要自定义多模型目录或采集服务端返回的模型、强度及 HTTP 状态时，在「API 服务商」把连接方式改为「通过本地代理」，再启用目标服务商。代理模式只向 Codex 配置写入本地代理密钥，并要求 Agent Switch 保持运行。两种模式均要求服务商兼容 Responses API。
 
-Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。若两端使用同一家服务商，请在两个页面分别添加。编辑或删除只影响所在客户端。删除正在使用的服务商前，请先切换连接或调整聚合成员。删除后保留调用历史和已有的客户端配置备份，依赖已删除服务商的转发配置需要重新设置。
+Codex、Antigravity、Claude CLI 和 DeepSeek Harness 分别管理自己的服务商、密钥和模型列表。Codex 与 Antigravity 各自的 App 和 CLI 共用一份服务商列表，两端可独立选择连接。编辑共享的服务商会同时更新两端可见的资料。修改模型或启用方式后，在相应客户端页面重新启用服务商。删除前请先切换正在使用该服务商的所有连接或调整聚合成员。删除后保留调用历史和已有的客户端配置备份，依赖已删除服务商的转发配置需要重新设置。
 
 首次从 0.8.0 或更早版本升级时，软件会备份旧状态，根据客户端设置和历史备份分配服务商。Gemini 原生服务商归入 Antigravity。旧版没有记录每张卡片的创建页面，因此缺少 Antigravity 使用记录的 OpenAI 兼容服务商会归入 Codex。两端都有配置记录时，各保留一份独立的服务商。若只需其中一份，可以在另一端删除多余的那份。
 
@@ -183,8 +187,8 @@ Codex 和 Antigravity 分别管理自己的服务商、密钥和模型列表。�
 
 桌面 API 服务商切换需要 Antigravity App **2.15.0 或更新版本**。软件读取程序版本后选择原生 Gateway 配置路径：2.15–2.29 使用 `~/.antigravity/settings.json`，2.30 起使用 `~/.gemini/config/config.json`。桌面应用支持 OpenAI Chat Completions 兼容协议和 Gemini 原生协议。
 
-1. 在「Antigravity → 服务商」添加服务商，填写协议、API 地址和密钥，逐个添加可用的模型 ID 并指定默认模型。启用后，桌面应用可以从该服务商的模型列表中选择。
-2. 完全退出 Antigravity 桌面应用，在本软件中选择「桌面应用」及服务商。
+1. 在「Antigravity App」添加服务商，填写协议、API 地址和密钥，逐个添加可用的模型 ID 并指定默认模型。启用后，桌面应用可以从该服务商的模型列表中选择。
+2. 完全退出 Antigravity 桌面应用，在「Antigravity App」中选择服务商。
 3. 选择连接方式，再点击「启用到桌面应用」，或点击「应用配置并启动」。软件会备份并保存 Gateway、默认模型和模型列表；应用重新启动后读取新设置。
 4. 要返回 Google 订阅登录，完全退出 Antigravity，再点击「恢复官方连接」。这会恢复启用前保存的官方模型设置；配置备份还可在「设置」中恢复。
 
@@ -206,9 +210,25 @@ AnyRouter 公布的模型 ID 包括 `gemini-4-neon` 和 `gemini-4-carbon`，主�
 
 官方账号只读写 Windows Generic Credential 中明确匹配的 `gemini:antigravity` 条目。保存当前账号后，在 Antigravity 官方登录界面登录另一个账号并再次保存，即可在软件中切回。切换官方账号前必须关闭 Antigravity / agy 进程，避免旧会话回写。
 
-第三方 CLI 模式需要另行安装官方 [Antigravity CLI](https://antigravity.google/docs/getting-started/)。软件探测 `%LOCALAPPDATA%\agy\bin` 和 `PATH`，CLI 只接受 Gemini 兼容服务商，并使用独立的服务商设置目录。模型显示名可选，实际转发使用服务商模型 ID；`--effort` 支持的档位取决于 CLI 和模型。
+### 单独切换 Antigravity CLI
+
+在「Antigravity CLI」启用服务商或恢复官方连接后，直接在新终端输入 `agy`，也可以点击「启动 agy」。App 可以保持 Google 登录，CLI 单独使用中转站，反过来也可以。两端都用官方连接时，共用 Windows 当前的 Google 登录。
+
+启动需要支持原生 Gateway 和 `--gemini_dir` 的 [Antigravity CLI](https://antigravity.google/docs/getting-started/)。程序自动查找已安装的 `agy.exe` 和本地工具目录，也可在启动时指定路径。独立配置和会话保存在 Agent Switch 数据目录的 `antigravity\cli` 下。切换后请新开 CLI 会话。
+
+CLI 默认跟随模型的思考强度。可在启动窗口按需选择，或在会话里用 [`/effort`](https://antigravity.google/docs/cli/commands/effort/) 调整。指定模型不支持的档位会导致启动失败。服务商里的「调度思考强度」只用于 Subagent 调度。
+
+Agent Switch 启动时、切换 CLI 连接时和从页面启动 CLI 时都会检查终端入口。检测到 `agy.exe` 后，程序默认将独立启动脚本目录加入当前用户的 PATH。首次设置后请重新打开终端。直接运行原始 `agy.exe` 仍使用它的默认配置目录。如果终端入口无法更新，页面会显示原因，仍可用「启动 agy」直接打开独立会话。
 
 Antigravity 官方模式的历史用量需要客户端已经导出对应的 `transcript_full.jsonl`；界面显示实际找到的日志。
+
+## Claude CLI 和 DeepSeek Harness
+
+在对应页面添加服务商，填写协议、API 地址、密钥和默认模型，然后点击「启用」。默认使用本地转发，需保持 Agent Switch 运行。选择「客户端直连」后重新启用，密钥会写入对应客户端的本机配置。切换前自动加密备份，可在「设置与恢复」还原原文件。「恢复官方连接」会解除第三方连接，官方登录由各客户端完成。
+
+**Claude CLI** 使用 [Claude Code 用户设置](https://code.claude.com/docs/en/settings)，默认路径为 `~/.claude/settings.json`。如已设置 `CLAUDE_CONFIG_DIR`，使用该目录。填写 Anthropic 兼容网关的根地址，按服务商要求选择 Bearer Token 或 x-api-key。可单独指定 Haiku、Sonnet、Opus 和 Fable 的模型 ID，留空的系列沿用默认模型。切换会保留权限、Hooks 等无关配置。重新打开 Claude Code 后生效，项目设置和外部环境变量仍可能影响实际连接。
+
+**DeepSeek Harness** 无需预装即可切换。默认目录为 `~/.dsh`，也支持 `DSH_HOME`。程序将服务商及默认模型写入 Web 和 Desktop 的 `profiles/<名称>/cordis.patch.yml`，同步已初始化的 Headless 和 ACP，保留 SDK 配置。密钥通过 `.credentials.yaml` 引用。安装后首次启动或新建会话即可使用指定的默认模型，已有会话请在模型菜单中重新选择。后续首次使用 Headless 或 ACP 时，在本页重新启用服务商即可同步。详见 [DeepSeek Harness 服务商配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md)。
 
 ## 模型、思考强度和计费含义
 
@@ -232,7 +252,7 @@ Codex 使用当前 `CODEX_HOME` 下的 `sessions` 与 `archived_sessions`。有�
 
 ## 数据与安全
 
-默认数据目录为 `%LOCALAPPDATA%\AgentSwitch`，与程序和便携压缩包分开保存。`state.json` 是账号名称、服务商地址和配置等元数据；`secrets/*.dpapi` 是 Windows 当前用户加密的凭据和备份；`usage.sqlite3` 是元数据用量数据库。界面不会收到已保存的上游密钥或官方 OAuth token。选择 Antigravity 客户端直连时，上游密钥按原生要求保存在其本机 JSON 配置中。UI 管理 API 使用随机会话令牌、同源检查和 Host 检查，代理使用每个服务商独立的本地密钥。
+默认数据目录为 `%LOCALAPPDATA%\AgentSwitch`，与程序和便携压缩包分开保存。`state.json` 保存账号名称、服务商地址和配置等元数据，`secrets/*.dpapi` 保存 Windows 当前用户加密的凭据和备份，`usage.sqlite3` 是元数据用量数据库。界面不会收到已保存的上游密钥或官方 OAuth token。选择客户端直连时，上游密钥按原生要求写入相应客户端的本机文件。UI 管理 API 使用随机会话令牌、同源检查和 Host 检查，代理使用每个服务商独立的本地密钥。
 
 DPAPI 文件与 Windows 用户绑定，复制到其他用户或机器通常无法解密；本版本没有跨机器凭据导出。请保留原 Windows 账户或重新登录。不要将应用数据放进公开目录或版本控制。官方客户端自身仍可能把它需要的登录凭据保存在其标准文件位置。
 

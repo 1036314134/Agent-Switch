@@ -161,6 +161,21 @@ class ServerTests(unittest.TestCase):
         for rule in rules.values():
             self.assertEqual(rule["node_choices"], rows)
         self.assertNotIn(b"api_key", raw)
+        entry = {"name": "Shared", **request}
+        self.assertEqual(self.call(path, {"route_plan": entry}, authorized=False)[0], 401)
+        status, _, raw = self.call(path, {"route_plan": entry})
+        self.assertEqual(status, 200)
+        plan_id = json.loads(raw)["route_plan_id"]
+        update = {"id": plan_id, "name": "Shared", "node_choices": rows[::-1]}
+        status, _, raw = self.call(path, {"route_plan": update})
+        self.assertEqual(status, 200)
+        research = json.loads(raw)["research"]
+        self.assertEqual(len(research["type_groups"]), 5)
+        self.assertEqual(research["route_plans"][plan_id]["node_choices"], rows[::-1])
+        for rule in research["policies"].values():
+            self.assertEqual(rule["route_plan_id"], plan_id)
+            self.assertEqual(rule["node_choices"], rows[::-1])
+        self.assertNotIn(b"api_key", raw)
 
     def test_site_balance_route_is_authenticated_and_reads_just_the_stored_card(self):
         code, _, body = self.call('/api/sites/save', {'name': 'Local fixture', 'adapter': 'wududu',

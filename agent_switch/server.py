@@ -20,8 +20,10 @@ from .aggregation import MODEL_ID, aggregation_capabilities, model_list
 from .antigravity import AntigravityManager
 from .checkin import CheckinManager
 from .browser_session import BridgeManager, EXTENSION_ORIGIN
+from .client_config import CLAUDE_AUTH, CLAUDE_FAMILIES, ClaudeClient
 from .codex import CodexManager
 from .codex_cli_shim import CodexCliShimManager
+from .dsh_config import DshClient
 from .history_sync import HistorySync
 from .mcp_server import SubagentMCP
 from .network import json_request, validate_url
@@ -29,7 +31,7 @@ from .network_monitor import NetworkMonitor, validate_settings as validate_netwo
 from .network_recovery import list_broadband_entries
 from .proxy import Proxy, drain_rejected_body, validate_upstream
 from .site_balance import site_balance
-from .storage import atomic_write, find_item, find_provider, local_now
+from .storage import PROVIDER_PROTOCOLS, atomic_write, find_item, find_provider, local_now
 from .subagents import SubagentManager
 from .telemetry import Telemetry
 from .pricing import price_catalog
@@ -37,7 +39,8 @@ from .pricing import price_catalog
 
 class Application:
     def __init__(self, store, origin, *, codex_home=None, codex_cli_home=None,
-                 gemini_home=None, devin_home=None, allow_local_upstream=False, cli_shim=None):
+                 gemini_home=None, devin_home=None, claude_home=None, dsh_home=None,
+                 allow_local_upstream=False, cli_shim=None):
         self.store = store
         store.migrate_provider_clients()
         store.finish_provider_deletions()
@@ -56,7 +59,11 @@ class Application:
             store, self.codex_cli.home, app_home=self.codex.home,
             isolated=codex_home is not None or codex_cli_home is not None,
         )
-        self.antigravity = AntigravityManager(store, origin)
+        isolated = codex_home is not None or gemini_home is not None
+        self.antigravity = AntigravityManager(store, origin, home=(
+            Path(gemini_home).parent if gemini_home else self.codex.home.parent if isolated else None))
+        self.claude = ClaudeClient(store, origin, claude_home or (store.root / ".claude" if isolated else None))
+        self.dsh = DshClient(store, origin, dsh_home or (store.root / ".dsh" if isolated else None))
         self.stop = threading.Event()
         self.checkin = CheckinManager(store, allow_local_upstream, stop_event=self.stop)
         self.browser_sessions = BridgeManager(store, self.checkin.agentrouter, origin)
@@ -81,6 +88,7 @@ class Application:
         self.history = HistorySync(
             self.telemetry, self.codex.home, gemini_home or Path.home() / '.gemini', self.stop,
             extra_codex_homes=(self.codex_cli.home,),
+            extra_gemini_homes=(store.root / "antigravity" / "cli",),
         )
         self.scheduler_thread = None
         for provider in store.read()['providers']:
@@ -112,10 +120,12 @@ class Application:
             for slot, mgr in (('codex', self.codex), ('codex_cli', self.codex_cli))
             for key, value in list(mgr.logins.items())
         ]
+        antigravity = self.antigravity.status()
         return {'version': __version__, **{k: s[k] for k in ('providers', 'codex_accounts', 'antigravity_accounts', 'sites', 'active', 'settings')},
                 'codex': self.codex.status(),
                 'codex_cli': {**self.codex_cli.status(), 'shim': self.codex_cli_shim.status()},
-                'antigravity': self.antigravity.status(),
+                'antigravity': antigravity, 'antigravity_cli': antigravity.get('cli', {}),
+                'claude': self.claude.status(), 'dsh': self.dsh.status(),
                 'network_monitor': self.network_monitor.status(),
                 'subagent_mcp': self.mcp.integration_status(),
                 'pipeline_highlight': self.subagents.pipelines.dashboard_highlight(),
@@ -129,20 +139,20 @@ class Application:
     def save_provider(self, data):
         with self.store.lock:
             client = data.get('client')
-            if client not in ('codex', 'antigravity'):
+            if not isinstance(client, str) or client not in PROVIDER_PROTOCOLS:
                 raise ValueError('请选择服务商所属的客户端。')
             old = find_provider(self.store.read(), data['id'], client) if data.get('id') else {}
             name = str(data.get('name', '')).strip()
             if not name or len(name) > 80:
                 raise ValueError('请输入 1–80 字符的服务商名称。')
-            protocol = data.get('protocol', old.get('protocol', 'openai'))
-            if protocol not in ('openai', 'gemini'):
-                raise ValueError('请选择受支持的 API 协议。')
-            if client == 'codex' and protocol != 'openai':
-                raise ValueError('Codex 服务商需要支持 OpenAI Responses API。')
+            protocol = data.get('protocol', old.get('protocol', PROVIDER_PROTOCOLS[client][0]))
+            if protocol not in PROVIDER_PROTOCOLS[client]:
+                raise ValueError('请选择当前客户端支持的 API 协议。')
             url = validate_url(data.get('base_url', old.get('base_url', '')), self.allow_local)
-            if protocol == 'openai' and not url.endswith('/v1'):
+            if protocol in ('openai', 'responses') and not url.endswith('/v1'):
                 url += '/v1'
+            if protocol == 'anthropic':
+                url = url.removesuffix('/v1')
             if protocol == 'gemini':
                 url = re.sub(r'/v1(?:beta)?$', '', url)
             if url.startswith(self.origin + '/') or url == self.origin:
@@ -193,6 +203,17 @@ class Application:
                     'effort': effort, 'prices': prices, 'has_key': True,
                     'antigravity_model': (str(data.get('antigravity_model', old.get('antigravity_model', '')))[:160]
                                           if client == 'antigravity' else '')}
+            if client == 'claude':
+                auth = data.get('auth_type', old.get('auth_type', 'auth_token'))
+                aliases = data.get('model_aliases', old.get('model_aliases', {}))
+                if not isinstance(auth, str) or auth not in CLAUDE_AUTH:
+                    raise ValueError('请选择 Claude 的密钥类型。')
+                if not isinstance(aliases, dict) or any(
+                    name not in CLAUDE_FAMILIES or not isinstance(value, str) or (value and not MODEL_ID.fullmatch(value))
+                    for name, value in aliases.items()
+                ):
+                    raise ValueError('请检查 Claude 的模型映射。')
+                item.update(auth_type=auth, model_aliases={k: v for k, v in aliases.items() if v})
             if retain_legacy_route:
                 item['legacy_proxy_id'] = old['legacy_proxy_id']
                 if old.get('legacy_proxy_retired'):
@@ -232,7 +253,10 @@ class Application:
                     if ((current.get('kind') == 'provider' and current.get('id') == pid)
                             or (slot_active.get('id') == pid and not current and status.get('connection') in ('unknown', 'direct'))):
                         raise ValueError(f'{label} 当前使用这家服务商。请先切换到其他服务商、官方账号或恢复启用前的配置。')
-            else:
+            elif client == 'antigravity':
+                cli_active = state['active'].get('antigravity_cli') or {}
+                if cli_active.get('provider_id') == pid:
+                    raise ValueError('Antigravity CLI 正在使用这家服务商。请先切换 CLI 的连接。')
                 gateway = self.antigravity.status().get('desktop', {}).get('gateway', {})
                 hidden_gateway = gateway.get('mode') == 'unknown' or gateway.get('environment_override') or gateway.get('admin_override')
                 if (gateway.get('provider_id') == pid or
@@ -241,6 +265,8 @@ class Application:
                 if active.get('provider_id') == pid and active.get('surface') == 'cli' and any(
                         p.lower() == 'agy.exe' for p in self.antigravity.process_checker()):
                     raise ValueError('Antigravity CLI 正在使用这家服务商。请先退出对应的 CLI。')
+            elif active.get('provider_id') == pid:
+                raise ValueError('当前客户端正在使用这家服务商。请先切换连接。')
 
             def remove(s):
                 s['providers'] = [p for p in s['providers'] if p['id'] != pid]
@@ -286,7 +312,7 @@ class Application:
         if 'list_sort' in data:
             option = data['list_sort']
             scope = option.get('scope') if isinstance(option, dict) else None
-            if scope not in ('codex', 'codex_cli', 'antigravity', 'pool', 'sites'):
+            if scope not in ('codex', 'codex_cli', 'antigravity', 'antigravity_cli', 'claude', 'dsh', 'pool', 'sites'):
                 raise ValueError('请选择要排序的列表。')
             mode = option.get('mode')
             if mode not in ('default', 'name', 'name_desc', 'model') and not (scope == 'sites' and mode == 'adapter'):
@@ -294,6 +320,12 @@ class Application:
             self.store.update(lambda s: s['settings'].setdefault('list_sort', {}).__setitem__(scope, mode))
             return {'message': '排序方式已保存。'}
         changes = {}
+        for slot in ('antigravity_cli', 'claude', 'dsh'):
+            key = slot + '_proxy_enabled'
+            if key in data:
+                if not isinstance(data[key], bool):
+                    raise ValueError('请选择有效的服务商连接方式。')
+                changes[key] = data[key]
         if 'codex_proxy_enabled' in data:
             if not isinstance(data['codex_proxy_enabled'], bool):
                 raise ValueError('请选择有效的 Codex App 服务商连接方式。')
@@ -315,6 +347,8 @@ class Application:
                 raise ValueError('签到时间必须为 HH:MM。')
             changes['checkin_time'] = data['checkin_time']
         settings = self.store.update(lambda s: s['settings'].update(changes))['settings']
+        if len(changes) == 1 and next(iter(changes)) in ('antigravity_cli_proxy_enabled', 'claude_proxy_enabled', 'dsh_proxy_enabled'):
+            return {'settings': settings, 'message': '连接方式已保存，下次启用服务商时生效。'}
         if changes.keys() == {'antigravity_proxy_enabled'}:
             return {'settings': settings, 'message': '连接方式已保存，下次应用或启动 Antigravity 桌面服务商时生效。'}
         if changes.keys() == {'codex_proxy_enabled'}:
@@ -395,8 +429,13 @@ class Application:
                     raise ValueError('请先保存服务商及其密钥。')
             validate_upstream(row['base_url'], self.allow_local)
             gemini = row['protocol'] == 'gemini'
+            anthropic = row['protocol'] == 'anthropic'
             headers = {'x-goog-api-key': secret['api_key']} if gemini else {'Authorization': 'Bearer ' + secret['api_key']}
-            endpoint = row['base_url'].rstrip('/') + ('/v1beta/models' if gemini else '/models')
+            if anthropic:
+                if row.get('auth_type') != 'auth_token':
+                    headers = {'x-api-key': secret['api_key']}
+                headers['anthropic-version'] = '2023-06-01'
+            endpoint = row['base_url'].rstrip('/') + ('/v1beta/models' if gemini else '/v1/models' if anthropic else '/models')
             url = endpoint
             models, tokens = set(), set()
             while True:
@@ -475,6 +514,14 @@ class Application:
             return self.antigravity.configure_desktop(data.get('mode'), **{k: data[k] for k in ('provider_id', 'executable') if k in data})
         if path == '/api/antigravity/launch':
             return self.antigravity.launch(**{k: data[k] for k in ('mode', 'account_id', 'provider_id', 'executable', 'surface') if k in data})
+        if path in ('/api/antigravity-cli/switch', '/api/claude/switch', '/api/dsh/switch'):
+            client = path.split('/')[2]
+            manager = self.antigravity.cli if client == 'antigravity-cli' else self.claude if client == 'claude' else self.dsh
+            return manager.switch(data.get('mode'), data.get('provider_id'))
+        if path == '/api/antigravity-cli/launch':
+            return self.antigravity.cli.launch(data.get('executable') or None, effort=data.get('effort'))
+        if path == '/api/antigravity-cli/shim':
+            return self.antigravity.cli.configure_shim(data.get('enable'))
         if path == '/api/sites/save':
             return self.checkin.save_site(data)
         if path == '/api/sites/delete':
@@ -530,7 +577,15 @@ class Application:
                 return self.antigravity.restore_backup(payload)
             if item['kind'] == 'antigravity-desktop-config':
                 return self.antigravity.restore_desktop_backup(payload)
-            if item['kind'] in ('codex-mcp', 'codex-cli-mcp', 'antigravity-mcp', 'devin-mcp'):
+            if item['kind'] == 'antigravity-cli-shim':
+                return self.antigravity.cli.configure_shim(payload.get('enabled'))
+            if item['kind'] == 'antigravity-cli-config':
+                return self.antigravity.cli.restore(payload)
+            if item['kind'] == 'claude-config':
+                return self.claude.restore(payload)
+            if item['kind'] == 'dsh-config':
+                return self.dsh.restore(payload)
+            if item['kind'] in ('codex-mcp', 'codex-cli-mcp', 'antigravity-mcp', 'antigravity-cli-mcp', 'devin-mcp'):
                 return self.mcp.restore_backup(item['kind'], payload)
             raise ValueError('该备份类型暂不支持自动恢复。')
         if path == '/api/subagents/pool/update':
@@ -621,8 +676,8 @@ class Application:
             enable = bool(data.get('enable', True))
             if client in ('codex', 'codex_cli'):
                 return self.mcp.configure_codex(enable, target=client)
-            if client == 'antigravity':
-                return self.mcp.configure_antigravity(enable)
+            if client in ('antigravity', 'antigravity_cli'):
+                return self.mcp.configure_antigravity(enable, cli=client == 'antigravity_cli')
             if client == 'devin':
                 return self.mcp.configure_devin(enable)
             raise ValueError('请选择 Codex App、Codex CLI、Antigravity 或 Devin 客户端。')

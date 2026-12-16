@@ -21,7 +21,8 @@ class PipelinePolicyDispatchTests(unittest.TestCase):
                                  codex_home=root / "codex", gemini_home=root / "gemini")
         self.addCleanup(agents.close)
         agents.list_pool = Mock(return_value=[
-            {"node_id": key, "enabled": True, "available_models": ["default", "second"]} for key in ("a", "b")
+            {"node_id": key, "name": key, "enabled": True, "model": "default",
+             "available_models": ["default", "second"]} for key in ("a", "b")
         ])
         self.pm = agents.pipelines
         self.child = self.pm._run_child = Mock(return_value={"id": "child", "result_text": "ok"})
@@ -34,6 +35,29 @@ class PipelinePolicyDispatchTests(unittest.TestCase):
         result = self.pm.wait_pipeline(pipe["id"], timeout_seconds=10)
         self.assertIn(result["status"], ("completed", "completed_with_warnings"), result.get("error_message"))
         return [call.kwargs for call in self.child.call_args_list]
+
+    def test_focused_templates_pass_results_between_paper_and_code_workspaces(self):
+        code = Path(self.request["workspace_dir"]).parent / "code"
+        code.mkdir()
+        templates = [t for t in self.pm.list_templates() if t["id"] != "method_paper"]
+        self.assertEqual(len(templates), 5)
+        for template in templates:
+            with self.subTest(name=template["name"]):
+                stages = template["stages"]
+                self.child.side_effect = [{"id": str(i), "result_text": f"checked-result-{i}"} for i in range(len(stages))]
+                children = self.dispatch(template_id=template["id"], code_workspace_dir=str(code))
+                self.assertEqual(len(children), len(stages))
+                for i, child in enumerate(children):
+                    step = stages[i]["steps"][0]
+                    self.assertIn(step["custom_instructions"], child["prompt"])
+                    self.assertIn(stages[i]["title"], child["prompt"])
+                    is_code = step["task_type"] in ("coding", "experiment")
+                    self.assertEqual(child["workspace_dir"], str(code) if is_code else self.request["workspace_dir"])
+                    self.assertEqual(child["requires_commands"], is_code)
+                    if i:
+                        self.assertIn(f"checked-result-{i - 1}", child["prompt"])
+                    if i > 1:
+                        self.assertNotIn(f"checked-result-{i - 2}", child["prompt"])
 
     def test_starter_tracks_live_types_until_saved_and_preserves_legacy_takeover(self):
         legacy = method_paper.template()
@@ -126,13 +150,167 @@ class PipelinePolicyDispatchTests(unittest.TestCase):
         self.assertEqual(child["prompt"].count("临时说明"), 1)
         self.assertEqual(child["node_models"], {"a": "second"})
 
+    def test_unpinned_template_uses_all_current_models_inside_the_run_boundary(self):
+        pool = self.pm.subagents.list_pool.return_value
+        pool.extend([{**pool[0], "node_id": "disabled", "enabled": False},
+                     {**pool[1], "node_id": "offline", "unavailable_reason": "未安装"}])
+        saved = self.pm.save_template({"name": "复核", "stages": [{"task_type": "review"}]})["template"]
+        a = {"node_id": "a", "model": "default"}
+        a2 = {"node_id": "a", "model": "second"}
+        b = {"node_id": "b", "model": "default"}
+        b2 = {"node_id": "b", "model": "second"}
+        child, = self.dispatch(template_id=saved["id"])
+        self.assertEqual(child["node_choices"], [a, a2, b, b2])
+        child, = self.dispatch(template_id=saved["id"], node_order=["b"])
+        self.assertEqual(child["node_choices"], [b, b2])
+        self.pm.research.configure({"task_type": "review", "policy": {"node_choices": [b2, a2, b]}})
+        child, = self.dispatch(template_id=saved["id"])
+        self.assertEqual(child["node_choices"], [b2, a2, b])
+        self.assertEqual(self.pm.get_template(saved["id"]), saved)
+        self.pm.research.configure({"task_type": "review", "policy": None})
+        child, = self.dispatch(stages=[{"task_type": "review"}])
+        self.assertNotIn("node_choices", child)
+
+    def test_shared_plan_updates_automatic_steps_and_respects_pinned_models_and_run_scope(self):
+        research = self.pm.research
+        a = {"node_id": "a", "model": "default"}
+        alt = {"node_id": "a", "model": "second"}
+        b = {"node_id": "b", "model": "second"}
+        plan = research.configure({"route_plan": {"name": "Shared", "node_choices": [a, b, alt],
+                                                  "task_types": ["review", "audit"]}})["route_plan_id"]
+        research.configure({"task_type": "review", "policy": {"instructions": "Live review"}})
+        saved = self.pm.save_template({"name": "Review and audit", "stages": [
+            {"task_type": "review", "custom_instructions": "Saved review"},
+            {"task_type": "audit", "custom_instructions": "Saved audit"},
+            {"task_type": "review", "node_choices": [a, alt]},
+        ]})["template"]
+
+        def update_plan(*args, **kwargs):
+            if self.child.call_count == 1:
+                research.configure({"route_plan": {"id": plan, "name": "Shared", "node_choices": [b, alt, a]}})
+            return self.child.return_value
+
+        self.child.side_effect = update_plan
+        first, second, pinned = self.dispatch(template_id=saved["id"])
+        self.assertEqual(first["node_choices"], [a, b, alt])
+        self.assertIn("Saved review", first["prompt"])
+        self.assertNotIn("Live review", first["prompt"])
+        self.assertIn("Saved audit", second["prompt"])
+        self.assertEqual(second["node_choices"], [b, alt, a])
+        self.assertEqual(pinned["node_choices"], [a, alt])
+        self.assertEqual(self.pm.get_template(saved["id"])["stages"], saved["stages"])
+        self.child.side_effect = None
+        first, second, pinned = self.dispatch(template_id=saved["id"], node_order=["a"])
+        self.assertEqual(first["node_choices"], [alt, a])
+        self.assertEqual(second["node_choices"], [alt, a])
+        self.assertEqual(pinned["node_choices"], [a, alt])
+        research.configure({"route_plan": {"id": plan, "name": "Shared", "node_choices": [b]}})
+        with self.assertRaisesRegex(ValueError, "许可范围|节点与模型"):
+            self.pm.start_pipeline({**self.request, "template_id": saved["id"]})
+
+    def test_template_interleaves_individual_models_and_rechecks_the_live_policy(self):
+        a = {"node_id": "a", "model": "default"}
+        alt = {"node_id": "a", "model": "second"}
+        b = {"node_id": "b", "model": "second"}
+        def policy(rows):
+            self.pm.research.configure({"task_type": "review", "policy": {"node_choices": rows}})
+
+        policy([a, alt, b])
+        saved = self.pm.save_template({"name": "复核", "node_choices": [b, a, alt], "stages": [
+            {"task_type": "review", "node_choices": [alt, b, a]},
+            {"task_type": "review", "node_choices": [alt]},
+            {"task_type": "review"},
+        ]})["template"]
+        loaded = self.pm.get_template(saved["id"])
+        self.assertEqual(loaded["node_order"], ["b", "a"])
+        self.assertEqual(loaded["node_choices"], [b, a, alt])
+        self.assertNotIn("node_choices", loaded["stages"][2]["steps"][0])
+        first, second, third = self.dispatch(template_id=saved["id"])
+        self.assertEqual(first["node_choices"], [alt, b, a])
+        self.assertEqual(first["node_order"], ["a", "b"])
+        self.assertEqual(first["node_models"], {"a": "second", "b": "second"})
+        self.assertEqual(second["node_choices"], [alt])
+        self.assertEqual(third["node_choices"], [b, a, alt])
+        policy([a, b])
+        with self.assertRaisesRegex(ValueError, "节点与模型"):
+            self.pm.start_pipeline({**self.request, "template_id": saved["id"]})
+        policy([alt, b])
+        first, second, third = self.dispatch(template_id=saved["id"])
+        self.assertEqual(first["node_choices"], [alt, b])
+        self.assertEqual(third["node_choices"], [b, alt])
+
+    def test_model_selection_is_not_reset_when_the_task_policy_is_removed(self):
+        rows = [{"node_id": "a", "model": "second"}]
+        self.pm.research.configure({"task_type": "review", "policy": {"node_choices": rows}})
+        saved = self.pm.save_template({"name": "复核", "stages": [
+            {"task_type": "review", "node_choices": rows},
+            {"task_type": "review", "node_choices": rows},
+        ]})["template"]
+
+        def change(*args, **kwargs):
+            if self.child.call_count == 1:
+                self.pm.research.configure({"task_type": "review", "policy": None})
+            return self.child.return_value
+
+        self.child.side_effect = change
+        first, second = self.dispatch(template_id=saved["id"])
+        for child in (first, second):
+            self.assertEqual(child["node_choices"], rows)
+            self.assertEqual(child["node_models"], {"a": "second"})
+
+    def test_step_node_order_applies_after_model_filtering_and_empty_steps_fail_before_launch(self):
+        a = {"node_id": "a", "model": "default"}
+        alt = {"node_id": "a", "model": "second"}
+        b = {"node_id": "b", "model": "default"}
+        tid = self.pm.save_template({"name": "复核", "node_choices": [a, b, alt], "stages": [
+            {"task_type": "review"},
+            {"task_type": "review", "node_order": ["a", "b"]},
+            {"task_type": "review", "node_choices": [alt]},
+        ]})["template"]["id"]
+        self.pm.research.configure({"task_type": "review", "policy": {"node_choices": [b, alt]}})
+        first, second, last = self.dispatch(template_id=tid)
+        self.assertEqual(first["node_choices"], [b, alt])
+        self.assertEqual(second["node_choices"], [alt, b])
+        self.assertEqual(last["node_choices"], [alt])
+        self.pm.subagents.list_pool.return_value[0]["available_models"] = ["default"]
+        self.child.reset_mock()
+        with self.assertRaisesRegex(ValueError, "所选模型均不可用"):
+            self.pm.start_pipeline({**self.request, "template_id": tid})
+        self.child.assert_not_called()
+
+    def test_template_rejects_duplicate_unavailable_and_out_of_scope_models(self):
+        a = {"node_id": "a", "model": "default"}
+        alt = {"node_id": "a", "model": "second"}
+
+        def save(step, **route):
+            return self.pm.save_template({"name": "test", **route, "stages": [{"task_type": "review", **step}]})
+
+        for bad in ([], [a, a], [a, {"node_id": "a"}], [{"node_id": "a", "model": "missing"}],
+                    [{"node_id": "missing", "model": "default"}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                save({"node_choices": bad})
+        with self.assertRaises(ValueError):
+            save({"node_choices": [alt], "node_order": ["b"]})
+        with self.assertRaises(ValueError):
+            save({"node_choices": [alt]}, node_choices=[a])
+        self.pm.research.configure({"task_type": "review", "policy": {"node_order": ["a"]}})
+        with self.assertRaises(ValueError):
+            save({"node_choices": [alt]})
+        tid = save({"node_choices": [a]})["template"]["id"]
+        child, = self.dispatch(template_id=tid)
+        self.assertEqual(child["node_choices"], [a])
+
     def test_parallel_reviewers_receive_step_notes_once_each(self):
         self.pm.research.configure({"task_type": "review", "policy": {"instructions": "策略要求"}})
+        self.pm.research.configure({"route_plan": {"name": "Reviewers", "task_types": ["review"],
+            "node_choices": [{"node_id": "a", "model": "second"}, {"node_id": "b", "model": "default"}]}})
         tid = self.pm.save_template({"name": "Review", "stages": [
             {"module_id": "cross_review", "custom_instructions": "并行审稿要求"},
         ]})["template"]["id"]
         children = self.dispatch(template_id=tid)
         self.assertEqual(len(children), 2)
+        self.assertCountEqual([child["node_order"] for child in children], [["a", "b"], ["b", "a"]])
         for child in children:
+            self.assertEqual(child["node_choices"][0]["node_id"], child["node_order"][0])
             self.assertEqual(child["prompt"].count("并行审稿要求"), 1)
             self.assertNotIn("策略要求", child["prompt"])

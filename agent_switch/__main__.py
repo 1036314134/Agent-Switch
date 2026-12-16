@@ -60,6 +60,7 @@ def main(argv=None):
             print('Headless development server: ' + origin + '/#token=' + app.token, flush=True)
             server.serve_forever()
         else:
+            app.antigravity.cli.ensure_shim()
             server_thread = threading.Thread(target=server.serve_forever, name='agent-switch-service', daemon=True)
             server_thread.start()
             DesktopHost(app).run()

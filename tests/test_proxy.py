@@ -16,6 +16,25 @@ from agent_switch.telemetry import Telemetry
 
 
 class ResponseMetadataTests(unittest.TestCase):
+    def test_anthropic_events_keep_input_cache_and_terminal_signal(self):
+        observed = StreamMetadata("anthropic", True)
+        for data in [
+            {"type": "message_start", "message": {"id": "msg_test", "model": "claude-test",
+                "usage": {"input_tokens": 8, "cache_read_input_tokens": 6, "cache_creation_input_tokens": 4}}},
+            {"type": "content_block_delta", "delta": {"text": "PRIVATE"}},
+            {"type": "message_delta", "usage": {"output_tokens": 9}},
+            {"type": "message_stop"},
+        ]:
+            observed.feed(b"event: " + data["type"].encode() + b"\ndata: " + json.dumps(data).encode() + b"\n\n")
+        observed.finish()
+        self.assertTrue(observed.terminal)
+        self.assertEqual(observed.values["input_tokens"], 18)
+        self.assertEqual(observed.values["cached_input_tokens"], 6)
+        self.assertEqual(observed.values["cache_write_tokens"], 4)
+        self.assertEqual(observed.values["output_tokens"], 9)
+        self.assertEqual(observed.values["response_model"], "claude-test")
+        self.assertNotIn("PRIVATE", str(observed.values))
+
     def test_gemini_tool_input_separate_from_prompt_and_no_private_tool_metadata(self):
         observer = StreamMetadata("gemini", True)
         observer.observe({"usageMetadata": {"promptTokenCount": 27, "toolUsePromptTokenCount": 10309}})
@@ -303,6 +322,52 @@ class ProxyTests(unittest.TestCase):
         self.assertAlmostEqual(event["estimate_usd"], .003)
         self.assertNotIn("DO NOT LOG", json.dumps(event))
         self.assertNotIn("SECRET", json.dumps(event))
+
+    def test_anthropic_messages_and_counting_delegate_only_supported_auth_headers(self):
+        for client, auth in (("claude", "api_key"), ("claude", "auth_token"), ("dsh", "api_key")):
+            self.store.providers[0].update(client=client, protocol="anthropic", auth_type=auth,
+                                           base_url=self.upstream_url + "/relay")
+            for path in ("/v1/messages?beta=true", "/v1/messages/count_tokens"):
+                headers = {"anthropic-version": "2023-06-01", "anthropic-beta": "some-feature",
+                           "x-other-secret": "PRIVATE"}
+                if auth == "api_key":
+                    headers.update({"Authorization": "", "x-api-key": "LOCAL-SECRET"})
+                connection, response = self.request(path, headers=headers)
+                self.finish(connection, response)
+                self.assertEqual(response.status, 200)
+                endpoint, sent, _ = self.seen[-1]
+                self.assertEqual(endpoint, "/relay" + path)
+                sent = {k.lower(): v for k, v in sent.items()}
+                self.assertEqual(sent["anthropic-version"], "2023-06-01")
+                self.assertEqual(sent["anthropic-beta"], "some-feature")
+                if auth == "api_key":
+                    self.assertEqual(sent["x-api-key"], "UPSTREAM-SECRET")
+                    self.assertNotIn("authorization", sent)
+                else:
+                    self.assertEqual(sent["authorization"], "Bearer UPSTREAM-SECRET")
+                    self.assertNotIn("x-api-key", sent)
+                self.assertNotIn("cookie", sent)
+                self.assertNotIn("x-other-secret", sent)
+                self.assertNotIn("LOCAL-SECRET", str(sent))
+        self.assertEqual(len(self.telemetry.list_events()), 3)
+        for path in ("/v1/messages?secret=abc", "/v1/responses", "/v1/chat/completions"):
+            connection, response = self.request(path)
+            self.finish(connection, response)
+            self.assertIn(response.status, (400, 404))
+        self.assertEqual(len(self.seen), 6)
+
+    def test_dsh_openai_protocols_are_scoped_to_their_own_endpoint(self):
+        for protocol, expected, denied in (("openai", "/v1/chat/completions", "/v1/responses"),
+                                           ("responses", "/v1/responses", "/v1/chat/completions")):
+            self.store.providers[0].update(client="dsh", protocol=protocol)
+            connection, response = self.request(expected, {"model": "custom-model"})
+            self.finish(connection, response)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(self.seen[-1][0], expected)
+            self.assertEqual(self.seen[-1][2]["model"], "custom-model")
+            connection, response = self.request(denied)
+            self.finish(connection, response)
+            self.assertEqual(response.status, 404)
 
     def test_relay_allows_only_safe_media_types_and_adds_security_headers(self):
         for status, content_type, expected_type in (

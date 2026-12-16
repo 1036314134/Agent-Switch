@@ -34,7 +34,7 @@ def find_codex_app_command() -> list[str]:
     return next(([str(p)] for p in binaries if p.is_file()), [])
 
 
-def find_app_commands() -> dict[str, list[str]]:
+def find_agy_command() -> list[str]:
     local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
     dist = root.parent if getattr(sys, "frozen", False) else root / "dist"
@@ -43,8 +43,11 @@ def find_app_commands() -> dict[str, list[str]]:
     found = shutil.which("agy.exe" if os.name == "nt" else "agy")
     if found:
         agy.append(Path(found))
-    return {"codex": find_codex_app_command(),
-            "antigravity": next(([str(p)] for p in agy if p.is_file()), [])}
+    return next(([str(p)] for p in agy if p.is_file()), [])
+
+
+def find_app_commands() -> dict[str, list[str]]:
+    return {"codex": find_codex_app_command(), "antigravity": find_agy_command()}
 
 
 def app_profile(client: str, home: Path, command: list[str]) -> dict:

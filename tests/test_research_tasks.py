@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_switch.mcp_server import SubagentMCP, _mcp_tools
-from agent_switch.research_tasks import BEIJING, ResearchTasks, parse_deadline
+from agent_switch.research_tasks import BEIJING, ResearchTasks, parse_deadline, policy_choices
 from agent_switch.storage import Store
 from agent_switch.subagents import SubagentManager
 from tests.test_subagents import MemoryCipher
@@ -156,6 +156,32 @@ class ResearchTaskTests(unittest.TestCase):
         self.assertNotIn("figure_design", restored.types())
         self.assertEqual(restored.purpose("task_demo"), "")
         self.assertEqual(restored.preset_id("figure_design"), "task_demo")
+        self.assertEqual(restored.group_id("task_demo"), "figures")
+
+    def test_display_groups_preserve_all_types_site_categories_and_custom_order(self):
+        research = self.pm.research
+        original = research.types()
+        order = list(reversed(original))
+        snapshot = research.configure({"type_order": order})["research"]
+        self.assertEqual([t["id"] for t in snapshot["types"]], order)
+        self.assertEqual([g["name"] for g in snapshot["type_groups"]],
+                         ["研究与理论", "代码与实验", "论文写作", "论文制图", "审核与交付"])
+        groups = {t["id"]: t["group_id"] for t in snapshot["types"]}
+        self.assertEqual(groups, {
+            "literature": "research", "theory": "research", "theory_extension": "research",
+            "coding": "experiments", "experiment": "experiments", "audit": "experiments",
+            "writing": "writing", "polish": "writing", "figures": "figures", "figure_design": "figures",
+            "review": "review", "final": "review", "custom": "",
+        })
+        copied = research.configure({"type_definition": {"copy_from": "audit", "name": "复核"}})["task_type"]
+        self.assertEqual(research.group_id(copied), "experiments")
+        research.configure({"type_definition": {"id": copied, "name": "复核", "group_id": "review"}})
+        restored = ResearchTasks(self.pm)
+        self.assertEqual(restored.group_id(copied), "review")
+        self.assertEqual(restored.types()[copied][1:], original["audit"][1:])
+        self.assertEqual(list(restored.types()), order + [copied])
+        with self.assertRaises(ValueError):
+            research.configure({"type_definition": {"name": "无效分组", "group_id": "missing"}})
 
     def test_type_order_persists_across_rename_copy_new_types_and_guide(self):
         research = self.pm.research
@@ -413,6 +439,46 @@ class ResearchTaskTests(unittest.TestCase):
         self.assertEqual(self.agents._find_node(a)["model"], "test")
         self.assertFalse(self.agents._find_node(a)["active_runs"])
 
+    def test_default_template_retries_a_second_pool_model_without_a_type_policy(self):
+        saved = self.pm.save_template({"name": "Review", "stages": [{"task_type": "review"}]})["template"]
+
+        def worker(**kwargs):
+            if kwargs["model"] == "test":
+                return {"failed": True, "http_status": 429, "error_message": "model rate limit"}
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = worker
+        result = self.call("pipeline_run", {**self.lead, "template_id": saved["id"], "topic": "Verify",
+                                             "node_order": self.nodes[1:2]})
+        run = self.agents.get_run(result["child_run_ids"][0], include_steps=False)
+        self.assertEqual(run["node_choices"], [{"node_id": self.nodes[1], "model": m} for m in ("test", "pinned")])
+        self.assertEqual([(c.kwargs["node_name"], c.kwargs["model"]) for c in self.runner.call_args_list],
+                         [("Worker1", "test"), ("Worker1", "pinned")])
+
+    def test_template_retry_follows_saved_model_order_and_excludes_unchecked_models(self):
+        a, b, _ = self.nodes
+        choices = [{"node_id": a, "model": "test"}, {"node_id": b, "model": "test"},
+                   {"node_id": a, "model": "pinned"}]
+        policy = [choices[2], {"node_id": b, "model": "pinned"}, *choices[:2]]
+        self.pm.research.configure({"task_type": "review", "policy": {"node_choices": policy}})
+        saved = self.pm.save_template({"name": "Review", "stages": [
+            {"task_type": "review", "node_choices": choices},
+            {"task_type": "review", "node_choices": [choices[2]]},
+        ]})["template"]
+
+        def worker(**kwargs):
+            if kwargs["model"] != "pinned":
+                return {"failed": True, "http_status": 429, "error_message": "model rate limit"}
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = worker
+        result = self.call("pipeline_run", {**self.lead, "template_id": saved["id"], "topic": "Verify"})
+        calls = [(c.kwargs["node_name"], c.kwargs["model"]) for c in self.runner.call_args_list]
+        self.assertEqual(calls, [("Worker0", "test"), ("Worker1", "test"), ("Worker0", "pinned"), ("Worker0", "pinned")])
+        runs = [self.agents.get_run(rid, include_steps=False) for rid in result["child_run_ids"]]
+        self.assertEqual([r["node_choices"] for r in runs], [choices, [choices[2]]])
+        self.assertEqual(self.pm.research.policy("review")["node_choices"], policy)
+
     def test_model_copy_cannot_repeat_identical_or_unlisted_models_and_site_failure_skips_siblings(self):
         a, b, _ = self.nodes
         choices = [{"node_id": a, "model": "test"}, {"node_id": a, "model": "pinned"},
@@ -451,6 +517,104 @@ class ResearchTaskTests(unittest.TestCase):
         new = self.open(venue="New journal", manuscript_filename="new.tex")
         self.assertEqual(self.check()["project"]["venue"], "TII")
         self.assertEqual(self.check(task_id=new["task_id"])["project"]["venue"], "New journal")
+
+    def test_route_plan_updates_only_linked_routes_and_preserves_task_settings_after_restart(self):
+        research = self.pm.research
+        a, b, c = self.nodes
+        read = {"permission_mode": "workspace_read", "instructions": "Evidence", "effort": "high", "max_parallel": 1}
+        write = {"permission_mode": "workspace_write", "instructions": "Revise", "effort": "low", "max_parallel": 2}
+        for key, settings in (("review", read), ("writing", write), ("polish", write)):
+            research.configure({"task_type": key, "policy": {**settings, "node_order": [c]}})
+        first = [{"node_id": c, "model": ""}]
+        plan = research.configure({"route_plan": {"name": "Primary", "node_choices": first,
+                                                   "task_types": ["writing", "review"]}})["route_plan_id"]
+        research.configure({"task_types": ["audit"], "route_plan_id": plan})
+        research.configure({"task_type": "review", "policy": {"instructions": "New evidence"}})
+        read["instructions"] = "New evidence"
+        rows = [{"node_id": b, "model": "pinned"}, {"node_id": a, "model": "test"},
+                {"node_id": b, "model": "test"}]
+        with patch.object(self.agents, "_broadcast") as broadcast:
+            result = research.configure({"route_plan": {"id": plan, "name": "Revised", "node_choices": rows}})
+            broadcast.assert_called_once_with("research_updated", result["research"])
+        self.pm.research = research = ResearchTasks(self.pm)
+        self.assertEqual(research.snapshot(), result["research"])
+        self.assertEqual(research.snapshot()["route_plans"][plan]["name"], "Revised")
+        for name in ("writing", "review", "audit"):
+            self.assertEqual(research.policy(name)["route_plan_id"], plan)
+            self.assertEqual(policy_choices(research.policy(name)), rows)
+        self.assertTrue(research.policy("audit")["inherit_permissions"])
+        self.assertEqual(policy_choices(research.policy("polish")), first)
+        self.assertNotIn("route_plan_id", research.policy("polish"))
+        for name, settings in (("writing", write), ("review", read)):
+            self.assertEqual({k: research.policy(name)[k] for k in settings}, settings)
+            self.start(task_type=name)
+            self.assertIn(settings["instructions"], self.calls[-1]["prompt"])
+            self.assertEqual(self.calls[-1]["permission_mode"], settings["permission_mode"])
+            self.assertEqual((self.calls[-1]["node_name"], self.calls[-1]["model"]), ("Worker1", "pinned"))
+
+    def test_route_plan_switch_detach_copy_and_delete_keep_the_last_order(self):
+        research = self.pm.research
+        a, b, c = self.nodes
+        first = [{"node_id": a, "model": "test"}, {"node_id": b, "model": "test"},
+                 {"node_id": a, "model": "pinned"}]
+        second = [{"node_id": c, "model": "pinned"}]
+        plan = research.configure({"route_plan": {"name": "A", "node_choices": first,
+            "task_types": ["review", "writing", "figures", "audit", "theory"]}})["route_plan_id"]
+        other = research.configure({"route_plan": {"name": "B", "node_choices": second}})["route_plan_id"]
+        research.configure({"task_type": "writing", "policy": {"route_plan_id": other}})
+        research.configure({"task_type": "audit", "policy": {"route_plan_id": ""}})
+        research.configure({"task_types": ["theory"], "node_choices": second})
+        research.configure({"route_plan": {"id": plan, "name": "A", "node_choices": second, "task_types": ["review"]}})
+        for key in ("figures", "audit"):
+            self.assertEqual(policy_choices(research.policy(key)), first)
+            self.assertNotIn("route_plan_id", research.policy(key))
+        self.assertNotIn("route_plan_id", research.policy("theory"))
+        self.assertEqual(research.policy("writing")["route_plan_id"], other)
+        self.assertNotIn("node_choices", research.policy("writing"))
+        self.assertEqual(policy_choices(research.policy("review")), second)
+        research.configure({"remove_route_plan": plan})
+        research = ResearchTasks(self.pm)
+        self.assertEqual(list(research.snapshot()["route_plans"]), [other])
+        self.assertEqual(policy_choices(research.policy("review")), second)
+        self.assertNotIn("route_plan_id", research.policy("review"))
+        self.assertTrue(research.policy("review")["inherit_permissions"])
+        self.assertEqual(research.policy("writing")["route_plan_id"], other)
+
+    def test_route_plan_rejects_inconsistent_targets_order_and_partial_writes(self):
+        research = self.pm.research
+        rows = [{"node_id": self.nodes[0], "model": "test"}]
+        entry = {"name": "Primary", "node_choices": rows, "task_types": ["review"]}
+        plan = research.configure({"route_plan": entry})["route_plan_id"]
+        before, saved = research.snapshot(), research.path.read_bytes()
+        for bad in ({"route_plan": {**entry, **delta}} for delta in (
+            {}, {"name": "primary"}, {"id": "missing"}, {"id": plan, "name": " "},
+            {"id": plan, "node_choices": []}, {"id": plan, "node_choices": rows * 2},
+            {"id": plan, "task_types": ["review", "missing"]}, {"id": plan, "task_types": ["review"] * 2},
+            {"id": plan, "permission_mode": "full_access"}, {"id": plan, "instructions": "overwrite"},
+            {"id": plan, "node_choices": [{"node_id": self.nodes[0], "model": "missing"}]},
+        )):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                research.configure(bad)
+        for bad in ({"remove_route_plan": "missing"}, {"task_types": ["audit"], "route_plan_id": "missing"},
+                    {"task_type": "audit", "policy": {"route_plan_id": plan, "node_order": self.nodes[1:]}},
+                    {"task_types": ["audit"], "route_plan_id": plan, "node_choices": rows}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                research.configure(bad)
+        with patch("agent_switch.research_tasks.atomic_write", side_effect=OSError), self.assertRaises(OSError):
+            research.configure({"route_plan": {**entry, "id": plan, "task_types": ["audit"]}})
+        self.assertEqual(research.snapshot(), before)
+        self.assertEqual(research.path.read_bytes(), saved)
+
+    def test_handoff_uses_the_latest_linked_plan_without_replaying_completed_steps(self):
+        research = self.pm.research
+        plan = research.configure({"route_plan": {"name": "Shared", "task_types": ["review", "audit"],
+            "node_choices": [{"node_id": self.nodes[0]}]}})["route_plan_id"]
+        pipe = self.checkpoint()
+        research.configure({"route_plan": {"name": "Shared", "id": plan,
+            "node_choices": [{"node_id": self.nodes[2], "model": "pinned"}]}})
+        self.call("pipeline_resume", {**self.lead, "pipeline_id": pipe["id"], "handoff_id": pipe["handoff_id"]})
+        self.assertEqual([(c["node_name"], c["model"]) for c in self.calls],
+                         [("Worker0", "test"), ("Worker2", "pinned")])
 
     def test_batch_applies_ordered_models_once_and_preserves_each_type_settings(self):
         research = self.pm.research

@@ -16,6 +16,14 @@ from urllib.parse import urlsplit
 import uuid
 
 
+PROVIDER_PROTOCOLS = {
+    'codex': ('openai',),
+    'antigravity': ('openai', 'gemini'),
+    'claude': ('anthropic',),
+    'dsh': ('openai', 'responses', 'anthropic'),
+}
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
@@ -222,10 +230,10 @@ class Store:
         match = re.fullmatch(r'/(proxy|aggregate)/([a-f0-9]{32})(?:/v1)?/?', route.path)
         if not match:
             return
-        if client not in (None, 'codex', 'antigravity'):
-            raise ValueError('请选择 Codex 或 Antigravity 客户端。')
-        if client == 'antigravity' and match[1] == 'aggregate':
-            raise ValueError('该备份引用 Codex 聚合入口。请选择 Antigravity 服务商的备份。')
+        if client is not None and client not in PROVIDER_PROTOCOLS:
+            raise ValueError('请选择受支持的客户端。')
+        if client not in (None, 'codex') and match[1] == 'aggregate':
+            raise ValueError('该备份引用 Codex 聚合入口。请选择当前客户端的备份。')
         if match[1] == 'proxy':
             required = [match[2]]
         elif isinstance(active, dict) and active.get('id') == match[2]:
@@ -256,8 +264,8 @@ def find_item(store, collection, item_id):
 
 
 def find_provider(state, pid, client):
-    if client not in ('codex', 'antigravity'):
-        raise ValueError('请选择 Codex 或 Antigravity 客户端。')
+    if not isinstance(client, str) or client not in PROVIDER_PROTOCOLS:
+        raise ValueError('请选择服务商所属的客户端。')
     for item in state['providers']:
         if item['id'] == pid and item.get('client') == client:
             return item

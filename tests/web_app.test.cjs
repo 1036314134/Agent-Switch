@@ -134,7 +134,7 @@ test('appearance saves each theme and restores it on reload without resetting cl
     assert.equal(await page.locator('nav [data-page=devin], #client-options input[name=devin]').count(), 0);
     assert.equal(await page.evaluate(() => window.AgentSwitchDesktop.navigate('devin')), false);
   }
-  await assertMcpClients(page, ['Codex App', 'Antigravity']);
+  await assertMcpClients(page, ['Codex App', 'Antigravity App', 'Antigravity CLI']);
 });
 
 test('research pipeline stays under Subagent across all themes and overview shortcuts', async t => {
@@ -180,19 +180,25 @@ test('appearance independently toggles App and CLI, ignores configured Devin and
     await page.locator(`#client-options label:has(input[name=${key}])`).click();
     await page.locator('#appearance-status').filter({ hasText: '已保存' }).waitFor();
   };
-  assert.deepEqual(await cards(), ['codex', 'codex_cli', 'antigravity']);
+  const keys = ['codex', 'codex_cli', 'antigravity', 'antigravity_cli', 'claude', 'dsh'];
+  assert.deepEqual(await cards(), keys);
+  await page.locator('nav [data-page=subagents]').click();
+  const orchestrators = page.locator('#sa-roster-orchestrators .sa-orch-name');
+  await orchestrators.first().waitFor({ state: 'attached' });
+  assert.deepEqual(await orchestrators.allTextContents(), ['Codex', 'Antigravity']);
+  await page.locator('nav [data-page=overview]').click();
   assert.equal(await page.locator('nav [data-page=devin], #client-options input[name=devin]').count(), 0);
   assert.equal(await page.evaluate(() => window.AgentSwitchDesktop.navigate('devin')), false);
   await page.locator('#manage-appearance').click();
   await toggle('codex');
-  assert.deepEqual(await cards(), ['codex_cli', 'antigravity']);
+  assert.deepEqual(await cards(), keys.slice(1));
   assert.equal(await page.evaluate(() => window.AgentSwitchDesktop.navigate('codex')), false);
   assert.equal(await page.locator('nav [data-page=codex]').isHidden(), true);
   assert.equal(await page.locator('nav [data-page=codex-cli]').isVisible(), true);
-  await assertMcpClients(page, ['Codex CLI', 'Antigravity']);
+  await assertMcpClients(page, ['Codex CLI', 'Antigravity App', 'Antigravity CLI']);
   await page.locator('nav [data-page=settings]').click();
-  for (const key of ['codex_cli', 'antigravity']) await toggle(key);
-  assert.deepEqual(appearance.clients, { codex: false, codex_cli: false, antigravity: false });
+  for (const key of keys.slice(1)) await toggle(key);
+  assert.deepEqual(appearance.clients, Object.fromEntries(keys.map(key => [key, false])));
   await page.reload();
   await page.locator('nav [data-page=subagents]').click();
   await page.locator('#sa-mcp-tab').click();
@@ -257,6 +263,131 @@ test('appearance restores the previous theme and client visibility after a rejec
   assert.equal(await page.locator('#client-options input[name=codex]').isChecked(), false);
   assert.equal(await page.locator('nav [data-page=codex]').isHidden(), true);
   assert.equal(await page.locator('#overview-clients [data-client=codex]').count(), 0);
+});
+
+test('Antigravity CLI switches independently with automatic terminal setup and no manual toggle', async t => {
+  const providers = ['a', 'b'].map((id, i) => ({
+    id, name: 'AG ' + id, client: 'antigravity', base_url: 'https://relay.example',
+    model: 'model-' + id, protocol: i ? 'gemini' : 'openai', has_key: true,
+  }));
+  const desktop = { gateway: { mode: 'provider', configured: true, provider_id: 'b' } };
+  const cli = { mode: 'official', configured: true, installed: true, shim: { enabled: true, in_user_path: true } };
+  const settings = { antigravity_proxy_enabled: false };
+  const calls = [];
+  const page = await dashboard(t, {
+    '/api/state': () => ({ providers, antigravity: { desktop }, antigravity_cli: cli, settings }),
+    '/api/antigravity-cli/switch': req => {
+      const body = req.postDataJSON();
+      calls.push(body);
+      cli.mode = body.mode;
+      cli.provider_id = body.provider_id;
+      return { message: 'saved' };
+    },
+    '/api/antigravity-cli/launch': req => {
+      calls.push(req.postDataJSON());
+      return { message: 'launched' };
+    },
+    '/api/settings/save': req => {
+      Object.assign(settings, req.postDataJSON());
+      return { settings, message: 'saved' };
+    },
+  });
+  await page.locator('nav [data-page=antigravity-cli]').click();
+  const pane = page.locator('#page-antigravity-cli');
+  const submit = page.locator('#modal button[type=submit]');
+  assert.equal(await pane.locator('.provider-card').count(), 2);
+  assert.equal(await pane.locator('#antigravity-cli-route').inputValue(), 'proxy');
+  assert.deepEqual(await pane.locator('#antigravity-cli-controls button').allTextContents(), ['恢复官方连接']);
+  assert.equal(await pane.locator('#antigravity-cli-warnings').textContent(), '');
+  assert.match(await pane.locator('[data-row-id=b] .switch-row-badge').textContent(), /App 使用中/);
+  await pane.locator('[data-row-id=a] .switch-enable').click();
+  assert.match(await page.locator('#modal').innerText(), /新终端输入 agy.*App 连接保持不变/);
+  await submit.click();
+  await pane.locator('[data-row-id=a].is-active').waitFor();
+  assert.deepEqual(calls, [{ mode: 'provider', provider_id: 'a' }]);
+  assert.equal(await page.locator('#agy-providers .is-active').getAttribute('data-row-id'), 'b');
+  assert.equal(await pane.getByRole('button', { name: /接管/ }).count(), 0);
+  await pane.getByRole('button', { name: '启动 agy ↗' }).click();
+  assert.equal(await page.locator('#modal [name=effort]').inputValue(), '');
+  await page.locator('#modal [name=effort]').selectOption('medium');
+  await submit.click();
+  await page.locator('#modal').waitFor({ state: 'hidden' });
+  assert.deepEqual(calls.at(-1), { executable: '', effort: 'medium' });
+  await pane.getByRole('button', { name: '恢复官方连接' }).click();
+  await submit.click();
+  await pane.locator('.is-active').waitFor({ state: 'detached' });
+  assert.deepEqual(calls.at(-1), { mode: 'official' });
+  assert.equal(await page.locator('#agy-providers .is-active').getAttribute('data-row-id'), 'b');
+  await pane.locator('#antigravity-cli-route').selectOption('direct');
+  await page.waitForFunction(() => !document.querySelector('#antigravity-cli-route').disabled);
+  assert.deepEqual(settings, { antigravity_proxy_enabled: false, antigravity_cli_proxy_enabled: false });
+});
+
+test('Antigravity CLI reports terminal setup issues while keeping direct launch available', async t => {
+  const cli = { mode: 'official', installed: true, shim: { enabled: false, error: '未覆盖原有 agy.cmd' } };
+  const page = await dashboard(t, { '/api/state': () => ({ antigravity_cli: cli }) });
+  await page.locator('nav [data-page=antigravity-cli]').click();
+  const pane = page.locator('#page-antigravity-cli');
+  assert.match(await pane.locator('#antigravity-cli-warnings').innerText(), /未覆盖原有 agy.cmd/);
+  assert.equal(await pane.getByRole('button', { name: /接管/ }).count(), 0);
+  assert.ok(await pane.getByRole('button', { name: '启动 agy ↗' }).isEnabled());
+});
+
+test('Claude and DeepSeek Harness create, edit and switch providers before installation', async t => {
+  const config = { providers: [], settings: {}, claude: { installed: false }, dsh: { installed: false } };
+  const saved = [];
+  const routes = client => req => {
+    const body = req.postDataJSON();
+    Object.assign(config[client], { mode: body.mode, provider_id: body.provider_id, configured: true });
+    return { message: 'switched' };
+  };
+  const page = await dashboard(t, {
+    '/api/state': () => config, '/api/claude/switch': routes('claude'), '/api/dsh/switch': routes('dsh'),
+    '/api/providers/save': req => {
+      const body = req.postDataJSON();
+      saved.push(body);
+      const { api_key, ...meta } = body;
+      config.providers.push({ ...meta, id: body.client + '-1', has_key: true });
+      return { message: 'saved' };
+    },
+  });
+  for (const key of ['claude', 'dsh']) {
+    await page.locator('nav [data-page=' + key + ']').click();
+    const pane = page.locator('#page-' + key);
+    await pane.locator('.empty .button').click();
+    const modal = page.locator('#modal');
+    assert.equal(await modal.locator('[name=aggregate_input]').count(), 0);
+    const opts = await modal.locator('[name=protocol] option').evaluateAll(nodes => nodes.map(n => n.value));
+    assert.deepEqual(opts, key === 'claude' ? ['anthropic'] : ['openai', 'responses', 'anthropic']);
+    if (key === 'claude') {
+      await modal.locator('[name=auth_type]').selectOption('api_key');
+      await modal.getByText('按模型系列指定 ID（可选）').click();
+      await modal.locator('[name=alias_sonnet]').fill('sonnet-variant');
+    } else {
+      await modal.locator('[name=protocol]').selectOption('responses');
+    }
+    await modal.locator('[name=name]').fill(key + ' gateway');
+    await modal.locator('[name=base_url]').fill('https://relay.example');
+    await modal.locator('[name=api_key]').fill('temporary-fixture');
+    await modal.locator('.provider-model-row input[type=text]').fill(key + '-model');
+    await modal.locator('button[type=submit]').click();
+    await pane.locator('.switch-enable').click();
+    await modal.locator('button[type=submit]').click();
+    await pane.locator('.provider-card.is-active').waitFor();
+    assert.equal(await pane.locator('.provider-card').count(), 1);
+    assert.equal(config[key].provider_id, key + '-1');
+    await pane.locator('.switch-edit').click();
+    assert.equal(await modal.locator('[name=api_key]').inputValue(), '');
+    if (key === 'claude') assert.equal(await modal.locator('[name=alias_sonnet]').inputValue(), 'sonnet-variant');
+    await modal.locator('#modal-close').click();
+    await pane.getByRole('button', { name: '恢复官方连接' }).click();
+    await modal.locator('button[type=submit]').click();
+    await pane.locator('.provider-card.is-active').waitFor({ state: 'detached' });
+    assert.equal(config[key].mode, 'official');
+  }
+  assert.deepEqual(saved[0].model_aliases, { sonnet: 'sonnet-variant' });
+  assert.equal(saved[0].auth_type, 'api_key');
+  assert.equal(saved[1].protocol, 'responses');
 });
 
 test('orange provider selection only changes the inspector, night trend reads local usage', async t => {
@@ -1217,6 +1348,177 @@ test('copying a policy row chooses another model and preserves its own priority 
   assert.equal(await modal.getByLabel('Core 的模型').inputValue(), 'default');
 });
 
+function planFixture() {
+  const state = researchFixture(), research = state.rp.research;
+  const groups = [
+    ['research', '研究与理论', ['literature', 'theory', 'alias_math']],
+    ['experiments', '代码与实验', ['coding', 'experiment', 'audit']],
+    ['writing', '论文写作', ['writing', 'polish']],
+    ['figures', '论文制图', ['alias_design', 'figures']],
+    ['review', '审核与交付', ['review', 'final']],
+  ];
+  research.types.push({ id: 'alias_math', name: '丰富理论', permission_mode: 'workspace_write' },
+    { id: 'alias_design', name: '论文图设计', permission_mode: 'workspace_read' });
+  research.type_groups = groups.map(([id, name, ids]) => {
+    for (const t of research.types) if (ids.includes(t.id)) t.group_id = id;
+    return { id, name };
+  });
+  const choices = [{ node_id: 'provider:c1', model: 'special' }, { node_id: 'app:antigravity', model: '' },
+    { node_id: 'provider:c1', model: 'default' }];
+  research.route_plans = {
+    plan_a: { id: 'plan_a', name: '调研与设计', node_choices: choices },
+    plan_b: { id: 'plan_b', name: '实验与推导', node_choices: choices.slice().reverse() },
+    plan_c: { id: 'plan_c', name: '写作与审校', node_order: ['provider:c1'], node_models: { 'provider:c1': 'special' } },
+  };
+  for (const [i, t] of research.types.entries()) {
+    const plan = Object.values(research.route_plans)[i < 4 ? 0 : i < 8 ? 1 : 2];
+    const { id, name, ...route } = plan;
+    research.policies[t.id] = { ...research.policies[t.id], ...route, route_plan_id: id,
+      instructions: t.name + '要求', permission_mode: t.permission_mode };
+  }
+  return state;
+}
+
+test('five display groups keep all 13 tasks, their sort controls and the template model defaults', async t => {
+  const state = planFixture(), r = state.rp.research, writes = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      r.types = body.type_order.map(id => r.types.find(t => t.id === id));
+      return { research: r };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const groups = r.type_groups.map(g => g.name);
+  assert.deepEqual(await page.locator('#rs-policies .rs-type-group').allTextContents(), groups);
+  assert.equal(await page.locator('.rs-policy').count(), 13);
+  assert.equal(await page.locator('.rs-policy-name strong').last().innerText(), '其他科研任务');
+  assert.deepEqual(await page.locator('.rs-plan-count').allTextContents(),
+    ['4 类任务 · 3 个候选', '4 类任务 · 3 个候选', '5 类任务 · 1 个候选']);
+  assert.equal(await page.locator('.rs-plan-link').count(), 13);
+  await page.getByRole('button', { name: '编辑类型 丰富理论' }).click();
+  const modal = page.locator('#modal');
+  assert.equal(await modal.getByLabel('任务分组', { exact: true }).inputValue(), 'research');
+  await modal.getByText('取消', { exact: true }).click();
+  await page.getByRole('button', { name: '调整任务顺序' }).click();
+  await page.getByRole('button', { name: '调整顺序 文献调研' }).press('ArrowDown');
+  await page.locator('.rs-policy-name').nth(1).getByText('文献调研').waitFor();
+  await page.getByRole('button', { name: '完成排序' }).click();
+  assert.equal(writes.length, 1);
+  assert.equal(await page.locator('.rs-policy-name strong').nth(1).innerText(), '文献调研');
+  await page.locator('[data-research-view=templates]').click();
+  await page.locator('#sa-pipeline-new-tpl-button').click();
+  const task = modal.getByLabel('科研任务类型').first();
+  assert.deepEqual(await task.locator('optgroup').evaluateAll(els => els.map(e => e.label)), groups);
+  assert.equal(await task.locator('option').count(), 13);
+  assert.equal(await task.locator('option').last().innerText(), '其他科研任务');
+  await task.selectOption('literature');
+  const picker = modal.locator('.sa-builder-task .sa-pipe-nodes').first();
+  const summary = picker.locator('.sa-node-preview');
+  assert.match(await summary.innerText(), /默认全选 3 个模型 · 跟随「调研与设计」/);
+  await picker.locator('summary').click();
+  await picker.locator('.is-selected').first().waitFor();
+  assert.deepEqual(await picker.locator('.is-selected .sa-choice-model').allTextContents(), ['special', 'native', 'default']);
+  await picker.getByRole('checkbox', { name: 'Core · default' }).uncheck();
+  assert.doesNotMatch(await summary.innerText(), /跟随/);
+  await picker.getByRole('button', { name: '恢复全选' }).click();
+  assert.match(await summary.innerText(), /跟随「调研与设计」/);
+});
+
+test('shared plan editing sends one ordered route and keeps each task setting independent', async t => {
+  const state = planFixture(), r = state.rp.research, writes = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      const body = req.postDataJSON();
+      writes.push(body);
+      if (body.route_plan) Object.assign(r.route_plans[body.route_plan.id], body.route_plan);
+      return { research: r };
+    },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const modal = page.locator('#modal'), submit = modal.locator('[type=submit]');
+  const save = async () => { await submit.click(); await modal.waitFor({ state: 'hidden' }); };
+  const open = page.getByRole('button', { name: '编辑方案 调研与设计' });
+  const original = r.route_plans.plan_a.node_choices;
+  await open.click();
+  assert.equal(await modal.locator('.rs-batch-targets input:checked').count(), 4);
+  assert.equal(await modal.locator('.rs-batch-targets .rs-type-group').count(), 5);
+  await modal.getByRole('button', { name: '上移 Core' }).last().click();
+  await save();
+  assert.deepEqual(writes[0], { route_plan: { id: 'plan_a', name: '调研与设计', node_choices: [original[0], original[2], original[1]] } });
+  await open.click();
+  await modal.getByRole('checkbox', { name: '文献调研', exact: true }).uncheck();
+  await modal.getByRole('checkbox', { name: '论文图设计', exact: true }).check();
+  await save();
+  assert.deepEqual(writes[1].route_plan.task_types, ['theory', 'coding', 'experiment', 'alias_design']);
+  await page.getByRole('button', { name: '配置文献调研' }).click();
+  const select = modal.locator('[name=route_plan_id]');
+  assert.equal(await select.inputValue(), 'plan_a');
+  assert.equal(await modal.locator('.rs-plan-preview li').count(), 3);
+  await select.selectOption('plan_b');
+  assert.equal(await modal.locator('.rs-plan-preview li').first().innerText(), '1、Core · default');
+  assert.equal(await modal.locator('.rs-choice-picker').count(), 0);
+  await modal.locator('[name=instructions]').fill('单独补充');
+  await save();
+  assert.deepEqual(writes[2], { task_type: 'literature', policy: {
+    route_plan_id: 'plan_b', instructions: '单独补充', permission_mode: 'workspace_read', effort: 'high', max_parallel: 2,
+  } });
+  await page.getByRole('button', { name: '配置文献调研' }).click();
+  await select.selectOption('');
+  assert.equal(await modal.locator('.sa-priority-item.is-selected').count(), 3);
+  await save();
+  assert.equal(Object.hasOwn(writes[3].policy, 'route_plan_id'), false);
+  assert.deepEqual(writes[3].policy.node_choices, original);
+  assert.equal(writes[3].policy.instructions, '文献调研要求');
+});
+
+test('new plans, batch linking and one-time copies use distinct requests and deletion requires confirmation', async t => {
+  const state = planFixture(), r = state.rp.research, writes = [];
+  delete r.policies.custom;
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => { writes.push(req.postDataJSON()); return { research: r }; },
+  });
+  await page.locator('[data-research-view=policies]').click();
+  const modal = page.locator('#modal'), submit = modal.locator('[type=submit]');
+  const save = async () => { await submit.click(); await modal.waitFor({ state: 'hidden' }); };
+  await page.getByRole('button', { name: '＋ 新建方案' }).click();
+  await modal.getByLabel('方案名称').fill('新方案');
+  assert.equal(await submit.isDisabled(), true);
+  await modal.getByLabel('顺序来源').selectOption('literature');
+  await modal.getByText('勾选同顺序的任务').click();
+  await save();
+  assert.deepEqual(writes[0], { route_plan: { name: '新方案', node_choices: r.route_plans.plan_a.node_choices,
+    task_types: ['literature', 'theory', 'coding', 'experiment'] } });
+  for (const value of ['plan_b', 'literature']) {
+    await page.getByRole('button', { name: '批量设置节点' }).click();
+    await modal.getByRole('checkbox', { name: '论文图设计' }).check();
+    await modal.getByLabel('顺序来源').selectOption(value);
+    if (value === 'plan_b') assert.equal(await modal.locator('.rs-plan-preview li').count(), 3);
+    else assert.match(await modal.locator('.rs-batch-feedback').innerText(), /解除所选任务的方案关联/);
+    await save();
+  }
+  assert.deepEqual(writes[1], { task_types: ['alias_design'], route_plan_id: 'plan_b' });
+  assert.deepEqual(writes[2], { task_types: ['alias_design'], node_choices: r.route_plans.plan_a.node_choices });
+  await page.getByRole('button', { name: '编辑方案 调研与设计' }).click();
+  await modal.getByRole('button', { name: '删除方案' }).click();
+  assert.match(await modal.innerText(), /保留删除前/);
+  assert.equal(writes.length, 3);
+  await save();
+  assert.deepEqual(writes[3], { remove_route_plan: 'plan_a' });
+  await page.getByRole('button', { name: '配置其他科研任务' }).click();
+  const planField = modal.locator('[name=route_plan_id]');
+  const cap = modal.locator('[name=permission_mode]');
+  await planField.selectOption('plan_b');
+  assert.equal(await cap.inputValue(), '');
+  await planField.selectOption('');
+  assert.equal(await cap.inputValue(), 'workspace_read');
+  await planField.selectOption('plan_b');
+  await save();
+  assert.equal(writes[4].policy.route_plan_id, 'plan_b');
+  assert.equal(Object.hasOwn(writes[4].policy, 'permission_mode'), false);
+});
+
 test('batch editor copies an ordered model list to selected task types in one request', async t => {
   const state = researchFixture(), writes = [], research = state.rp.research;
   const modelRows = [{ node_id: 'provider:c1', model: 'special' }, { node_id: 'app:antigravity', model: '' },
@@ -1491,6 +1793,187 @@ test('older pipeline details load on demand and emergency stop requires an expli
   }
 });
 
+test('a long model picker in the last template stage scrolls with the form above the save bar', async t => {
+  const state = researchFixture();
+  state.pool = Array.from({ length: 18 }, (_, i) => ({
+    ...state.pool[0], node_id: 'provider:node' + i, name: 'Provider-' + (100000000 + i),
+    model: 'model-a', available_models: ['model-a', 'model-b'],
+  }));
+  state.rp.research.policies.writing = {
+    node_choices: ['model-a', 'model-b'].flatMap(model => state.pool.map(n => ({ node_id: n.node_id, model }))),
+  };
+  const writes = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/pipelines/template/save': req => {
+      writes.push(req.postDataJSON());
+      return { templates: writes };
+    },
+  });
+  await page.setViewportSize({ width: 1200, height: 746 });
+  await page.evaluate(() => document.body.classList.add('is-desktop'));
+  await page.locator('[data-research-view=templates]').click();
+  await page.locator('#sa-pipeline-new-tpl-button').click();
+  const modal = page.locator('#modal');
+  await modal.locator('[name=name]').fill('两阶段写作');
+  await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
+  const stage = modal.locator('.sa-builder-stage').last();
+  await stage.getByLabel('科研任务类型').selectOption('writing');
+  await stage.locator('summary').click();
+  const options = stage.locator('.sa-priority-list input[type=checkbox]');
+  await options.first().waitFor();
+  assert.equal(await options.count(), 36);
+  assert.ok(await options.evaluateAll(inputs => inputs.every(el => el.checked)));
+  const reachable = el => {
+    const r = el.getBoundingClientRect();
+    return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el;
+  };
+  assert.ok(await options.first().evaluate(reachable), 'opening the picker reveals the first checkbox');
+  // Use a real wheel event over the form margin. Locator.click() would scroll a clipped option into view.
+  const formGrid = modal.locator('.form-grid');
+  const grid = await formGrid.boundingBox();
+  await page.mouse.move(grid.x + 8, grid.y + grid.height / 2);
+  await page.mouse.wheel(0, 2000);
+  await page.waitForFunction(el => el.scrollTop + el.clientHeight >= el.scrollHeight - 1, await formGrid.elementHandle());
+  assert.ok(await options.last().evaluate(reachable), 'the last checkbox is above the save bar');
+  const last = await options.last().boundingBox();
+  await page.mouse.click(last.x + last.width / 2, last.y + last.height / 2);
+  assert.equal(await stage.getByRole('checkbox', { name: state.pool.at(-1).name + ' · model-b' }).isChecked(), false);
+  await modal.getByRole('button', { name: '保存流水线模板' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(writes[0].stages[1].steps[0].node_order, state.pool.map(n => n.node_id));
+  assert.deepEqual(writes[0].stages[1].steps[0].node_choices, state.rp.research.policies.writing.node_choices.slice(0, -1));
+});
+
+test('new template steps automatically check every available model and track the current policy', { timeout: 22000 }, async t => {
+  const state = researchFixture();
+  const a = { node_id: 'provider:c1', model: 'default' };
+  const alt = { node_id: 'provider:c1', model: 'special' };
+  const b = { node_id: 'app:antigravity', model: 'native' };
+  state.pool.push({ ...state.pool[0], node_id: 'disabled', name: 'Disabled', enabled: false });
+  const unavailable = [{ node_id: 'disabled', model: 'default' }, { ...a, model: 'removed' }];
+  state.rp.research.policies.literature = { node_choices: [alt, b, a, ...unavailable] };
+  state.rp.templates = [];
+  const writes = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/pipelines/template/save': req => {
+      writes.push(req.postDataJSON());
+      state.rp.templates = [{ ...writes.at(-1), id: 'saved' }];
+      return { templates: state.rp.templates };
+    },
+  });
+  await page.locator('[data-research-view=templates]').click();
+  await page.locator('#sa-pipeline-new-tpl-button').click();
+  const modal = page.locator('#modal');
+  const scope = modal.locator('.form-grid > .sa-pipe-nodes');
+  const steps = modal.locator('.sa-builder-task .sa-pipe-nodes');
+  const rows = box => box.locator('.is-selected .sa-choice-model').allTextContents();
+  const expand = async box => {
+    await box.locator('summary').click();
+    await box.getByRole('checkbox').first().waitFor();
+  };
+  await modal.locator('[name=name]').fill('自动全选测试');
+  await expand(scope);
+  assert.deepEqual(await rows(scope), ['default', 'special', 'native']);
+  assert.equal(await scope.locator('input:disabled:not(:checked)').count(), 2);
+  await scope.locator('summary').click();
+  await expand(steps.first());
+  assert.deepEqual(await rows(steps.first()), ['special', 'native', 'default']);
+  assert.equal(await steps.first().locator('input:disabled:not(:checked)').count(), 2);
+  await steps.first().getByRole('button', { name: '清空选择' }).click();
+  assert.deepEqual(await rows(steps.first()), []);
+  await steps.first().getByRole('checkbox', { name: 'Core · default' }).check();
+  assert.deepEqual(await rows(steps.first()), ['default']);
+  await steps.first().getByRole('button', { name: '恢复全选' }).click();
+  assert.deepEqual(await rows(steps.first()), ['special', 'native', 'default']);
+  await modal.getByRole('button', { name: '＋ 同阶段任务' }).click();
+  await expand(steps.nth(1));
+  assert.deepEqual(await rows(steps.nth(1)), ['special', 'native', 'default']);
+  await steps.nth(1).getByRole('checkbox', { name: 'Core · special' }).uncheck();
+  await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
+  await modal.getByLabel('科研任务类型').last().selectOption('review');
+  await expand(steps.last());
+  assert.deepEqual(await rows(steps.last()), ['default', 'special', 'native']);
+  await modal.getByRole('button', { name: '保存流水线模板' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(writes[0].node_choices, undefined);
+  assert.equal(writes[0].stages[0].steps[0].node_choices, undefined);
+  assert.deepEqual(writes[0].stages[0].steps[1].node_choices, [b, a]);
+  state.rp.research.policies.literature.node_choices = [a, b];
+  await page.reload();
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-pipeline-tab').click();
+  await page.locator('[data-research-view=templates]').click();
+  await page.getByRole('button', { name: '编辑模板' }).click();
+  await expand(steps.first());
+  assert.deepEqual(await rows(steps.first()), ['default', 'native']);
+  await expand(steps.nth(1));
+  assert.deepEqual(await rows(steps.nth(1)), ['native', 'default']);
+});
+
+test('templates independently check, interleave and reopen individual models without editing policy', async t => {
+  const state = researchFixture();
+  const a = { node_id: 'provider:c1', model: 'default' };
+  const alt = { node_id: 'provider:c1', model: 'special' };
+  const b = { node_id: 'app:antigravity', model: 'native' };
+  state.rp.research.policies.literature = { node_choices: [a, alt, b] };
+  const writes = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/pipelines/template/save': req => {
+      writes.push(req.postDataJSON());
+      state.rp.templates = [{ ...writes.at(-1), id: 'saved' }];
+      return { templates: state.rp.templates };
+    },
+  });
+  await page.locator('[data-research-view=templates]').click();
+  await page.locator('#sa-pipeline-new-tpl-button').click();
+  const modal = page.locator('#modal');
+  const scope = modal.locator('.form-grid > .sa-pipe-nodes');
+  const step = modal.locator('.sa-builder-task .sa-pipe-nodes');
+  const check = (box, name) => box.getByRole('checkbox', { name, exact: true }).click();
+  const save = async () => {
+    await modal.getByRole('button', { name: '保存流水线模板' }).click();
+    await modal.waitFor({ state: 'hidden' });
+  };
+  await modal.locator('[name=name]').fill('优先级');
+  await scope.locator('summary').click();
+  await scope.getByRole('button', { name: '上移 Antigravity App' }).click();
+  await scope.locator('summary').click();
+  await step.locator('summary').click();
+  await step.locator('.is-selected').first().waitFor();
+  assert.deepEqual(await step.locator('.is-selected .sa-choice-model').allTextContents(), ['default', 'native', 'special']);
+  await step.getByRole('button', { name: '上移 Core · special' }).click();
+  await step.getByRole('button', { name: '上移 Core · special' }).click();
+  await step.getByRole('button', { name: '下移 Core · default' }).click();
+  assert.match(await step.locator('summary').innerText(), /Core · special → Antigravity App · native → Core · default/);
+  await save();
+  assert.deepEqual(writes[0].node_choices, [a, b, alt]);
+  assert.deepEqual(writes[0].stages[0].steps[0].node_choices, [alt, b, a]);
+  assert.deepEqual(writes[0].stages[0].steps[0].node_order, [a.node_id, b.node_id]);
+  await page.getByRole('button', { name: '编辑模板' }).click();
+  await step.locator('summary').click();
+  await step.locator('.is-selected').first().waitFor();
+  assert.deepEqual(await step.locator('.is-selected .sa-choice-model').allTextContents(), ['special', 'native', 'default']);
+  await check(step, 'Core · default');
+  await check(step, 'Antigravity App');
+  await save();
+  assert.deepEqual(writes[1].stages[0].steps[0].node_choices, [alt]);
+  await page.getByRole('button', { name: '编辑模板' }).click();
+  await step.locator('summary').click();
+  await check(step, 'Core · special');
+  await save();
+  assert.deepEqual(writes[2].stages[0].steps[0].node_order, []);
+  assert.equal(writes[2].stages[0].steps[0].node_choices, undefined);
+  await page.getByRole('button', { name: '编辑模板' }).click();
+  await scope.locator('summary').click();
+  await scope.getByRole('button', { name: '清空选择' }).click();
+  assert.match(await scope.locator('summary').innerText(), /按任务类型选择/);
+  assert.match(await step.locator('summary').innerText(), /Core · default → Core · special → Antigravity App · native/);
+  await save();
+  assert.deepEqual(writes[3].node_order, []);
+  assert.equal(writes[3].node_choices, undefined);
+  assert.deepEqual(state.rp.research.policies.literature.node_choices, [a, alt, b]);
+});
+
 test('pipeline node order is scoped to the template and step', { timeout: 22000 }, async t => {
   const pool = [
     { node_id: 'app:codex', name: 'Codex App', source_kind: 'app', protocol: 'openai', enabled: true },
@@ -1523,14 +2006,16 @@ test('pipeline node order is scoped to the template and step', { timeout: 22000 
   await order.locator('summary').click();
   const choose = (scope, name) => scope.getByRole('checkbox', { name, exact: true }).click();
   assert.equal(await order.getByRole('checkbox', { name: 'Offline' }).isDisabled(), true);
-  await choose(order, 'Codex App');
-  await choose(order, 'Antigravity App');
+  assert.equal(await order.getByRole('checkbox', { name: 'Offline' }).isChecked(), false);
+  assert.equal(await order.getByRole('checkbox', { checked: true }).count(), 3);
+  await choose(order, 'Other');
   await order.getByRole('button', { name: '上移 Antigravity App' }).click();
   const step = modal.locator('.sa-builder-steps .sa-pipe-nodes').first();
   await step.locator('summary').click();
   await step.getByRole('checkbox').first().waitFor();
   assert.equal(await step.getByRole('checkbox').count(), 2);
-  await choose(step, 'Codex App');
+  assert.equal(await step.getByRole('checkbox', { checked: true }).count(), 2);
+  await choose(step, 'Antigravity App');
   assert.equal(await step.locator('.sa-pipe-model').count(), 0);
   await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
   await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
@@ -1545,7 +2030,7 @@ test('pipeline node order is scoped to the template and step', { timeout: 22000 
   assert.equal(await page.locator('#sa-pipeline-templates .sa-pipe-stage-meta').count(), 0);
 });
 
-test('changing a template task copies policy notes once and resolves read-only models every time', async t => {
+test('changing a template task copies policy notes once and inherits unpinned model choices', async t => {
   const state = researchFixture();
   const { research } = state.rp;
   research.types.unshift({ id: 'custom_fig', name: '论文图设计', permission_mode: 'workspace_read' });
@@ -1586,7 +2071,9 @@ test('changing a template task copies policy notes once and resolves read-only m
   const summary = modal.locator('.sa-builder-task summary');
   assert.match(await summary.innerText(), /Core · special → Antigravity App · native → Core · default/);
   await summary.click();
-  await modal.locator('.sa-model-readonly').filter({ hasText: 'special / default' }).waitFor();
+  await modal.getByRole('checkbox', { name: 'Core · special' }).waitFor();
+  assert.ok(await modal.getByRole('checkbox', { name: 'Core · default' }).isChecked());
+  assert.equal(await modal.getByRole('checkbox', { checked: true }).count(), 3);
   assert.equal(await modal.locator('.sa-pipe-model').count(), 0);
   await text.fill('只按模板绘制');
   await save();

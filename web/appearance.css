@@ -77,6 +77,13 @@ html body .nav-item:hover { color:var(--ink); background:var(--bg) }
 html body .nav-item.active { color:var(--purple); background:var(--purple-soft); font-weight:650; box-shadow:none }
 html body .nav-item.active .nav-icon { color:inherit }
 html body .nav-icon { width:19px; height:19px; flex:none; margin:0; color:var(--muted); stroke-linejoin:round; stroke-linecap:round }
+html body .menu-icon[data-icon=antigravity_cli] { color:#4386e8 }
+html body .menu-icon[data-icon=claude] { color:#d57450; stroke-width:2.15 }
+html body .menu-icon[data-icon=dsh] { color:#447efe; stroke-width:1.95 }
+html body .native-page .switch-product .menu-icon { width:32px; height:32px }
+.native-page .switch-actions { flex-wrap:wrap; gap:8px }
+.provider-options summary { cursor:pointer; font-weight:550; color:var(--sub) }
+.provider-options[open] summary { margin-bottom:12px }
 html body img.product-icon { width:23px; height:23px; object-fit:contain; margin:-2px }
 html body .nav-label { display:none }
 [data-theme=sky] .sidebar :is(#nav-clients,#nav-sites) { margin-top:10px; padding-top:12px; border-top:1px solid var(--line) }
@@ -84,6 +91,8 @@ html[data-theme] body .sidebar-bottom { padding:14px 12px 0; margin-top:14px; bo
 html[data-theme] .nav-item[data-page=settings] { margin-top:auto }
 nav .nav-trigger { display:none }
 html body #nav-clients .nav-item { width:100% }
+[data-theme=sky] body .sidebar #nav-clients .nav-item { padding-inline:9px; gap:8px; letter-spacing:-.3px }
+[data-theme=sky] body .sidebar #nav-clients .full-name { font-size:14px }
 [data-theme=night] body .brand { margin-bottom:20px }
 [data-theme=night] .sidebar .brand span,[data-theme=night] .sidebar-bottom,[data-theme=night] .sidebar .nav-label,[data-theme=night] .sidebar .nav-item .full-name { display:none }
 [data-theme=night] .sidebar .nav-item .short-name { display:block }
@@ -159,6 +168,11 @@ html[data-theme=orange] body .sidebar { position:relative; flex-direction:row; w
 :is([data-theme=sky],[data-theme=orange]) #overview-stats .stat-note { color:var(--sub) }
 :is([data-theme=sky],[data-theme=orange]) #overview-stats .stat-value { margin:1px 0 }
 #overview-clients { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,195px),1fr)); gap:14px }
+[data-theme=sky] #client-section { container:client-panel / inline-size }
+[data-theme=sky] #client-section #overview-clients { grid-template-columns:repeat(auto-fit,minmax(min(100%,max(227px,30%)),1fr)) }
+@container client-panel (min-width:1410px) {
+  [data-theme=sky] #client-section #overview-clients { grid-template-columns:repeat(auto-fit,minmax(220px,1fr)) }
+}
 #overview-clients .client-card { position:relative; padding:15px 17px 12px; gap:6px; transition:transform .2s,box-shadow .2s }
 #overview-clients .client-card:is(:hover,:focus-within) { transform:translateY(-2px); box-shadow:0 6px 18px #20315c11 }
 #overview-clients .client-link { display:flex; align-items:center; gap:10px; padding:0; color:var(--ink); border:0; background:none; max-width:100%; text-align:left }
@@ -276,7 +290,7 @@ html[data-theme=orange] body .sidebar { position:relative; flex-direction:row; w
 }
 [data-choice=night] .theme-preview:after { background:linear-gradient(#ad89fe,#be9afb22); top:56%; transform:scaleX(-1) }
 [data-choice=orange] .theme-preview { background:#ffe3be url(/courier.svg) center/auto 96% no-repeat }
-#client-options { grid-template-columns:repeat(auto-fit,minmax(188px,1fr)); gap:10px }
+#client-options { grid-template-columns:repeat(auto-fit,minmax(min(100%,max(229px,30%)),1fr)); gap:10px }
 #client-options label { display:flex; flex-flow:row; padding:14px 12px; border:1px solid var(--line); border-radius:11px; align-items:center; cursor:pointer; gap:10px; color:var(--ink) }
 #client-options b { font-size:15px; font-weight:600 }
 #client-options input { appearance:none; width:34px; height:20px; margin:0 0 0 auto; border:0; padding:0; background:var(--edge); border-radius:24px; flex:none; cursor:pointer; transition:background-color .18s }
@@ -374,7 +388,8 @@ html .switch-page .sa-pipe-stage-card.completed { border-color:color-mix(in srgb
   [data-theme=orange] .sidebar :is(.nav-trigger,nav>.nav-item) { padding:7px 10px; font-size:14px }
   [data-theme=orange] body .brand { font-size:17px; margin-right:2% }
   [data-theme=orange] #overview-stats { padding:19px }
-  [data-theme=orange] #page-overview { grid-template-columns:minmax(0,1fr) 285px; gap:14px }
+  [data-theme=orange] #page-overview { grid-template-columns:minmax(0,1fr) 320px; gap:14px }
+  :is([data-theme=night],[data-theme=orange]) #client-section { padding-inline:14px }
   [data-theme=orange] #overview-stats .stat:first-child .stat-value { font-size:36px }
   #theme-options,#client-options { gap:9px }
 }

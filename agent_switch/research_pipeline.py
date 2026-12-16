@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from . import method_paper, paper_assets, research_tasks
+from . import method_paper, paper_assets, research_tasks, research_templates
 from .research_git import ResearchGit
 from .storage import atomic_write
 from .subagent_isolation import safe_file_token
@@ -307,6 +307,21 @@ def normalize_node_order(value) -> list[str]:
     return order
 
 
+def _route_fields(raw: dict) -> dict:
+    if "node_choices" not in raw:
+        return {"node_order": normalize_node_order(raw.get("node_order", []))}
+    rows = research_tasks.normalize_node_choices(raw["node_choices"])
+    order, _ = research_tasks.choice_route(rows)
+    if "node_order" in raw and normalize_node_order(raw["node_order"]) != order:
+        raise ValueError("节点顺序必须与所选模型首次出现的顺序一致。")
+    return {"node_order": order, "node_choices": rows}
+
+
+def _node_defaults(pool):
+    return {node["node_id"]: node.get("model") or (node.get("available_models") or [""])[0]
+            for node in pool}
+
+
 def normalize_node_models(value, node_order: list[str]) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError("节点模型必须是节点 ID 到模型名称的映射。")
@@ -320,15 +335,20 @@ def normalize_node_models(value, node_order: list[str]) -> dict[str, str]:
     return models
 
 
-def _validate_routes(stages: list[dict], order: list[str], enabled: set[str] | None = None):
+def _validate_routes(stages: list[dict], order: list[str], enabled: dict[str, dict] | None = None):
     for stage in stages:
         for step in stage["steps"]:
             subset = step.get("node_order") or []
             if order and not set(subset).issubset(order):
                 raise ValueError(f"「{step['title']}」选择了流水线范围以外的节点，请调整节点顺序。")
             selected = subset or order
-            if enabled is not None and selected and enabled.isdisjoint(selected):
+            if enabled is not None and selected and enabled.keys().isdisjoint(selected):
                 raise ValueError(f"「{step['title']}」所选节点均未启用或不可用，请检查调度池或调整节点顺序。")
+            choices = step.get("node_choices")
+            if enabled is not None and choices and not any(
+                research_tasks.available_choice(enabled.get(row["node_id"]), row["model"]) for row in choices
+            ):
+                raise ValueError(f"「{step['title']}」所选模型均不可用，请调整节点与模型。")
 
 
 def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None, *, template=False) -> dict:
@@ -381,7 +401,7 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None, 
     if cat not in ("coding", "research", "writing", "drawing", "general"):
         cat = meta["task_category"]
     custom_instructions = str(raw.get("custom_instructions") or "").strip()[:8000]
-    order = normalize_node_order(raw.get("node_order", []))
+    routing = _route_fields(raw)
     return {
         "step_id": step_id,
         "module_id": mod_id,
@@ -392,8 +412,8 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None, 
         "task_category": cat,
         "permission_mode": perm,
         "preferred_protocol": pref_proto,
-        "node_order": order,
-        **({} if template else {"node_models": normalize_node_models(raw.get("node_models", {}), order)}),
+        **routing,
+        **({} if template else {"node_models": normalize_node_models(raw.get("node_models", {}), routing["node_order"])}),
         "writing_mode": w_mode,
         "review_mode": r_mode,
         "figure_mode": f_mode,
@@ -563,12 +583,12 @@ class ResearchPipelineManager:
         return {
             "id": method_paper.ID, "name": previous.get("name") or "方法论文自主科研",
             "description": previous.get("description", ""), "builtin": False, "from_task_types": True,
-            "node_order": normalize_node_order(previous.get("node_order", [])), "execution_mode": execution_mode(previous),
+            **_route_fields(previous), "execution_mode": execution_mode(previous),
             "default_writing_mode": "serial", "stages": stages,
         }
 
     def _template_stages(self, data, mode):
-        """Templates own their instructions and node limits. Model choices belong to the policy."""
+        """Unpinned steps inherit the models from their task policy at dispatch."""
         return normalize_pipeline_stages(data.get("stages") or [], mode, workflow=data.get("workflow"),
                                          types=self.research.types(), template_policy=self.research.policy)
 
@@ -576,14 +596,8 @@ class ResearchPipelineManager:
         raw = settings.get("research_pipeline_templates")
         if isinstance(raw, dict):
             return dict(raw)
-        # A new profile gets only the task references. Existing libraries, even empty ones, win.
-        return {"figure_enhancement": {
-            "name": "图片增强",
-            "stages": [
-                {"title": "对图片进行设计", "steps": [{"task_type": self.research.preset_id("figure_design")}]},
-                {"title": "对图片进行绘制", "steps": [{"task_type": "figures"}]},
-            ],
-        }}
+        # Only seed a new profile. Existing libraries, even empty ones, win.
+        return research_templates.starter_templates(self.research.preset_id)
 
     def _custom_templates_map(self) -> dict[str, dict]:
         settings = self.store.read().get("settings", {})
@@ -603,7 +617,7 @@ class ResearchPipelineManager:
                     customs.append({**self._method_template(raw), "id": tid, "updated_at": raw.get("updated_at")})
                     continue
                 stages = self._template_stages(raw, raw.get("default_writing_mode") or "serial")
-                order = normalize_node_order(raw.get("node_order", []))
+                routing = _route_fields(raw)
                 options = method_paper.options(raw, stages)
                 mode = execution_mode(raw)
             except ValueError:
@@ -614,7 +628,7 @@ class ResearchPipelineManager:
                 "name": _clip(str(raw.get("name") or "自定义流水线"), 80),
                 "description": _clip(str(raw.get("description") or ""), 240),
                 "builtin": False,
-                "node_order": order,
+                **routing,
                 "execution_mode": mode,
                 "default_writing_mode": raw.get("default_writing_mode") if raw.get("default_writing_mode") in WRITING_MODES else "serial",
                 "stages": stages,
@@ -639,6 +653,25 @@ class ResearchPipelineManager:
                 return item
         raise ValueError(f"未找到流水线模板「{tid}」。")
 
+    def _validate_template_choices(self, stages, routing):
+        steps = [step for stage in stages for step in stage["steps"]]
+        scope = routing.get("node_choices")
+        if not scope and not any(step.get("node_choices") for step in steps):
+            return
+        pool = {n["node_id"]: n for n in self.subagents.list_pool() if n["enabled"]}
+        defaults = _node_defaults(pool.values())
+        for item in [routing, *steps]:
+            for row in item.get("node_choices", []):
+                nid = row["node_id"]
+                if nid not in pool:
+                    raise ValueError("所选模型的节点已停用或移出，请重新选择。")
+                self.subagents._resolve_node_model(pool[nid], None, node_models={nid: row["model"]})
+        for step in steps:
+            if scope or step.get("node_choices"):
+                # Validate a copy so inherited routes stay live until launch.
+                research_tasks.route(dict(step), routing["node_order"], self.research.policy(step["task_type"]),
+                                     template_choices=scope, defaults=defaults, strict=True)
+
     def save_template(self, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("模板数据格式无效。")
@@ -655,8 +688,10 @@ class ResearchPipelineManager:
         if w_mode not in WRITING_MODES:
             raise ValueError(f"默认写作模式仅支持 {', '.join(WRITING_MODES)}。")
         stages = self._template_stages(data, w_mode)
-        order = normalize_node_order(data.get("node_order", []))
+        routing = _route_fields(data)
+        order = routing["node_order"]
         _validate_routes(stages, order)
+        self._validate_template_choices(stages, routing)
         opts = method_paper.options(data, stages)
         entry = {
             **opts,
@@ -666,7 +701,7 @@ class ResearchPipelineManager:
             "builtin": False,
             "execution_mode": execution_mode(data),
             "default_writing_mode": w_mode,
-            "node_order": order,
+            **routing,
             "stages": stages,
             "updated_at": utc_now(),
         }
@@ -938,12 +973,19 @@ class ResearchPipelineManager:
         options = method_paper.options(definition, stages_spec)
         options.update(method_paper.launch_options(data, bool(options)))
         existing = options.get("start_mode") == "existing"
+        defaults = _node_defaults(enabled_pool)
         for index, stage in enumerate(stages_spec):
             if existing and index in (1, 2) and not method_paper.can_experiment(options):
                 continue
             for step in stage["steps"]:
                 policy = self.research.policy(step["task_type"])
-                research_tasks.route(step, order, policy, inherited=bool(tpl and data.get("task_id")))
+                # Preflight resolves a plan to concrete nodes. Do not mistake
+                # those nodes for a user restriction at the next handoff.
+                if (policy.get("route_plan_id") and not step.get("node_order")
+                        and not step.get("node_choices") and not tpl.get("node_choices")):
+                    step["inherit_plan_order"] = True
+                research_tasks.route(step, order, policy, inherited=bool(tpl and data.get("task_id")),
+                                     template_choices=tpl.get("node_choices"), defaults=defaults)
         required = stages_spec
         if existing:
             for stage, title in zip(stages_spec, method_paper.TAKEOVER_TITLES):
@@ -954,7 +996,7 @@ class ResearchPipelineManager:
                     # The assessment may choose experiments. Enforce routing boundaries now,
                     # but check availability only if those stages will actually run.
                     _validate_routes(stages_spec[1:3], order)
-        _validate_routes(required, order, {n["node_id"] for n in enabled_pool})
+        _validate_routes(required, order, {n["node_id"]: n for n in enabled_pool})
         if options:
             method_paper.validate_command_nodes(required, order, enabled_pool)
 
@@ -1022,6 +1064,7 @@ class ResearchPipelineManager:
             **options,
             "execution_mode": mode,
             "node_order": order,
+            **({"node_choices": tpl["node_choices"]} if tpl.get("node_choices") else {}),
             "task_id": data.get("task_id"),
             "writing_mode": writing_mode,
             "language": manuscript_lang,
@@ -1110,13 +1153,18 @@ class ResearchPipelineManager:
         config, stages = pipe["config"], pipe["stages"]
         enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
         order = config.get("node_order") or []
+        defaults = _node_defaults(enabled_pool)
         pending = [stages[start_idx]] if config.get("start_mode") == "existing" else stages[start_idx:]
         for stage in pending:
             for step in stage["steps"]:
-                if pipe.get("template_id"):
+                if step.get("inherit_plan_order"):
+                    step["node_order"] = []
                     step["node_models"] = {}
-                research_tasks.route(step, order, self.research.policy(step.get("task_type")))
-        _validate_routes(pending, order, {n["node_id"] for n in enabled_pool})
+                elif pipe.get("template_id"):
+                    step["node_models"] = {}
+                research_tasks.route(step, order, self.research.policy(step.get("task_type")),
+                                     template_choices=config.get("node_choices"), defaults=defaults)
+        _validate_routes(pending, order, {n["node_id"]: n for n in enabled_pool})
         if config.get("workflow") == method_paper.ID:
             method_paper.options(config, stages)
             if not pipe["artifacts"]["research"].get("experiment_pending"):
@@ -1360,19 +1408,25 @@ class ResearchPipelineManager:
             if pipeline_id in self._active_child_runs:
                 self._active_child_runs[pipeline_id].discard(run_id)
 
-    def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", custom_instructions="", **options):
+    def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", custom_instructions="",
+                            parallel_index=0, **options):
         with self.research.slot(task_type, cancel_ev) as policy:
             pipe = self.get_pipeline(pipeline_id)
             task_id = pipe["config"].get("task_id")
             if pipe.get("template_id"):
-                # A saved step owns its instructions (even when cleared), never its model.
+                # Drop legacy single-model pins. Explicit node/model pairs are checked below.
                 options["node_models"] = {}
             else:
                 custom_instructions = policy.get("instructions") or custom_instructions
-            if policy:
+            if parallel_index:
+                # An inherited plan may have changed while this child waited for a slot.
+                order = options.get("node_order") or policy.get("node_order")
+                options["node_order"] = self._parallel_order(order, parallel_index)
+            if policy or options.get("node_choices"):
                 # Recheck the policy on later stages and queued children, including repairs.
-                research_tasks.route(options, [], policy)
-                if policy.get("node_order"):
+                defaults = _node_defaults(self.subagents.list_pool()) if options.get("node_choices") else None
+                research_tasks.route(options, [], policy, defaults=defaults)
+                if policy.get("node_order") and not options.get("node_choices"):
                     options["node_choices"] = research_tasks.dispatch_choices(policy, options)
                 options["effort"] = policy.get("effort") or None
             purpose = self.research.purpose(task_type)
@@ -1477,19 +1531,21 @@ class ResearchPipelineManager:
         custom_instructions: str = "",
         node_order: list[str] | None = None,
         node_models: dict[str, str] | None = None,
+        node_choices: list[dict] | None = None,
         timeout_seconds: int = 900,
     ) -> list[dict]:
         if not specs:
             return []
         dispatch = partial(self._spawn_and_wait_one, pipeline_id, cancel_ev, timeout_seconds=timeout_seconds,
-                           task_type=task_type, custom_instructions=custom_instructions, node_models=node_models)
+                           task_type=task_type, custom_instructions=custom_instructions, node_models=node_models,
+                           **({"node_choices": node_choices} if node_choices else {}))
         if len(specs) == 1:
             return [dispatch(node_order=node_order, **specs[0])]
         results: list[dict | None] = [None] * len(specs)
         errors: list[BaseException] = []
         with ThreadPoolExecutor(max_workers=min(4, len(specs)), thread_name_prefix="pipe-par") as pool:
             fut_map = {
-                pool.submit(dispatch, node_order=self._parallel_order(node_order, idx), **sp): idx
+                pool.submit(dispatch, node_order=node_order, parallel_index=idx, **sp): idx
                 for idx, sp in enumerate(specs)
             }
             for fut in as_completed(fut_map):
@@ -1686,7 +1742,7 @@ class ResearchPipelineManager:
 
     # --- Context & Module Execution ---
 
-    def _build_shared_context(self, pipe: dict, artifacts: dict, *, max_each: int = 8000) -> str:
+    def _build_shared_context(self, pipe: dict, artifacts: dict, *, previous=None, max_each: int = 8000) -> str:
         cfg = pipe["config"]
         manuscript = cfg.get("manuscript_filename")
         manuscript_format = cfg.get("manuscript_format", "latex")
@@ -1711,6 +1767,14 @@ class ResearchPipelineManager:
         custom_paths = [path for key, path in stage_outs.items() if key.startswith("custom_task") and path]
         if custom_paths:
             parts.append("【前序自定义步骤的结果文件，按需核对】\n" + "\n".join(custom_paths))
+            # Code and paper tasks can have separate workspaces. Include the last
+            # completed stage's results, with one shared budget for parallel tasks.
+            paths = [p for p in (previous or {}).get("artifacts", []) if p in custom_paths]
+            for path in paths:
+                _reject_linked_ancestors(Path(path), stop=Path(pipe["workspace_dir"]))
+                content = _read_text_safe(path, max_chars=max_each // len(paths))
+                if content:
+                    parts.append(f"【上一阶段的结果，供核对（文件：{path}）】\n{content}")
         for mod_key, label in (
             ("lit_survey", "前期文献调研摘要（M1）"),
             ("blueprint_spec", "全文统一蓝图与数学符号表（M2，必须严格遵守其中的符号与术语约定）"),
@@ -1738,12 +1802,27 @@ class ResearchPipelineManager:
         stage = pipe["stages"][stage_idx]
         step = stage["steps"][step_index]
         order = step.get("node_order") or cfg.get("node_order") or []
+        choices = step.get("node_choices")
+        # A type policy already supplies its own candidates. For an unrestricted
+        # template step, use each enabled node's full model list, including retries.
+        if (pipe.get("template_id") and step["module_id"] == "custom_task"
+                and not step.get("node_order") and not choices):
+            choices = research_tasks.pool_choices(self.subagents.list_pool(), order)
+            if not choices:
+                raise ValueError(f"「{step['title']}」当前范围内没有可用模型。")
+            order, _ = research_tasks.choice_route(choices)
         if stage.get("parallel") and not step.get("node_order"):
             inherited_before = sum(not s.get("node_order") for s in stage["steps"][:step_index])
             order = self._parallel_order(order, inherited_before)
-        routing = {"node_order": order, "node_models": step.get("node_models"),
+        # The slot may wait while the plan changes. Resolve it again there,
+        # keeping only the run-wide restriction and any explicit selections.
+        if step.get("inherit_plan_order"):
+            order = cfg.get("node_order") or []
+        routing = {"node_order": order, "node_models": {} if step.get("inherit_plan_order") else step.get("node_models"),
                    "custom_instructions": step.get("custom_instructions", ""),
                    "task_type": step.get("task_type", research_tasks.MODULE_TYPES[step["module_id"]])}
+        if choices:
+            routing["node_choices"] = choices
         dispatch = partial(self._spawn_and_wait_one, pid, cancel_ev, **routing)
         dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, **routing)
         ws_dir = Path(pipe["workspace_dir"])
@@ -1761,7 +1840,8 @@ class ResearchPipelineManager:
             pipeline_dir.mkdir(parents=True, exist_ok=True)
         timeout_sec = int(cfg.get("step_timeout_seconds") or 900)
         client_source = pipe.get("client_source") or "ui"
-        shared_ctx = self._build_shared_context(pipe, artifacts)
+        previous = pipe["stages"][stage_idx - 1] if mod_id == "custom_task" and stage_idx else None
+        shared_ctx = self._build_shared_context(pipe, artifacts, previous=previous)
         artifact_path = pipeline_dir / meta["artifact_file"]
         step_runs: list[str] = []
         gate_notes: list[str] = []
@@ -2738,9 +2818,9 @@ class ResearchPipelineManager:
             skills.append("academic-research-suite")
         if idx in (3, 5, 6):
             skills.append("scientific-visualization")
-        order = step["node_order"] or cfg["node_order"]
+        order = cfg["node_order"] if step.get("inherit_plan_order") else step["node_order"] or cfg["node_order"]
         avoid = []
-        if not order and idx in (2, 4):
+        if not order and not step["node_order"] and idx in (2, 4):
             avoid = [state["history"][-1].get("node_id")]
         run = self._spawn_and_wait_one(
             pid, cancel_ev, title=f"科研 {idx + 1}/7 · {stage['title']}", role=stage["stage_id"],
@@ -2751,7 +2831,9 @@ class ResearchPipelineManager:
             preferred_protocol=step["preferred_protocol"], node_order=order, prefer_exclude_nodes=avoid,
             requires_commands=idx in (1, 3, 5, 6),
             exclude_domains=ATOMIC_MODULES[step["module_id"]]["auto_exclude_domains"],
-            node_models=step["node_models"], skills=skills, timeout_seconds=cfg["step_timeout_seconds"],
+            node_models={} if step.get("inherit_plan_order") else step["node_models"],
+            skills=skills, timeout_seconds=cfg["step_timeout_seconds"],
+            **({"node_choices": step["node_choices"]} if step.get("node_choices") else {}),
             client_source=pipe["client_source"],
         )
         if cancel_ev.is_set() or self._closing:

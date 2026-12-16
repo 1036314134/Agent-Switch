@@ -292,6 +292,11 @@ class StreamMetadata:
             self.incomplete = True
             self.terminal = True
         value = _dict(obj.get("response")) or obj
+        if self.protocol == "anthropic":
+            if event_type == "message_start":
+                value = _dict(obj.get("message"))
+            elif event_type == "message_stop":
+                self.terminal = True
         inner = _dict(value.get("data"))
         if not isinstance(value.get("choices"), list) and isinstance(inner.get("choices"), list):
             value = {**inner, **{k: v for k, v in value.items() if k not in ("choices", "data") and v is not None}}
@@ -323,6 +328,11 @@ class StreamMetadata:
             self._set("cached_input_tokens", next((v for v in cached if v), 0 if 0 in cached else None))
             self._set("cache_write_tokens", count(usage.get("cache_write_input_tokens", usage.get("cache_write_tokens",
                                                   usage.get("cache_creation_input_tokens", details_in.get("cache_write_tokens"))))))
+            # Messages separates uncached input, cache reads and cache creation.
+            # message_delta can carry just the cumulative output count.
+            if self.protocol == "anthropic" and count(usage.get("input_tokens")) is not None:
+                self.values["input_tokens"] += (self.values.get("cached_input_tokens", 0)
+                                                + self.values.get("cache_write_tokens", 0))
             self._set("reasoning_tokens", count(details_out.get("reasoning_tokens")))
             writes = _dict(details_in.get("cache_write_tokens_details"))
             self._set("cache_write_30m_tokens", count(writes.get("ttl_30m_tokens")))
@@ -621,25 +631,35 @@ class Proxy:
         parsed_suffix = urllib.parse.urlsplit(suffix)
         query = urllib.parse.parse_qs(parsed_suffix.query, keep_blank_values=True)
         auth = handler.headers.get("Authorization", "")
-        supplied = auth[7:] if auth.startswith("Bearer ") else handler.headers.get("x-goog-api-key", "")
-        supplied = supplied or query.get("key", [""])[0]
+        supplied = auth[7:] if auth.startswith("Bearer ") else ""
+        if protocol == "anthropic":
+            supplied = handler.headers.get("x-api-key", "") or supplied
+        elif protocol == "gemini":
+            supplied = supplied or handler.headers.get("x-goog-api-key", "") or query.get("key", [""])[0]
         if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode(), str(secret[proxy_key_field]).encode()):
             self._error(handler, 401, "本地代理密钥无效。")
             return
-        if parsed_suffix.scheme or parsed_suffix.netloc or parsed_suffix.fragment or any(k not in ("alt", "key") for k in query):
+        permitted = ("alt", "key") if protocol == "gemini" else ("beta", "limit") if protocol == "anthropic" else ()
+        if parsed_suffix.scheme or parsed_suffix.netloc or parsed_suffix.fragment or any(k not in permitted for k in query):
             self._error(handler, 400, "请求路径或参数不受支持。")
             return
         path = parsed_suffix.path
         method = handler.command
         model_match = re.fullmatch(r"/(v1beta|v1)/models/([A-Za-z0-9_.-]+):(generateContent|streamGenerateContent|countTokens)", path)
-        if client == "codex" and protocol == "openai":
+        if (client == "codex" and protocol == "openai") or (client == "dsh" and protocol == "responses"):
             allowed = ((method == 'POST' and path in ('/v1/responses', '/v1/responses/compact'))
                        or (method == 'GET' and path == '/v1/models')) and not query
-        elif client == "antigravity" and protocol == "openai":
+        elif client in ("antigravity", "dsh") and protocol == "openai":
             allowed = ((method == "POST" and path == "/v1/chat/completions")
                        or (method == "GET" and path == "/v1/models")) and not query
         elif client == "antigravity" and protocol == "gemini":
             allowed = (method == "POST" and bool(model_match)) or (method == "GET" and path in ("/v1beta/models", "/v1/models"))
+        elif client in ("claude", "dsh") and protocol == "anthropic":
+            allowed = ((method == "POST" and path in ("/v1/messages", "/v1/messages/count_tokens")
+                        and (not query or query == {"beta": ["true"]}))
+                       or (method == "GET" and path == "/v1/models" and (not query or (
+                           list(query) == ["limit"] and len(query["limit"]) == 1
+                           and re.fullmatch(r"[1-9][0-9]{0,2}|1000", query["limit"][0])))))
         else:
             allowed = False
         if not allowed:
@@ -738,33 +758,44 @@ class Proxy:
         if protocol == "gemini" and request_json.get("tools"):
             event["tool_pricing"] = gemini_tool_pricing(request_json["tools"])
         thinking = _dict(_dict(request_json.get("generationConfig")).get("thinkingConfig"))
-        event["requested_effort"] = _safe_string(_dict(request_json.get("reasoning")).get("effort") or request_json.get("reasoning_effort") or thinking.get("thinkingLevel"))
+        event["requested_effort"] = _safe_string(_dict(request_json.get("reasoning")).get("effort") or request_json.get("reasoning_effort")
+                                                  or _dict(request_json.get("output_config")).get("effort") or thinking.get("thinkingLevel"))
         event["thinking_budget"] = thinking.get("thinkingBudget")
         event["effort_source"] = "request_json"
         event["model_source"] = "request_json"
         if protocol == "openai":
             event["session_id"] = _codex_session_id(handler.headers, request_json)
-        inference = method == "POST" and not path.endswith(":countTokens")
+        inference = method == "POST" and not path.endswith((":countTokens", "/count_tokens"))
         try:
             base = provider["base_url"].rstrip("/")
             validate_upstream(base, self.allow_local_upstream)
-            if protocol == "openai":
+            if protocol in ("openai", "responses"):
                 target = base + (path[3:] if base.endswith("/v1") else path)
             else:
                 base = re.sub(r"/v1(?:beta)?$", "", base)
                 target = base + path
             if query.get("alt"):
                 target += "?alt=sse"
+            elif protocol == "anthropic" and query:
+                target += "?" + urllib.parse.urlencode(query, doseq=True)
         except (ValueError, KeyError):
             self._error(handler, 400, "上游地址无效或网络解析不安全，请检查服务商设置。")
             return
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json", "Accept-Encoding": "identity", "User-Agent": "AgentSwitch/0.1"}
         if protocol == "gemini":
             headers["x-goog-api-key"] = secret["api_key"]
+        elif protocol == "anthropic":
+            if provider.get("auth_type") == "auth_token":
+                headers["Authorization"] = "Bearer " + secret["api_key"]
+            else:
+                headers["x-api-key"] = secret["api_key"]
+            headers["anthropic-version"] = handler.headers.get("anthropic-version", "2023-06-01")[:32]
+            if handler.headers.get("anthropic-beta"):
+                headers["anthropic-beta"] = handler.headers["anthropic-beta"][:2048]
         else:
             headers["Authorization"] = "Bearer " + secret["api_key"]
         # No incoming cookies, identity headers, Google OAuth or arbitrary headers cross this boundary.
-        if protocol == "openai" and handler.headers.get("OpenAI-Beta"):
+        if protocol in ("openai", "responses") and handler.headers.get("OpenAI-Beta"):
             headers["OpenAI-Beta"] = handler.headers["OpenAI-Beta"][:300]
         request = urllib.request.Request(target, data=body, headers=headers, method=method)
         response_started = False

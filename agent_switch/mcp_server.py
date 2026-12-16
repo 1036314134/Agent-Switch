@@ -81,8 +81,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
             "Ordered node IDs from subagent_list_pool, e.g. ['app:codex', 'app:antigravity']. "
             "If nonempty, only these nodes may receive work or failover. Parallel siblings start on "
             "successive nodes. Omit to inherit template and task-type routing. Steps may narrow or reorder "
-            "the allowed nodes with node_order. Current type policies supply model choices, including multiple "
-            "models on one node. Omit node_models from templates."
+            "the allowed nodes with node_order. Saved templates and steps can select and interleave individual "
+            "models within the current type policy. Omit node_models from templates."
         ),
     }
     method_options = {
@@ -624,8 +624,9 @@ class SubagentMCP:
         home = self.codex_cli_home if target == "codex_cli" else self.codex_home
         return home / "config.toml"
 
-    def _antigravity_mcp_path(self) -> Path:
-        return self.gemini_home / "config" / "mcp_config.json"
+    def _antigravity_mcp_path(self, cli=False) -> Path:
+        home = self.store.root / "antigravity" / "cli" if cli else self.gemini_home
+        return home / "config" / "mcp_config.json"
 
     def _devin_mcp_path(self) -> Path:
         return self.devin_home / "mcp_config.json"
@@ -657,8 +658,8 @@ class SubagentMCP:
             "state": "connected" if matches else "needs_update",
         }
 
-    def _read_antigravity_state(self) -> dict:
-        path = self._antigravity_mcp_path()
+    def _read_antigravity_state(self, cli=False) -> dict:
+        path = self._antigravity_mcp_path(cli)
         expected = self.endpoint_url()
         if not path.exists():
             return {"configured": False, "matches_origin": False, "path": str(path), "state": "not_configured"}
@@ -718,6 +719,7 @@ class SubagentMCP:
             "codex": self._read_codex_state("codex"),
             "codex_cli": self._read_codex_state("codex_cli"),
             "antigravity": self._read_antigravity_state(),
+            "antigravity_cli": self._read_antigravity_state(cli=True),
             "devin": self._read_devin_state(),
         }
 
@@ -767,8 +769,10 @@ class SubagentMCP:
                         if enable else f"已从 {label} 配置移除 Subagent MCP（已自动备份）。"),
         }
 
-    def configure_antigravity(self, enable: bool) -> dict:
-        path = self._antigravity_mcp_path()
+    def configure_antigravity(self, enable: bool, *, cli=False) -> dict:
+        path = self._antigravity_mcp_path(cli)
+        kind = "antigravity-cli-mcp" if cli else "antigravity-mcp"
+        label = "Antigravity CLI" if cli else "Antigravity App"
         with self.store.lock:
             raw = path.read_bytes() if path.exists() else None
             if raw is not None:
@@ -780,7 +784,7 @@ class SubagentMCP:
                     raise ValueError("Antigravity mcp_config.json 无法解析，已停止修改。") from None
             else:
                 data = {}
-            self.store.backup("antigravity-mcp", {"path": str(path), "mcp_config_json": file_snapshot(path)})
+            self.store.backup(kind, {"path": str(path), "mcp_config_json": file_snapshot(path)})
             servers = data.get("mcpServers")
             if servers is None:
                 servers = {}
@@ -797,8 +801,8 @@ class SubagentMCP:
             atomic_write(path, text.encode("utf-8"))
         return {
             "status": self.integration_status(),
-            "message": ("已将 Agent Switch Subagent MCP 写入 Antigravity 配置（已自动备份）。重新加载 MCP 后生效。"
-                        if enable else "已从 Antigravity 配置移除 Subagent MCP（已自动备份）。"),
+            "message": (f"已将 Agent Switch Subagent MCP 写入 {label} 配置（已自动备份）。重新加载 MCP 后生效。"
+                        if enable else f"已从 {label} 配置移除 Subagent MCP（已自动备份）。"),
         }
 
     def configure_devin(self, enable: bool) -> dict:
@@ -901,9 +905,9 @@ class SubagentMCP:
                 else:
                     atomic_write(path, data)
                 return {"status": self.integration_status(), "message": "已恢复 Codex MCP 备份。"}
-            if kind == "antigravity-mcp":
-                path = self._antigravity_mcp_path()
-                self.store.backup("antigravity-mcp", {"path": str(path), "mcp_config_json": file_snapshot(path)})
+            if kind in ("antigravity-mcp", "antigravity-cli-mcp"):
+                path = self._antigravity_mcp_path(cli=kind == "antigravity-cli-mcp")
+                self.store.backup(kind, {"path": str(path), "mcp_config_json": file_snapshot(path)})
                 data = decode_snapshot(payload.get("mcp_config_json"))
                 if data is None:
                     path.unlink(missing_ok=True)

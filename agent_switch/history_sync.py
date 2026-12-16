@@ -10,7 +10,7 @@ from .telemetry import utc_now
 
 
 class HistorySync:
-    def __init__(self, telemetry, codex_home, gemini_home, stop, interval=30, *, extra_codex_homes=()):
+    def __init__(self, telemetry, codex_home, gemini_home, stop, interval=30, *, extra_codex_homes=(), extra_gemini_homes=()):
         self.telemetry = telemetry
         self.codex_home = Path(codex_home)
         homes = []
@@ -24,6 +24,7 @@ class HistorySync:
                 homes.append(Path(raw))
         self.codex_homes = homes or [Path(codex_home)]
         self.gemini_home = Path(gemini_home)
+        self.gemini_homes = tuple(dict.fromkeys([self.gemini_home, *map(Path, extra_gemini_homes)]))
         self.stop = stop
         self.interval = interval
         self.wake = threading.Event()
@@ -87,8 +88,8 @@ class HistorySync:
                 if file not in seen_paths:
                     seen_paths.add(file)
                     codex_files.append(file)
-        agy_files = [file for client in ("antigravity", "antigravity-cli")
-                     for file in (self.gemini_home / client / "brain").glob("*/.system_generated/logs/transcript_full.jsonl")]
+        agy_files = [file for home in self.gemini_homes for client in ("antigravity", "antigravity-cli")
+                     for file in (home / client / "brain").glob("*/.system_generated/logs/transcript_full.jsonl")]
         files = [("antigravity", p) for p in agy_files] + [("codex", p) for p in codex_files]
         self._update(files=len(files), antigravity_files=len(agy_files), codex_files=len(codex_files))
         # Recent calls must still arrive during a long first import of compressed archives.

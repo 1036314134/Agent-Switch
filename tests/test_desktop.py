@@ -480,7 +480,7 @@ class LauncherTests(unittest.TestCase):
         self.store = SimpleNamespace(root=Path.cwd())
         self.guard = MagicMock()
         self.app = SimpleNamespace(origin=ORIGIN, token='PRIVATE-TOKEN', stop=threading.Event(),
-                                   history=MagicMock(), start_scheduler=MagicMock())
+                                   history=MagicMock(), start_scheduler=MagicMock(), antigravity=MagicMock())
         def close_app():
             self.app.stop.set()
             self.app.history.close()
@@ -499,6 +499,14 @@ class LauncherTests(unittest.TestCase):
         stack.enter_context(patch.object(desktop, 'DesktopHost', return_value=self.host))
         stack.enter_context(patch.object(desktop, 'show_error', side_effect=self.errors.append))
         return stack
+
+    def test_desktop_starts_with_automatic_agy_entry_but_headless_server_skips_it(self):
+        with self.patched():
+            self.assertEqual(launcher.main([]), 0)
+            self.app.antigravity.cli.ensure_shim.assert_called_once_with()
+            with patch('builtins.print'):
+                self.assertEqual(launcher.main(['--headless']), 0)
+            self.app.antigravity.cli.ensure_shim.assert_called_once_with()
 
     def test_main_desktop_failure_stops_server_and_releases_guard_without_secret(self):
         self.host.run.side_effect = RuntimeError('PRIVATE-TOKEN and INTERNAL-PATH')

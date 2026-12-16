@@ -61,6 +61,9 @@ class FakeStore:
         self.backups.append({"kind": kind, "payload": copy.deepcopy(payload)})
         return str(len(self.backups))
 
+    def load_backup(self, bid):
+        return copy.deepcopy(self.backups[int(bid) - 1]["payload"])
+
 
 class AntigravityTests(unittest.TestCase):
     def setUp(self):
@@ -187,16 +190,20 @@ class AntigravityTests(unittest.TestCase):
         result = self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
         args, kwargs = self.launches[0]
         self.assertEqual(result["pid"], 1234)
-        self.assertIn("--effort", args)
-        self.assertEqual(kwargs["env"]["GEMINI_API_KEY"], "local-secret")
-        self.assertEqual(kwargs["env"]["GOOGLE_GEMINI_BASE_URL"], "http://127.0.0.1:8787/proxy/provider1")
+        self.assertNotIn("--effort", args)
+        self.assertNotIn("GEMINI_API_KEY", kwargs["env"])
+        self.assertNotIn("GOOGLE_GEMINI_BASE_URL", kwargs["env"])
         self.assertNotIn("CLOUD_CODE_URL", kwargs["env"])
         self.assertNotIn("upstream-secret", json.dumps([args, kwargs]))
         self.assertEqual(kwargs["env"]["CUSTOM_VAR"], "keep")
-        path = self.store.root / "antigravity/profiles/provider1/antigravity-cli/settings.json"
+        self.assertIn("--gemini_dir=" + str(self.manager.cli.home), args)
+        self.assertNotIn("local-secret", json.dumps([args, kwargs, result, self.store.state]))
+        path = self.manager.cli.home / "config/config.json"
         raw = path.read_text(encoding="utf-8")
-        self.assertNotIn("secret", raw)
-        self.assertEqual(json.loads(raw)["model"], "Gemini 3.1 Pro (High)")
+        self.assertNotIn("upstream-secret", raw)
+        self.assertEqual(json.loads(raw)["models"]["list"][0]["displayName"], "Gemini 3.1 Pro (High)")
+        self.assertEqual(json.loads(raw)["gateway"], {"enabled": True, "wireProtocol": "genai",
+                         "apiKey": "local-secret", "url": "http://127.0.0.1:8787/proxy/provider1"})
         self.assertFalse((self.root / ".gemini").exists())
         self.assertEqual(self.env["GEMINI_API_KEY"], "inherited-sensitive")
 
@@ -293,35 +300,68 @@ class AntigravityTests(unittest.TestCase):
         self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
         provider["antigravity_model"] = ""
         self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
-        path = self.store.root / "antigravity/profiles/provider1/antigravity-cli/settings.json"
-        self.assertNotIn("model", json.loads(path.read_bytes()))
+        path = self.manager.cli.home / "config/config.json"
+        self.assertNotIn("displayName", json.loads(path.read_bytes())["models"]["list"][0])
 
-    def test_provider_rejects_non_gemini_and_invalid_effort(self):
+    def test_cli_accepts_openai_and_rejects_unknown_protocol_and_invalid_effort(self):
         self.add_provider(protocol="openai")
+        self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
+        path = self.manager.cli.home / "config/config.json"
+        raw = path.read_bytes()
+        self.assertEqual(json.loads(raw)["gateway"]["wireProtocol"], "openai")
+        self.store.state["providers"][0].update(protocol="unsupported")
         with self.assertRaises(ValueError):
             self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
-        self.store.state["providers"][0].update(protocol="gemini", effort="ultra")
+        self.store.state["providers"][0].update(protocol="openai")
         with self.assertRaises(ValueError):
-            self.manager.launch("provider", provider_id="provider1", executable=str(self.exe))
-        self.assertFalse(self.launches)
+            self.manager.cli.launch(str(self.exe), effort="ultra")
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(path.read_bytes(), raw)
+        self.manager.cli.launch(str(self.exe), effort="high")
+        self.assertEqual(self.launches[-1][0][-2:], ["--effort", "high"])
 
     def test_official_launch_clears_relay_env(self):
+        self.manager.environment["AGY_LLM_GATEWAY_API_KEY"] = "from-another-shell"
         self.manager.launch("official", executable=str(self.exe))
         args, kwargs = self.launches[0]
-        self.assertEqual(args, [str(self.exe.resolve())])
-        for key in ("GEMINI_API_KEY", "CLOUD_CODE_URL", "GOOGLE_GEMINI_BASE_URL"):
+        self.assertEqual(args, [str(self.exe.resolve()), "--gemini_dir=" + str(self.manager.cli.home)])
+        for key in ("GEMINI_API_KEY", "CLOUD_CODE_URL", "GOOGLE_GEMINI_BASE_URL", "AGY_LLM_GATEWAY_API_KEY"):
             self.assertNotIn(key, kwargs["env"])
         self.assertEqual(kwargs["env"]["CUSTOM_VAR"], "keep")
 
-    def test_official_launch_refuses_global_api_mode_without_mutation(self):
+    def test_official_cli_ignores_global_api_mode_and_desktop_gateway_without_mutation(self):
         path = self.root / ".gemini/antigravity-cli/settings.json"
         path.parent.mkdir(parents=True)
         raw = '{"modelProvider":"gemini", "custom":"keep"}'
         path.write_text(raw, encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "modelProvider"):
-            self.manager.launch("official", executable=str(self.exe))
+        self.add_provider()
+        self.manager.configure_desktop("provider", "provider1", str(self.exe))
+        desktop = self.desktop_path().read_bytes()
+        self.running = ["Antigravity.exe"]
+        self.manager.launch("official", executable=str(self.exe))
         self.assertEqual(path.read_text(encoding="utf-8"), raw)
-        self.assertFalse(self.launches)
+        self.assertEqual(self.desktop_path().read_bytes(), desktop)
+        self.assertNotIn("gateway", json.loads((self.manager.cli.home / "config/config.json").read_bytes()))
+        self.assertEqual(self.store.state["active"]["antigravity"]["provider_id"], "provider1")
+        self.assertEqual(self.store.state["active"]["antigravity_cli"], {"mode": "official"})
+        self.assertFalse(self.credentials.writes)
+
+    def test_cli_relay_survives_desktop_official_restore_and_uses_independent_proxy_setting(self):
+        self.add_provider(protocol="openai", extra_models=["another"])
+        self.store.state["settings"] = {"antigravity_proxy_enabled": False, "antigravity_cli_proxy_enabled": True}
+        self.manager.configure_desktop("provider", "provider1", str(self.exe))
+        self.manager.cli.switch("provider", "provider1")
+        path = self.manager.cli.home / "config/config.json"
+        cli = path.read_bytes()
+        self.assertIn(b"local-secret", cli)
+        self.assertIn(b"upstream-secret", self.desktop_path().read_bytes())
+        self.running = ["agy.exe"]
+        self.manager.configure_desktop("official", executable=str(self.exe))
+        self.assertEqual(path.read_bytes(), cli)
+        self.assertEqual(self.manager.status()["cli"]["mode"], "provider")
+        self.assertEqual(self.store.state["active"]["antigravity"]["mode"], "official")
+        self.assertNotIn("gateway", json.loads(self.desktop_path().read_bytes()))
+        self.assertFalse(self.credentials.writes)
 
     def desktop_path(self):
         return self.root / ".gemini/config/config.json"

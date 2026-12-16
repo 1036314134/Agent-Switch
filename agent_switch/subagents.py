@@ -26,7 +26,7 @@ from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
 from .research_pipeline import ResearchPipelineManager, normalize_node_models, normalize_node_order
-from .research_tasks import normalize_node_choices
+from .research_tasks import available_choice, normalize_node_choices
 from .subagent_isolation import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
     QUARANTINE_POLICY_NOTICE,
@@ -840,7 +840,8 @@ class SubagentManager:
             })
 
         for prov in state.get("providers", []):
-            if prov.get("protocol") not in ("openai", "gemini") or not prov.get("has_key"):
+            if (prov.get("client") not in ("codex", "antigravity")
+                    or prov.get("protocol") not in ("openai", "gemini") or not prov.get("has_key")):
                 continue
             node_id = "provider:" + prov["id"]
             cfg = rules.get(node_id) if isinstance(rules.get(node_id), dict) else {}
@@ -1168,7 +1169,8 @@ class SubagentManager:
                 return
             if not name or len(name) > 80:
                 raise ValueError("请填写不超过 80 个字的合并名称。")
-            available = {"provider:" + p["id"] for p in state["providers"] if p.get("has_key")}
+            available = {"provider:" + p["id"] for p in state["providers"]
+                         if p.get("has_key") and p.get("client") in ("codex", "antigravity")}
             available.update("endpoint:" + e["id"] for e in state["subagent_endpoints"] if e.get("has_key"))
             if (not isinstance(members, list) or len(members) < 2
                     or any(not isinstance(n, str) or n not in available for n in members)
@@ -1886,7 +1888,7 @@ class SubagentManager:
             node = nodes.get(nid)
             if not node or nid in remaining or (nid, model or node["model"]) in tried:
                 continue
-            if model and node["source_kind"] != "app" and model not in node["available_models"]:
+            if not available_choice(node, model):
                 continue
             remaining[nid] = model
         return list(remaining), {n: m for n, m in remaining.items() if m}

@@ -65,10 +65,11 @@ class ProviderDialogTest(unittest.TestCase):
             wait(f"document.documentElement.dataset.theme === '{theme}' && "
                  "document.querySelector('#appearance-status').textContent === '已保存'")
             click('nav [data-page="overview"]')
-            names = ["Codex App", "Codex CLI", "Antigravity"]
+            names = ["Codex App", "Codex CLI", "Antigravity App", "Antigravity CLI", "Claude CLI", "DeepSeek Harness"]
             self.assertEqual(js("""[...document.querySelectorAll('#overview-clients .client-link')]
                                     .map(link => link.title)"""),
-                             [f"管理 {name} · 0 个账号 · 1 个服务商" for name in names], theme)
+                             [f"管理 {name} · 0 个账号 · 1 个服务商" for name in names[:3]] +
+                             ["管理 Antigravity CLI · 1 个服务商", "管理 Claude CLI · 0 个服务商", "管理 DeepSeek Harness · 0 个服务商"], theme)
             self.assertEqual(js("""[...document.querySelectorAll('#overview-clients .client-add')]
                                     .map(add => add.getAttribute('aria-label'))"""),
                              [f"添加 {name} 服务商" for name in names], theme)
@@ -108,7 +109,8 @@ class ProviderDialogTest(unittest.TestCase):
                 wait("document.querySelector('#connection span').textContent === '本地已连接'")
                 js("document.body.classList.add('is-desktop')")
                 self.assertEqual(js("""[...document.querySelectorAll('#overview-clients .client-link h2')]
-                                        .map(node => node.textContent)"""), ["Codex App", "Codex CLI", "Antigravity"])
+                                        .map(node => node.textContent)"""),
+                                 ["Codex App", "Codex CLI", "Antigravity App", "Antigravity CLI", "Claude CLI", "DeepSeek Harness"])
                 self.assertTrue(js("""(() => {
                     const card = document.querySelector('#overview-clients [data-client=codex_cli] svg path');
                     const nav = document.querySelector('nav [data-page=codex-cli] svg path');
@@ -123,7 +125,8 @@ class ProviderDialogTest(unittest.TestCase):
                             document.querySelector('#page-{client} .switch-product img')];
                         return icons.every(icon => icon?.naturalWidth > 0 && icon.currentSrc === icons[0].currentSrc);
                     }})()""")
-                    click(f'#overview-clients [aria-label="添加 {label} 服务商"]')
+                    title = "Antigravity App" if client == "antigravity" else label
+                    click(f'#overview-clients [aria-label="添加 {title} 服务商"]')
                     dialog_client = "Codex" if client == "codex" else label
                     self.assertEqual(js("document.querySelector('#modal-title').textContent"), f"添加 {dialog_client} 服务商")
                     protocols = js("[...document.querySelector('#modal [name=protocol]').options].map(x=>x.value)")
@@ -188,8 +191,8 @@ class ProviderDialogTest(unittest.TestCase):
                 click("#agy-providers .switch-actions button")
                 self.assertEqual(js("document.querySelector('#agy-launch-provider').value"), ids["antigravity"])
                 self.assertEqual(js("document.querySelector('#agy-launch-provider').options.length"), 2)
-                js("const surface=document.querySelector('#agy-launch-form [name=surface]'); surface.value='cli'; surface.dispatchEvent(new Event('change', {bubbles:true}))")
-                wait_count("#agy-launch-provider option", 1)
+                self.assertEqual(js("document.querySelector('#agy-launch-form [name=surface]').value"), "desktop")
+                wait_count("#antigravity-cli-providers .provider-card", 2)
                 self.assertIn("Gemini CLI", js("document.querySelector('#agy-launch-provider').textContent"))
                 click("#agy-launch-form button[type=submit]")
                 wait("!document.querySelector('#agy-launch-form button[type=submit]').disabled")

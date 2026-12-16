@@ -15,7 +15,8 @@ from .network import NoRedirect, validate_url
 from .storage import atomic_write, find_item
 
 
-PAGES = frozenset(('overview', 'codex', 'antigravity', 'subagents', 'checkin', 'checkin-auto', 'usage', 'settings'))
+PAGES = frozenset(('overview', 'codex', 'codex-cli', 'antigravity', 'antigravity-cli', 'claude', 'dsh',
+                   'subagents', 'checkin', 'checkin-auto', 'usage', 'settings'))
 
 
 def webview2_available():

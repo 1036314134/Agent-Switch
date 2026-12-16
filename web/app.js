@@ -3,8 +3,14 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const pageNames = { overview: "总览", codex: "Codex / Codex App", "codex-cli": "Codex / Codex CLI", antigravity: "Antigravity", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
-  const clientLabels = { codex: "Codex", antigravity: "Antigravity" };
+  const pageNames = { overview: "总览", codex: "Codex / Codex App", "codex-cli": "Codex / Codex CLI", antigravity: "Antigravity / App", "antigravity-cli": "Antigravity / CLI", claude: "Claude CLI", dsh: "DeepSeek Harness", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
+  const clientLabels = { codex: "Codex", antigravity: "Antigravity", claude: "Claude CLI", dsh: "DeepSeek Harness" };
+  const providerProtocols = {
+    codex: [["openai", "OpenAI Responses API"]],
+    antigravity: [["openai", "OpenAI Chat Completions"], ["gemini", "Gemini 原生 API"]],
+    claude: [["anthropic", "Anthropic Messages"]],
+    dsh: [["openai", "OpenAI Chat Completions"], ["responses", "OpenAI Responses API"], ["anthropic", "Anthropic Messages"]],
+  };
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, codex_cli: {}, antigravity: {}, summary: {} };
   const subagentsState = {
     pool: [], hiddenPool: [], domainPolicies: [], availableSkills: [], runs: [], counts: {}, settings: null, mcp: null,
@@ -400,13 +406,24 @@
   const clients = [
     { key: "codex", page: "codex", title: "Codex App", logo: "/codex.png", subtitle: "写入 ~/.codex/config.toml", vendor: "openai", glyph: "◎" },
     { key: "codex_cli", page: "codex-cli", title: "Codex CLI", logo: "/codex.png", subtitle: "写入 ~/.codex-cli/config.toml", source: "codex" },
-    { key: "antigravity", page: "antigravity", title: "Antigravity", logo: "/antigravity.svg", subtitle: "写入 ~/.gemini/config/mcp_config.json", vendor: "gemini", glyph: "✦" },
+    { key: "antigravity", page: "antigravity", title: "Antigravity App", logo: "/antigravity.svg", subtitle: "写入 ~/.gemini/config/mcp_config.json", vendor: "gemini", glyph: "✦" },
+    { key: "antigravity_cli", page: "antigravity-cli", title: "Antigravity CLI", logo: "/antigravity.svg", source: "antigravity", subtitle: "写入独立 CLI 目录下的 config/mcp_config.json",
+      command: "agy", official: "Google 登录", help: "在新终端输入 agy 即可使用这里的连接。检测到 agy.exe 后，Agent Switch 自动将独立启动目录加入用户 PATH。CLI 与 App 共用服务商列表和 Google 登录，网关、模型和会话单独保存。" },
+    { key: "claude", page: "claude", title: "Claude CLI", command: "claude", official: "官方连接",
+      help: "更新 Claude Code 用户配置中的连接和模型，保留权限、Hooks 和其他设置。切回官方后可在 Claude Code 内用 /login 登录。项目或系统环境变量可能覆盖用户配置。" },
+    { key: "dsh", page: "dsh", title: "DeepSeek Harness", command: "dsh", official: "官方默认",
+      help: "安装前即可为 Web 和 Desktop 设置服务商与默认模型。已初始化的 Headless 和 ACP 同步更新。新会话使用新默认值，已有会话可在模型菜单里重新选择。" },
   ];
+  const nativeClients = clients.filter(item => item.command);
+  const mcpClients = clients.filter(item => item.subtitle);
   const iconPaths = {
     overview: "M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z",
     subagents: "M9 2h6v6H9zM2 16h6v6H2zM16 16h6v6h-6zM5 16v-4h14v4M12 8v4",
     usage: "M3 3v18h18M7 15l5-6 4 3 5-7",
     codex_cli: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM6 9l3 3-3 3m6 0h5",
+    antigravity_cli: "M2 17c5-1 5-12 10-12s5 11 10 12M8 14l2.5 2.5L8 19m5 0h4",
+    claude: "M12 2v20M2 12h20M5 5l14 14m0-14L5 19M8 3l8 18M3 8l18 8M16 3L8 21M3 16l18-8",
+    dsh: "M2 11c4-5 7-5 11 0 1 1 2 2 3 2-1-4 2-6 5-7l-1 4 3 1c-1 2-3 3-5 3-2 5-7 6-11 3-2-2-3-4-5-6Zm4 0h.2m3 2 3 3",
     checkin: "M3 5h18v16H3zM7 3v4m10-4v4M3 10h18M8 15l3 3 5-5",
     "checkin-auto": "M12 3a9 9 0 1 1-7 3.3M2 3v5h5m5-1v6l3 2",
     settings: "M3 7h5m4 0h9M3 17h9m4 0h5M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M16 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"
@@ -424,6 +441,7 @@
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("class", "nav-icon menu-icon");
+    svg.dataset.icon = key;
     svg.setAttribute("aria-hidden", "true");
     const path = document.createElementNS(svg.namespaceURI, "path");
     path.setAttribute("d", iconPaths[key]);
@@ -476,7 +494,8 @@
     link(nav, "usage", "调用明细", "调用");
     const clientMenu = group("clients", "客户端");
     for (const item of clients) {
-      link(clientMenu, item.page, item.title, ({codex: "App", codex_cli: "CLI", antigravity: "AGY"})[item.key], item);
+      link(clientMenu, item.page, item.title, ({codex: "App", codex_cli: "CLI", antigravity: "AGY", antigravity_cli: "AGY CLI", claude: "Claude", dsh: "DSH"})[item.key], item);
+      if (item.command) initNativePage(item);
       const input = el("input");
       input.type = "checkbox";
       input.name = item.key;
@@ -621,6 +640,8 @@
   }
 
   function activeId(client) {
+    if (client === "antigravity") return state.antigravity.desktop?.gateway?.provider_id || "";
+    if (nativeClients.some(item => item.key === client)) return state[client]?.provider_id || "";
     const active = client === "codex" && Object.hasOwn(state.codex, "active")
       ? state.codex.active
       : client === "codex_cli" && Object.hasOwn(state.codex_cli || {}, "active")
@@ -639,7 +660,7 @@
 
   function providersFor(client) {
     return state.providers.filter((provider) => provider.client === client &&
-      (provider.protocol === "openai" || (client === "antigravity" && provider.protocol === "gemini")));
+      providerProtocols[client]?.some(([protocol]) => protocol === provider.protocol));
   }
 
   const listCollator = new Intl.Collator("zh-CN-u-co-pinyin", { numeric: true, sensitivity: "base" });
@@ -895,13 +916,17 @@
       const status = state[key] || {};
       const gateway = status.desktop?.gateway || {};
       const providers = providersFor(client);
-      const selected = providers.find(p => p.id === (agy ? gateway.provider_id : activeId(key)));
+      const selected = providers.find(p => p.id === activeId(key));
       const accounts = agy ? state.antigravity_accounts : state.codex_accounts;
-      const count = accounts.length + " 个账号 · " + providers.length + " 个服务商";
+      const count = (item.command ? "" : accounts.length + " 个账号 · ") + providers.length + " 个服务商";
       let mode, summary;
-      if (agy) {
-        mode = agyDesktopConnection(gateway);
-        summary = gateway.mode === "provider" ? selected?.model || "待检查配置" : status.credential?.email || "尚未识别账号";
+      if (item.command) {
+        mode = nativeConnection(item, status, selected, true);
+        summary = (selected && [selected.name, selected.model].filter(Boolean).join(" · ")) || (agy && state.antigravity.credential?.email) ||
+          (status.installed ? "已检测到 " + item.command : "可在安装前配置");
+      } else if (agy) {
+        mode = gateway.mode === "official" ? "官方连接" : gateway.mode === "provider" ? "API 服务商" : agyDesktopConnection(gateway);
+        summary = gateway.mode === "provider" ? [selected?.name, selected?.model].filter(Boolean).join(" · ") || "待检查配置" : status.credential?.email || "尚未识别账号";
       } else {
         mode = key === "codex_cli" && !status.shim?.enabled ? "跟随默认目录" : codexConnection(status);
         summary = [selected?.name, status.model].filter(Boolean).join(" · ") || "尚未识别模型";
@@ -1091,15 +1116,20 @@
   }
 
   const inspectedProvider = new Map();
+  const siblingSlots = { codex: "codex_cli", codex_cli: "codex", antigravity: "antigravity_cli", antigravity_cli: "antigravity" };
+  function siblingBadge(slot, id) {
+    const other = siblingSlots[slot];
+    return other && activeId(other) === id && !state[other]?.stale ? (other.endsWith("_cli") ? "CLI 使用中" : "App 使用中") : "";
+  }
   function renderProviderList(selector, providers, slot, active) {
     const root = $(selector);
-    const isAgy = slot === "antigravity";
+    const client = clients.find(item => item.key === slot)?.source || slot;
     const theme = document.documentElement.dataset.theme;
     root.classList.add("provider-list");
     root.classList.remove("with-inspector");
     if (!providers.length) {
       root.replaceChildren(empty("尚未添加 API 服务商", "",
-        () => providerDialog(isAgy ? "antigravity" : "codex"), "添加服务商"));
+        () => providerDialog(client), "添加服务商"));
       return;
     }
     const entries = groupedProviders(providers, slot);
@@ -1124,8 +1154,7 @@
         const pick = button(null, () => inspect(p), "provider-choice");
         pick.dataset.provider = p.id;
         if (p.id === active) pick.classList.add("is-active");
-        const other = !isAgy && activeId(slot === "codex" ? "codex_cli" : "codex") === p.id;
-        const badge = p.id === active ? "使用中" : other ? (slot === "codex" ? "CLI 使用中" : "App 使用中") : "";
+        const badge = p.id === active ? (state[slot]?.stale ? "配置待更新" : "使用中") : siblingBadge(slot, p.id);
         pick.title = p.base_url;
         return append(pick, switchIdentity(p.name, "", badge, p.protocol), el("span", "", "›"));
       };
@@ -1146,26 +1175,30 @@
     root.replaceChildren(...rows);
   }
 
-  function providerCard(provider, codexSlot = "codex") {
+  function providerCard(provider, slot = provider.client) {
     const client = provider.client;
-    const slot = client === "codex" ? codexSlot : client;
+    const native = nativeClients.find(item => item.key === slot);
     const codexStatus = (slot === "codex_cli" ? state.codex_cli : state.codex) || {};
     const gateway = state.antigravity.desktop?.gateway || {};
-    const active = client === "codex" ? activeId(slot) === provider.id : gateway.mode === "provider" && gateway.configured && gateway.provider_id === provider.id;
-    const otherSlot = client === "codex" ? (slot === "codex_cli" ? "codex" : "codex_cli") : "";
-    const otherActive = otherSlot && activeId(otherSlot) === provider.id;
-    const protocolLabel = provider.protocol === "gemini" ? "Gemini API" : client === "antigravity" ? "Chat Completions" : "Responses API";
+    const active = activeId(slot) === provider.id;
+    const stale = slot === "antigravity" ? gateway.stale : state[slot]?.stale;
+    const protocolLabel = providerProtocols[client]?.find(([id]) => id === provider.protocol)?.[1] || provider.protocol;
     const group = client === "codex" && codexStatus.connection === "aggregation" ? state.active?.[slot] : null;
     const member = group?.members?.includes(provider.id);
-    const badge = active ? (client === "antigravity" && gateway.stale ? "配置待更新" : "使用中") : member ? (group.default_id === provider.id ? "聚合默认" : "聚合成员") : otherActive ? (otherSlot === "codex_cli" ? "CLI 使用中" : "App 使用中") : "";
+    const badge = active ? (stale ? "配置待更新" : "使用中") : member ? (group.default_id === provider.id ? "聚合默认" : "聚合成员") : siblingBadge(slot, provider.id);
     const card = el("article", "provider-card switch-row" + (active ? " is-active" : ""));
     card.dataset.rowId = provider.id;
     const identity = switchIdentity(provider.name, "", badge, provider.protocol);
     identity.title = provider.base_url;
     const models = [...new Set([provider.model, ...arr(provider.extra_models)].filter(known))];
     const meta = append(el("div", "switch-row-meta"), el("strong", "", provider.model));
-    const facts = [["API 地址", provider.base_url], ["协议", protocolLabel], ["模型", models.join("、")], ["思考强度", provider.effort || "使用客户端参数"], ["API 密钥", provider.has_key ? "已加密保存" : "未配置"]];
+    const facts = [["API 地址", provider.base_url], ["协议", protocolLabel], ["模型", models.join("、")], ["API 密钥", provider.has_key ? "已加密保存" : "未配置"]];
+    if (client !== "claude") facts.push([client === "antigravity" ? "调度思考强度" : "思考强度", provider.effort || "使用客户端参数"]);
     if (provider.protocol === "gemini" && provider.antigravity_model) facts.push(["CLI 模型显示名", provider.antigravity_model]);
+    if (client === "claude") {
+      facts.push(["认证方式", provider.auth_type === "api_key" ? "x-api-key" : "Bearer Token"]);
+      for (const [name, model] of Object.entries(provider.model_aliases || {})) facts.push([name, model]);
+    }
     const prices = provider.prices || {};
     if ([prices.input, prices.cached_input, prices.output].some(known)) facts.push(["单价 / 百万 Token", `输入 ${money(prices.input, "未设置")} · 缓存 ${money(prices.cached_input, "未设置")} · 输出 ${money(prices.output, "未设置")}`]);
     const key = slot + "-" + provider.id;
@@ -1183,6 +1216,10 @@
     const actions = el("div", "card-actions");
     const extra = el("div", "switch-actions");
     if (client === "codex") actions.append(button(member ? "单独启用" : active ? "重新启用" : "启用", (_, b) => busy(b, () => switchCodex("provider", provider.id, slot), "切换中"), "button switch-enable"));
+    else if (native) {
+      actions.append(button(active ? "重新启用" : "启用", () => nativeSwitchDialog(native, provider), "button switch-enable"));
+      if (slot === "antigravity_cli") extra.append(button("最近转发诊断", () => inspectAgyRequest(provider)));
+    }
     else {
       const configure = button(active ? "重新启用" : "启用", () => configureAgyDialog(provider), "button switch-enable");
       configure.dataset.agyConfigure = "provider";
@@ -1191,7 +1228,6 @@
         selectContentTab($("#agy-launch-tab"));
         const form = $("#agy-launch-form");
         form.elements.mode.value = "provider";
-        if (form.elements.surface.value === "cli" && provider.protocol !== "gemini") form.elements.surface.value = "desktop";
         updateAgyLaunch();
         form.elements.provider_id.value = provider.id;
         updateAgyLaunch();
@@ -1206,7 +1242,7 @@
     }
     append(actions, button("编辑", () => providerDialog(client, provider), "button switch-edit"), more);
     const merged = providerGroups().find(g => g.node_ids.includes("provider:" + provider.id));
-    extra.append(button(merged ? "管理合并 · " + merged.name : "合并服务商",
+    if (siblingSlots[slot]) extra.append(button(merged ? "管理合并 · " + merged.name : "合并服务商",
       () => providerGroupDialog(merged?.id, "provider:" + provider.id)));
     extra.append(button("删除服务商", () => deleteProviderDialog(provider), "button danger"));
     details.append(extra);
@@ -1332,7 +1368,144 @@
     openModal("最近转发诊断", "", content);
   }
 
+  function nativeConnection(item, status, provider, compact = false) {
+    if (status.error) return "配置待检查";
+    if (status.stale) return "配置待更新";
+    if (status.mode === "provider") return (status.proxy_enabled ? "本地转发" : "直连") + (compact ? "" : " · " + (provider?.name || "API"));
+    if (status.mode === "external") return "外部配置";
+    return status.configured || status.installed ? item.official : "尚未配置";
+  }
+
+  function initNativePage(item) {
+    const { page, title, key } = item;
+    const section = el("section", "page switch-page native-page");
+    section.id = "page-" + page;
+    section.hidden = true;
+    section.setAttribute("aria-labelledby", "title-" + page);
+    const heading = el("h1", "", title);
+    heading.id = "title-" + page;
+    const product = append(el("div", "switch-product"), menuIcon(key), heading, helpButton(item.help, title + " 配置说明"));
+    const actions = el("div", "heading-actions");
+    if (key === "antigravity_cli") actions.append(button("启动 agy ↗", launchAgyCliDialog));
+    const add = button("＋ 添加服务商", null, "button switch-add");
+    add.dataset.action = "provider-add";
+    add.dataset.client = item.source || key;
+    actions.append(add);
+    const status = el("div", "switch-connection");
+    status.id = page + "-status";
+    const controls = el("div", "switch-actions");
+    controls.id = page + "-controls";
+    const warnings = el("div");
+    warnings.id = page + "-warnings";
+    const count = el("span");
+    count.id = page + "-providers-count";
+    const select = el("select");
+    select.id = page + "-route";
+    select.append(new Option("本地转发", "proxy"), new Option("客户端直连", "direct"));
+    const route = append(el("label", "switch-route"), "启用方式", select);
+    const toolbar = append(el("div", "switch-pane-toolbar"), append(el("h2", "", "API 服务商 "), count), route);
+    const list = el("div", "switch-list");
+    list.id = page + "-providers";
+    append(section, append(el("header", "switch-heading"), product, actions),
+      append(el("div", "switch-bar"), status, controls), warnings, toolbar, list);
+    $("#page-subagents").before(section);
+    addSortMenu(key, title + " 服务商", route, () => renderNativePage(item));
+    select.addEventListener("change", async () => {
+      select.disabled = true;
+      const setting = key + "_proxy_enabled";
+      try {
+        const saved = await api("/api/settings/save", { [setting]: select.value === "proxy" });
+        state.settings[setting] = saved.settings[setting];
+        toast(saved.message);
+        await refresh({ silent: true });
+      } catch (error) {
+        select.value = state.settings[setting] === false ? "direct" : "proxy";
+        showError(error);
+      } finally {
+        select.disabled = false;
+      }
+    });
+  }
+
+  function renderNativePage(item) {
+    const { key, page } = item;
+    const status = state[key] || {};
+    const providers = providersFor(item.source || key);
+    const selected = providers.find(p => p.id === status.provider_id);
+    const label = nativeConnection(item, status, selected);
+    const details = [["连接", label], ["默认模型", selected?.model || "跟随客户端"],
+      ["程序", status.executable || "未在常用路径检测到 " + item.command], ["配置文件", status.config_path]];
+    if (key === "antigravity_cli") {
+      const terminal = status.shim?.enabled ? "使用独立配置" : status.installed ? "暂不可用" : "安装后自动配置";
+      details.push(["终端 agy", terminal], ["Google 账号", state.antigravity.credential?.email || "由 agy 登录"]);
+    }
+    if (key === "dsh") details.push(["同步配置", arr(status.profiles).join("、")], ["凭据文件", ".credentials.yaml"]);
+    const tagText = status.installed ? "已检测到 " + item.command : "可在安装前配置";
+    replace("#" + page + "-status", switchConnection(label, details, !status.error && !status.stale && status.configured),
+      tag(tagText, status.installed ? "good" : "neutral"));
+    const restore = button("恢复官方连接", () => nativeSwitchDialog(item), "button compact");
+    restore.disabled = status.mode === "official" && !status.stale;
+    replace("#" + page + "-controls", restore);
+    const notes = [];
+    if (status.error) notes.push(notice(status.error, "danger"));
+    else if (status.stale) notes.push(notice("客户端配置与已保存的连接不一致。请检查当前配置后重新启用或恢复官方连接。", "warning"));
+    if (status.environment_override) notes.push(notice("检测到外部 Claude 环境变量，可能覆盖这里的连接。请检查启动终端的设置。", "warning"));
+    if (key === "antigravity_cli" && status.installed && !status.shim?.enabled && !status.error && !status.stale) {
+      notes.push(notice(status.shim?.error || "终端入口尚未就绪。点击「启动 agy」会使用独立配置并重试设置终端入口。", "warning"));
+    }
+    replace("#" + page + "-warnings", notes);
+    const route = $("#" + page + "-route");
+    if (!route.disabled) route.value = state.settings[key + "_proxy_enabled"] === false ? "direct" : "proxy";
+    $("#" + page + "-providers-count").textContent = providers.length;
+    renderProviderList("#" + page + "-providers", providers, key, status.provider_id);
+  }
+
+  async function nativeSwitchDialog(item, provider = null) {
+    const { key, page, title } = item;
+    const status = state[key] || {};
+    const route = $("#" + page + "-route");
+    if (route.disabled) throw new Error("正在保存启用方式，请稍后再试。");
+    const proxy = route.value === "proxy";
+    const details = [["目标连接", provider?.name || item.official], ["配置文件", status.config_path]];
+    if (provider) details.push(["默认模型", provider.model], ["启用方式", proxy ? "本地转发" : "客户端直连"]);
+    if (key === "dsh") details.push(["配置范围", arr(status.profiles).join("、") || "web、desktop"]);
+    const { form, footer } = modalForm(provider ? "确认启用" : "恢复官方连接", async (_, modal) => {
+      const payload = provider ? { mode: "provider", provider_id: provider.id } : { mode: "official" };
+      const result = await api("/api/" + page + "/switch", payload);
+      modal.close();
+      toast(result.message);
+      await refresh({ silent: true });
+    });
+    const guide = {
+      antigravity_cli: "检测到 agy.exe 后会自动配置终端入口。在新终端输入 agy 即可使用这里的连接，App 连接保持不变。",
+      claude: "将替换用户配置中的认证和模型设置。切换后请重新打开 Claude Code。",
+      dsh: "将更新模型列表、默认模型和本机凭据引用。首次启动和新会话使用新设置。",
+    };
+    append(form, kv(details), el("p", "", guide[key]),
+      provider && !proxy && notice("直连会把上游 API 密钥写入客户端本机配置。", "warning"),
+      provider && proxy && notice("本地转发期间请保持 Agent Switch 运行。"),
+      status.mode === "external" && notice("检测到其他工具写入的连接。切换前将加密备份当前配置。", "warning"), footer);
+    openModal((provider ? "启用 " : "恢复 ") + title + (provider ? " 服务商" : " 官方连接"), "", form);
+  }
+
+  function launchAgyCliDialog() {
+    const status = state.antigravity_cli || {};
+    const selected = providersFor("antigravity").find(p => p.id === status.provider_id);
+    const { form, footer } = modalForm("启动 agy", async (node, modal) => {
+      const result = await api("/api/antigravity-cli/launch", formObject(node));
+      modal.close();
+      toast(result.message);
+    });
+    const options = [["", "跟随模型"], ...["none", "low", "medium", "high", "xhigh", "max"].map(level => [level, level])];
+    append(form, kv([["独立连接", selected?.name || "Google 登录"], ["独立目录", status.home]]),
+      append(el("div", "form-grid"),
+        field("本次启动的思考强度", "effort", { options, full: true, help: "仅选择模型明确支持的档位。指定不支持的档位会导致 agy 退出。" }),
+        pathField("agy.exe 路径（可选）", "executable", "antigravity_executable", { placeholder: status.executable || "留空自动检测" })), footer);
+    openModal("启动 Antigravity CLI", "", form);
+  }
+
   function renderAgy() {
+    nativeClients.forEach(renderNativePage);
     const status = state.antigravity;
     const desktop = status.desktop || {};
     const gateway = desktop.gateway || {};
@@ -1374,13 +1547,11 @@
   function updateAgyLaunch() {
     const form = $("#agy-launch-form");
     const providerMode = form.elements.mode.value === "provider";
-    const surface = form.elements.surface.value;
-    const support = state.antigravity?.[surface] || {};
     const desktop = state.antigravity.desktop || {};
-    const providers = providersFor("antigravity").filter((provider) => surface !== "cli" || provider.protocol === "gemini");
+    const providers = providersFor("antigravity");
     const providerSelect = form.elements.provider_id;
     const previousProvider = providerSelect.value;
-    providerSelect.replaceChildren(...(providers.length ? providers.map((provider) => new Option(provider.name + " · " + provider.model, provider.id)) : [new Option(surface === "cli" ? "请先添加 Gemini 服务商" : "请先添加 API 服务商", "")]));
+    providerSelect.replaceChildren(...(providers.length ? providers.map((provider) => new Option(provider.name + " · " + provider.model, provider.id)) : [new Option("请先添加 API 服务商", "")]));
     const configuredProvider = desktop.gateway?.mode === "provider" ? desktop.gateway.provider_id : "";
     const selectedProvider = providers.some((provider) => provider.id === previousProvider) ? previousProvider : providers.some((provider) => provider.id === configuredProvider) ? configuredProvider : providers[0]?.id || "";
     providerSelect.value = selectedProvider;
@@ -1389,14 +1560,13 @@
     form.elements.provider_id.required = providerMode;
     const proxyEnabled = $("#agy-route").value === "proxy";
     const customExecutable = !!form.elements.executable.value.trim();
-    const unsupported = !customExecutable && (providerMode ? support.provider_supported === false : support.official_supported === false);
+    const unsupported = !customExecutable && (providerMode ? desktop.provider_supported === false : desktop.official_supported === false);
     const missingProvider = providerMode && !form.elements.provider_id.value;
     $("button[type=submit]", form).disabled = unsupported || missingProvider;
     let help = "";
-    if (unsupported) help = support.reason || "未找到支持此方式的客户端，请填写程序路径。";
-    else if (missingProvider) help = surface === "cli" ? "agy CLI 需要 Gemini 原生 API 服务商。" : "请先添加并选择 API 服务商。";
-    else if (providerMode && surface === "desktop") help = proxyEnabled ? "请先退出 Antigravity，并保持 Agent Switch 运行。" : "请先退出 Antigravity。直连会将 API 密钥写入本机配置。";
-    else if (providerMode) help = "请保持 Agent Switch 运行。";
+    if (unsupported) help = desktop.reason || "未找到支持此方式的客户端，请填写程序路径。";
+    else if (missingProvider) help = "请先添加并选择 API 服务商。";
+    else if (providerMode) help = proxyEnabled ? "请先退出 Antigravity，并保持 Agent Switch 运行。" : "请先退出 Antigravity。直连会将 API 密钥写入本机配置。";
     $("#agy-launch-help").textContent = help;
     $("#agy-launch-help").classList.toggle("warning-inline", !!help);
     const configureUnsupported = desktop.installed && desktop.config_supported === false && !customExecutable;
@@ -2789,13 +2959,13 @@
     const mcp = subagentsState.mcp || state.subagent_mcp || {};
     // App and CLI share a source. Keep active tasks visible when a client is hidden.
     const shown = [];
-    for (const client of clients.filter(c => !c.source)) {
-      const group = clients.filter(c => (c.source || c.key) === client.key);
+    for (const client of mcpClients.filter(c => !c.source)) {
+      const group = mcpClients.filter(c => (c.source || c.key) === client.key);
       const active = subagentsState.runs.filter(r => r.client_source === client.key && saActiveStatuses.has(r.status)).length;
       if (!active && !group.some(visibleClient)) continue;
       const connected = group.some(c => mcp[c.key]?.state === "connected");
       const sub = active ? `正在调度 ${active} 个子任务` : connected ? "已接入 MCP · 空闲" : "未接入 MCP";
-      shown.push({ ...client, name: client.key === "codex" ? "Codex" : client.title, active, connected, sub });
+      shown.push({ ...client, name: client.title.replace(/ App$/, ""), active, connected, sub });
     }
     $("#sa-roster-orchestrators").hidden = !shown.length;
     replace("#sa-roster-orchestrators", shown.map((o) => {
@@ -3219,7 +3389,7 @@
 
   function renderSubagentMCP() {
     const mcp = subagentsState.mcp || state.subagent_mcp || {};
-    const cards = clients.filter(visibleClient).map((client) => {
+    const cards = mcpClients.filter(visibleClient).map((client) => {
       const item = {...client, info: mcp[client.key] || {}};
       const stateMap = {
         connected: ["已接入", "good"],
@@ -3269,7 +3439,7 @@
       return append(card, head, info, foot);
     });
     replace("#sa-mcp-clients", cards.length ? cards :
-      empty("所有客户端入口已隐藏", "", () => navigate("settings"), "管理客户端显示"));
+      empty("支持 MCP 的客户端入口已隐藏", "", () => navigate("settings"), "管理客户端显示"));
 
     const guide = $("#sa-mcp-guide");
     if (guide.firstElementChild) return;
@@ -3975,61 +4145,44 @@
     return rows.map(r => pipelineNodeNames([r.node_id], r.model ? { [r.node_id]: r.model } : {})).join(" → ");
   }
 
+  function pipelineRouteLabel(route) {
+    return route?.node_choices?.length ? policyLabel(route.node_choices) : pipelineNodeNames(route?.node_order, route?.node_models);
+  }
+
   function inactiveChoice(id, model) {
     const node = subagentsState.pool.find(n => n.node_id === id);
     if (!node || !node.enabled || node.unavailable_reason) return true;
     return !!model && node.source_kind !== "app" && !(arr(node.available_models).length ? node.available_models : [node.model]).includes(model);
   }
 
-  function pipelineNodePicker(items, { title = "流水线节点", parentOrder, rule, policy = false, requireSelection = false, onChange } = {}) {
-    const box = el("details", "sa-pipe-nodes full-width");
-    if (policy) box.classList.add("rs-choice-picker");
+  function priorityButtons(rows, idx, label, onMove) {
+    return [-1, 1].map(offset => {
+      const next = idx + offset;
+      const move = button(offset < 0 ? "↑" : "↓", () => {
+        [rows[idx], rows[next]] = [rows[next], rows[idx]];
+        onMove(next);
+      }, "button compact");
+      move.disabled = next < 0 || next >= rows.length;
+      move.setAttribute("aria-label", (offset < 0 ? "上移 " : "下移 ") + label);
+      return move;
+    });
+  }
+
+  function policyNodePicker(items, { title, requireSelection = false, onChange } = {}) {
+    const box = el("details", "sa-pipe-nodes full-width rs-choice-picker");
     const summary = el("summary");
     const list = el("div", "sa-priority-list");
     const heading = el("strong", "", title);
-    if (policy) heading.append(helpButton("勾选节点后可调整顺序。用「复制」为同一节点指定其他模型。", title));
-    else if (!parentOrder) heading.append(helpButton("勾选后只在所选节点内按顺序调度，各步骤可进一步缩小范围。", title));
+    heading.append(helpButton("勾选节点后可调整顺序。用「复制」为同一节点指定其他模型。", title));
     box.append(summary, list);
-    box.open = policy;
+    box.open = true;
 
     function render() {
-      const order = policy ? items.map(r => r.node_id) : items;
-      const modelAt = idx => policy ? items[idx].model : "";
-      const rows = policyRows(rule);
-      const limits = new Set(rows.map(row => row.node_id));
-      const nodes = new Map(subagentsState.pool.map((n) => [n.node_id, n]));
-      const choices = parentOrder?.length ? parentOrder : [...nodes.keys()].filter(id => !policy || !inactiveChoice(id));
-      const invalid = parentOrder?.length && order.some(id => !parentOrder.includes(id));
-      const modelName = row => row.model || appModelLabel(nodes.get(row.node_id)?.model) || "节点默认";
+      const order = items.map(r => r.node_id);
+      const nodes = new Map(subagentsState.pool.map(n => [n.node_id, n]));
       function updateSummary() {
-        if (policy) {
-          summary.replaceChildren(heading, el("span", "", policyLabel(items) || (requireSelection ? "尚未选择节点" : "自动调度")));
-          if (order.some((id, idx) => inactiveChoice(id, modelAt(idx)))) summary.append(tag("含未启用或不可用节点", "warn"));
-          return;
-        }
-        const requested = order.length ? order : arr(parentOrder);
-        const allowed = requested.filter(id => !limits.size || limits.has(id));
-        const active = limits.size ? rows.filter(row => !requested.length || allowed.includes(row.node_id)) :
-          allowed.map(node_id => ({ node_id }));
-        const priority = [...new Set(active.map(row => row.node_id))];
-        if (allowed.length && priority.some((id, i) => allowed[i] !== id)) {
-          active.sort((a, b) => allowed.indexOf(a.node_id) - allowed.indexOf(b.node_id));
-        }
-        const preview = el("span", "sa-node-preview");
-        if (!parentOrder) {
-          preview.textContent = order.length ? "限定 " + order.length + " 个节点" : "按任务类型选择";
-          preview.title = pipelineNodeNames(order);
-        } else {
-          preview.textContent = active.length ? policyLabel(active.map(row => ({ ...row, model: modelName(row) }))) : "沿用节点池";
-          preview.title = preview.textContent;
-        }
-        summary.replaceChildren(heading, preview);
-        if (invalid || (requested.length && !active.length)) {
-          preview.textContent = "节点范围不匹配";
-          preview.classList.add("warning-inline");
-        } else if (active.some(row => inactiveChoice(row.node_id, row.model))) {
-          summary.append(tag("含不可用节点", "warn"));
-        }
+        summary.replaceChildren(heading, el("span", "", policyLabel(items) || (requireSelection ? "尚未选择节点" : "自动调度")));
+        if (items.some(row => inactiveChoice(row.node_id, row.model))) summary.append(tag("含未启用或不可用节点", "warn"));
       }
       updateSummary();
       if (!box.open) return;
@@ -4037,91 +4190,68 @@
         const node = nodes.get(id);
         const name = node?.name || id;
         const selected = idx !== -1;
-        const excluded = limits.size && !limits.has(id);
-        const reason = !node ? "已移出节点池" : parentOrder?.length && !choices.includes(id) ? "未在流水线中勾选" : excluded ? "策略未选用"
-          : node.unavailable_reason || (!node.enabled ? "未启用" : "");
-        if (policy && selected && reason) {
-          return append(el("div", "sa-priority-item"), el("span", "warning-inline", (idx + 1) + ". " + [name, modelAt(idx), reason].filter(Boolean).join(" · ")),
+        const reason = !node ? "已移出节点池" : node.unavailable_reason || (!node.enabled ? "未启用" : "");
+        if (selected && reason) {
+          return append(el("div", "sa-priority-item"), el("span", "warning-inline", (idx + 1) + ". " + [name, items[idx].model, reason].filter(Boolean).join(" · ")),
             button("移除失效项", () => {
               items.splice(idx, 1);
               render();
               onChange?.();
             }, "button compact"));
         }
-        const cb = Object.assign(el("input"), {
-          type: "checkbox", checked: selected,
-          disabled: !selected && (!node || excluded || !!node.unavailable_reason || !node.enabled),
-        });
+        const cb = Object.assign(el("input"), { type: "checkbox", checked: selected });
         cb.setAttribute("aria-label", name);
         cb.addEventListener("change", () => {
-          if (cb.checked) items.push(policy ? { node_id: id, model: "" } : id);
+          if (cb.checked) items.push({ node_id: id, model: "" });
           else items.splice(idx, 1);
           render();
           onChange?.();
         });
-        const cap = saPermLabels[node?.max_permission_mode];
-        const info = [appModelLabel(node?.model), node?.domain, cap && "权限上限为" + cap, reason].filter(Boolean).join(" · ");
-        const models = rows.filter(r => r.node_id === id).map(modelName);
-        const label = append(el("label"), cb, selected ? tag(String(idx + 1), "purple") : null);
-        const nodeName = el("strong", "", name);
-        label.append(policy ? append(el("span"), nodeName, el("small", reason ? "warning-inline" : "", info)) : nodeName);
-        if (!policy && reason) label.append(tag(reason, "warn"));
-        else if (parentOrder) label.append(el("span", "sa-model-readonly", models.join(" / ") || appModelLabel(node.model) || "节点默认"));
+        const cap = saPermLabels[node.max_permission_mode];
+        const info = [appModelLabel(node.model), node.domain, cap && "权限上限为" + cap].filter(Boolean).join(" · ");
+        const label = append(el("label"), cb, selected ? tag(String(idx + 1), "purple") : null,
+          append(el("span"), el("strong", "", name), el("small", "", info)));
         const row = append(el("div", "sa-priority-item" + (selected ? " is-selected" : "")), label);
         if (selected) {
-          if (node && policy) row.append(pipelineModelPicker(node, modelAt(idx), model => {
+          row.append(pipelineModelPicker(node, items[idx].model, model => {
             items[idx].model = model;
             updateSummary();
             onChange?.();
           }));
-          const actions = el("div", "sa-priority-actions");
-          if (policy) {
-            const copy = button("复制", () => {
-              const used = new Set(items.filter(r => r.node_id === id).map(r => r.model || node.model));
-              const next = arr(node.available_models).find(m => !used.has(m));
-              if (!next && node.source_kind !== "app") {
-                return toast("没有其他可选模型，请先在服务商中添加模型。", "warning");
-              }
-              if (!items[idx].model && node.model !== "app-default") items[idx].model = node.model;
-              items.splice(idx + 1, 0, { node_id: id, model: next || "" });
-              render();
-              onChange?.();
-              $$(".sa-priority-item", list)[idx + 1]?.querySelector(".sa-pipe-model")?.focus();
-            }, "button compact");
-            copy.setAttribute("aria-label", "复制 " + name);
-            actions.append(copy);
-          }
-          for (const offset of [-1, 1]) {
-            const next = idx + offset;
-            const move = button(offset < 0 ? "↑" : "↓", () => {
-              [items[idx], items[next]] = [items[next], items[idx]];
-              render();
-              onChange?.();
-            }, "button compact");
-            move.disabled = next < 0 || next >= order.length;
-            move.setAttribute("aria-label", (offset < 0 ? "上移 " : "下移 ") + name);
-            actions.append(move);
-          }
-          row.append(actions);
+          const copy = button("复制", () => {
+            const used = new Set(items.filter(r => r.node_id === id).map(r => r.model || node.model));
+            const next = arr(node.available_models).find(m => !used.has(m));
+            if (!next && node.source_kind !== "app") {
+              return toast("没有其他可选模型，请先在服务商中添加模型。", "warning");
+            }
+            if (!items[idx].model && node.model !== "app-default") items[idx].model = node.model;
+            items.splice(idx + 1, 0, { node_id: id, model: next || "" });
+            render();
+            onChange?.();
+            $$(".sa-priority-item", list)[idx + 1]?.querySelector(".sa-pipe-model")?.focus();
+          }, "button compact");
+          copy.setAttribute("aria-label", "复制 " + name);
+          row.append(append(el("div", "sa-priority-actions"), copy, priorityButtons(items, idx, name, () => {
+            render();
+            onChange?.();
+          })));
         }
         return row;
       };
       const openGroups = new Set($$("details[open]", list).map(d => d.dataset.group));
       list.replaceChildren(...order.map(makeRow));
-      const available = choices.filter(id => !order.includes(id) && (!limits.size || limits.has(id)));
-      if (policy) {
-        for (const entry of groupedProviders(available.map(id => nodes.get(id)), "pool")) {
-          if (!entry.group) list.append(makeRow(entry.node_id));
-          else {
-            const group = el("details", "rs-choice-group");
-            group.dataset.group = entry.group.id;
-            group.open = openGroups.has(entry.group.id);
-            group.append(el("summary", "", entry.name + " · " + entry.routes.map(n => modelFamily(n.model)).join(" / ")),
-              ...entry.routes.map(n => makeRow(n.node_id)));
-            list.append(group);
-          }
+      const available = [...nodes.values()].filter(node => !order.includes(node.node_id) && !inactiveChoice(node.node_id));
+      for (const entry of groupedProviders(available, "pool")) {
+        if (!entry.group) list.append(makeRow(entry.node_id));
+        else {
+          const group = el("details", "rs-choice-group");
+          group.dataset.group = entry.group.id;
+          group.open = openGroups.has(entry.group.id);
+          group.append(el("summary", "", entry.name + " · " + entry.routes.map(n => modelFamily(n.model)).join(" / ")),
+            ...entry.routes.map(n => makeRow(n.node_id)));
+          list.append(group);
         }
-      } else list.append(...available.map(id => makeRow(id)));
+      }
       if (!list.childElementCount) list.append(el("small", "muted", "暂无可选节点"));
     }
     box.addEventListener("toggle", render);
@@ -4189,7 +4319,7 @@
     return history.length ? [el("h4", "sa-section-title", "迭代记录"), list] : [];
   }
 
-  const researchView = { section: "projects", taskId: "", fetching: "", expired: "" };
+  const researchView = { section: "projects", taskId: "", fetching: "", expired: "", sortingTypes: false };
   const researchPermissions = { workspace_read: "只读", workspace_write: "工作区修改", full_access: "完全访问" };
   const researchClient = { codex: "Codex", antigravity: "Antigravity", devin: "Devin", mcp: "MCP" };
 
@@ -4204,7 +4334,7 @@
     const content = el("div", "rs-guide");
     for (const [title, body] of [
       ["1　连接主 Agent", "在「客户端接入」连接 Codex 或 Antigravity。MCP 已内置科研指南，无需另装 Skill。升级后请重新连接 MCP。"],
-      ["2　选择可用节点", "先在节点池启用账号，再在「节点策略」设置各类任务的候选节点和顺序。未限定时使用节点池策略。"],
+      ["2　选择可用节点", "在节点池启用账号后，到「节点策略」设置模型方案。关联同一方案的任务共用节点和模型顺序，权限和附加要求分别设置。也可以独立指定顺序或沿用节点池。"],
       ["3　在主会话说明目标", "例如“用 Agent Switch 持续迭代当前论文，目标 TII，仅用 CPU，明早 5 点收尾”。主 Agent 自行判断是否派工，短任务也能使用节点策略。"],
       ["4　选择交接方式", "默认自主执行。主 Agent 派工后静默等待，Agent Switch 连续推进各阶段，直到流水线完成、中断、需要授权或到达指定交接点。若每个阶段都需要主 Agent 复核，在「流程模板」选择「逐阶段交接」。"],
       ["调整任务", "可随时在主会话补充要求。显示“待主 Agent 决策”时由主 Agent 核对并接续。显示“等待用户授权”时请回到原会话处理。"],
@@ -4221,11 +4351,29 @@
       if (res.research_pipelines) {
         subagentsState.researchPipelines = res.research_pipelines;
         renderSubagents();
+      } else if (res.research) {
+        subagentsState.researchPipelines.research = res.research;
+        renderResearchPipelines();
       } else await loadSubagents();
       toast(res.message);
     });
     form.append(footer);
     openModal(title, message, form, { warning: true });
+  }
+
+  function researchTypeSections(research) {
+    const groups = arr(research.type_groups);
+    const types = arr(research.types);
+    const sections = groups.map(g => ({ ...g, types: types.filter(t => t.group_id === g.id) }));
+    sections.push({ name: "", types: types.filter(t => !groups.some(g => g.id === t.group_id)) });
+    return sections.filter(section => section.types.length);
+  }
+
+  function planPreview(plan) {
+    const choices = policyRows(plan);
+    const box = append(el("div", "rs-plan-preview"), policyCandidateList(choices, choices.length));
+    if (choices.some(c => inactiveChoice(c.node_id, c.model))) box.append(tag("含不可用候选", "warn"));
+    return box;
   }
 
   function editResearchPolicy(type) {
@@ -4235,7 +4383,7 @@
     const { form, footer } = modalForm("保存设置", async (node, modal) => {
       const v = formObject(node);
       const body = type ? { task_type: type.id, policy: {
-        ...policyRoute(choices), instructions: v.instructions,
+        ...(v.route_plan_id ? { route_plan_id: v.route_plan_id } : policyRoute(choices)), instructions: v.instructions,
         max_parallel: Number(v.max_parallel), effort: v.effort, permission_mode: v.permission_mode || undefined,
       } } : { preferences: v.preferences };
       const res = await api("/api/subagents/research/settings", body);
@@ -4248,9 +4396,36 @@
     if (type) {
       const permissions = Object.entries(researchPermissions);
       if (rule.inherit_permissions) permissions.unshift(["", "沿用任务和模板原有权限"]);
+      const permission = field("权限上限", "permission_mode", { options: permissions,
+        value: rule.inherit_permissions ? "" : rule.permission_mode || type.permission_mode,
+        help: "实际权限仍受节点和步骤限制。完全访问允许操作工作区外文件。" });
+      const plans = arr(research.route_plans);
+      const picker = el("div", "full-width rs-policy-picker");
+      const independent = () => policyNodePicker(choices, { title: "按顺序尝试" });
+      if (plans.length) {
+        const planField = field("模型方案", "route_plan_id", { full: true, value: rule.route_plan_id || "",
+          options: [["", "独立设置"], ...plans.map(p => [p.id, p.name])],
+          help: "关联后，模型顺序随方案更新。改回独立设置可保留原顺序并单独调整。" });
+        const select = $("select", planField);
+        const render = () => picker.replaceChildren(select.value ? planPreview(research.route_plans[select.value]) : independent());
+        select.addEventListener("change", render);
+        if (!research.policies?.[type.id]) {
+          // Choosing a plan alone must not introduce a permission limit.
+          const cap = $("select", permission);
+          const inherit = new Option("沿用任务和模板原有权限", "");
+          let edited = false;
+          cap.addEventListener("change", () => { edited = !!cap.value; });
+          select.addEventListener("change", () => {
+            if (select.value) cap.prepend(inherit);
+            else inherit.remove();
+            if (!edited) cap.value = select.value ? "" : type.permission_mode;
+          });
+        }
+        render();
+        grid.append(planField);
+      } else picker.append(independent());
       grid.append(
-        pipelineNodePicker(choices, { title: "按顺序尝试", policy: true }),
-        field("权限上限", "permission_mode", { options: permissions, value: rule.inherit_permissions ? "" : rule.permission_mode || type.permission_mode, help: "实际权限仍受节点和步骤限制。完全访问允许操作工作区外文件。" }),
+        picker, permission,
         field("推理强度", "effort", { options: [["", "沿用节点设置"], ["none", "无"], ["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "很高"], ["max", "最高"]], value: rule.effort || "" }),
         field("同类任务并发上限", "max_parallel", { type: "number", min: 0, max: 16, step: 1, value: rule.max_parallel ?? 0, help: "跨项目合计。0 表示只受节点池限制。", full: true }),
         field("附加要求", "instructions", { type: "textarea", value: rule.instructions, full: true,
@@ -4271,18 +4446,30 @@
       ? "对模板和临时任务都生效。候选节点必须同时符合模板与任务限制，无法匹配时停止派工。" : "长期保存工作习惯。项目目录和稿件要求由主 Agent 按项目登记。", form);
   }
 
-  function batchResearchRoutes(research) {
+  function batchResearchRoutes(research, plan = null) {
     const types = arr(research.types);
     const saved = new Map(types.map(t => [t.id, policyRows(research.policies?.[t.id])]));
     const checks = new Map();
     const selected = () => types.filter(t => checks.get(t.id).checked);
+    const linked = t => research.route_plans?.[research.policies?.[t.id]?.route_plan_id];
     let choices = [];
-    const { form, footer } = modalForm("批量应用", async (_, modal) => {
+    const { form, footer } = modalForm(plan ? "保存方案" : "批量应用", async (node, modal) => {
       const task_types = selected().map(t => t.id);
       const problem = routeProblem();
-      if (!task_types.length || problem) throw new Error(problem || "请先勾选任务类型。");
-      const change = source.value === "pool" ? { use_pool: true } : { node_choices: choices };
-      const res = await api("/api/subagents/research/settings", { task_types, ...change });
+      if ((!plan && !task_types.length) || problem) throw new Error(problem || "请先勾选任务类型。");
+      let body;
+      if (plan) {
+        const route_plan = { id: plan.id, name: formObject(node).name, node_choices: choices };
+        if (!plan.id || types.some(t => checks.get(t.id).checked !== (linked(t)?.id === plan.id))) {
+          route_plan.task_types = task_types;
+        }
+        body = { route_plan };
+      } else if (research.route_plans?.[source.value]) {
+        body = { task_types, route_plan_id: source.value };
+      } else {
+        body = { task_types, ...(source.value === "pool" ? { use_pool: true } : { node_choices: choices }) };
+      }
+      const res = await api("/api/subagents/research/settings", body);
       subagentsState.researchPipelines.research = res.research;
       modal.close();
       renderResearchPipelines();
@@ -4295,31 +4482,43 @@
     const summary = append(el("div", "rs-batch-feedback"), selection, feedback);
     summary.setAttribute("aria-live", "polite");
     footer.prepend(summary);
+    if (plan?.id) {
+      footer.prepend(button("删除方案", () => confirmResearch("删除「" + plan.name + "」",
+        "关联任务将改为独立设置，保留删除前的节点、模型和尝试顺序。", "删除方案",
+        "/api/subagents/research/settings", { remove_route_plan: plan.id }), "button danger compact"));
+    }
 
     const count = el("span", "rs-dim");
     const all = Object.assign(el("input"), { type: "checkbox" });
     const targets = el("div", "rs-batch-targets");
-    for (const type of types) {
-      const check = Object.assign(el("input"), { type: "checkbox", value: type.id });
-      check.setAttribute("aria-label", type.name);
-      check.addEventListener("change", update);
-      checks.set(type.id, check);
-      const current = policyLabel(saved.get(type.id)) || "沿用节点池";
-      const item = append(el("label"), check, append(el("span"), el("strong", "", type.name), el("small", "", current)));
-      item.title = type.name + " · " + current;
-      targets.append(item);
+    for (const section of researchTypeSections(research)) {
+      if (section.name) targets.append(el("h4", "rs-type-group", section.name));
+      for (const type of section.types) {
+        const check = Object.assign(el("input"), { type: "checkbox", value: type.id });
+        check.setAttribute("aria-label", type.name);
+        check.checked = !!plan?.id && linked(type)?.id === plan.id;
+        check.addEventListener("change", update);
+        checks.set(type.id, check);
+        const current = linked(type)?.name || policyLabel(saved.get(type.id)) || "沿用节点池";
+        const item = append(el("label"), check, append(el("span"), el("strong", "", type.name), el("small", "", current)));
+        item.title = type.name + " · " + current;
+        if (!section.name && research.type_groups?.length) item.classList.add("rs-standalone-type");
+        targets.append(item);
+      }
     }
     all.addEventListener("change", () => {
       for (const check of checks.values()) check.checked = all.checked;
       update();
     });
     const left = append(el("section", "rs-batch-left"),
-      append(el("div", "rs-batch-head"), el("strong", "", "任务类型"), count,
+      append(el("div", "rs-batch-head"), el("strong", "", plan ? "关联任务" : "任务类型"), count,
         append(el("label"), all, "全选")), targets);
 
-    const presets = types.filter(t => saved.get(t.id).length).map(t => [t.id, "套用 · " + t.name]);
+    const plans = plan ? [] : arr(research.route_plans).map(p => [p.id, "关联方案 · " + p.name]);
+    const presets = types.filter(t => saved.get(t.id).length).map(t => [t.id, "复制一次 · " + t.name]);
     const sourceField = field("顺序来源", "route_source", { options: [
-      ["", "手动设置节点和模型"], ...presets, ["pool", "沿用节点池（清除指定顺序）"],
+      ["", plan?.id ? "方案当前顺序" : "手动设置节点和模型"], ...plans, ...presets,
+      ...(!plan ? [["pool", "沿用节点池（清除指定顺序）"]] : []),
     ] });
     const source = $("select", sourceField);
     const picker = el("div", "rs-batch-picker");
@@ -4331,7 +4530,9 @@
       }
       update();
     }, "button compact");
-    const right = append(el("section", "rs-batch-right"),
+    const nameField = plan && field("方案名称", "name", { required: true, value: plan.name, placeholder: "例如 调研与设计" });
+    if (nameField) $("input", nameField).maxLength = 60;
+    const right = append(el("section", "rs-batch-right"), nameField,
       append(el("div", "rs-batch-source"), sourceField, same), picker);
 
     function routeProblem() {
@@ -4358,26 +4559,31 @@
       selection.textContent = tasks.map(t => t.name).join("、");
       selection.title = selection.textContent;
       const problem = routeProblem();
-      const hint = !n ? "" : problem || (source.value === "pool" ? "沿用节点池" : choices.length + " 个候选");
-      feedback.textContent = hint;
-      feedback.classList.toggle("warning-inline", !!n && !!problem && !!choices.length);
+      const hint = source.value === "pool" ? "沿用节点池" : choices.length + " 个候选";
+      const detach = !plan && !research.route_plans?.[source.value] && tasks.some(linked);
+      feedback.textContent = !n && !plan ? "" : problem || hint + (detach ? " · 解除所选任务的方案关联" : "");
+      feedback.classList.toggle("warning-inline", !!problem && !!choices.length || detach);
       if (!apply.hasAttribute("aria-busy")) {
-        apply.disabled = !n || !!problem;
-        apply.textContent = n ? "应用到 " + n + " 类任务" : "批量应用";
+        apply.disabled = !plan && !n || !!problem;
+        apply.textContent = plan ? (n ? "保存并同步 " + n + " 类任务" : "保存方案")
+          : n ? "应用到 " + n + " 类任务" : "批量应用";
       }
     }
     function loadSource() {
-      choices = policyRows(research.policies?.[source.value]);
+      const selectedPlan = research.route_plans?.[source.value];
+      choices = policyRows(selectedPlan || (source.value ? research.policies?.[source.value] : plan));
       same.hidden = !saved.has(source.value);
-      picker.replaceChildren(source.value === "pool"
+      picker.replaceChildren(selectedPlan ? planPreview(selectedPlan) : source.value === "pool"
         ? notice("将清除所选任务的指定节点和模型，恢复自动调度。节点池、模板和单步限制仍然有效。", "warning")
-        : pipelineNodePicker(choices, { title: "尝试顺序", policy: true, requireSelection: true, onChange: update }));
+        : policyNodePicker(choices, { title: "尝试顺序", requireSelection: true, onChange: update }));
       update();
     }
     source.addEventListener("change", loadSource);
     loadSource();
     form.append(append(el("div", "rs-batch-grid"), left, right), footer);
-    openModal("批量设置节点", "只修改节点和模型顺序，保留各任务原有的权限、推理强度、并发上限和补充要求。", form);
+    openModal(plan ? (plan.id ? "编辑模型方案" : "新建模型方案") : "批量设置节点",
+      plan ? "勾选的任务会同步方案的节点和模型顺序。取消关联后保留原顺序。各任务的权限与附加要求独立保存。"
+        : "关联方案后自动同步。复制一次或手动设置后独立使用。各任务的权限、推理强度、并发上限和附加要求保持不变。", form);
   }
 
   function editTaskType(type = null, copy = false) {
@@ -4397,8 +4603,11 @@
     const grid = el("div", "form-grid");
     grid.append(field("任务名称", "name", { value: copy ? type.name + "（副本）" : type?.name,
       placeholder: "例如 论文摘要润色", required: true, full: true }));
+    const groups = arr(subagentsState.researchPipelines.research?.type_groups);
+    if (groups.length) grid.append(field("任务分组", "group_id", { value: type?.group_id || "", full: true,
+      options: [...groups.map(g => [g.id, g.name]), ["", "单独列出"]], help: "用于归类显示，不改变站点适用范围。" }));
     if (!type) {
-      grid.append(field("任务分类", "category", { options: saTaskCategoryOptions, value: "general" }),
+      grid.append(field("站点任务类别", "category", { options: saTaskCategoryOptions, value: "general" }),
       field("短任务默认权限", "permission_mode", { value: "workspace_read",
         options: ["workspace_read", "workspace_write"].map(key => [key, researchPermissions[key]]) }));
     }
@@ -4408,7 +4617,7 @@
     $("textarea", grid).maxLength = 600;
     form.append(grid, footer);
     openModal(copy ? "复制任务类型" : type ? "编辑任务类型" : "新增任务类型", copy
-      ? "新类型会复制原有的候选、权限、并发和补充要求。保存后可单独调整。"
+      ? "新类型会沿用原任务的模型方案或独立顺序，复制权限、并发和附加要求。保存后可单独调整。"
       : type ? "修改名称和用途后，原有模板与节点设置会继续关联该类型。" : "保存类型后可以配置候选节点、模型和权限。", form);
   }
 
@@ -4471,10 +4680,10 @@
     }
   }
 
-  function policyCandidateList(choices) {
+  function policyCandidateList(choices, limit = 4) {
     if (!choices.length) return el("div", "", "沿用节点池");
     const list = el("ol", "rs-policy-candidates");
-    for (const [index, choice] of choices.slice(0, 4).entries()) {
+    for (const [index, choice] of choices.slice(0, limit).entries()) {
       const node = subagentsState.pool.find(n => n.node_id === choice.node_id);
       const model = choice.model || appModelLabel(node?.model) || "节点默认";
       list.append(append(el("li", "", (index + 1) + "、"), el("span", "", node?.name || choice.node_id), " · " + model));
@@ -4482,14 +4691,41 @@
     return list;
   }
 
+  function routePlanCards(research) {
+    const cards = el("div", "rs-plan-cards");
+    for (const plan of arr(research.route_plans)) {
+      const members = arr(research.types).filter(t => research.policies?.[t.id]?.route_plan_id === plan.id);
+      const choices = policyRows(plan);
+      const edit = button("编辑", () => batchResearchRoutes(research, plan), "button compact");
+      edit.setAttribute("aria-label", "编辑方案 " + plan.name);
+      const count = el("span", "rs-plan-count", members.length + " 类任务 · " + choices.length + " 个候选");
+      count.title = members.map(t => t.name).join("、");
+      cards.append(append(el("section", "panel rs-plan-card"),
+        append(el("div", "rs-row"), el("h3", "", plan.name), edit),
+        append(el("div", "rs-row"), count, choices.some(c => inactiveChoice(c.node_id, c.model)) && tag("含不可用候选", "warn")),
+        policyCandidateList(choices)));
+    }
+    return cards;
+  }
+
   function renderResearchPolicies(research) {
     const root = $("#rs-policies");
     // Keep the drag source mounted while live pipeline events refresh the view.
     if ($(".rs-policy.dragging", root)) return;
-    const rows = el("div", "panel rs-policy-list");
     const types = arr(research.types);
-    for (const type of types) {
+    const hasGroups = arr(research.type_groups).length > 0;
+    const grouped = hasGroups && !researchView.sortingTypes;
+    const sections = grouped ? researchTypeSections(research) : [{ name: "", types }];
+    const lists = sections.map(section => {
+      const rows = el("div", "panel rs-policy-list");
+      if (section.name) rows.append(el("h3", "rs-type-group", section.name));
+      for (const type of section.types) rows.append(policyRow(type));
+      if (!grouped) enableTaskTypeSorting(rows, types);
+      return rows;
+    });
+    function policyRow(type) {
       const rule = research.policies?.[type.id];
+      const plan = research.route_plans?.[rule?.route_plan_id];
       const choices = policyRows(rule);
       const unavailable = choices.filter(c => inactiveChoice(c.node_id, c.model)).length;
       const effort = ({ none: "无", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" })[rule?.effort];
@@ -4507,20 +4743,29 @@
       grip.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown");
       const identity = append(el("div"), el("strong", "", type.name), el("small", "", rule ? "已配置" : "默认设置"));
       identity.title = type.purpose || "";
-      rows.append(append(el("div", "rs-policy"),
-        append(el("div", "rs-policy-name"), grip, identity),
-        policyCandidateList(choices),
+      const source = plan ? button(plan.name, () => batchResearchRoutes(research, plan), "rs-plan-link") : policyCandidateList(choices);
+      if (plan) source.setAttribute("aria-label", "编辑" + type.name + "关联的方案 " + plan.name);
+      return append(el("div", "rs-policy"),
+        append(el("div", "rs-policy-name"), !grouped && grip, identity),
+        source,
         append(el("span", "rs-dim", meta.join(" · ")), unavailable ? tag(unavailable === choices.length ? "所选节点不可用" : "部分候选已失效", "warn") : null),
-        append(el("div", "rs-policy-actions"), edit, rename, copy)));
+        append(el("div", "rs-policy-actions"), edit, rename, copy));
     }
-    enableTaskTypeSorting(rows, types);
-    root.replaceChildren(append(el("div", "rs-row"), append(el("h2", "", "任务类型"),
+    const cards = routePlanCards(research);
+    const header = append(el("div", "rs-row"), append(el("h2", "", "模型方案"),
+      helpButton("设置节点和模型的尝试顺序，关联同一方案的任务随之更新。每个任务单独保存权限、推理强度、并发上限和附加要求。", "模型方案说明")),
+      append(el("div", "heading-actions"), button("＋ 新建方案", () => batchResearchRoutes(research, {}), "button primary compact")));
+    const taskHeader = append(el("div", "rs-row"), append(el("h2", "", "任务类型"),
       helpButton("节点范围和权限上限适用于临时任务和流程模板。未配置时，短任务使用默认权限，模板沿用各步骤的权限。", "节点策略说明")),
       append(el("div", "heading-actions"),
-        rows.childElementCount && button("批量设置节点", () => batchResearchRoutes(research), "button primary compact"),
-        button("＋ 新增任务类型", () => editTaskType(), "button compact"))),
-      rows);
-    if (!rows.childElementCount) root.append(empty("暂无任务类型", ""));
+        hasGroups && button(grouped ? "调整任务顺序" : "完成排序", () => {
+          researchView.sortingTypes = grouped;
+          renderResearchPolicies(research);
+        }, "button compact"),
+        types.length && button("批量设置节点", () => batchResearchRoutes(research), "button compact"),
+        button("＋ 新增任务类型", () => editTaskType(), "button compact")));
+    root.replaceChildren(header, ...(cards.childElementCount ? [cards] : []), taskHeader, ...lists);
+    if (!types.length) root.append(empty("暂无任务类型", ""));
   }
 
   function taskBadge(task, pipes) {
@@ -4827,7 +5072,7 @@
     const facts = [
       ["当前进度", `${existing ? "已处理 " : ""}${cur.completed_stages || 0} / ${cur.stage_count || arr(cur.stages).length} 阶段 · ${cur.current_action || "—"}`],
       ["执行模式", cur.config?.auto_continue ? "旧版记录" : saExecutionModes[executionMode]],
-      ["节点优先顺序", pipelineNodeNames(cur.config?.node_order) || (arr(cur.stages).some(stage => arr(stage.steps).some(s => arr(s.node_order).length)) ? "按各步骤的节点策略" : "沿用节点池")],
+      ["节点优先顺序", pipelineRouteLabel(cur.config) || (arr(cur.stages).some(stage => arr(stage.steps).some(s => arr(s.node_order).length)) ? "按各步骤的节点策略" : "沿用节点池")],
       ["论文外层工作区", cur.workspace_dir || "—"],
       ["内层代码实验仓", cur.code_workspace_dir || "复用外层目录"],
       ["文稿配置", `${cur.config?.language || "en"} · ${cur.config?.manuscript_format || "latex"} · ${cur.config?.manuscript_filename || "paper_main.tex"}` + (cur.config?.page_limit ? ` · 限 ${cur.config.page_limit} 页` : "")],
@@ -4913,10 +5158,11 @@
       const stCard = el("div", "sa-pipe-stage-card " + stStatus);
       stCard.tabIndex = -1;
       const stepLabels = arr(st.steps).map((s) => {
-        if (method) return pipelineNodeNames(s.node_order, s.node_models) || "继承流水线";
+        const route = pipelineRouteLabel(s);
+        if (method) return route || "继承流水线";
         let extra = "";
         if (s.module_id === "section_writer") extra = `（${saWritingModeShortLabels[s.writing_mode || cur.config?.writing_mode || "serial"]}）`;
-        if (arr(s.node_order).length) extra += `（节点优先顺序 · ${pipelineNodeNames(s.node_order, s.node_models)}）`;
+        if (route) extra += `（节点优先顺序 · ${route}）`;
         return s.module_id === "custom_task" ? s.title + extra : `[${s.module_code || s.module_id}] ${s.title}${extra}`;
       }).join(st.parallel ? "  ∥  " : "  →  ");
 
@@ -4976,7 +5222,23 @@
     const types = arr(research.types);
     if (!types.length) return toast("请先在节点策略中添加任务类型。", "warning");
     const byId = new Map(types.map(type => [type.id, type]));
-    const nodeOrder = [...arr(existingTpl?.node_order)];
+    const scope = { node_order: [...arr(existingTpl?.node_order)] };
+    if (existingTpl?.node_choices?.length) scope.node_choices = structuredClone(existingTpl.node_choices);
+    const nodes = new Map(subagentsState.pool.map(n => [n.node_id, n]));
+    const modelId = row => row.model || nodes.get(row.node_id)?.model || nodes.get(row.node_id)?.available_models?.[0] || "";
+    const pairKey = row => JSON.stringify([row.node_id, modelId(row)]);
+    const poolRows = [], scopeRows = [];
+    for (const node of nodes.values()) {
+      const models = new Set(arr(node.available_models).length ? node.available_models : [node.model || ""]);
+      const choice = model => ({ node_id: node.node_id, model });
+      poolRows.push(...[...models].map(choice));
+      if (node.source_kind === "app") {
+        for (const rule of Object.values(research.policies || {})) {
+          for (const row of policyRows(rule)) if (row.node_id === node.node_id && row.model) models.add(row.model);
+        }
+      }
+      scopeRows.push(...[...models].map(choice));
+    }
     const stages = structuredClone(templateStages(existingTpl, research));
     const newStage = () => ({ title: types[0].name, parallel: false, checkpoint_after: false, steps: [newTemplateStep(types[0], research)] });
     if (!stages.length) stages.push(newStage());
@@ -4998,7 +5260,125 @@
     const list = el("div", "sa-builder-list full-width");
     const openNotes = new Set();
     const openRoutes = new Set();
+    // A temporary blank list lets the user pick a few models from scratch.
+    // Untouched routes stay live and follow the current policy on every launch.
+    const cleared = new WeakSet();
     const limit = Math.max(20, types.length);
+
+    function orderedRows(rows, order) {
+      if (!order?.length) return rows;
+      const result = rows.filter(row => order.includes(row.node_id));
+      const priority = [...new Set(result.map(row => row.node_id))];
+      if (priority.some((id, i) => id !== order[i])) {
+        result.sort((a, b) => order.indexOf(a.node_id) - order.indexOf(b.node_id));
+      }
+      return result;
+    }
+
+    function templateRows(target) {
+      const primary = target === scope;
+      const rules = primary ? [] : policyRows(research.policies?.[target.task_type]);
+      let candidates = primary ? scopeRows : rules.length ? rules : poolRows;
+      if (!primary && scope.node_choices) {
+        const keys = new Set(rules.map(pairKey));
+        candidates = scope.node_choices.filter(row => !rules.length || keys.has(pairKey(row)));
+      } else if (!primary) {
+        candidates = orderedRows(candidates, scope.node_order);
+      }
+      const order = arr(target.node_order);
+      const automatic = !target.node_choices && !order.length && !cleared.has(target);
+      const available = candidates.filter(row => !inactiveChoice(row.node_id, row.model));
+      const selected = target.node_choices || (order.length ? orderedRows(candidates, order) : automatic ? available : []);
+      const keys = new Set(candidates.map(pairKey));
+      const invalid = selected.some(row => !keys.has(pairKey(row))) || (order.length > 0 && !selected.length) ||
+        (!primary && scope.node_order.length > 0 && (!candidates.length || order.some(id => !scope.node_order.includes(id))));
+      return { candidates, selected, keys, invalid, automatic, available };
+    }
+
+    function templatePicker(target) {
+      const primary = target === scope;
+      const title = primary ? "流水线节点" : "节点与模型";
+      const picker = el("details", "sa-pipe-nodes full-width");
+      const summary = el("summary");
+      const heading = el("strong", "", title);
+      heading.append(helpButton(primary
+        ? "默认勾选全部可用模型。各步骤按任务策略选择。手动调整后，整条流水线只在勾选范围内尝试。"
+        : "默认跟随任务类型的模型方案，勾选流水线范围内的全部可用模型。手动勾选或排序后按步骤设置执行，点「恢复全选」可重新跟随。", title));
+      const reset = button("清空选择", () => change([]), "button subtle compact");
+      reset.title = "清空后可重新勾选。留空保存会恢复默认全选。";
+      const restore = button("恢复全选", () => change(null), "button subtle compact");
+      const choices = el("div", "sa-priority-list");
+      picker.append(summary, reset, restore, choices);
+      picker.open = openRoutes.has(target);
+
+      function change(next, moved) {
+        if (next?.length === 0) cleared.add(target);
+        else cleared.delete(target);
+        target.node_order = [...new Set((next || []).map(row => row.node_id))];
+        if (next?.length) target.node_choices = next;
+        else delete target.node_choices;
+        render();
+        if (primary) renderBuilder();
+        if (moved !== undefined) choices.children[moved].scrollIntoView({ block: "nearest" });
+      }
+
+      function render() {
+        const { candidates, selected, keys, invalid, automatic, available } = templateRows(target);
+        reset.hidden = !selected.length;
+        restore.hidden = automatic;
+        const label = policyLabel(selected.map(row => ({ ...row, model: appModelLabel(modelId(row)) || "节点默认" })));
+        const plan = !primary && research.route_plans?.[research.policies?.[target.task_type]?.route_plan_id];
+        const fallback = primary ? "按任务类型选择" : "按流水线范围和任务策略选择";
+        const source = plan ? (scope.node_order.length ? "流水线范围内跟随" : "跟随") + "「" + plan.name + "」" : "";
+        const preview = el("span", "sa-node-preview", automatic && available.length
+          ? `默认全选 ${available.length} 个模型 · ${source || (primary ? fallback : label)}`
+          : label || (available.length ? `留空保存后恢复全选 · ${fallback}` : "暂无可用模型"));
+        preview.title = label;
+        summary.replaceChildren(heading, preview);
+        if (invalid) {
+          preview.textContent = "节点或模型范围不匹配";
+          preview.classList.add("warning-inline");
+        } else if (selected.some(row => inactiveChoice(row.node_id, row.model))) {
+          summary.append(tag("含不可用模型", "warn"));
+        }
+        if (!picker.open) return;
+        const used = new Set(selected.map(pairKey));
+        const rows = [...selected, ...candidates.filter(row => !used.has(pairKey(row)))];
+        const counts = new Map();
+        for (const row of rows) counts.set(row.node_id, (counts.get(row.node_id) || 0) + 1);
+        const options = rows.map((row, idx) => {
+          const node = nodes.get(row.node_id);
+          const checked = idx < selected.length;
+          const name = node?.name || row.node_id;
+          const model = appModelLabel(modelId(row)) || "节点默认";
+          const caption = counts.get(row.node_id) > 1 ? name + " · " + model : name;
+          const reason = !keys.has(pairKey(row)) ? "超出范围" : !node ? "节点已移除" :
+            node.unavailable_reason || (!node.enabled ? "未启用" : inactiveChoice(row.node_id, row.model) ? "模型不可用" : "");
+          const cb = Object.assign(el("input"), { type: "checkbox", checked, disabled: !checked && !!reason });
+          cb.setAttribute("aria-label", caption);
+          cb.addEventListener("change", () => change(cb.checked ? [...selected, row] : selected.filter((_, i) => i !== idx)));
+          const entry = append(el("div", "sa-priority-item" + (checked ? " is-selected" : "")),
+            append(el("label"), cb, checked && tag(String(idx + 1), "purple"), el("strong", "", name),
+              el("span", "sa-choice-model", model), reason && tag(reason, "warn")));
+          if (checked) entry.append(append(el("div", "sa-priority-actions"),
+            priorityButtons(selected, idx, caption, next => change(selected, next))));
+          return entry;
+        });
+        choices.replaceChildren(...options);
+        if (!options.length) choices.append(el("small", "muted", "没有符合当前范围的节点与模型"));
+      }
+      picker.addEventListener("toggle", () => {
+        render();
+        if (!picker.open) openRoutes.delete(target);
+        else if (!openRoutes.has(target)) {
+          // Only reveal a newly opened list, not every open step rebuilt by renderBuilder.
+          openRoutes.add(target);
+          picker.scrollIntoView({ block: "nearest" });
+        }
+      });
+      render();
+      return picker;
+    }
 
     function renderStep(stage, step, index) {
       const row = el("div", "sa-builder-step");
@@ -5008,7 +5388,11 @@
       select.setAttribute("aria-label", "科研任务类型");
       select.required = true;
       if (!type) select.append(new Option("请选择任务类型", ""));
-      for (const t of types) select.append(new Option(t.name, t.id));
+      for (const section of researchTypeSections(research)) {
+        const group = section.name ? Object.assign(el("optgroup"), { label: section.name }) : select;
+        for (const t of section.types) group.append(new Option(t.name, t.id));
+        if (group !== select) select.append(group);
+      }
       select.value = type?.id || "";
       select.addEventListener("change", () => {
         const next = byId.get(select.value);
@@ -5070,11 +5454,7 @@
         remove.setAttribute("aria-label", "移除任务");
         actions.append(remove);
       }
-      const picker = pipelineNodePicker(step.node_order ??= [], {
-        title: "节点与模型", parentOrder: nodeOrder, rule,
-      });
-      picker.open = openRoutes.has(step);
-      picker.addEventListener("toggle", () => picker.open ? openRoutes.add(step) : openRoutes.delete(step));
+      const picker = templatePicker(step);
       row.append(select, permission, actions);
       const wrap = append(el("div", "sa-builder-task"), row, notes, picker);
       if (step.permission_mode === "full_access") wrap.append(notice("完全访问允许在工作区外读写文件和执行命令。", "warning"));
@@ -5147,18 +5527,14 @@
         for (const step of stage.steps) {
           const label = "阶段 " + (index + 1) + "「" + step.title + "」";
           const ids = arr(step.node_order);
-          if (nodeOrder.length && ids.some(id => !nodeOrder.includes(id))) throw new Error(label + "包含流水线未勾选的节点。");
-          const selected = ids.length ? ids : nodeOrder;
-          const allowed = policyRows(research.policies?.[step.task_type]);
-          if (allowed.length && selected.length && !allowed.some(r => selected.includes(r.node_id))) {
-            throw new Error(label + "与节点策略没有共同节点，请调整范围。");
-          }
+          if (scope.node_order.length && ids.some(id => !scope.node_order.includes(id))) throw new Error(label + "包含流水线未勾选的节点。");
+          if (templateRows(step).invalid) throw new Error(label + "与流水线范围或节点策略不匹配，请调整所选模型。");
         }
       }
       const res = await api("/api/subagents/pipelines/template/save", {
         id: existingTpl?.id, name: v.name.trim(), description: v.description.trim(),
         execution_mode: v.execution_mode, default_writing_mode: existingTpl?.default_writing_mode || "serial",
-        node_order: nodeOrder, stages,
+        ...scope, stages,
       });
       subagentsState.researchPipelines.templates = arr(res.templates);
       modal.close();
@@ -5166,7 +5542,7 @@
       toast(res.message);
     });
     form.classList.add("sa-template-editor");
-    const primary = pipelineNodePicker(nodeOrder, { onChange: renderBuilder });
+    const primary = templatePicker(scope);
     const grid = append(el("div", "form-grid"),
       field("模板名称", "name", { value: existingTpl?.name || "", required: true, placeholder: "输入模板名称" }), mode,
       field("模板简介（可选）", "description", { value: existingTpl?.description || "", full: true }),
@@ -5363,8 +5739,11 @@
   }
 
   function providerDialog(client, provider = null) {
-    const data = provider || { protocol: "openai", prices: {} };
+    const protocols = providerProtocols[client];
+    const data = provider || { protocol: protocols[0][0], prices: {} };
     const agy = client === "antigravity";
+    const claude = client === "claude";
+    const aliases = ["haiku", "sonnet", "opus", "fable"];
     const clientName = clientLabels[client] || pageNames[client];
     const modelsEditor = providerModelEditor(data);
     const { form, footer } = modalForm("保存服务商", async (formNode, modal) => {
@@ -5373,6 +5752,14 @@
       ["price_input", "price_cached", "price_output"].forEach((key) => delete payload[key]);
       Object.assign(payload, modelsEditor.values());
       delete payload.default_model_row;
+      if (claude) {
+        payload.model_aliases = {};
+        for (const name of aliases) {
+          const model = payload["alias_" + name].trim();
+          if (model) payload.model_aliases[name] = model;
+          delete payload["alias_" + name];
+        }
+      }
       if (typeof values.aggregate_levels === "string") {
         payload.aggregation_capabilities = {
           image_input: values.aggregate_input === "image",
@@ -5389,16 +5776,29 @@
       toast(clientName + " 服务商已保存。");
       await refresh({ silent: true });
     });
-    const protocols = agy ? [["openai", "OpenAI Chat Completions"], ["gemini", "Gemini 原生 API"]] : [["openai", "OpenAI Responses API"]];
+    const addressHelp = { antigravity: "Gemini 请填写 /v1beta 之前的根地址。OpenAI 可保留 /v1。",
+      claude: "填写 Anthropic 兼容网关根地址，保留服务商要求的路径前缀。无需填写 /v1/messages。",
+      dsh: "OpenAI 接口填写兼容地址，Anthropic 接口填写 /v1/messages 之前的根地址。" };
     const grid = append(el("div", "form-grid"),
       field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }),
       field("协议", "protocol", { value: data.protocol, options: protocols }),
-      field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: agy ? "Gemini 请填写 /v1beta 之前的根地址。OpenAI 可保留 /v1。" : "" }),
-      field("请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置" }),
+      field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : claude ? "https://api.anthropic.com" : "https://example.com/v1", required: true, full: true, help: addressHelp[client] }),
+      claude ? field("认证方式", "auth_type", { value: data.auth_type || "auth_token", full: true,
+        options: [["auth_token", "Bearer Token · ANTHROPIC_AUTH_TOKEN"], ["api_key", "x-api-key · ANTHROPIC_API_KEY"]] }) :
+        field(agy ? "调度思考强度" : "请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置",
+          help: agy ? "仅供调度节点使用。交互式 agy 可在启动时选择，或在会话中用 /effort 调整。" : "" }),
       field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存，留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }),
       modelsEditor.section);
+    if (claude) {
+      const mapping = el("details", "full-width provider-options");
+      mapping.open = !!Object.keys(data.model_aliases || {}).length;
+      append(mapping, el("summary", "", "按模型系列指定 ID（可选）"),
+        append(el("div", "form-grid"), ...aliases.map(name => field(name[0].toUpperCase() + name.slice(1), "alias_" + name,
+          { value: data.model_aliases?.[name], placeholder: "留空使用默认模型" }))));
+      grid.append(mapping);
+    }
     if (agy) {
-      const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "agy CLI 模型菜单中的名称", full: true, help: "未登记的 CLI 别名将使用默认模型。" });
+      const agyField = field("CLI 模型显示名（可选）", "antigravity_model", { value: data.antigravity_model, placeholder: "agy CLI 模型菜单中的名称", full: true, help: "修改默认模型在 agy 菜单中的显示名称，实际请求使用服务商模型 ID。" });
       const protocolInput = $("[name=protocol]", grid);
       const updateAgyModelField = () => {
         agyField.hidden = protocolInput.value !== "gemini";
@@ -5411,7 +5811,8 @@
     if (provider?.has_key) {
         const picker = el("div", "full-width");
         const fetchButton = button("从已保存的服务商获取模型", (_, trigger) => busy(trigger, async () => {
-          if (form.elements.base_url.value.trim() !== provider.base_url || form.elements.api_key.value || form.elements.protocol.value !== provider.protocol) {
+          if (form.elements.base_url.value.trim() !== provider.base_url || form.elements.api_key.value || form.elements.protocol.value !== provider.protocol
+              || (claude && form.elements.auth_type.value !== provider.auth_type)) {
             throw new Error("请先保存新的连接设置，再获取模型列表。");
           }
           const { models } = await api("/api/providers/models", { client, id: provider.id });
@@ -5429,7 +5830,7 @@
         picker.append(fetchButton);
         grid.append(picker);
     }
-    if (!agy) {
+    if (client === "codex") {
       const caps = data.aggregation_capabilities || {};
       append(grid,
         field("Codex 输入类型", "aggregate_input", { value: caps.image_input ? "image" : "text", options: [["text", "仅文本"], ["image", "文本和图片"]] }),
@@ -5437,7 +5838,15 @@
       );
     }
     const priceGrid = append(el("div", "prices-grid"), field("输入", "price_input", { type: "number", value: data.prices?.input, placeholder: "留空用参考价" }), field("缓存输入", "price_cached", { type: "number", value: data.prices?.cached_input, placeholder: "留空用参考价" }), field("输出", "price_output", { type: "number", value: data.prices?.output, placeholder: "留空用参考价" }));
-    append(form, grid, el("h3", "", "默认模型单价（美元 / 百万 Token）"), priceGrid, footer);
+    if (client === "codex") {
+      append(form, grid, el("h3", "", "默认模型单价（美元 / 百万 Token）"), priceGrid, footer);
+    } else {
+      const prices = el("details", "full-width provider-options");
+      prices.open = Object.values(data.prices || {}).some(known);
+      append(prices, el("summary", "", "默认模型单价（美元 / 百万 Token，可选）"), priceGrid);
+      grid.append(prices);
+      append(form, grid, footer);
+    }
     openModal((provider ? "编辑 " : "添加 ") + clientName + " 服务商", "", form);
   }
 
@@ -5451,7 +5860,7 @@
     });
     const confirm = $("button[type=submit]", footer);
     confirm.className = "button delete-confirm";
-    const scopeText = provider.client === "codex" ? "Codex（App 与 CLI 共用列表）" : clientName;
+    const scopeText = siblingSlots[provider.client] ? clientName + "（App 与 CLI 共用列表）" : clientName;
     append(form, kv([["服务商", provider.name], ["地址", provider.base_url], ["默认模型", provider.model]]),
       el("p", "", "将从 " + scopeText + " 移除这项配置及其保存的 API 密钥。历史用量和已有的客户端配置备份会保留。"), footer);
     openModal("删除 " + clientName + " 服务商", "", form);
@@ -5893,6 +6302,11 @@
     "codex-cli-mcp": "Codex CLI MCP 备份",
     "antigravity-credential": "Antigravity 官方账号凭据备份",
     "antigravity-desktop-config": "Antigravity 桌面连接备份",
+    "antigravity-cli-config": "Antigravity CLI 独立配置备份",
+    "antigravity-cli-shim": "agy 终端入口备份",
+    "antigravity-cli-mcp": "Antigravity CLI MCP 备份",
+    "claude-config": "Claude CLI 配置备份",
+    "dsh-config": "DeepSeek Harness 配置与凭据备份",
     "antigravity-mcp": "Antigravity MCP 备份",
     "devin-mcp": "Devin MCP 备份",
   };

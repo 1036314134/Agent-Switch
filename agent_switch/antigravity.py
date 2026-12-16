@@ -19,12 +19,12 @@ from urllib.parse import urlsplit
 
 from . import antigravity_config as desktop_config
 from .aggregation import MODEL_ID, model_list
+from .antigravity_cli import AntigravityCli, clean_environment
+from .app_nodes import find_agy_command
 from .storage import atomic_write, decode_snapshot, find_legacy_antigravity_provider, find_provider
 
 
 CREDENTIAL_TARGET = "gemini:antigravity"
-_THIRD_PARTY_ENV = ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_API_KEY", "CLOUD_CODE_URL")
-_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
 
 def _now():
@@ -163,6 +163,8 @@ class AntigravityManager:
         self.environment = dict(os.environ if environment is None else environment)
         self.home = Path(home or Path.home())
         self.version_reader = version_reader or desktop_config.executable_version
+        self.isolated = home is not None or environment is not None
+        self.cli = AntigravityCli(self, self.isolated)
 
     def _executable(self, surface, explicit=None):
         if explicit:
@@ -174,8 +176,11 @@ class AntigravityManager:
             return str(candidate.resolve())
         local = Path(self.environment.get("LOCALAPPDATA", self.home / "AppData" / "Local"))
         if surface == "cli":
-            candidates = [local / "agy" / "bin" / "agy.exe", self.home / ".local" / "bin" / "agy"]
-            found = shutil.which("agy", path=self.environment.get("PATH", ""))
+            if not self.isolated and (command := find_agy_command()):
+                return command[0]
+            candidates = [local / "agy" / "bin" / "agy.exe", self.home / ".local" / "bin" / "agy.exe",
+                          self.home / ".local" / "bin" / "agy"]
+            found = shutil.which("agy.exe" if os.name == "nt" else "agy", path=self.environment.get("PATH", ""))
         else:
             candidates = [local / "Programs" / "antigravity" / "Antigravity.exe",
                           Path(self.environment.get("ProgramFiles", "C:/Program Files")) / "Antigravity" / "Antigravity.exe"]
@@ -321,15 +326,12 @@ class AntigravityManager:
                     email = session_identity(credential)
             except ValueError as exc:
                 error = str(exc)
-        cli = self._executable("cli")
         state = self.store.read()
         return {"platform": os.name,
                 "credential": {"target": CREDENTIAL_TARGET, "supported": supported,
                                "available": available, "compatible": bool(email), "email": email,
                                "error": error, "reason": "仅识别 gemini:antigravity 的兼容 JSON 登录态；旧版 IDE 登录格式需单独适配。"},
-                "cli": {"installed": bool(cli), "executable": cli, "official_supported": bool(cli),
-                        "provider_supported": bool(cli), "reason": "支持 Google 登录及 Gemini 兼容 API；使用独立目录和进程环境。" if cli else
-                        "尚未找到 agy CLI。官方 Windows 默认位置为 %LOCALAPPDATA%\\agy\\bin\\agy.exe，也可在启动时指定路径。"},
+                "cli": self.cli.status(),
                 "desktop": self._desktop_details(),
                 "accounts": state.get("antigravity_accounts", []), "active": state.get("active", {}).get("antigravity")}
 
@@ -610,99 +612,38 @@ class AntigravityManager:
             return self._launch(mode, account_id, provider_id, executable, surface)
 
     def _launch(self, mode, account_id, provider_id, executable, surface):
-        if not isinstance(mode, str) or mode not in {"official", "provider"} or not isinstance(surface, str) or surface not in {"cli", "desktop"}:
+        if mode not in ("official", "provider") or surface not in ("cli", "desktop"):
             raise ValueError("不支持的 Antigravity 启动模式。")
-        command = self._executable(surface, executable)
-        if not command:
-            raise ValueError("未找到 Antigravity 可执行文件；请安装相应官方客户端或指定其可执行文件路径。")
-        env = self.environment.copy()
-        for key in list(env):
-            if key in _THIRD_PARTY_ENV or key.startswith(desktop_config.GATEWAY_ENV_PREFIX):
-                env.pop(key, None)
-        args = [command]
-        desktop_result = None
-        if surface == "desktop":
-            if mode == "official" and account_id:
-                self._account_switch_inputs(account_id)
-            desktop_result = self.configure_desktop(mode, provider_id, command)
-            if mode == "official" and account_id:
-                self.switch_account(account_id)
-            if mode == "provider":
-                provider, secret = self._desktop_provider(provider_id)
-                url, key, protocol, _ = self._desktop_route(provider, secret)
-                env.update({"AGY_LLM_GATEWAY_URL": url,
-                            "AGY_LLM_GATEWAY_API_KEY": key,
-                            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": protocol,
-                            "AGY_LLM_GATEWAY_MODELS": ",".join(model_list(provider["model"], provider.get("extra_models", [])))})
-        elif mode == "provider":
-            provider = next((row for row in self.store.read().get("providers", []) if row["id"] == provider_id), None)
-            if not provider or provider.get("client") != "antigravity" or provider.get("protocol") != "gemini":
-                raise ValueError("Antigravity CLI 需要属于 Antigravity 的 Gemini 服务商。")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", provider_id or ""):
-                raise ValueError("供应商标识格式无效。")
-            secret = self.store.get_secret("provider:" + provider_id)
-            if not secret or not secret.get("api_key") or not secret.get("proxy_key"):
-                raise ValueError("供应商密钥尚未配置。")
-            effort = provider.get("effort")
-            if effort and effort not in _EFFORTS:
-                raise ValueError("Antigravity 支持的思考强度为 low、medium、high、xhigh、max，且取决于所选模型。")
-            private = self.store.root / "antigravity" / "profiles" / provider_id
-            settings_path = private / "antigravity-cli" / "settings.json"
-            settings = {}
-            if settings_path.exists():
-                try:
-                    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-                except (ValueError, OSError):
-                    raise ValueError("私有 Antigravity 配置无法读取；没有覆盖原文件。") from None
-                if not isinstance(settings, dict):
-                    raise ValueError("私有 Antigravity 配置格式无效。")
-            settings["modelProvider"] = "gemini"
-            if provider.get("antigravity_model"):
-                settings["model"] = str(provider["antigravity_model"])
-            else:
-                settings.pop("model", None)
-            settings_path.parent.mkdir(parents=True, exist_ok=True)
-            temp = settings_path.with_suffix(".tmp")
-            temp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temp, settings_path)
-            args.append("--gemini_dir=" + str(private))
-            if effort:
-                args.extend(["--effort", effort])
-            env["GEMINI_API_KEY"] = secret["proxy_key"]
-            env["GOOGLE_GEMINI_BASE_URL"] = self.proxy_origin + "/proxy/" + provider_id
-        else:
-            if surface == "cli":
-                settings_path = self.home / ".gemini" / "antigravity-cli" / "settings.json"
-                if settings_path.exists():
-                    try:
-                        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-                    except (ValueError, OSError):
-                        raise ValueError("官方 Antigravity CLI 配置无法读取。") from None
-                    if settings.get("modelProvider"):
-                        raise ValueError("官方 CLI 的全局配置仍设置了 modelProvider，请先在客户端恢复官方认证；本软件没有覆盖该配置。")
-            for shared in (self.home / ".gemini/config/config.json", self.home / ".antigravity/settings.json"):
-                _, shared_config = desktop_config.read_config(shared)
-                if desktop_config.gateway_enabled(shared_config):
-                    raise ValueError("桌面 Gateway 配置仍已启用；请先恢复官方连接，再启动官方 CLI，避免共享配置改变请求路由。")
+        if surface == "cli":
             if account_id:
-                self.switch_account(account_id)
-        flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" and surface == "cli" else 0
+                raise ValueError("独立 CLI 使用当前 Google 登录。更换系统登录账号请前往 Antigravity App。")
+            return self.cli.launch(executable, mode=mode, provider_id=provider_id)
+        command = self._executable("desktop", executable)
+        if not command:
+            raise ValueError("未找到 Antigravity 桌面应用，请安装或指定可执行文件路径。")
+        env = clean_environment(self.environment)
+        if mode == "official" and account_id:
+            self._account_switch_inputs(account_id)
+        result = self.configure_desktop(mode, provider_id, command)
+        if mode == "official" and account_id:
+            self.switch_account(account_id)
+        if mode == "provider":
+            provider, secret = self._desktop_provider(provider_id)
+            url, key, protocol, _ = self._desktop_route(provider, secret)
+            env.update({"AGY_LLM_GATEWAY_URL": url, "AGY_LLM_GATEWAY_API_KEY": key,
+                        "AGY_LLM_GATEWAY_WIRE_PROTOCOL": protocol,
+                        "AGY_LLM_GATEWAY_MODELS": ",".join(model_list(provider["model"], provider.get("extra_models", [])))})
         try:
-            process = self.launcher(args, env=env, cwd=str(self.home), creationflags=flags)
+            process = self.launcher([command], env=env, cwd=str(self.home), creationflags=0)
         except OSError:
-            message = "桌面连接配置已保存，但 Antigravity 启动失败；请检查程序路径后重试。" if desktop_result else "Antigravity 启动失败，请检查可执行文件和本机权限。"
-            raise ValueError(message) from None
-        active = {"mode": mode, "surface": surface, "provider_id": provider_id if mode == "provider" else None,
+            raise ValueError("桌面连接配置已保存，但 Antigravity 启动失败；请检查程序路径后重试。") from None
+        active = {"mode": mode, "surface": "desktop", "provider_id": provider_id if mode == "provider" else None,
                   "account_id": account_id if mode == "official" else None}
-        if surface == "desktop" and mode == "provider":
-            active["proxy_enabled"] = desktop_result["proxy_enabled"]
+        message = "已启动 Antigravity 桌面应用，使用官方 Google 连接。"
+        if mode == "provider":
+            active["proxy_enabled"] = result["proxy_enabled"]
+            message = ("已启动 Antigravity 桌面应用，请保持 Agent Switch 运行。发送消息后可查看最近转发诊断。"
+                       if result["proxy_enabled"] else "已启动 Antigravity 桌面应用，客户端将直连所选 API 服务商。")
         self.store.update(lambda state: state.setdefault("active", {}).update({"antigravity": active}))
-        if surface == "desktop":
-            message = "已启动 Antigravity 桌面应用，使用官方 Google 连接。"
-            if mode == "provider":
-                message = ("已启动 Antigravity 桌面应用，请保持 Agent Switch 运行。发送消息后可查看最近转发诊断。"
-                           if desktop_result["proxy_enabled"] else "已启动 Antigravity 桌面应用，客户端将直连所选 API 服务商。")
-        else:
-            message = "已启动客户端。第三方 CLI 使用独立设置目录；实际请求通过本机代理记录。" if mode == "provider" else "已启动官方客户端，登录或令牌续期由客户端完成。"
         return {"pid": process.pid, **active, "executable": command, "restart_required": False,
-                "backup_id": desktop_result["backup_id"] if desktop_result else None, "message": message}
+                "backup_id": result["backup_id"], "message": message}
