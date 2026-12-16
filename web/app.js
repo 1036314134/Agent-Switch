@@ -2552,6 +2552,7 @@
     single_pass: "整稿连贯",
   };
   const saExecutionModes = { autonomous: "自主执行", stage_by_stage: "逐阶段交接" };
+  const saCompletionPolicies = { all: "全部成功", any: "至少一个成功", minimum: "指定成功数量", collect: "收集结果后交主 Agent" };
   const saPipelineStatusMeta = {
     pending: ["等待启动", "neutral"],
     running: ["正在运行", "purple"],
@@ -4276,15 +4277,23 @@
     return arr(research.types).map(type => ({ title: type.name, steps: [newTemplateStep(type, research)] }));
   }
 
+  function parallelLabel(stage) {
+    if (stage.completion_policy === "collect") return "收集结果";
+    if (stage.completion_policy === "minimum" || stage.completion_policy === "any") {
+      return `至少 ${stage.completion_policy === "any" ? 1 : stage.min_success}/${arr(stage.steps).length} 成功`;
+    }
+    return saCompletionPolicies.all;
+  }
+
   function templateFlow(stages, mode) {
     const flow = el("ol", "sa-template-flow");
     stages.forEach((st, idx) => {
-      const handoff = idx < stages.length - 1 && (mode === "stage_by_stage" || st.checkpoint_after);
+      const handoff = idx < stages.length - 1 && (mode === "stage_by_stage" || st.checkpoint_after || st.completion_policy === "collect");
       const label = st.title || arr(st.steps).map(step => step.title).join(" + ");
       const item = append(el("li"), el("span", "", idx + 1), el("strong", "", label));
-      if (st.parallel) item.append(tag("并行", "purple"));
+      if (st.parallel) item.append(tag(st.completion_policy && st.completion_policy !== "all" ? parallelLabel(st) : "并行", "purple"));
       if (handoff) item.append(el("b", "", "⏸"));
-      item.title = [label, st.parallel && "同阶段并行", handoff && "完成后交主 Agent"].filter(Boolean).join(" · ");
+      item.title = [label, st.parallel && "并行 · " + parallelLabel(st), handoff && "完成后交主 Agent"].filter(Boolean).join(" · ");
       flow.append(item);
     });
     return flow;
@@ -5322,13 +5331,14 @@
         if (s.module_id === "section_writer") extra = `（${saWritingModeShortLabels[s.writing_mode || cur.config?.writing_mode || "serial"]}）`;
         if (route) extra += `（节点优先顺序 · ${route}）`;
         return s.module_id === "custom_task" ? s.title + extra : `[${s.module_code || s.module_id}] ${s.title}${extra}`;
-      }).join(st.parallel ? "  ∥  " : "  →  ");
+      });
 
       const rightBtns = el("div", "sa-model-actions");
       rightBtns.append(tag(bLabel, bKind));
+      if (st.parallel) rightBtns.append(tag("并行 · " + parallelLabel(st)));
       if (method && stStatus !== "skipped" && st.steps?.[0]?.permission_mode === "full_access") rightBtns.append(tag("完全访问", "warn"));
       if (stStatus !== "skipped" && idx < cur.stages.length - 1 &&
-          (st.checkpoint_after || (executionMode === "stage_by_stage" && !cur.config?.auto_continue))) {
+          (st.checkpoint_after || st.completion_policy === "collect" || (executionMode === "stage_by_stage" && !cur.config?.auto_continue))) {
         rightBtns.append(tag("完成后交主 Agent", "purple"));
       }
 
@@ -5337,11 +5347,27 @@
         el("strong", "", `阶段 ${idx + 1} · ${st.title}`),
         rightBtns,
       ));
-      if (stStatus !== "skipped") stCard.append(el("div", "sa-pipe-stage-meta", (method ? "节点与模型 · " : "任务 · ") + stepLabels));
-      if (st.summary) stCard.append(el("div", "sa-pipe-stage-meta", `阶段摘要：${st.summary}`));
-      if (arr(st.gate_notes).length) {
-        stCard.append(el("div", "sa-pipe-stage-meta", `检查结果 · ${arr(st.gate_notes).join(" ； ")}`));
+      const results = arr(st.step_results);
+      if (stStatus !== "skipped" && results.length) {
+        const list = el("ol", "sa-step-results");
+        stepLabels.forEach((label, i) => {
+          const result = results[i] || {};
+          const [status, kind] = stBadgeMap[result.status] || stBadgeMap.pending;
+          const pending = stStatus === "running" && result.status === "pending";
+          const retained = stStatus === "failed" && st.saved_steps?.[i];
+          const row = append(el("li"), tag(pending ? "待返回" : status, kind),
+            result.reused ? tag("已复用", "purple") : retained && tag("已保留", "purple"), el("span", "", `${i + 1} · ${label}`));
+          if (result.error_message) row.append(el("div", "danger-text", result.error_message));
+          list.append(row);
+        });
+        stCard.append(list);
+      } else if (stStatus !== "skipped") {
+        stCard.append(el("div", "sa-pipe-stage-meta", (method ? "节点与模型 · " : "任务 · ") + stepLabels.join(st.parallel ? "  ∥  " : "  →  ")));
       }
+      if (st.summary && st.summary !== cur.error_message) stCard.append(el("div", "sa-pipe-stage-meta", "阶段摘要 · " + st.summary));
+      const checks = arr(st.gate_notes).filter(note => !st.summary?.includes(note) &&
+        !results.some(result => result?.error_message && note.includes(result.error_message)));
+      if (checks.length) stCard.append(el("div", "sa-pipe-stage-meta", "检查结果 · " + checks.join(" · ")));
       if (arr(st.artifacts).length) {
         stCard.append(el("div", "sa-iso-path", `产出文件：${arr(st.artifacts).join(" , ")}`));
       }
@@ -5608,7 +5634,6 @@
       if (stage.steps.length > 1) {
         const remove = button("×", () => {
           stage.steps.splice(index, 1);
-          if (stage.steps.length < 2) stage.parallel = false;
           renderBuilder();
         }, "button danger compact");
         remove.setAttribute("aria-label", "移除任务");
@@ -5620,6 +5645,45 @@
         researchSkillPicker(type, step, { policy: rule, expanded: openSkills }));
       if (step.permission_mode === "full_access") wrap.append(notice("完全访问允许在工作区外读写文件和执行命令。", "warning"));
       return wrap;
+    }
+
+    function completionControl(stage) {
+      stage.parallel = stage.steps.length > 1 && (stage.parallel ?? true);
+      if (!stage.parallel) {
+        delete stage.completion_policy;
+        delete stage.min_success;
+        return null;
+      }
+      const readOnly = stage.steps.every(step =>
+        (step.permission_mode || byId.get(step.task_type)?.permission_mode) === "workspace_read" &&
+        !["section_writer", "figure_builder", "typeset_archive", "code_experiment"].includes(step.module_id) &&
+        !(step.module_id === "data_audit" && step.max_repair_rounds > 0));
+      const select = el("select");
+      select.setAttribute("aria-label", "完成条件");
+      for (const [key, label] of Object.entries(saCompletionPolicies)) select.append(new Option(label, key));
+      select.disabled = !readOnly;
+      stage.completion_policy = readOnly ? stage.completion_policy || "all" : "all";
+      select.value = stage.completion_policy;
+      select.addEventListener("change", () => {
+        stage.completion_policy = select.value;
+        renderBuilder();
+      });
+      const row = append(el("div", "sa-completion"), append(el("label"), "完成条件", select),
+        helpButton(readOnly
+          ? "并行任务分别执行，全部结束后再判断。收集结果时，至少要有一项成功，再交主 Agent 决定是否继续。"
+          : "含写入或自动修复的阶段必须全部成功。只有所有任务均为只读时才可调整完成条件。", "完成条件说明"));
+      if (stage.completion_policy === "minimum") {
+        const count = el("select");
+        count.setAttribute("aria-label", "最少成功数");
+        for (let i = 1; i <= stage.steps.length; i++) count.append(new Option(i + " 个", i));
+        stage.min_success = Math.min(stage.steps.length, Math.max(1, stage.min_success || 2));
+        count.value = stage.min_success;
+        count.addEventListener("change", () => { stage.min_success = Number(count.value); });
+        row.append(append(el("label"), "最少成功数", count));
+      } else {
+        delete stage.min_success;
+      }
+      return row;
     }
 
     function renderBuilder() {
@@ -5634,23 +5698,30 @@
         title.addEventListener("input", () => { stage.title = title.value; });
         const header = append(el("div", "sa-builder-stage-head"), tag("阶段 " + (index + 1), "purple"), title);
         const controls = el("div", "sa-builder-controls");
+        const completion = completionControl(stage);
         function check(label, checked, disabled, onChange) {
           const input = Object.assign(el("input"), { type: "checkbox", checked, disabled });
           input.addEventListener("change", () => onChange(input.checked));
           controls.append(append(el("label", "sa-pool-toggle"), input, document.createTextNode(label)));
         }
         if (index < stages.length - 1) {
-          check("完成后交主 Agent", perStage || !!stage.checkpoint_after, perStage, value => { stage.checkpoint_after = value; });
+          const handoff = perStage || stage.completion_policy === "collect";
+          check("完成后交主 Agent", handoff || !!stage.checkpoint_after, handoff, value => { stage.checkpoint_after = value; });
         }
-        if (stage.steps.length > 1) check("同阶段并行", !!stage.parallel, false, value => { stage.parallel = value; });
+        if (stage.steps.length > 1) check("同阶段并行", !!stage.parallel, false, value => {
+          stage.parallel = value;
+          renderBuilder();
+        });
         const actions = el("div", "sa-priority-actions");
+        const reviews = byId.has("review") && stage.steps.every(step => step.task_type === "review");
         const add = button("＋ 同阶段任务", () => {
-          stage.steps.push(newTemplateStep(types[0], research));
+          stage.steps.push(newTemplateStep(reviews ? byId.get("review") : types[0], research));
           stage.parallel = true;
           renderBuilder();
         }, "button subtle compact");
         add.disabled = stage.steps.length >= 6;
         actions.append(add);
+        if (reviews) actions.append(helpButton("每个独立模拟审稿任务生成一份意见。可添加同阶段任务，分别选择模型和审稿要求，再设置最少成功数。", "多份审稿说明"));
         for (const offset of [-1, 1]) {
           const target = index + offset;
           const move = button(offset < 0 ? "↑" : "↓", () => {
@@ -5669,7 +5740,7 @@
         remove.disabled = stages.length <= 1;
         actions.append(remove);
         controls.append(actions);
-        return append(box, header, controls, append(el("div", "sa-builder-steps"), stage.steps.map((step, i) => renderStep(stage, step, i))));
+        return append(box, header, controls, completion, append(el("div", "sa-builder-steps"), stage.steps.map((step, i) => renderStep(stage, step, i))));
       }));
     }
 

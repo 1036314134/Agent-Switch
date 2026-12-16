@@ -295,7 +295,14 @@ def run_gemini_cli_direct(
         else:
             work_cwd = Path(workspace_dir)
 
-        settings_json = json.dumps(build_direct_gemini_settings(), ensure_ascii=False, indent=2)
+        settings = build_direct_gemini_settings()
+        copies = None
+        if skill_check and skill_check.required:
+            # Plan mode checks read_file against the workspace. Include only the disposable
+            # copies, never the user's skill tree or CLI home. The CLI flag splits on commas.
+            copies = (gemini_dot_dir / "required_reading").resolve(strict=True)
+            settings["context"] = {"includeDirectories": [str(copies)]}
+        settings_json = json.dumps(settings, ensure_ascii=False, indent=2)
         (gemini_dot_dir / "settings.json").write_text(settings_json, encoding="utf-8")
         # gemini.js also checks $GEMINI_CLI_HOME/settings.json for advanced.autoConfigureMemory before relaunch.
         (gemini_home / "settings.json").write_text(
@@ -359,6 +366,7 @@ def run_gemini_cli_direct(
             "current_turn_parts": [],
             "pre_tool_text": "",
             "tool_names": {},
+            "skill_reads": {},
             "last_error": "",
             "result_status": None,
             "usage": None,
@@ -396,6 +404,11 @@ def run_gemini_cli_direct(
                 tool_id = str(obj.get("tool_id") or "")
                 if tool_id:
                     state["tool_names"][tool_id] = tool_name
+                    params = obj.get("parameters")
+                    if copies and tool_name == "read_file" and isinstance(params, dict):
+                        file = params.get("file_path") or params.get("path")
+                        if isinstance(file, str) and Path(file).is_relative_to(copies):
+                            state["skill_reads"][tool_id] = Path(file).relative_to(copies).as_posix()
                 if _is_side_effect_tool(tool_name):
                     _mark_side_effect()
                 _emit_action(f"CLI 调用工具：{tool_name}")
@@ -408,6 +421,13 @@ def run_gemini_cli_direct(
                 out_raw = obj.get("output")
                 if not out_raw and isinstance(obj.get("error"), dict):
                     out_raw = obj["error"].get("message")
+                if copies and tool_name == "read_file":
+                    relative = state["skill_reads"].pop(tool_id, None)
+                    # Some Gemini versions return the contents only to the model. A
+                    # successful tool status alone is not evidence of reading the end.
+                    observed = obj.get("status") == "success" and skill_check.observe_read(obj.get("output"))
+                    if observed or (relative and (status == "success" or obj.get("output"))):
+                        out_raw = obj["output"] = "Skill 文件：" + (relative or "已核对回执")
                 out_preview = _clip(_redact_secret(str(out_raw or ""), api_key), 600)
                 detail = f"status={status}" + (f"\n{out_preview}" if out_preview else "")
                 _emit_step("tool_call", f"CLI 工具：{tool_name}", detail)
@@ -452,12 +472,12 @@ def run_gemini_cli_direct(
                         parsed = json.loads(raw_line)
                         if not isinstance(parsed, dict):
                             continue
+                        _handle_event(parsed)
                         if quarantine_dir is not None and len(state["events"]) < MAX_EVENT_LOG_BYTES:
                             safe_event = _redact_event(parsed, api_key)
                             safe_line = json.dumps(safe_event, ensure_ascii=False).encode("utf-8", errors="replace") + b"\n"
                             if len(safe_line) <= MAX_EVENT_LOG_BYTES - len(state["events"]):
                                 state["events"].extend(safe_line)
-                        _handle_event(parsed)
                     except (ValueError, OverflowError, RecursionError):
                         continue
             except (OSError, ValueError):

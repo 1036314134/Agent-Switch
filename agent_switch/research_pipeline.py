@@ -192,6 +192,20 @@ class PipelineCancelled(RuntimeError):
     pass
 
 
+class ChildFailure(RuntimeError):
+    def __init__(self, message, run_id):
+        super().__init__(message)
+        self.run_id = run_id
+
+
+class BatchFailure(RuntimeError):
+    """Only local run IDs are persisted. The actual replies stay in the child run store."""
+
+    def __init__(self, errors, results, checkpoint):
+        super().__init__("；".join(str(exc) for exc in errors))
+        self.checkpoint = {**checkpoint, "completed": {str(i): r["id"] for i, r in enumerate(results) if r}}
+
+
 def _clip(text: str | None, limit: int = 300) -> str:
     if not isinstance(text, str):
         return ""
@@ -429,6 +443,26 @@ def _normalize_step(raw: dict, idx: int, default_writing_mode: str, types=None, 
     }
 
 
+def _completion_options(stage, steps, parallel):
+    policy = stage.get("completion_policy", "all")
+    if policy not in ("all", "any", "minimum", "collect"):
+        raise ValueError("并行完成条件仅支持 all、any、minimum 或 collect。")
+    if policy != "all" and (not parallel or any(
+        s["permission_mode"] != "workspace_read"
+        or s["module_id"] in ("code_experiment", "section_writer", "figure_builder", "typeset_archive")
+        or (s["module_id"] == "data_audit" and s["max_repair_rounds"])
+        for s in steps
+    )):
+        raise ValueError("仅全部为只读任务的并行阶段可以放宽完成条件。")
+    options = {"completion_policy": policy} if parallel else {}
+    if policy == "minimum":
+        minimum = stage.get("min_success")
+        if type(minimum) is not int or not 1 <= minimum <= len(steps):
+            raise ValueError(f"最低成功数 min_success 必须为 1 至 {len(steps)} 的整数。")
+        options["min_success"] = minimum
+    return options
+
+
 def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "serial", *, workflow=None,
                               types=None, template_policy=None) -> list[dict]:
     if not isinstance(raw_stages, list) or not raw_stages:
@@ -471,11 +505,13 @@ def normalize_pipeline_stages(raw_stages: list, default_writing_mode: str = "ser
         stage_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(st.get("stage_id") or f"stage_{idx + 1}").strip())[:48] or f"stage_{idx + 1}"
         default_title = " + ".join(s["title"] for s in steps[:2]) + (" 等" if len(steps) > 2 else "")
         title = _clip(str(st.get("title") or default_title).strip() or default_title, 120)
+        parallel = bool(st.get("parallel", len(steps) > 1)) and len(steps) > 1
         out.append({
             "stage_id": stage_id,
             "index": idx,
             "title": title,
-            "parallel": bool(st.get("parallel", len(steps) > 1)) and len(steps) > 1,
+            "parallel": parallel,
+            **_completion_options(st, steps, parallel),
             "checkpoint_after": bool(st.get("checkpoint_after", False)),
             "steps": steps,
         })
@@ -1179,13 +1215,15 @@ class ResearchPipelineManager:
         worker.start()
         return pipe_obj
 
-    def _validate_pending_stages(self, pipe, start_idx):
+    def _validate_pending_stages(self, pipe, start_idx, *, reuse=()):
         """Recheck live policies and command permissions before a handoff or automatic transition."""
         config, stages = pipe["config"], pipe["stages"]
         enabled_pool = [n for n in self.subagents.list_pool() if n["enabled"]]
         order = config.get("node_order") or []
         defaults = _node_defaults(enabled_pool)
         pending = [stages[start_idx]] if config.get("start_mode") == "existing" else stages[start_idx:]
+        if reuse:
+            pending[0] = {**pending[0], "steps": [s for i, s in enumerate(pending[0]["steps"]) if i not in reuse]}
         for stage in pending:
             for step in stage["steps"]:
                 if step.get("inherit_plan_order"):
@@ -1206,6 +1244,7 @@ class ResearchPipelineManager:
         pipeline_id: str,
         *,
         from_stage: int | None = None,
+        retry_failed: bool = False,
         steering_note: str = "",
         writing_mode: str | None = None,
         client_source: str | None = None,
@@ -1226,6 +1265,8 @@ class ResearchPipelineManager:
         config = dict(pipe["config"] or {})
         config["execution_mode"] = execution_mode(config, stored=True)
         is_method = config.get("workflow") == method_paper.ID
+        if not isinstance(retry_failed, bool) or (retry_failed and (from_stage is not None or is_method)):
+            raise ValueError("retry_failed 只能用于单独补跑并行阶段的缺失任务，不能与 from_stage 同用。")
         if is_method:
             if pipe["status"] not in ("awaiting_agent", "failed", "cancelled"):
                 raise ValueError("方法论文仅可继续待派发或中断的任务。")
@@ -1266,7 +1307,23 @@ class ResearchPipelineManager:
             if not (0 <= start_idx < len(stages)):
                 raise ValueError(f"起始阶段编号需在 0 至 {len(stages) - 1} 之间。")
 
-        self._validate_pending_stages(pipe, start_idx)
+        # A duplicate resume after a successful retry must not replay the last
+        # parallel stage or a downstream write that has already finished.
+        if (from_stage is None and pipe["status"] in ("completed", "completed_with_warnings")
+                and any(stage.get("parallel") for stage in stages)):
+            if not any(r["status"] == "failed" for r in stages[start_idx].get("step_results", [])):
+                raise ValueError("流水线已结束，末阶段没有可补跑的失败任务。需要整段重跑时请指定 from_stage。")
+            retry_failed = True
+        if retry_failed:
+            if pipe["status"] in research_tasks.HANDOFF:
+                start_idx -= 1
+            if (start_idx < 0 or pipe["status"] not in (*research_tasks.HANDOFF, "failed", "completed_with_warnings")
+                    or not (stages[start_idx].get("child_batches")
+                            or any(r["status"] == "failed" for r in stages[start_idx].get("step_results", [])))):
+                raise ValueError("当前阶段没有可单独补跑的失败任务。")
+            if config.get("task_id") and research_tasks.remaining(self.research.get(config["task_id"])) <= 0:
+                raise ValueError("已到截止时间，不能补跑。")
+        recover = from_stage is None and (pipe["status"] == "failed" or retry_failed)
         note = str(steering_note or "").strip()
         if note:
             notes = list(config.get("steering_notes") or [])
@@ -1285,7 +1342,23 @@ class ResearchPipelineManager:
         artifacts = dict(pipe.get("artifacts") or {})
         # A rerun must not feed its old review or experiment results into earlier stages.
         if not is_method:
-            self._reset_linear_stages(stages, artifacts, start_idx)
+            self._reset_linear_stages(stages, artifacts, start_idx, recover=recover)
+        reuse = set()
+        if recover and not is_method:
+            stage = stages[start_idx]
+            for key, batch in stage.get("child_batches", {}).items():
+                if self._step_signature(pipe, start_idx, int(key), batch.get("anchor_path")) != batch["signature"]:
+                    raise ValueError("分章或双盲审稿的输入已经改变，请核对后用 from_stage 明确重跑整个阶段。")
+            for i, saved in enumerate(stage.get("step_results", [])):
+                checkpoint = stage.get("saved_steps", {}).get(str(i))
+                if not checkpoint:
+                    continue
+                if checkpoint["signature"] != self._step_signature(pipe, start_idx, i, saved.get("artifact_path")):
+                    raise ValueError(f"「{stage['steps'][i]['title']}」的主稿、要求或结果已改变，"
+                                     "请核对文件后用 from_stage 明确重跑整个阶段。")
+                saved["reused"] = True
+                reuse.add(i)
+        self._validate_pending_stages(pipe, start_idx, reuse=reuse)
 
         cancel_ev = threading.Event()
         done_ev = threading.Event()
@@ -1320,7 +1393,7 @@ class ResearchPipelineManager:
         return self.get_pipeline(pid)
 
     @staticmethod
-    def _reset_linear_stages(stages, artifacts, start_idx):
+    def _reset_linear_stages(stages, artifacts, start_idx, *, recover=False):
         if start_idx and "outputs_after" in stages[start_idx - 1]:
             artifacts["stage_outputs"] = dict(stages[start_idx - 1]["outputs_after"])
             artifacts["last_code_node_id"] = stages[start_idx - 1].get("code_node_after")
@@ -1332,6 +1405,10 @@ class ResearchPipelineManager:
         if any(step["module_id"] == "typeset_archive" for st in stages[start_idx:] for step in st["steps"]):
             artifacts.pop("versioned_manuscript_path", None)
         for idx in range(start_idx, len(stages)):
+            if not recover or idx != start_idx:
+                stages[idx].pop("step_results", None)
+                stages[idx].pop("saved_steps", None)
+                stages[idx].pop("child_batches", None)
             if stages[idx].get("started_at"):
                 stages[idx]["attempt"] = stages[idx].get("attempt", 1) + 1
             stages[idx].pop("outputs_after", None)
@@ -1544,7 +1621,8 @@ class ResearchPipelineManager:
                     if res["status"] == "cancelled":
                         raise PipelineCancelled()
                     if res["status"] == "failed":
-                        raise RuntimeError(f"子任务「{title}」在节点 {res.get('provider_name')} 执行失败：{res.get('error_message') or '未知错误'}")
+                        raise ChildFailure(f"子任务「{title}」在节点 {res.get('provider_name')} 执行失败："
+                                           f"{res.get('error_message') or '未知错误'}", rid)
                     return self.subagents.get_run(rid, include_steps=False)
             self.subagents.cancel(rid)
             raise RuntimeError(f"子任务「{title}」等待超时。")
@@ -1575,6 +1653,8 @@ class ResearchPipelineManager:
         node_models: dict[str, str] | None = None,
         node_choices: list[dict] | None = None,
         timeout_seconds: int = 900,
+        checkpoint: dict | None = None,
+        max_workers: int = 4,
     ) -> list[dict]:
         if not specs:
             return []
@@ -1582,27 +1662,32 @@ class ResearchPipelineManager:
                            task_type=task_type, custom_instructions=custom_instructions, skill_bindings=skill_bindings,
                            node_models=node_models,
                            **({"node_choices": node_choices} if node_choices else {}))
-        if len(specs) == 1:
-            return [dispatch(node_order=node_order, **specs[0])]
+        checkpoint = checkpoint or {}
         results: list[dict | None] = [None] * len(specs)
-        errors: list[BaseException] = []
-        with ThreadPoolExecutor(max_workers=min(4, len(specs)), thread_name_prefix="pipe-par") as pool:
+        for index, rid in checkpoint.get("completed", {}).items():
+            run = self.subagents.get_run(rid, include_steps=False)
+            if run["status"] != "completed" or not run.get("result_text"):
+                raise ValueError("已完成的子任务记录缺失，请核对后用 from_stage 重跑。")
+            results[int(index)] = run
+        errors: list[Exception] = []
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(specs)), thread_name_prefix="pipe-par") as pool:
             fut_map = {
                 pool.submit(dispatch, node_order=node_order, parallel_index=idx, **sp): idx
-                for idx, sp in enumerate(specs)
+                for idx, sp in enumerate(specs) if results[idx] is None
             }
             for fut in as_completed(fut_map):
                 idx = fut_map[fut]
                 try:
-                    results[idx] = fut.result()
-                except BaseException as exc:
+                    run = fut.result()
+                    if not (run.get("result_text") or "").strip():
+                        raise ChildFailure(f"「{specs[idx]['title']}」未返回任务结果。", run["id"])
+                    results[idx] = run
+                except Exception as exc:
                     errors.append(exc)
-                    cancel_ev.set()
+        if cancel_ev.is_set() or self._closing or any(isinstance(e, PipelineCancelled) for e in errors):
+            raise PipelineCancelled()
         if errors:
-            first = errors[0]
-            if isinstance(first, PipelineCancelled):
-                raise first
-            raise RuntimeError(str(first))
+            raise BatchFailure(errors, results, checkpoint)
         return [r for r in results if r is not None]
 
     # --- Local Deterministic Quality Gates ---
@@ -1806,6 +1891,9 @@ class ResearchPipelineManager:
         if notes:
             latest_notes = "\n".join(f"- [{n.get('at', '')}] {n.get('note', '')}" for n in notes[-3:])
             parts.append(f"【用户最新指导修正意见（最高优先级）】\n{latest_notes}")
+        missing = [r["title"] for r in (previous or {}).get("step_results", []) if r["status"] == "failed"]
+        if missing:
+            parts.append("【上一阶段未完成的任务】\n" + "、".join(missing) + "。仅依据实际交付的结果工作。")
         stage_outs = artifacts.get("stage_outputs") or {}
         custom_paths = [path for key, path in stage_outs.items() if key.startswith("custom_task") and path]
         if custom_paths:
@@ -1868,7 +1956,8 @@ class ResearchPipelineManager:
         if choices:
             routing["node_choices"] = choices
         dispatch = partial(self._spawn_and_wait_one, pid, cancel_ev, **routing)
-        dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, **routing)
+        batch = {"position": step_index, **stage.get("child_batches", {}).get(str(step_index), {})}
+        dispatch_parallel = partial(self._spawn_and_wait_parallel, pid, cancel_ev, **routing, checkpoint=batch)
         ws_dir = Path(pipe["workspace_dir"])
         code_ws_dir = Path(pipe["code_workspace_dir"]) if pipe.get("code_workspace_dir") else ws_dir
         pipeline_dir = Path(cfg["pipeline_dir"])
@@ -1884,7 +1973,7 @@ class ResearchPipelineManager:
             pipeline_dir.mkdir(parents=True, exist_ok=True)
         timeout_sec = int(cfg.get("step_timeout_seconds") or 900)
         client_source = pipe.get("client_source") or "ui"
-        previous = pipe["stages"][stage_idx - 1] if mod_id == "custom_task" and stage_idx else None
+        previous = pipe["stages"][stage_idx - 1] if stage_idx else None
         shared_ctx = self._build_shared_context(pipe, artifacts, previous=previous)
         artifact_path = pipeline_dir / meta["artifact_file"]
         step_runs: list[str] = []
@@ -1985,23 +2074,29 @@ class ResearchPipelineManager:
                     f"你是论文首席方法主笔（M5 · 骨架先行阶段）。请先撰写核心骨架章节 **{anchor_sec['title']}**（{anchor_sec['guidance']}），锁定全篇统一的数学符号、模块名与形式化表达。\n"
                     f"请将本章正文写入 `{anchor_file}`，并在最终回复中输出本章内容。\n\n" + shared_ctx
                 )
-                r0 = dispatch(
-                    title=f"[M5 骨架] {anchor_sec['label']}",
-                    role="Writer",
-                    prompt=anchor_prompt,
-                    task_category="writing",
-                    permission_mode=step["permission_mode"],
-                    workspace_dir=str(ws_dir),
-                    preferred_protocol=step["preferred_protocol"],
-                    exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
-                    timeout_seconds=timeout_sec,
-                    parent_id=parent_anchor_id,
-                    client_source=client_source,
-                )
-                step_runs.append(r0["id"])
-                anchor_text = _read_text_safe(anchor_file, max_chars=120000) or (r0.get("result_text") or "").strip()
+                if batch.get("anchor_path"):
+                    anchor_text = _read_text_safe(batch["anchor_path"], max_chars=120000)
+                    step_runs.append(batch["anchor_id"])
+                else:
+                    r0 = dispatch(
+                        title=f"[M5 骨架] {anchor_sec['label']}",
+                        role="Writer",
+                        prompt=anchor_prompt,
+                        task_category="writing",
+                        permission_mode=step["permission_mode"],
+                        workspace_dir=str(ws_dir),
+                        preferred_protocol=step["preferred_protocol"],
+                        exclude_domains=meta["auto_exclude_domains"],
+                        skills=meta["recommended_skills"],
+                        timeout_seconds=timeout_sec,
+                        parent_id=parent_anchor_id,
+                        client_source=client_source,
+                    )
+                    step_runs.append(r0["id"])
+                    anchor_text = _read_text_safe(anchor_file, max_chars=120000) or (r0.get("result_text") or "").strip()
                 _write_pipeline_file(anchor_file, anchor_text, boundary=ws_dir)
+                batch.update(anchor_id=step_runs[0], anchor_path=str(anchor_file),
+                             signature=self._step_signature(pipe, stage_idx, step_index, str(anchor_file)))
                 written_map[anchor_sec["key"]] = anchor_text
 
                 middle_secs = sections[1:-1] if len(sections) > 2 else sections[1:]
@@ -2265,6 +2360,8 @@ class ResearchPipelineManager:
                 )
                 step_runs.append(ra["id"])
                 combined_md = ra.get("result_text") or ""
+                if not combined_md.strip():
+                    raise ChildFailure("未返回审稿报告。", ra["id"])
                 review_runs = [ra]
             else:
                 self._save_pipeline_state(pid, current_action="M7 跨模型双盲审稿（数理挑刺官 + 顶会叙事审稿官）…")
@@ -2279,69 +2376,19 @@ class ResearchPipelineManager:
                 # Check how many compliant enabled nodes exist; if >=2 run concurrently, else run sequentially
                 compliant_count = sum(1 for n in self.subagents.list_pool() if n["enabled"]
                                       and (not order or n["node_id"] in order) and n.get("domain") != "agentrouter.org")
-                if compliant_count >= 2:
-                    runs_ab = dispatch_parallel(
-                        [
-                            {
-                                "title": "[M7 盲审 A] 数理逻辑与实验挑刺官",
-                                "role": "Defender",
-                                "prompt": prompt_defender,
-                                "task_category": "research",
-                                "permission_mode": "workspace_read",
-                                "workspace_dir": str(ws_dir),
-                                "preferred_protocol": "openai",
-                                "exclude_domains": meta["auto_exclude_domains"],
-                                "skills": meta["recommended_skills"],
-                                "parent_id": parent_anchor_id,
-                                "client_source": client_source,
-                            },
-                            {
-                                "title": "[M7 盲审 B] 顶会叙事与规范审稿官",
-                                "role": "Reviewer",
-                                "prompt": prompt_narrative,
-                                "task_category": "research",
-                                "permission_mode": "workspace_read",
-                                "workspace_dir": str(ws_dir),
-                                "preferred_protocol": "gemini",
-                                "exclude_domains": meta["auto_exclude_domains"],
-                                "skills": meta["recommended_skills"],
-                                "parent_id": parent_anchor_id,
-                                "client_source": client_source,
-                            },
-                        ],
-                        timeout_seconds=timeout_sec,
-                    )
-                    ra, rb = runs_ab[0], runs_ab[1]
-                else:
-                    ra = dispatch(
-                        title="[M7 盲审 A] 数理逻辑与实验挑刺官",
-                        role="Defender",
-                        prompt=prompt_defender,
-                        task_category="research",
-                        permission_mode="workspace_read",
-                        workspace_dir=str(ws_dir),
-                        preferred_protocol="openai",
-                        exclude_domains=meta["auto_exclude_domains"],
-                        skills=meta["recommended_skills"],
-                        timeout_seconds=timeout_sec,
-                        parent_id=parent_anchor_id,
-                        client_source=client_source,
-                    )
-                    rb = dispatch(
-                        title="[M7 盲审 B] 顶会叙事与规范审稿官",
-                        role="Reviewer",
-                        prompt=prompt_narrative,
-                        task_category="research",
-                        permission_mode="workspace_read",
-                        workspace_dir=str(ws_dir),
-                        preferred_protocol="gemini",
-                        prefer_exclude_nodes=[ra["node_id"]],
-                        exclude_domains=meta["auto_exclude_domains"],
-                        skills=meta["recommended_skills"],
-                        timeout_seconds=timeout_sec,
-                        parent_id=parent_anchor_id,
-                        client_source=client_source,
-                    )
+                common = {
+                    "task_category": "research", "permission_mode": "workspace_read",
+                    "workspace_dir": str(ws_dir), "exclude_domains": meta["auto_exclude_domains"],
+                    "skills": meta["recommended_skills"], "parent_id": parent_anchor_id,
+                    "client_source": client_source,
+                }
+                batch["signature"] = self._step_signature(pipe, stage_idx, step_index)
+                ra, rb = dispatch_parallel([
+                    {**common, "title": "[M7 盲审 A] 数理逻辑与实验挑刺官", "role": "Defender",
+                     "prompt": prompt_defender, "preferred_protocol": "openai"},
+                    {**common, "title": "[M7 盲审 B] 顶会叙事与规范审稿官", "role": "Reviewer",
+                     "prompt": prompt_narrative, "preferred_protocol": "gemini"},
+                ], timeout_seconds=timeout_sec, max_workers=2 if compliant_count >= 2 else 1)
                 step_runs.extend([ra["id"], rb["id"]])
                 combined_md = (
                     f"# 跨模型双盲审稿汇总报告\n\n"
@@ -2419,6 +2466,8 @@ class ResearchPipelineManager:
                 )
                 step_runs.append(ra["id"])
                 audit_md = ra.get("result_text") or ""
+                if not audit_md.strip():
+                    raise ChildFailure("未返回审计报告。", ra["id"])
                 _write_pipeline_file(artifact_path, audit_md, boundary=ws_dir)
                 verdict_obj = _validated_verdict(audit_md, "AUDIT_VERDICT_JSON", ("pass", "fail"))
                 if verdict_obj is None:
@@ -2589,7 +2638,10 @@ class ResearchPipelineManager:
         )
         step_runs.append(r["id"])
         if mod_id != "code_experiment" or not artifact_path.is_file() or not artifact_path.stat().st_size:
-            _write_pipeline_file(artifact_path, (r.get("result_text") or "").strip(), boundary=ws_dir)
+            text = (r.get("result_text") or "").strip()
+            if not text and mod_id != "code_experiment":
+                raise ChildFailure(f"「{title}」未返回任务结果。", r["id"])
+            _write_pipeline_file(artifact_path, text, boundary=ws_dir)
         output_key = f"custom_task_{stage_idx + 1}_{step_index + 1}" if mod_id == "custom_task" and repeated else mod_id
         artifacts["stage_outputs"][output_key] = str(artifact_path)
         if mod_id == "code_experiment":
@@ -3043,6 +3095,122 @@ class ResearchPipelineManager:
             except Exception:
                 pass
 
+    def _step_signature(self, pipe, idx, position, artifact=None):
+        """Check a same-run checkpoint against the manuscript, dependencies and effective instructions."""
+        cfg = pipe["config"]
+        step = pipe["stages"][idx]["steps"][position]
+        key = step["task_type"]
+        policy = self.research.policy(key)
+        task = self.research.get(cfg["task_id"]) if cfg.get("task_id") else {}
+        project = task.get("project", {})
+        # A routing change for the missing worker does not invalidate an already delivered report.
+        instructions = step["custom_instructions"]
+        if not pipe.get("template_id"):
+            instructions = policy.get("instructions") or instructions
+        signature = [
+            pipe["topic"], key, step["title"], step["module_id"], step["permission_mode"],
+            step["writing_mode"], step["review_mode"], self.research.purpose(key), instructions,
+            self.research.skills(key), step.get("skill_bindings", policy.get("skill_bindings")),
+            self.research.data["preferences"],
+            project.get("conventions"), project.get("experiment_protocol"), task.get("resources"), task.get("focus"),
+        ]
+        paths = [project.get("manuscript_filename"), cfg["manuscript_filename"]]
+        if idx:
+            paths.extend(pipe["stages"][idx - 1].get("outputs_after", {}).values())
+        root = Path(pipe["workspace_dir"])
+
+        def fingerprint(name):
+            path = root / name
+            if not path.is_relative_to(root) or ".." in path.parts:
+                raise ValueError("步骤校验文件超出工作区范围。")
+            _reject_linked_ancestors(path, stop=root)
+            checksum = None
+            if path.is_file():
+                with path.open("rb") as stream:
+                    checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            return [str(path), checksum]
+
+        signature.extend(fingerprint(p) for p in dict.fromkeys(filter(None, paths)))
+        return {"inputs": hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest(),
+                "report": fingerprint(artifact) if artifact else None}
+
+    def _run_parallel_stage(self, pipe, idx, artifacts, cancel_ev):
+        """Independent siblings see only the previous stage, never a partial result from this one."""
+        stage = pipe["stages"][idx]
+        steps = stage["steps"]
+        policy = stage.get("completion_policy", "all")
+        minimum = len(steps) if policy == "all" else stage.get("min_success", 1)
+        saved = stage.setdefault("saved_steps", {})
+        previous = stage.get("step_results", [])
+        results = stage["step_results"] = [
+            previous[i] if str(i) in saved else {"title": s["title"], "status": "pending"}
+            for i, s in enumerate(steps)
+        ]
+        base = {**artifacts, "stage_outputs": dict(artifacts["stage_outputs"])}
+
+        def execute(i):
+            local = {**base, "stage_outputs": dict(base["stage_outputs"])}
+            read_only = steps[i]["permission_mode"] == "workspace_read"
+            before = self._step_signature(pipe, idx, i)["inputs"] if read_only else None
+            result = self._execute_step(pipe, idx, i, local, cancel_ev, None)
+            changes = {k: v for k, v in local.items() if k != "stage_outputs" and v != base.get(k)}
+            outputs = {k: v for k, v in local["stage_outputs"].items() if v != base["stage_outputs"].get(k)}
+            # Failure to fingerprint a completed write must never cause it to be replayed as a failed step.
+            try:
+                signature = self._step_signature(pipe, idx, i, result.get("artifact_path"))
+            except (OSError, ValueError, KeyError):
+                signature = None
+            if read_only and (not signature or signature["inputs"] != before):
+                raise RuntimeError("任务执行期间主稿、前序结果或要求已改变，请重新核对。")
+            return result, {"signature": signature, "outputs": outputs, "changes": changes}
+
+        def record():
+            # Merge in declared order even when workers finish in a different order.
+            for i in range(len(steps)):
+                checkpoint = saved.get(str(i))
+                if checkpoint:
+                    artifacts["stage_outputs"].update(checkpoint["outputs"])
+                    artifacts.update(checkpoint["changes"])
+            stage["run_ids"] = [rid for item in results for rid in item.get("run_ids", [])]
+            stage["artifacts"] = [r["artifact_path"] for r in results if r.get("artifact_path")]
+            stage["gate_notes"] = [note for item in results for note in item.get("gate_notes", [])]
+            self._save_pipeline_state(pipe["id"], stages_json=pipe["stages"], artifacts_json=artifacts)
+
+        if saved:
+            record()
+        with ThreadPoolExecutor(max_workers=min(4, len(steps)), thread_name_prefix="stage-par") as ex:
+            futures = {ex.submit(execute, i): i for i in range(len(steps)) if str(i) not in saved}
+            for future in as_completed(futures):
+                i = futures[future]
+                item = results[i]
+                try:
+                    result, saved[str(i)] = future.result()
+                    stage.get("child_batches", {}).pop(str(i), None)
+                    item.update(result, status="completed_with_warnings" if result.get("warnings") else "completed")
+                except PipelineCancelled:
+                    item.update(status="cancelled")
+                except Exception as exc:
+                    reason = _clip(str(exc) or type(exc).__name__, 400)
+                    item.update(status="failed", error_message=reason,
+                                gate_notes=[f"「{item['title']}」未完成：{reason}"])
+                    if isinstance(exc, ChildFailure):
+                        item["run_ids"] = [exc.run_id]
+                    if isinstance(exc, BatchFailure):
+                        stage.setdefault("child_batches", {})[str(i)] = exc.checkpoint
+                        item["run_ids"] = list(exc.checkpoint["completed"].values())
+                record()
+        if cancel_ev.is_set() or self._closing or any(r["status"] == "cancelled" for r in results):
+            raise PipelineCancelled()
+        failed = [r for r in results if r["status"] == "failed"]
+        count = len(saved)
+        if count < minimum:
+            reasons = "；".join(r["gate_notes"][0] for r in failed)
+            raise RuntimeError(f"并行任务成功 {count}/{len(steps)}，至少需要 {minimum} 项。{reasons}")
+        if failed:
+            stage["gate_notes"].insert(0, f"并行任务成功 {count}/{len(steps)}，至少需要 {minimum} 项，缺少"
+                                      + "、".join(f"「{r['title']}」" for r in failed))
+        return results
+
     def _run_pipeline_worker(
         self,
         pipeline_id: str,
@@ -3086,31 +3254,13 @@ class ResearchPipelineManager:
                 stage_warn = False
 
                 if stage.get("parallel") and len(steps) > 1:
-                    with ThreadPoolExecutor(max_workers=min(4, len(steps)), thread_name_prefix="stage-par") as ex:
-                        futs = {
-                            ex.submit(self._execute_step, pipe, idx, s_i, artifacts, cancel_ev, None): s_i
-                            for s_i in range(len(steps))
-                        }
-                        ordered_res: list[dict | None] = [None] * len(steps)
-                        errs: list[BaseException] = []
-                        for fut in as_completed(futs):
-                            s_i = futs[fut]
-                            try:
-                                ordered_res[s_i] = fut.result()
-                            except BaseException as exc:
-                                errs.append(exc)
-                                cancel_ev.set()
-                        if errs:
-                            raise errs[0]
-                    for res in ordered_res:
-                        if not res:
-                            continue
-                        stage_run_ids.extend(res["run_ids"])
-                        if res.get("artifact_path"):
-                            stage_artifacts.append(res["artifact_path"])
-                        stage_gates.extend(res.get("gate_notes") or [])
-                        stage_summaries.append(res["summary"])
-                        stage_warn = stage_warn or bool(res.get("warnings"))
+                    results = self._run_parallel_stage(pipe, idx, artifacts, cancel_ev)
+                    stage_run_ids, stage_artifacts = stage["run_ids"], stage["artifacts"]
+                    stage_gates = stage["gate_notes"]
+                    if any(r["status"] == "failed" for r in results):
+                        stage_summaries.append(stage_gates[0])
+                    stage_summaries.extend(r["summary"] for r in results if r.get("summary"))
+                    stage_warn = any(r["status"] != "completed" for r in results)
                 else:
                     for s_i in range(len(steps)):
                         res = self._execute_step(pipe, idx, s_i, artifacts, cancel_ev, None)
@@ -3123,6 +3273,8 @@ class ResearchPipelineManager:
 
                 any_warnings = any_warnings or stage_warn
                 stage["status"] = "completed_with_warnings" if stage_warn else "completed"
+                if not stage.get("parallel"):
+                    stage.pop("child_batches", None)
                 stage["finished_at"] = utc_now()
                 stage["run_ids"] = stage_run_ids
                 stage["artifacts"] = stage_artifacts
@@ -3149,7 +3301,8 @@ class ResearchPipelineManager:
                 )
 
                 # Old unbound records keep their stored status. New handoffs belong to the lead.
-                if idx + 1 < len(stages) and (stage.get("checkpoint_after") or self._requires_handoff(pipe["config"])):
+                if idx + 1 < len(stages) and (stage.get("checkpoint_after") or stage.get("completion_policy") == "collect"
+                                             or self._requires_handoff(pipe["config"])):
                     managed = pipe["config"].get("task_id")
                     if managed:
                         artifacts["handoff_id"] = uuid.uuid4().hex
@@ -3203,6 +3356,10 @@ class ResearchPipelineManager:
             stages_now = pipe_now["stages"]
             idx_now = pipe_now["current_stage_idx"]
             if 0 <= idx_now < len(stages_now) and stages_now[idx_now].get("status") == "running":
+                if isinstance(exc, BatchFailure):
+                    key = str(exc.checkpoint["position"])
+                    stages_now[idx_now].setdefault("child_batches", {})[key] = exc.checkpoint
+                    stages_now[idx_now]["run_ids"] = list(exc.checkpoint["completed"].values())
                 stages_now[idx_now]["status"] = "failed"
                 stages_now[idx_now]["finished_at"] = utc_now()
                 stages_now[idx_now]["summary"] = err

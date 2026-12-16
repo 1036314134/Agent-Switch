@@ -41,6 +41,8 @@ if "【必读 Skill】" in prompt:
     record["files"] = [str(f) for f in files]
     if "skip-last" in prompt:
         receipts.pop()
+    if "skip-cli-only" in prompt and client == "cli":
+        receipts.clear()
     answer += "\n" + " ".join(receipts)
 Path(__file__).with_name(client + ".json").write_text(json.dumps(record), encoding="utf-8")
 if client == "antigravity":
@@ -208,6 +210,17 @@ class PipelineSkillTests(unittest.TestCase):
         binding["required"] = False
         self.dispatch(self.nodes[:1], stages=[step])
         self.assertNotIn("missing.md", self.capture("cli")["prompt"])
+
+    def test_only_unread_readonly_task_can_try_another_allowed_node(self):
+        skill = self.install("paper-workflow")
+        step = {"task_type": "writing", "skill_bindings": [{"name": skill.name, "required": True}],
+                "custom_instructions": "skip-cli-only"}
+        self.dispatch(self.nodes, stages=[step], status="failed")
+        self.assertFalse((self.root / "gemini.json").exists())
+        step["task_type"] = "review"
+        result = self.dispatch(self.nodes, stages=[step])
+        self.assertEqual(len(result["child_run_ids"]), 1)
+        self.assertNotEqual(self.capture("gemini")["files"], self.capture("cli")["files"])
 
     def test_receipts_are_attempt_specific_and_empty_answers_fail(self):
         src = self.install("tool")

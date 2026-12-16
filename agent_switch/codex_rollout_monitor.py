@@ -52,7 +52,8 @@ def _normalize(text: str) -> str:
 class CodexRolloutMonitor:
     """Read only the matching primary session. Progress contains labels, never transcript text."""
 
-    def __init__(self, codex_home: Path, initial_prompt: str):
+    def __init__(self, codex_home: Path, initial_prompt: str, *, skill_check=None):
+        self._skill_check = skill_check
         self._home = Path(codex_home).resolve()
         self._sessions = self._home / "sessions"
         self._prompt = _normalize(initial_prompt)
@@ -215,6 +216,8 @@ class CodexRolloutMonitor:
             if tag == "agent_message":
                 self._message(p.get("message"), p.get("phase"), updates)
             elif tag in _PROGRESS:
+                if tag == "exec_command_end" and p.get("exit_code") == 0 and self._skill_check:
+                    self._skill_check.observe_read(p.get("aggregated_output") or p.get("stdout"))
                 if tag.endswith("_begin"):
                     self._answer = ""
                 if tag == "stream_error":

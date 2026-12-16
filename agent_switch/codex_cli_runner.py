@@ -419,6 +419,7 @@ def build_direct_codex_config(
     *,
     workspace: Path | None = None,
     windows_elevated_sandbox: bool = False,
+    read_only: bool = False,
 ) -> str:
     """Build a minimal direct-connection config.toml with no model_catalog_json."""
     norm_effort = normalize_codex_cli_effort(effort)
@@ -436,7 +437,8 @@ def build_direct_codex_config(
         doc["model_reasoning_effort"] = norm_effort
     if windows_elevated_sandbox:
         doc["windows"] = {"sandbox": "elevated"}
-        doc["sandbox_workspace_write"] = {"network_access": True}
+        if not read_only:
+            doc["sandbox_workspace_write"] = {"network_access": True}
     providers = tomlkit.table(is_super_table=True)
     custom = tomlkit.table()
     custom["name"] = "custom"
@@ -657,12 +659,16 @@ def run_codex_cli_direct(
             app_home=host_codex_home if use_app_login else None)
         if not use_app_login:
             codex_home.mkdir(parents=True, exist_ok=True)
+            # On Windows a bare -s read-only can refuse even Get-Content. Reuse
+            # the installed sandbox runner, keeping the CLI's read-only policy.
             elevated_sb = (
-                permission_mode == "workspace_write"
+                (permission_mode == "workspace_write" or
+                 (permission_mode == "workspace_read" and skill_check and skill_check.required))
                 and prepare_windows_elevated_sandbox(codex_home, cmd_prefix, host_codex_home=host_codex_home)
             )
             config_text = build_direct_codex_config(
                 base_url, model, norm_effort, workspace=work_cwd, windows_elevated_sandbox=elevated_sb,
+                read_only=permission_mode == "workspace_read",
             )
             config_path.write_text(config_text, encoding="utf-8")
         last_msg_path = tmp_root / "last_message.md"
@@ -790,7 +796,12 @@ def run_codex_cli_direct(
                         _emit_action(f"CLI 执行命令：{_clip(cmd_str, 70)}")
                     elif ev_type == "item.completed":
                         exit_code = item.get("exit_code")
-                        out_preview = _clip(_redact_secret(str(item.get("aggregated_output") or ""), api_key), 600)
+                        output = str(item.get("aggregated_output") or "")
+                        read = exit_code == 0 and skill_check and skill_check.observe_read(output)
+                        if read or (skill_check and "required_reading" in cmd_str):
+                            _emit_step("tool_call", "CLI 读取必需 Skill", f"exit={exit_code}")
+                            return
+                        out_preview = _clip(_redact_secret(output, api_key), 600)
                         detail = f"$ {cmd_str}\nexit={exit_code}" + (f"\n{out_preview}" if out_preview else "")
                         _emit_step("tool_call", f"CLI 命令：{_clip(cmd_str, 70)}", detail)
                         _emit_action(f"Codex CLI 处理中 · {node_name}")

@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_switch.codex_rollout_monitor import CodexRolloutMonitor
 
@@ -43,6 +43,15 @@ class CodexRolloutMonitorTests(unittest.TestCase):
     def append(self, data):
         with self.log.open("ab") as stream:
             stream.write(data)
+
+    def test_only_successful_reads_in_the_matching_turn_count(self):
+        check = Mock()
+        monitor = CodexRolloutMonitor(self.home, self.prompt, skill_check=check)
+        self.append(event("exec_command_end", exit_code=0, stdout="unrelated") + self.start
+                    + event("exec_command_end", exit_code=1, stdout="error")
+                    + event("exec_command_end", exit_code=0, aggregated_output="private marker"))
+        self.assertNotIn("private", repr(monitor.poll()))
+        check.observe_read.assert_called_once_with("private marker")
 
     def test_reads_incrementally_and_completes_before_process_exit(self):
         self.append(self.start + event("agent_message", message="private progress", phase="commentary")

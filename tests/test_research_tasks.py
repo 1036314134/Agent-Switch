@@ -493,6 +493,35 @@ class ResearchTaskTests(unittest.TestCase):
         self.assertEqual(self.agents._find_node(a)["model"], "test")
         self.assertFalse(self.agents._find_node(a)["active_runs"])
 
+    def test_account_concurrency_limit_skips_same_node_models(self):
+        a, b, _ = self.nodes
+        choices = [{"node_id": a, "model": "test"}, {"node_id": a, "model": "pinned"},
+                   {"node_id": b, "model": "test"}]
+        self.pm.research.configure({"task_type": "review", "policy": {"node_choices": choices}})
+
+        def worker(**kwargs):
+            if kwargs["node_name"] == "Worker0":
+                return {"failed": True, "http_status": 429, "error_message": "Concurrency limit exceeded for account"}
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = worker
+        self.start()
+        calls = [(c.kwargs["node_name"], c.kwargs["model"]) for c in self.runner.call_args_list]
+        self.assertEqual(calls, [("Worker0", "test"), ("Worker1", "test")])
+        self.assertGreater(self.agents._find_node(a)["cooldown_remaining"], 0)
+
+    def test_interrupted_write_does_not_repeat_on_failover(self):
+        def worker(**kwargs):
+            kwargs["on_side_effect"]()
+            return {"failed": True, "http_status": 502, "error_message": "upstream disconnected"}
+
+        self.runner.side_effect = worker
+        result = self.call("pipeline_run", {**self.lead, "task_type": "writing", "topic": "Revise",
+                                           "node_order": self.nodes}, fails=True)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("先核对文件", result["error_message"])
+        self.assertEqual(self.runner.call_count, 1)
+
     def test_default_template_retries_a_second_pool_model_without_a_type_policy(self):
         saved = self.pm.save_template({"name": "Review", "stages": [{"task_type": "review"}]})["template"]
 

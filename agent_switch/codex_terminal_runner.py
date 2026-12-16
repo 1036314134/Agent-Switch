@@ -139,11 +139,13 @@ def run_codex_terminal_direct(
         if not workspace_dir:
             workspace.mkdir()
         elevated_sb = (
-            permission_mode == "workspace_write"
+            (permission_mode == "workspace_write" or
+             (permission_mode == "workspace_read" and skill_check and skill_check.required))
             and prepare_windows_elevated_sandbox(home, prefix, host_codex_home=host_codex_home)
         )
         config = build_direct_codex_config(
             base_url, model, effort, workspace=workspace, windows_elevated_sandbox=elevated_sb,
+            read_only=permission_mode == "workspace_read",
         )
         # This one-task CLI must use its own session store and must not launch an updater.
         config = "check_for_update_on_startup = false\n" + config
@@ -155,7 +157,7 @@ def run_codex_terminal_direct(
         env[PROVIDER_KEY_ENV] = api_key
         args, initial = _terminal_args(prefix, workspace, permission_mode,
                                        _redact_secret(prompt, api_key), task_dir, cleanup, no_daemon)
-        monitor = CodexRolloutMonitor(home, initial)
+        monitor = CodexRolloutMonitor(home, initial, skill_check=skill_check)
         if cancel_event.is_set() or closing_check():
             return {"cancelled": True}
         deadline = time.monotonic() + max(1, int(timeout_seconds))

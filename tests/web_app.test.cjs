@@ -1319,6 +1319,130 @@ test('missing local Skills leave defaults usable and preserve previously saved r
   assert.match(await modal.locator('.rs-skill-toggle').innerText(), /将跳过缺失的可选项/);
 });
 
+test('parallel review completion settings survive editing and reset for serial or writable work', { timeout: 21000 }, async t => {
+  const state = researchFixture();
+  state.rp.templates = [];
+  const page = await researchPage(t, state, {
+    '/api/subagents/pipelines/template/save': req => {
+      state.rp.templates = [{ ...req.postDataJSON(), id: 'reviews' }];
+      return { templates: state.rp.templates };
+    },
+  });
+  await page.locator('[data-research-view=templates]').click();
+  await page.locator('#sa-pipeline-new-tpl-button').click();
+  const modal = page.locator('#modal');
+  const first = modal.locator('.sa-builder-stage').first();
+  const policy = first.getByRole('combobox', { name: '完成条件', exact: true });
+  const count = first.getByLabel('最少成功数');
+  const taskTypes = first.getByLabel('科研任务类型');
+  const save = async () => {
+    await modal.getByRole('button', { name: '保存流水线模板' }).click();
+    await modal.waitFor({ state: 'hidden' });
+    return state.rp.templates[0].stages[0];
+  };
+  const reopen = () => page.getByRole('button', { name: '编辑模板' }).click();
+  await modal.locator('[name=name]').fill('三份审稿');
+  await taskTypes.first().selectOption('review');
+  assert.equal(await taskTypes.count(), 1);
+  assert.equal(await policy.count(), 0);
+  await first.getByRole('button', { name: '多份审稿说明' }).waitFor();
+  for (let i = 0; i < 2; i++) await first.getByRole('button', { name: '＋ 同阶段任务' }).click();
+  assert.deepEqual(await taskTypes.evaluateAll(items => items.map(t => t.value)), ['review','review','review']);
+  assert.equal(await policy.inputValue(), 'all');
+  await policy.selectOption('minimum');
+  await count.selectOption('2');
+  await modal.getByRole('button', { name: '＋ 添加新阶段' }).click();
+  await page.setViewportSize({ width: 420, height: 810 });
+  assert.ok(await first.evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+  const saved = await save();
+  assert.equal(saved.completion_policy, 'minimum');
+  assert.equal(saved.min_success, 2);
+  await page.locator('.sa-template-flow').getByText('至少 2/3 成功').waitFor();
+  await reopen();
+  assert.equal(await count.inputValue(), '2');
+  await count.selectOption('3');
+  await first.getByRole('button', { name: '移除任务' }).last().click();
+  assert.equal(await count.inputValue(), '2');
+  await policy.selectOption('collect');
+  assert.equal(await count.count(), 0);
+  const handoff = first.getByLabel('完成后交主 Agent');
+  assert.ok(await handoff.isDisabled() && await handoff.isChecked());
+  const collect = await save();
+  assert.equal(collect.completion_policy, 'collect');
+  assert.equal(collect.min_success, undefined);
+  assert.equal(collect.checkpoint_after, false);
+  assert.equal(await page.locator('.sa-template-flow li b').count(), 1);
+  await reopen();
+  await policy.selectOption('any');
+  assert.ok(await handoff.isEnabled() && !await handoff.isChecked());
+  assert.equal((await save()).completion_policy, 'any');
+  await reopen();
+  await first.getByLabel('步骤权限').last().selectOption('workspace_write');
+  assert.equal(await policy.inputValue(), 'all');
+  assert.ok(await policy.isDisabled());
+  await first.getByLabel('步骤权限').last().selectOption('workspace_read');
+  await policy.selectOption('minimum');
+  await first.getByLabel('同阶段并行').uncheck();
+  assert.equal(await policy.count(), 0);
+  const serial = await save();
+  assert.equal(serial.parallel, false);
+  assert.equal(serial.completion_policy, undefined);
+  assert.equal(serial.min_success, undefined);
+  await reopen();
+  await first.getByLabel('同阶段并行').check();
+  assert.equal(await policy.inputValue(), 'all');
+  await policy.selectOption('minimum');
+  await first.getByRole('button', { name: '移除任务' }).last().click();
+  assert.equal(await policy.count(), 0);
+  const only = await save();
+  assert.equal(only.parallel, false);
+  assert.equal(only.min_success, undefined);
+});
+
+test('pipeline detail identifies each failed or reused step and the collection handoff', async t => {
+  const state = researchFixture();
+  Object.assign(state.rp.pipelines[0], {
+    config: { task_id: 'a2' }, current_stage_idx: 1, artifacts: {}, completed_stages: 1,
+    stages: [
+      { title: '独立核对', parallel: true, completion_policy: 'collect', status: 'completed_with_warnings',
+        steps: ['审稿','文献','核验'].map(title => ({ title, module_id: 'custom_task' })),
+        summary: '并行任务成功 2/3，缺少文献', gate_notes: ['并行任务成功 2/3，缺少文献', '文献未完成，必读文件无法访问', '核对数据源'],
+        step_results: [{ status: 'completed', reused: true },
+          { status: 'failed', error_message: '必读文件无法访问' }, { status: 'completed_with_warnings' }] },
+      { title: '汇总', status: 'pending', steps: [] },
+    ],
+  });
+  const page = await researchPage(t, state);
+  const stage = page.locator('#sa-pipeline-detail .sa-pipe-stage-card').first();
+  await stage.getByText('完成后交主 Agent').waitFor();
+  await stage.getByText('并行 · 收集结果').waitFor();
+  const rows = stage.locator('.sa-step-results li');
+  assert.match(await rows.first().innerText(), /已复用.*审稿/s);
+  assert.match(await rows.nth(1).innerText(), /执行失败.*文献.*必读文件无法访问/s);
+  assert.match(await rows.last().innerText(), /完成·含提示.*核验/s);
+  const detail = await stage.innerText();
+  assert.match(detail, /核对数据源/);
+  assert.equal(detail.match(/必读文件无法访问/g).length, 1);
+  assert.equal(detail.match(/缺少文献/g).length, 1);
+});
+
+test('unsatisfied parallel stage shows retained results without repeating the failure summary', async t => {
+  const state = researchFixture();
+  const error = '并行任务成功 1/2，至少需要 2 项。';
+  Object.assign(state.rp.pipelines[0], {
+    config: { task_id: 'a2' }, status: 'failed', current_stage_idx: 0, completed_stages: 0, error_message: error, artifacts: {},
+    stages: [{ title: '并行核对', parallel: true, status: 'failed', summary: error,
+      steps: ['审稿','文献'].map(title => ({ title, module_id: 'custom_task' })),
+      saved_steps: { 0: {} }, step_results: [{ status: 'completed' }, { status: 'failed', error_message: '服务商限流' }] }],
+  });
+  const page = await researchPage(t, state);
+  const detail = page.locator('#sa-pipeline-detail');
+  const rows = detail.locator('.sa-step-results li');
+  assert.match(await rows.first().innerText(), /已保留.*审稿/s);
+  assert.match(await rows.last().innerText(), /执行失败.*文献.*服务商限流/s);
+  assert.equal((await detail.innerText()).split(error).length, 2);
+});
+
 test('projects isolate pipelines, show handoffs, revision changes, prior work and targeted verification', async t => {
   const state = researchFixture();
   const page = await researchPage(t, state, {

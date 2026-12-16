@@ -18,6 +18,7 @@ from agent_switch.gemini_cli_runner import (
     run_gemini_cli_direct,
 )
 from agent_switch.mcp_server import SubagentMCP
+from agent_switch.skill_bindings import SkillReadCheck
 from agent_switch.storage import Store
 from agent_switch.subagents import SubagentManager
 from agent_switch.telemetry import Telemetry
@@ -81,6 +82,17 @@ if mode == "fail_429":
     sys.exit(1)
 
 if mode == "early_exit":
+    sys.exit(0)
+
+if mode in ("skill_read", "skill_status_only", "skill_error"):
+    for i, filename in enumerate(line for line in prompt.splitlines() if line.endswith(".md")):
+        emit({"type": "tool_use", "tool_id": str(i), "tool_name": "read_file",
+              "parameters": {"file_path": filename}})
+        emit({"type": "tool_result", "tool_id": str(i),
+              "status": "error" if mode == "skill_error" else "success",
+              "output": "" if mode == "skill_status_only" else Path(filename).read_text(encoding="utf-8")})
+    emit({"type": "message", "role": "assistant", "content": "Finished", "delta": True})
+    emit({"type": "result", "status": "success", "stats": {}})
     sys.exit(0)
 
 if mode == "oversized_event":
@@ -197,8 +209,37 @@ class GeminiCliRunnerTests(unittest.TestCase):
         self.assertFalse(cfg["telemetry"]["enabled"])
         self.assertFalse(cfg["privacy"]["usageStatisticsEnabled"])
         self.assertEqual(cfg["mcpServers"], {})
+        self.assertNotIn("context", cfg)
         self.assertEqual(normalize_gemini_base_url("https://anyrouter.top/v1beta/"), "https://anyrouter.top")
         self.assertEqual(normalize_gemini_base_url("https://wududu.edu.kg/v1"), "https://wududu.edu.kg")
+
+    def test_required_reading_includes_only_temp_copies_and_validates_tool_output(self):
+        src = self.root / "sample"
+        src.mkdir()
+        for name in ("SKILL.md", "module.md"):
+            (src / name).write_text("Fixture-private content" + "x" * 900)
+        for mode in ("skill_read", "skill_status_only", "skill_error"):
+            with self.subTest(mode=mode):
+                check = SkillReadCheck([{"name": src.name, "required": True, "modules": ["module.md"]}])
+                steps = []
+                self.mode_path.write_text(mode, encoding="utf-8")
+                result = self._run_cli(permission_mode="workspace_read", skill_dirs=[src],
+                                       required_skills=[src.name], skill_check=check,
+                                       on_step=lambda *args: steps.append(args))
+                self.assertFalse(result["failed"])
+                record = json.loads(self.capture_path.read_text(encoding="utf-8"))
+                copies = Path(record["gemini_home"]) / ".gemini" / "required_reading"
+                self.assertEqual(record["settings"]["context"]["includeDirectories"], [str(copies)])
+                self.assertIn("plan", record["args"])
+                self.assertFalse(copies.exists())
+                log = Path(result["cli_events_path"]).read_text(encoding="utf-8")
+                self.assertNotIn("Fixture-private content", log + str(steps))
+                self.assertNotIn("AS-READ-", str(steps))
+                if mode == "skill_read":
+                    self.assertEqual(check.verify(result["text"]), "Finished")
+                else:
+                    with self.assertRaises(ValueError):
+                        check.verify(result["text"])
 
     def test_gemini_provider_defaults_to_gemini_cli_and_serial_concurrency(self):
         pool = self.subagents.list_pool()

@@ -298,9 +298,15 @@ class DesktopTests(unittest.TestCase):
         tray.stop.assert_called_once()
         self.assertEqual(self.store.get_secret('desktop-session'), {'inactive': True})
 
+    def test_tray_launch_hides_window_only_when_accessible(self):
+        with self.run_patches(self.host.tray_ready.set):
+            self.host.run(start_in_tray=True)
+        self.assertTrue(self.webview.create_options['hidden'])
+
     def test_tray_start_failure_degrades_to_closeable_window(self):
         with self.run_patches(ImportError('test missing tray')):
-            self.host.run()
+            self.host.run(start_in_tray=True)
+        self.assertFalse(self.window.hidden)
         self.assertIsNotNone(self.webview.start_options)
         self.assertTrue(self.host.on_closing())
         self.assertIsNone(self.app.desktop_show)

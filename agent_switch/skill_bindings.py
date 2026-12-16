@@ -136,6 +136,7 @@ class SkillReadCheck:
         self.required = {b["name"]: ["SKILL.md", *b["modules"]] for b in bindings if b["required"]}
         self.optional = {b["name"]: b["modules"] for b in bindings if not b["required"]}
         self.receipts = {}
+        self.observed = set()
 
     def copy_skill(self, src, dst):
         # Never add markers to an installed file, hard link or mounted directory.
@@ -148,6 +149,14 @@ class SkillReadCheck:
             atomic_write(target, data + f"\n\n{marker}\n".encode())
             self.receipts[f"{src.name}/{relative}"] = marker
 
+    def observe_read(self, output):
+        """Only called for successful tool output, before any truncation for the UI."""
+        if not isinstance(output, str):
+            return False
+        found = {name for name, marker in self.receipts.items() if marker in output}
+        self.observed.update(found)
+        return bool(found)
+
     def prompt(self, text, root, staged):
         optional = [f"{name}/{m}" for name in staged for m in self.optional.get(name, [])]
         if optional:
@@ -158,13 +167,17 @@ class SkillReadCheck:
         if self.receipts.keys() != set(expected):
             raise ValueError("必需 Skill 的阅读副本不完整，已停止启动。")
         return (text + "\n\n【必读 Skill】开始任务前，逐一完整阅读以下本次专用副本，按授权范围执行。"
-                "需要引用的其他资料和脚本请从对应的原生 Skill 目录读取。"
-                "不要只提取标记。每份文件末尾各有一个 AS-READ- 开头的阅读回执。"
+                "仅以下路径含有本次回执，不要用项目副本或原生目录的同名文件代替。"
+                "每次调用只读一份文件，长文件分段读到末尾，输出截断时补读遗漏部分。"
+                "每份文件末尾各有一个 AS-READ- 开头的阅读回执，不要只提取标记。"
                 "请在最终回答的末尾另起一行，原样列出全部回执，空格分隔。回执由程序移除，禁止写入交付文件。"
                 "若无法读取，停止操作并说明原因。\n" + "\n".join(str(root / name) for name in expected))
 
+    def no_receipts(self, text):
+        return bool(self.receipts) and not self.observed and not any(m in text for m in self.receipts.values())
+
     def verify(self, text):
-        missing = [name for name, marker in self.receipts.items() if marker not in text]
+        missing = [name for name, marker in self.receipts.items() if name not in self.observed and marker not in text]
         if not self.receipts or missing:
             raise ValueError("未收到完整的 Skill 阅读回执，已停止推进。请核对 " + "、".join(missing or self.required))
         for marker in self.receipts.values():

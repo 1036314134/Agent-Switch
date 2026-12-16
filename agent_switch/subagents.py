@@ -76,7 +76,8 @@ TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 MAX_SSE_SUBSCRIBERS = 32
 RETRYABLE_HTTP_CODES = frozenset({408, 409, 429, 500, 502, 503, 504})
 COOLDOWN_HTTP_CODES = frozenset({401, 403, 404, 408, 409, 429, 500, 502, 503, 504})
-MODEL_FALLBACK_HTTP_CODES = frozenset({400, 404, 422, 429, 503})
+MODEL_FALLBACK_HTTP_CODES = frozenset({400, 404, 422, 503})
+_ACCOUNT_LIMIT_RE = re.compile(r"concurrency limit|limit exceeded for account|账号.{0,12}限流|并发.{0,8}(?:限制|上限)", re.I)
 _SITE_FAILURE_RE = re.compile(
     r"(?:stream disconnected|error sending request|rate limit|exceeded retry limit|timed? out"
     r"|执行超时|连接|中断|没有收到完成事件|没有返回最终回答|未记录最终回答|未收到最终回答)",
@@ -416,6 +417,12 @@ def _resolve_ordered_models(source_models: list[str], cfg: dict) -> list[str]:
 def _can_try_next_model_on_site(http_status: int | None, err_text: str) -> bool:
     if http_status in (401, 402, 403) or _TRANSPORT_FAILURE_RE.search(err_text or ""):
         return False
+    if _ACCOUNT_LIMIT_RE.search(err_text or ""):
+        return False
+    if http_status == 429 or re.search(r"\b429\b|rate limit", err_text or "", re.I):
+        # An ambiguous throttle usually applies to every model on this account.
+        return bool(re.search(r"\bmodel[- ](?:specific |level )?(?:rate limit|quota)|"
+                              r"(?:rate limit|quota).{0,80}\bfor (?:the )?model\b|模型限流", err_text or "", re.I))
     if http_status in MODEL_FALLBACK_HTTP_CODES:
         return True
     return bool(_MODEL_FALLBACK_RE.search(err_text or ""))
@@ -2737,15 +2744,22 @@ class SubagentManager:
             try:
                 cli_result["text"] = check.verify(cli_result.get("text") or "")
             except ValueError as exc:
-                # The worker may have edited files. Never silently replay an unverified turn.
+                # Replay only an unread, read-only task on another allowed node.
+                retry = (bool(exec_state.get("pipeline_id")) and permission_mode == "workspace_read"
+                         and mode != "codex_terminal" and not exec_state["side_effect"]
+                         and check.no_receipts(cli_result.get("text") or ""))
                 self._record_telemetry(node, model, effort, usage_obj, elapsed_ms, "error", None,
                                        "skill_receipt_missing", usage_source=usage_src)
-                raise UpstreamCallError(str(exc), http_status=None, retryable=False) from None
+                raise UpstreamCallError(str(exc), http_status=None, retryable=retry) from None
             on_step("status", "Skill 阅读回执已核验", "\n".join(check.receipts))
 
         if cli_result.get("failed"):
             http_status = cli_result.get("http_status")
             err_text = cli_result.get("error_message") or f"{cli_label} 执行失败。"
+            may_have_written = (bool(exec_state.get("pipeline_id")) and exec_state["side_effect"]
+                                and permission_mode in ("workspace_write", "full_access"))
+            if may_have_written:
+                err_text += " 任务可能已修改工作区，已停止自动切换节点。请先核对文件和在途作业。"
             self._record_telemetry(
                 node, model, effort, usage_obj, elapsed_ms, "error", http_status,
                 "upstream_http_error" if http_status else f"{mode}_failed",
@@ -2754,7 +2768,7 @@ class SubagentManager:
             raise UpstreamCallError(
                 err_text,
                 http_status=http_status,
-                retryable=mode != "codex_terminal",
+                retryable=mode != "codex_terminal" and not may_have_written,
             )
 
         http_status = cli_result.get("http_status")
@@ -2852,7 +2866,8 @@ class SubagentManager:
             }
 
         def mark_node_cooldown(target_node: dict, exc: UpstreamCallError):
-            if exc.http_status in COOLDOWN_HTTP_CODES or bool(_SITE_FAILURE_RE.search(str(exc))):
+            if (exc.http_status in COOLDOWN_HTTP_CODES or _SITE_FAILURE_RE.search(str(exc))
+                    or _ACCOUNT_LIMIT_RE.search(str(exc))):
                 with self._sched_cond:
                     self._cooldowns[target_node["node_id"]] = time.monotonic() + target_node["cooldown_seconds"]
                 self._broadcast("pool_updated", {"node_id": target_node["node_id"]})

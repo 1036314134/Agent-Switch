@@ -20,6 +20,7 @@
 
 - 派工、接续、取消、上报和多条等待都带 `task_id`、`lead_key`。先用 `pipeline_list` 查模板和策略，按 `research.types` 中的 ID 选择步骤。默认省略节点，按需用 `node_order` 限定允许的节点和顺序。模型默认继承类型策略。关联同一模型方案的任务自动同步候选顺序，各自保留权限和附加要求。模板或步骤已手动指定模型时，在策略允许范围内按保存的顺序尝试，同一节点的不同模型可穿插排列。不得擅自改模板、扩大候选范围或提升权限。
 - 一个问题用 `task_type` 和 `topic`。按返回的 `types` 选任务 ID。撰写或大段重写用 `writing`，保留原意的润色用 `polish`。独立审稿、审计优先用 `permission_mode="workspace_read"`。只提供授权材料，不让子节点操作 Git 或再次派工。
+- 普通审稿用一个 `review` 步骤。需要多份意见时再增加步骤。若要求不同来源，分别限定节点并核对实际执行节点。并行阶段等各项结束，默认 `completion_policy="all"`。全只读时，同类意见可用 `any` 或 `minimum` 配合 `min_success`。审稿、文献、实验核验等互补工作优先用 `collect`，至少有一项成功才交回主控，逐项核对缺口后决定是否继续。
 - 需要落实审稿意见时用 `revision`。已有意见时在 `topic` 中提供意见原文或文件路径、目标稿件和修改范围。需要先审后改时，将 `review`、`revision` 分成前后两个阶段，按需再接 `final`。返修一次后继续下一阶段，未解决的意见交主 Agent 判断。只要求审稿时保持只读。
 - 临时组合多步时传 `stages`。每步指定 `task_type` 即可，`module_id` 默认为 `custom_task`。例如一次派发 `[{"title":"证据核验","steps":[{"task_type":"audit","permission_mode":"workspace_read"}]},{"title":"独立复审","steps":[{"task_type":"review","permission_mode":"workspace_read"}]}]`。临时派工优先采用节点策略的当前附加要求。仅在必须由主 Agent 处理结果后才能继续时设 `checkpoint_after=true`。
 - 按模板派发时传 `template_id`，省略顶层 `task_type` 和 `stages`。步骤采用模板中保存的附加要求，清空后保持为空。`template_id="method_paper"` 运行可编辑的「方法论文自主科研」，初始按类型顺序每类一个阶段，保存后按用户设置执行。派工前核对全部阶段与授权范围。
@@ -34,4 +35,5 @@
 
 - `awaiting_agent` 时核对 `last_result`、实际文件、证据和授权。需要接续时用 `pipeline_resume`，传 `pipeline_id`、本次一次性 `handoff_id` 和具体 `steering_note`。常规决策由主 Agent 处理。需要用户授权时用 `research_update(status="waiting_user", action=具体问题)` 并询问，答复后恢复 `status="lead"`。
 - 失败先区分节点故障、证据变化、轮数上限与科学目标未达成。核实已写入的文件和独立作业，再决定修复、重试或结束。用户中止后不再派工或自动恢复。截止后禁止新开和重跑，用 `research_wait(drain=true, ...)` 等在途工作收尾。独立作业和监视器另行核对。
+- 先看 `last_result.step_results`。并行阶段失败后用原 ID 调 `pipeline_resume`，省略 `from_stage` 以复用有效成果。在交接处只补失败项时带 `retry_failed=true` 和当次交接凭据，补跑完成后重新核对。补充指令只给尚未执行的任务。仅在确需整段重做时指定 `from_stage`，不得与 `retry_failed` 同用。
 - 完成或带警告完成时验收实际结果，逐条核对审稿意见与可复现证据。项目允许且仍有实质改进空间时再规划下一轮。用 `research_update` 记录重要变化、版本、产物、完整未解决问题和必要的 `pipeline_id`，用户改变要求时同步约束。全部解决时传 `issues=[]`。按既定停止条件收尾，所有在途工作结束并核对最终交付后用 `status="completed"` 与 `summary` 结束科研任务。

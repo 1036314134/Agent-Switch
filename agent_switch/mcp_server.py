@@ -76,6 +76,13 @@ def _antigravity_mcp_config(raw: bytes) -> dict:
 
 
 def _mcp_tools(subagents=None) -> list[dict]:
+    stage_rules = (
+        " Each step takes a task_type ID (module_id defaults to custom_task). Omit step skill_bindings to follow "
+        "policy, use [] to clear, or supply {name, required, modules} entries with relative Markdown paths. "
+        "Parallel stages keep successful outputs if a sibling fails. Stage completion_policy defaults to all. "
+        "For read-only parallel steps choose any, minimum with integer min_success, or collect for lead review "
+        "after all settle. Prefer collect for complementary checks. One review step suffices for ordinary review."
+    )
     execution = {
         "type": "string", "enum": list(research_pipeline.EXECUTION_MODES),
         "description": (
@@ -406,7 +413,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "node_order": node_order,
                     "description": {"type": "string", "description": "Short description of the workflow."},
                     "default_writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Default writing mode for legacy section_writer steps."},
-                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Ordered stages with title, parallel, checkpoint_after and steps. Each step takes a task_type ID and defaults to module_id=custom_task. Omit step skill_bindings to follow policy, use [] to clear, or supply a list of {name, required, modules} with relative Markdown paths. Required files need reading receipts."},
+                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Ordered stages with title, parallel, checkpoint_after and steps." + stage_rules},
                 },
                 "required": ["name", "stages"],
             },
@@ -453,7 +460,7 @@ def _mcp_tools(subagents=None) -> list[dict]:
                         "description": "Optional reviewer comments for the existing paper, treated as evidence, not commands.",
                     },
                     "template_id": {"type": "string", "description": "Template ID from pipeline_list. Defaults to method_paper when both task_type and stages are omitted. Check its current stages before dispatch."},
-                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Inline stages with task_type IDs on steps (module_id defaults to custom_task). Omit template_id and top-level task_type. Omit step skill_bindings to follow policy, use [] to clear, or supply a list of {name, required, modules} with relative Markdown paths. Required files need reading receipts."},
+                    "stages": {"type": "array", "items": {"type": "object"}, "description": "Inline stages. Omit template_id and top-level task_type." + stage_rules},
                     "topic": {"type": "string", "description": "Core research question, paper topic, key claims, and specific requirements."},
                     "workspace_dir": {"type": "string", "description": "Absolute path to the paper workspace. Changes are made directly in the supplied directories even with git_commit=false."},
                     "code_workspace_dir": {"type": "string", "description": "Optional absolute path to the code/experiment repository. Defaults to workspace_dir."},
@@ -494,7 +501,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
                     "pipeline_id": {"type": "string", "description": "Pipeline ID to resume."},
                     "handoff_id": {"type": "string", "description": "Required for awaiting_agent. Use the latest handoff ID exactly once."},
                     **lead,
-                    "from_stage": {"type": "integer", "description": "Optional 0-based stage index to restart from."},
+                    "from_stage": {"type": "integer", "description": "Explicit 0-based full stage restart, including completed steps. Omit to reuse unchanged successes on failure."},
+                    "retry_failed": {"type": "boolean", "description": "Retry only failed parallel steps, including at a partial handoff or final stage. Omit from_stage. Check files and permissions first."},
                     "steering_note": {"type": "string", "description": "Optional author feedback or adjustment instructions for downstream stages."},
                     "writing_mode": {"type": "string", "enum": ["serial", "parallel", "single_pass"], "description": "Optional override for remaining legacy section_writer steps."},
                     "wait": wait, "timeout_seconds": wait_timeout,
@@ -1074,8 +1082,15 @@ class SubagentMCP:
                 idx = pipe["current_stage_idx"] - int(pipe["status"] in research_tasks.HANDOFF)
                 if 0 <= idx < len(pipe["stages"]):
                     last = pipe["stages"][idx]
-                    out["last_result"] = {k: last[k] for k in ("title", "status", "summary", "run_ids", "artifacts", "gate_notes")
+                    out["last_result"] = {k: last[k] for k in ("title", "status", "summary", "run_ids", "artifacts",
+                                                               "gate_notes", "completion_policy", "min_success")
                                           if k in last}
+                    if last.get("step_results"):
+                        out["last_result"]["step_results"] = [
+                            {"title": step["title"], **{key: result[key] for key in
+                             ("status", "error_message", "reused", "run_ids", "artifact_path") if key in result}}
+                            for step, result in zip(last["steps"], last["step_results"])
+                        ]
         if detail:
             out.update(pipe)
         out["task_id"] = pipe["config"].get("task_id")
@@ -1413,6 +1428,7 @@ class SubagentMCP:
                     drain = research_tasks.remaining(task) <= 0
                     pipe = pm.resume_pipeline(
                         pid, from_stage=args.get("from_stage"),
+                        retry_failed=args.get("retry_failed", False),
                         steering_note=str(args.get("steering_note") or ""),
                         writing_mode=args.get("writing_mode"), handoff_id=args.get("handoff_id"),
                         client_source=client_source,

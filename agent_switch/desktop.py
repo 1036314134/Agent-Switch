@@ -297,7 +297,7 @@ class DesktopHost:
         self._tray_thread.start()
         self.tray_ready.wait(3)
 
-    def run(self):
+    def run(self, *, start_in_tray=False):
         if os.name != 'nt':
             raise ValueError('桌面发行版目前支持 Windows。')
         if not webview2_available():
@@ -318,7 +318,7 @@ class DesktopHost:
         self.window = self.webview.create_window(
             'Agent Switch', self.app.origin + '/#token=' + self.app.token,
             width=1180, height=780, min_size=(960, 640), text_select=True,
-            background_color='#f5f6fa', confirm_close=False)
+            background_color='#f5f6fa', confirm_close=False, hidden=start_in_tray)
         self.window.expose(self.bridge.desktop_info, self.bridge.choose_path,
                            self.bridge.export_csv, self.bridge.open_data_folder, self.bridge.open_checkin_site)
         self.window.events.initialized += self._initialized
@@ -332,6 +332,8 @@ class DesktopHost:
                 self._start_tray()
             except Exception:
                 self.tray_ready.clear()
+            if start_in_tray and not self.tray_ready.is_set():
+                self.window.hidden = False
             self.app.store.put_secret('desktop-session', {'origin': self.app.origin, 'token': self.app.token})
             self.webview.start(gui='edgechromium', debug=False, private_mode=True,
                                storage_path=str(self.app.store.root / 'webview'))

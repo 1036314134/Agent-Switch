@@ -17,6 +17,7 @@ def main(argv=None):
     parser.add_argument('--codex-home', type=Path, help='Override the Codex directory (useful for isolated verification)')
     parser.add_argument('--codex-cli-home', type=Path, help='Override the isolated Codex CLI directory')
     parser.add_argument('--headless', '--no-browser', action='store_true', dest='headless', help='Run backend only (development)')
+    parser.add_argument('--tray', action='store_true', help='Start the desktop app in the system tray')
     args = parser.parse_args(argv)
     if not 1024 <= args.port <= 65535:
         parser.error('port must be between 1024 and 65535')
@@ -35,7 +36,7 @@ def main(argv=None):
     try:
         guard.acquire()
     except ValueError:
-        if not args.headless and focus_existing(store):
+        if not args.headless and (args.tray or focus_existing(store)):
             return 0
         report('Agent Switch 已在运行。请从系统托盘打开；如仍在启动，请稍后重试。')
         return 1
@@ -63,7 +64,7 @@ def main(argv=None):
             app.antigravity.cli.ensure_shim()
             server_thread = threading.Thread(target=server.serve_forever, name='agent-switch-service', daemon=True)
             server_thread.start()
-            DesktopHost(app).run()
+            DesktopHost(app).run(start_in_tray=args.tray)
         return 0
     except KeyboardInterrupt:
         return 0
