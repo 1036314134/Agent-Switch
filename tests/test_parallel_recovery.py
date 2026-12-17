@@ -3,9 +3,11 @@ from collections import Counter
 from pathlib import Path
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from agent_switch.research_pipeline import ChildFailure, PipelineCancelled, normalize_pipeline_stages
+from agent_switch.research_pipeline import (
+    ChildFailure, PipelineCancelled, normalize_pipeline_stages, pipeline_warning_summary,
+)
 from tests import test_pipeline_safety as safety, test_research_tasks as tasks
 
 
@@ -135,6 +137,31 @@ class ParallelRecoveryTests(unittest.TestCase):
         cancelled = self._start([parallel("review", "literature", completion_policy="any")])
         self.assertEqual(cancelled["status"], "cancelled")
 
+    def test_autonomous_stages_keep_earlier_gaps_and_gate_warnings_without_error_logs(self):
+        received = {}
+
+        def worker(*args, task_type, prompt, **kwargs):
+            received[task_type] = prompt
+            if task_type == "literature":
+                raise ChildFailure("private upstream error", "failed")
+            return safety.reply("delivered-" + task_type, task_type)
+
+        self.manager._spawn_and_wait_one.side_effect = worker
+        pipe = self._start([
+            parallel("review", "literature", completion_policy="any"),
+            {"module_id": "data_audit", "max_repair_rounds": 0},
+            {"task_type": "revision"},
+        ])
+        self.assertEqual(pipe["status"], "completed_with_warnings", pipe["error_message"])
+        warnings = pipeline_warning_summary(pipe)
+        self.assertEqual([w["stage_index"] for w in warnings], [0, 1])
+        self.assertEqual(warnings[0]["missing"], ["literature"])
+        self.assertIn("AUDIT_VERDICT_JSON", str(warnings[1]["warnings"]))
+        self.assertIn("delivered-review", received["audit"])
+        self.assertIn("未完成：literature", received["revision"])
+        self.assertIn("AUDIT_VERDICT_JSON", received["revision"])
+        self.assertNotIn("private upstream error", str(warnings) + str(received))
+
     def test_only_read_only_parallel_steps_may_relax_the_threshold(self):
         for stage in [
             parallel("writing", "review", completion_policy="any"),
@@ -155,7 +182,7 @@ class ParallelRecoveryTests(unittest.TestCase):
                 def worker(*args, title, parallel_index=None, **kwargs):
                     calls[title] += 1
                     if parallel_index == 0 and calls[title] == 1:
-                        raise RuntimeError("offline")
+                        raise ChildFailure("timeout", "interrupted-child")
                     replies[title] = {**safety.reply("delivered-" + title, title), "status": "completed"}
                     return replies[title]
 
@@ -163,12 +190,68 @@ class ParallelRecoveryTests(unittest.TestCase):
                 self.manager.subagents.get_run = lambda rid, **kw: replies[rid]
                 pipe = self._start([step], sections=["anchor", "first", "second", "tail"])
                 self.assertEqual(pipe["status"], "failed", pipe["error_message"])
+                self.assertIn("interrupted-child", pipe["stages"][0]["run_ids"])
                 saved = pipe["stages"][0]["child_batches"]["0"]["completed"]["1"]
                 done = self.resume(pipe, retry_failed=True)
                 self.assertIn(done["status"], ("completed", "completed_with_warnings"), done["error_message"])
                 self.assertIn(saved, done["stages"][0]["run_ids"])
                 self.assertEqual(calls[saved], 1)
                 self.assertEqual(sum(calls.values()), len(calls) + 1)
+
+
+class ChildWaitTests(unittest.TestCase):
+    setUp = safety.PipelineSafetyTests.setUp
+    _wait = safety.PipelineSafetyTests._wait
+    _start = safety.PipelineSafetyTests._start
+
+    def simulate(self, *, progress, completed=None, cutoff=None):
+        agents = self.manager.subagents
+        agents.spawn = Mock(return_value={"id": "child"})
+        agents.cancel = Mock(return_value={"status": "cancelled"})
+        agents.get_run = Mock(return_value={**safety.reply("delivered", "child"), "status": "completed"})
+        elapsed = 0
+
+        def wait(ids, *, timeout_seconds):
+            nonlocal elapsed
+            elapsed += timeout_seconds
+            if progress(elapsed):
+                self.manager.note_child_progress(ids[0])
+            return [{"status": "completed" if completed and elapsed >= completed else "running"}]
+
+        agents.wait = wait
+
+        def dispatch(pid, cancel, **kwargs):
+            return self.manager._run_child(
+                pid, cancel, task_id="test" if cutoff else None, role="Worker", title="review", prompt="test",
+                task_category="analysis", permission_mode="workspace_read", workspace_dir=str(self.ws),
+                timeout_seconds=kwargs["timeout_seconds"])
+
+        self.manager._spawn_and_wait_one.side_effect = dispatch
+        with patch("agent_switch.research_pipeline.time") as clock, patch.object(self.manager.research, "get"), \
+                patch("agent_switch.research_tasks.remaining", side_effect=lambda task: cutoff - elapsed):
+            clock.monotonic.side_effect = lambda: elapsed
+            pipe = self._start([{"task_type": "review"}], step_timeout_seconds=315)
+        self.assertEqual(pipe["stages"][0]["run_ids"], ["child"], pipe.get("error_message"))
+        self.assertFalse(self.manager._child_progress)
+        agents.spawn.assert_called_once()
+        return pipe, elapsed
+
+    def test_progress_preserves_inflight_delivery_after_original_wait(self):
+        pipe, elapsed = self.simulate(progress=lambda t: t == 365, completed=410)
+        self.assertEqual((pipe["status"], elapsed), ("completed", 410))
+        self.manager.subagents.cancel.assert_not_called()
+
+    def test_no_progress_stale_progress_hard_cap_and_live_research_cutoff(self):
+        for progress, cutoff, expected in [
+                (lambda t: False, None, 375),
+                (lambda t: t == 300, None, 615),
+                (lambda t: True, None, 945),
+                (lambda t: True, 397, 397)]:
+            with self.subTest(expected=expected):
+                pipe, elapsed = self.simulate(progress=progress, cutoff=cutoff)
+                self.assertEqual((pipe["status"], elapsed), ("failed", expected))
+                self.assertIn("超时", pipe["error_message"])
+                self.manager.subagents.cancel.assert_called_once_with("child")
 
 
 class ManagedCollectionTests(unittest.TestCase):

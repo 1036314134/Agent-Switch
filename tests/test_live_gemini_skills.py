@@ -17,6 +17,12 @@ from agent_switch.skill_bindings import SkillReadCheck
 @unittest.skipUnless(os.environ.get("AGENT_SWITCH_TEST_REAL_CLI") == "1", "Requires installed Gemini CLI")
 class GeminiSkillIntegrationTests(unittest.TestCase):
     def test_read_only_skill_copies_do_not_widen_project_access(self):
+        self._check_skill_reads(disconnect=False)
+
+    def test_network_recovery_keeps_original_skill_result_and_prompt(self):
+        self._check_skill_reads(disconnect=True)
+
+    def _check_skill_reads(self, *, disconnect):
         command = find_gemini_command()
         base = Path(__file__).resolve().parents[1] / ".test-tmp"
         base.mkdir(exist_ok=True)
@@ -41,6 +47,7 @@ class GeminiSkillIntegrationTests(unittest.TestCase):
         check = SkillReadCheck([{"name": src.name, "required": True, "modules": ["review/MODULE.md"]}])
         paths = []
         results = []
+        restored = []
 
         class Model(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -57,8 +64,16 @@ class GeminiSkillIntegrationTests(unittest.TestCase):
                         self.send_error(400, "Expected the two generated skill paths")
                         return
                     paths.extend([str(project / "main.md"), str(project / "working" / "mirror.md"), str(private)])
+                elif disconnect and len(results) == 4 and not restored:
+                    # Capture the request following the forced mid-session disconnect.
+                    restored.extend(parts)
                 elif len(results) < len(paths):
                     results.append(str(parts[-1].get("functionResponse", {}).get("response", "")))
+                    if disconnect and len(results) == 4:
+                        # Break the connection after three reads and an ignored file.
+                        time.sleep(1)
+                        self.close_connection = True
+                        return
                 if len(results) < len(paths):
                     output = {"functionCall": {"name": "read_file", "args": {"file_path": paths[len(results)]}}}
                 else:
@@ -92,9 +107,17 @@ class GeminiSkillIntegrationTests(unittest.TestCase):
                 model="gemini-2.5-flash", effort="", prompt="Check the files.", permission_mode="workspace_read",
                 workspace_dir=str(project), timeout_seconds=45, cancel_event=threading.Event(),
                 closing_check=lambda: False, node_name="Local", runtime_root=runtime,
+                pipeline_recovery=disconnect,
                 skill_dirs=[src], required_skills=[src.name], skill_check=check,
                 on_step=lambda *args: steps.append(args))
         self.assertFalse(result.get("failed"), result.get("error_message"))
+        if disconnect:
+            self.assertEqual(sum(s[0] == "retry" for s in steps), 1)
+            self.assertEqual(sum("Check the files." in p.get("text", "") for p in restored), 1)
+            restored_tools = [p["functionResponse"] for p in restored if "functionResponse" in p]
+            self.assertEqual(len(restored_tools), 4)
+            self.assertIn("Read the entry", str(restored_tools[0]))
+            self.assertIn("ignored", str(restored_tools[3]).lower())
         self.assertEqual(len(results), 5)
         self.assertIn("Read the entry", results[0])
         self.assertIn("Read the module", results[1])

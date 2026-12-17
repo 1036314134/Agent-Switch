@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_switch.agy_runner import run_agy_direct
+from agent_switch.skill_bindings import SkillReadCheck
 from agent_switch.storage import Store
 from agent_switch.subagents import SubagentManager
 from agent_switch.telemetry import Telemetry
@@ -67,9 +68,22 @@ emit("step_update", step_update={"step_type": "agent_response", "state": "ACTIVE
 if mode == "exit":
     sys.exit(0)
 tool = "write_to_file" if mode == "write" else "view_file"
+if mode.startswith("reading"):
+    tool = "read_file"
 if mode == "write" and Path.cwd().is_relative_to(root.resolve()):
     Path("paper.md").write_text("Revised", encoding="utf-8")
 info = {"name": tool, "output": "private tool transcript"}
+if mode.startswith("reading"):
+    copies = home / "config/required_reading"
+    assert settings["permissions"].get("allow") == [f"read_file({copies})"]
+    paths = [Path(s) for s in record["input"]["message"]["content"].splitlines()
+             if "required_reading" in s and s.endswith(".md")]
+    assert len(paths) == 2 and all(p.is_relative_to(copies) for p in paths)
+    info["output"] = "\n".join(p.read_text(encoding="utf-8") for p in paths)
+    if mode == "reading-denied":
+        info["error"] = {"type": "PERMISSION_DENIED"}
+    if mode == "reading-empty":
+        info.pop("output")
 if mode == "deny":
     info["error"] = {"type": "PERMISSION_DENIED", "message": "access blocked"}
 if mode == "soft_deny":
@@ -150,12 +164,53 @@ class AgyRunnerTests(unittest.TestCase):
             "write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
         ])
         self.assertNotIn("modelProvider", rec["settings"])
+        self.assertNotIn("allow", rec["settings"]["permissions"])
         self.assertTrue(rec["skill"])
         self.assertFalse(Path(rec["home"]).exists())
         self.assertTrue((skill / "SKILL.md").is_file())
         log = Path(result["cli_events_path"]).read_text(encoding="utf-8")
         self.assertIn("view_file", log)
         self.assertNotIn("private tool transcript", log)
+
+    def test_required_reading_scoped_to_each_run_without_widening_workspace(self):
+        skill = self.root / "test-skill"
+        (skill / "references").mkdir(parents=True)
+        for name in ("SKILL.md", "references/details.md"):
+            (skill / name).write_text("private fixture", encoding="utf-8")
+        copies = set()
+        for mode in ("reading", "reading-write", "reading-denied", "reading-empty"):
+            with self.subTest(mode=mode):
+                check = SkillReadCheck([{"name": skill.name, "required": True, "modules": ["references/details.md"]}])
+                effects, steps = [], []
+                writable = mode == "reading-write"
+                result = self.run_cli(mode, permission_mode="workspace_write" if writable else "workspace_read",
+                                      skill_dirs=[skill], required_skills=[skill.name], skill_check=check,
+                                      runtime_root=self.root / "测试 (isolated runs)",
+                                      on_side_effect=lambda: effects.append(True),
+                                      on_step=lambda *args: steps.append(args))
+                rec = self.capture(mode)
+                folder = Path(rec["home"]) / "config/required_reading"
+                self.assertNotIn(folder, copies)
+                copies.add(folder)
+                self.assertFalse(folder.exists())
+                perms = rec["settings"]["permissions"]
+                self.assertEqual(perms["allow"], [f"read_file({folder})"])
+                self.assertEqual("write_file(*)" in perms["deny"], not writable)
+                self.assertIn("command(*)", perms["deny"])
+                self.assertIn("mcp(*)", perms["deny"])
+                self.assertNotIn("--add-dir", rec["args"])
+                self.assertNotIn("--dangerously-skip-permissions", rec["args"])
+                self.assertFalse(effects)
+                self.assertEqual(result["failed"], mode == "reading-denied")
+                if mode in ("reading-denied", "reading-empty"):
+                    self.assertFalse(check.observed)
+                else:
+                    self.assertEqual(check.verify(result["text"]), "final answer")
+                    self.assertIn("CLI 读取必需 Skill", [s[1] for s in steps])
+                log = Path(result["cli_events_path"]).read_text(encoding="utf-8")
+                self.assertNotIn("AS-READ-", log + str(steps))
+                self.assertNotIn("private fixture", log + str(steps))
+        self.assertEqual((skill / "SKILL.md").read_text(), "private fixture")
 
     def test_permissions_and_explicit_model_effort(self):
         effects = []

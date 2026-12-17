@@ -37,6 +37,18 @@ _CLI_ENV = frozenset("""
 """.split())
 _HTTP_STATUS_RE = re.compile(r"\b(400|401|403|404|405|408|409|413|422|429|500|502|503|504)\b")
 _SIDE_EFFECT_TOOL_TOKENS = ("write", "edit", "replace", "delete", "remove", "shell", "command", "patch", "exec")
+_SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_NETWORK_ERROR = re.compile(
+    r"fetch failed|stream disconnected|connection (?:reset|closed|aborted|timed out)|"
+    r"socket hang up|\b(?:ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_SOCKET)\b", re.I)
+_NO_RESUME = re.compile(
+    r"quota|rate.?limit|resource exhausted|too many requests|no available (?:accounts|channel)|"
+    r"permission|access denied|unauthorized|forbidden|token limit|无可用渠道|限流|权限", re.I)
+_READ_ONLY_ERRORS = frozenset({"read_file", "google_web_search"})
+_NON_MUTATING_TOOLS = _READ_ONLY_ERRORS | {
+    "read_many_files", "glob", "grep_search", "search_file_content", "list_directory", "update_topic",
+}
+_TOOL_DENIED = re.compile(r"permission|access denied|unauthorized|forbidden|not in workspace|权限|拒绝访问", re.I)
 
 
 def _clip(text: str | None, limit: int = 300) -> str:
@@ -219,6 +231,60 @@ def _is_side_effect_tool(tool_name: str) -> bool:
     return any(tok in lower for tok in _SIDE_EFFECT_TOOL_TOKENS)
 
 
+def _can_resume_transport(message: str) -> bool:
+    # Unrelated stderr diagnostics may contain HTTP codes from earlier tools.
+    if _NO_RESUME.search(message):
+        return False
+    code = _detect_http_status(message)
+    return code in (408, 502, 503, 504) if code else bool(_NETWORK_ERROR.search(message))
+
+
+def _session_has_tools(home: Path, sid: str | None, tools: dict[str, tuple[str, str]], prompt: str) -> bool:
+    """Match this run's explicit UUID and finished tools to a native chat journal."""
+    if not sid or not _SESSION_ID.fullmatch(sid) or not any(status == "success" for _, status in tools.values()):
+        return False
+    try:
+        # The CLI locates a journal by its eight-character suffix, then by full UUID.
+        files = list((home / "tmp").glob(f"*/chats/session-*-{sid[:8]}.json*"))
+        if len(files) != 1:
+            return False
+        path = files[0]
+        if (path.suffix not in (".json", ".jsonl") or path.resolve(strict=True) != path
+                or not path.is_file() or path.stat().st_nlink != 1
+                or path.stat().st_size > 64 * 1024 * 1024):
+            return False
+        saved = {}
+        original = prompt.replace("\r\n", "\n").strip()
+        has_prompt = False
+        with path.open("rb") as stream:
+            header = json.loads(stream.readline()) if path.suffix == ".jsonl" else json.load(stream)
+            if header.get("sessionId") != sid or header.get("kind") == "subagent":
+                return False
+            if path.suffix == ".jsonl":
+                messages = (json.loads(line) for line in stream if line.strip())
+            else:
+                messages = header.get("messages", [])
+            for msg in messages:
+                if msg.get("type") == "user":
+                    content = msg.get("content", "")
+                    if isinstance(content, list):
+                        content = "".join(part.get("text", "") for part in content)
+                    if original and content.replace("\r\n", "\n").strip() == original:
+                        has_prompt = True
+                # A tool can appear as scheduled and later as completed in JSONL.
+                if msg.get("type") != "gemini":
+                    continue
+                for tool in msg.get("toolCalls", []):
+                    responses = (part.get("functionResponse") or {} for part in tool.get("result") or [])
+                    complete = any(
+                        r.get("name") == tool["name"] and r.get("id") == tool["id"] and r.get("response")
+                        for r in responses)
+                    saved[tool["id"]] = (tool["name"], tool["status"]) if complete else None
+        return has_prompt and saved == tools
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def run_gemini_cli_direct(
     *,
     base_url: str,
@@ -243,6 +309,9 @@ def run_gemini_cli_direct(
     on_step=None,
     on_usage=None,
     on_side_effect=None,
+    pipeline_recovery: bool = False,
+    on_progress=None,
+    can_resume=None,
 ) -> dict:
     """Execute a direct `gemini -o stream-json` subprocess and monitor its JSONL event stream."""
     if permission_mode not in ("workspace_read", "workspace_write", "full_access"):
@@ -341,47 +410,43 @@ def run_gemini_cli_direct(
         _emit_step(
             "model_call",
             "启动 Gemini CLI 直连",
-            f"节点：{node_name} · 模型：{model}{effort_note}{skills_note} · 独立 GEMINI_CLI_HOME（关闭自动重试与钩子，无自定义提示词覆盖）",
+            f"节点：{node_name} · 模型：{model}{effort_note}{skills_note} · 独立 GEMINI_CLI_HOME（关闭 CLI 内置重试与钩子，无自定义提示词覆盖）",
         )
 
         deadline = time.monotonic() + max(15, int(timeout_seconds))
-        if cancel_event.is_set() or closing_check():
-            return {"cancelled": True}
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(work_cwd),
-                env=env,
-                creationflags=creationflags,
-                start_new_session=os.name != "nt",
-            )
-        except OSError as exc:
-            raise RuntimeError(f"无法启动本机 Gemini CLI：{_redact_secret(str(exc), api_key)}") from None
-
+        journal_home = gemini_dot_dir.resolve()
+        resume_id = None
+        previous_usage = {}
+        mismatched = threading.Event()
         state = {
-            "session_id": None,
-            "current_turn_parts": [],
-            "pre_tool_text": "",
+            "progress": False,
+            "journal_safe": True,
             "tool_names": {},
+            "done": {},
             "skill_reads": {},
-            "last_error": "",
-            "result_status": None,
             "usage": None,
             "events": bytearray(),
-            "stderr": bytearray(),
         }
 
         def _handle_event(obj: dict):
             ev_type = str(obj.get("type") or "")
             if ev_type == "init":
                 sid = obj.get("session_id")
+                if resume_id and sid != resume_id:
+                    mismatched.set()
+                    return
                 if isinstance(sid, str) and sid:
                     state["session_id"] = _redact_secret(sid, api_key)
                 _emit_action(f"Gemini CLI 已连接 · {node_name} ({model})")
                 return
+
+            if ev_type in ("tool_use", "tool_result") and not state["progress"]:
+                state["progress"] = True
+                if on_progress:
+                    try:
+                        on_progress()
+                    except Exception:
+                        pass
 
             if ev_type == "message":
                 if obj.get("role") == "assistant":
@@ -402,6 +467,8 @@ def run_gemini_cli_direct(
                 state["current_turn_parts"].clear()
                 tool_name = str(obj.get("tool_name") or obj.get("name") or "tool")
                 tool_id = str(obj.get("tool_id") or "")
+                if not tool_id or tool_id in state["tool_names"]:
+                    state["journal_safe"] = False
                 if tool_id:
                     state["tool_names"][tool_id] = tool_name
                     params = obj.get("parameters")
@@ -409,7 +476,7 @@ def run_gemini_cli_direct(
                         file = params.get("file_path") or params.get("path")
                         if isinstance(file, str) and Path(file).is_relative_to(copies):
                             state["skill_reads"][tool_id] = Path(file).relative_to(copies).as_posix()
-                if _is_side_effect_tool(tool_name):
+                if _is_side_effect_tool(tool_name) or (pipeline_recovery and tool_name not in _NON_MUTATING_TOOLS):
                     _mark_side_effect()
                 _emit_action(f"CLI 调用工具：{tool_name}")
                 return
@@ -421,16 +488,26 @@ def run_gemini_cli_direct(
                 out_raw = obj.get("output")
                 if not out_raw and isinstance(obj.get("error"), dict):
                     out_raw = obj["error"].get("message")
+                # An ignored file or unsuccessful search can precede an unrelated
+                # network break. Preserve the error in history, never rerun that tool.
+                read_error = (obj.get("status") == "error" and tool_name in _READ_ONLY_ERRORS
+                              and not _TOOL_DENIED.search(str(obj.get("error") or "") + str(out_raw or "")))
+                if tool_id in state["tool_names"] and (obj.get("status") == "success" or read_error):
+                    state["done"][tool_id] = (tool_name, status)
+                else:
+                    state["journal_safe"] = False
+                reading = False
                 if copies and tool_name == "read_file":
                     relative = state["skill_reads"].pop(tool_id, None)
                     # Some Gemini versions return the contents only to the model. A
                     # successful tool status alone is not evidence of reading the end.
                     observed = obj.get("status") == "success" and skill_check.observe_read(obj.get("output"))
                     if observed or (relative and (status == "success" or obj.get("output"))):
+                        reading = True
                         out_raw = obj["output"] = "Skill 文件：" + (relative or "已核对回执")
                 out_preview = _clip(_redact_secret(str(out_raw or ""), api_key), 600)
                 detail = f"status={status}" + (f"\n{out_preview}" if out_preview else "")
-                _emit_step("tool_call", f"CLI 工具：{tool_name}", detail)
+                _emit_step("tool_call", "CLI 读取必需 Skill" if reading else f"CLI 工具：{tool_name}", detail)
                 _emit_action(f"Gemini CLI 处理中 · {node_name}")
                 return
 
@@ -446,6 +523,7 @@ def run_gemini_cli_direct(
                 state["result_status"] = status
                 usage = _extract_usage(obj.get("stats"))
                 if usage:
+                    usage = {k: v + previous_usage.get(k, 0) for k, v in usage.items()}
                     state["usage"] = usage
                     if on_usage:
                         try:
@@ -465,6 +543,7 @@ def run_gemini_cli_direct(
             try:
                 while raw_line := proc.stdout.readline(MAX_EVENT_LINE_BYTES + 1):
                     if len(raw_line) > MAX_EVENT_LINE_BYTES:
+                        state["journal_safe"] = False
                         while raw_line and not raw_line.endswith(b"\n"):
                             raw_line = proc.stdout.readline(MAX_EVENT_LINE_BYTES + 1)
                         continue
@@ -514,33 +593,56 @@ def run_gemini_cli_direct(
             except (OSError, ValueError):
                 pass
 
-        workers = [threading.Thread(target=target, daemon=True) for target in (_read_stdout, _read_stderr, _write_stdin)]
-        for worker in workers:
-            worker.start()
-        cancelled = False
-        timed_out = False
-        try:
-            while proc.poll() is None:
-                if cancel_event.is_set() or closing_check():
-                    cancelled = True
-                    break
-                if time.monotonic() > deadline:
-                    timed_out = True
-                    break
-                cancel_event.wait(timeout=0.2)
-        finally:
-            if proc.poll() is None:
-                _kill_process_tree(proc)
+        while True:
+            if cancel_event.is_set() or closing_check():
+                return {"cancelled": True}
+            state.update(session_id=None, current_turn_parts=[], pre_tool_text="", last_error="",
+                         result_status=None, stderr=bytearray())
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cwd=str(work_cwd), env=env, creationflags=creationflags, start_new_session=os.name != "nt",
+                )
+            except OSError as exc:
+                raise RuntimeError(f"无法启动本机 Gemini CLI：{_redact_secret(str(exc), api_key)}") from None
+            workers = [threading.Thread(target=target, daemon=True) for target in (_read_stdout, _read_stderr, _write_stdin)]
             for worker in workers:
-                worker.join(timeout=2)
-
-        if cancelled or cancel_event.is_set() or closing_check():
-            return {"cancelled": True}
-
-        if len(state["stderr"]) > MAX_STDERR_BYTES:
-            stderr_text = "Gemini CLI 标准错误输出超过大小限制。"
-        else:
-            stderr_text = _redact_secret(state["stderr"].decode("utf-8", errors="replace"), api_key).strip()
+                worker.start()
+            cancelled = timed_out = False
+            try:
+                while proc.poll() is None and not mismatched.is_set():
+                    if cancel_event.is_set() or closing_check():
+                        cancelled = True
+                        break
+                    if time.monotonic() > deadline:
+                        timed_out = True
+                        break
+                    cancel_event.wait(timeout=0.2)
+            finally:
+                if proc.poll() is None:
+                    _kill_process_tree(proc)
+                for worker in workers:
+                    worker.join(timeout=2)
+            if cancelled or cancel_event.is_set() or closing_check():
+                return {"cancelled": True}
+            if len(state["stderr"]) > MAX_STDERR_BYTES:
+                stderr_text = "Gemini CLI 标准错误输出超过大小限制。"
+            else:
+                stderr_text = _redact_secret(state["stderr"].decode("utf-8", errors="replace"), api_key).strip()
+            raw_err = state["last_error"] or (stderr_text.splitlines()[-1] if stderr_text else "")
+            if (not pipeline_recovery or resume_id or timed_out or state["result_status"] == "success"
+                    or any(worker.is_alive() for worker in workers) or not _can_resume_transport(raw_err)
+                    or not state["journal_safe"] or state["done"].keys() != state["tool_names"].keys()
+                    or not _session_has_tools(journal_home, state["session_id"], state["done"], prompt)
+                    or (can_resume is not None and not can_resume()) or time.monotonic() >= deadline):
+                break
+            # Reuse only the explicit native session. Never send the original task twice.
+            resume_id = state["session_id"]
+            cmd.extend(["--resume", resume_id])
+            previous_usage = state["usage"] or {}
+            prompt = ("上次连接中断。请根据本会话已有记录和工具结果，从中断处继续原任务。"
+                      "保留原有权限和交付要求，先核对已完成的操作，切勿重复写入或启动作业。")
+            _emit_step("retry", "Gemini CLI 原会话续接", "网络连接中断，沿用本次会话及剩余时间，仅尝试一次。")
 
         cli_events_path = None
         cli_stderr_path = None
@@ -571,9 +673,10 @@ def run_gemini_cli_direct(
                 "cli_stderr_path": cli_stderr_path,
             }
 
+        if resume_id and (mismatched.is_set() or state["session_id"] != resume_id):
+            return {"failed": True, "error_message": "Gemini CLI 未确认原会话，已停止续接。", "usage": state["usage"]}
         rc = proc.returncode
         if rc != 0 or state["result_status"] != "success":
-            raw_err = state["last_error"] or (stderr_text.splitlines()[-1] if stderr_text else "")
             http_status = _detect_http_status(state["last_error"], stderr_text)
             detail = _clip(_redact_secret(raw_err, api_key), 300) if raw_err else (
                 "没有收到完成事件" if rc == 0 else f"退出码 {rc}"

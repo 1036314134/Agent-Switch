@@ -204,6 +204,8 @@ class BatchFailure(RuntimeError):
     def __init__(self, errors, results, checkpoint):
         super().__init__("；".join(str(exc) for exc in errors))
         self.checkpoint = {**checkpoint, "completed": {str(i): r["id"] for i, r in enumerate(results) if r}}
+        self.run_ids = [*self.checkpoint["completed"].values(),
+                        *(exc.run_id for exc in errors if isinstance(exc, ChildFailure))]
 
 
 def _clip(text: str | None, limit: int = 300) -> str:
@@ -211,6 +213,25 @@ def _clip(text: str | None, limit: int = 300) -> str:
         return ""
     s = text.strip()
     return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def pipeline_warning_summary(pipe: dict) -> list[dict]:
+    """Keep gaps across autonomous transitions without copying failed workers' output."""
+    summary = []
+    for index, stage in enumerate(pipe.get("stages", [])):
+        if stage.get("status") != "completed_with_warnings":
+            continue
+        results = stage.get("step_results") or []
+        missing = [item["title"] for item in results if item["status"] == "failed"]
+        # Parallel stage notes also include upstream errors. Use only the
+        # local validation notes from successful deliveries.
+        notes = [note for item in results if item["status"] == "completed_with_warnings"
+                 for note in item.get("gate_notes") or [item["title"]]]
+        if not results:
+            notes = stage.get("gate_notes") or [stage["title"]]
+        summary.append({"stage_index": index, "title": stage["title"], "missing": missing,
+                        "warnings": [_clip(note, 180) for note in dict.fromkeys(notes)]})
+    return summary
 
 
 def _find_python_interpreter() -> list[str] | None:
@@ -565,6 +586,7 @@ class ResearchPipelineManager:
         self._done_events: dict[str, threading.Event] = {}
         self._active_pipelines: set[str] = set()
         self._active_child_runs: dict[str, set[str]] = {}
+        self._child_progress: dict[str, float | None] = {}
         self._closing = False
         self._init_db()
         self.research = research_tasks.ResearchTasks(self)
@@ -1504,6 +1526,7 @@ class ResearchPipelineManager:
     def _register_child_run(self, pipeline_id: str, run_id: str):
         with self._lock:
             self._active_child_runs.setdefault(pipeline_id, set()).add(run_id)
+            self._child_progress.setdefault(run_id, None)
             # Parallel workers share one persisted list. Keep the entire update atomic.
             pipe = self.get_pipeline(pipeline_id)
             all_ids = list(pipe.get("child_run_ids") or [])
@@ -1513,8 +1536,15 @@ class ResearchPipelineManager:
 
     def _unregister_child_run(self, pipeline_id: str, run_id: str):
         with self._lock:
+            self._child_progress.pop(run_id, None)
             if pipeline_id in self._active_child_runs:
                 self._active_child_runs[pipeline_id].discard(run_id)
+
+    def note_child_progress(self, run_id: str):
+        """Successful tool results can extend an active wait. Retries do not count."""
+        with self._lock:
+            if run_id in self._child_progress:
+                self._child_progress[run_id] = time.monotonic()
 
     def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", custom_instructions="",
                             skill_bindings=None, parallel_index=0, **options):
@@ -1563,7 +1593,7 @@ class ResearchPipelineManager:
                           for name in options["skills"] if name.lower() in selected]
                 if active:
                     options["skill_bindings"] = active
-            return self._run_child(pipeline_id, cancel_ev, **options)
+            return self._run_child(pipeline_id, cancel_ev, task_id=task_id, **options)
 
     def _run_child(
         self,
@@ -1572,6 +1602,7 @@ class ResearchPipelineManager:
         *,
         title: str,
         role: str,
+        task_id: str | None = None,
         effort: str | None = None,
         prompt: str,
         task_category: str,
@@ -1611,12 +1642,28 @@ class ResearchPipelineManager:
         rid = run["id"]
         self._register_child_run(pipeline_id, rid)
         try:
-            deadline = time.monotonic() + timeout_seconds + 60
-            while time.monotonic() < deadline:
+            started = time.monotonic()
+            deadline = started + timeout_seconds + 60
+            # Match the CLI's existing hard cap. The original wait also covers
+            # queueing and cleanup. Only work in progress gets additional time.
+            hard_limit = started + (timeout_seconds if timeout_seconds < 60 else min(timeout_seconds * 3, 3600))
+            while True:
                 if cancel_ev.is_set() or self._closing:
                     self.subagents.cancel(rid)
                     raise PipelineCancelled()
-                res = self.subagents.wait([rid], timeout_seconds=min(5, max(1, int(deadline - time.monotonic()))))[0]
+                now = time.monotonic()
+                left = deadline - now
+                if left <= 0:
+                    with self._lock:
+                        progress = self._child_progress.get(rid)
+                    if progress is None:
+                        break
+                    left = min(hard_limit, progress + timeout_seconds) - now
+                    if task_id:
+                        left = min(left, research_tasks.remaining(self.research.get(task_id)))
+                    if left <= 0:
+                        break
+                res = self.subagents.wait([rid], timeout_seconds=min(5, max(1, int(left))))[0]
                 if res["status"] in ("completed", "failed", "cancelled"):
                     if res["status"] == "cancelled":
                         raise PipelineCancelled()
@@ -1624,8 +1671,10 @@ class ResearchPipelineManager:
                         raise ChildFailure(f"子任务「{title}」在节点 {res.get('provider_name')} 执行失败："
                                            f"{res.get('error_message') or '未知错误'}", rid)
                     return self.subagents.get_run(rid, include_steps=False)
-            self.subagents.cancel(rid)
-            raise RuntimeError(f"子任务「{title}」等待超时。")
+            final = self.subagents.cancel(rid)
+            if final["status"] == "completed":
+                return final
+            raise ChildFailure(f"子任务「{title}」等待超时。", rid)
         finally:
             self._unregister_child_run(pipeline_id, rid)
 
@@ -1891,9 +1940,16 @@ class ResearchPipelineManager:
         if notes:
             latest_notes = "\n".join(f"- [{n.get('at', '')}] {n.get('note', '')}" for n in notes[-3:])
             parts.append(f"【用户最新指导修正意见（最高优先级）】\n{latest_notes}")
-        missing = [r["title"] for r in (previous or {}).get("step_results", []) if r["status"] == "failed"]
-        if missing:
-            parts.append("【上一阶段未完成的任务】\n" + "、".join(missing) + "。仅依据实际交付的结果工作。")
+        warnings = []
+        for stage in pipeline_warning_summary(pipe):
+            label = f"第 {stage['stage_index'] + 1} 阶段"
+            if stage["missing"]:
+                warnings.append(f"{label}未完成：" + "、".join(stage["missing"]))
+            if stage["warnings"]:
+                warnings.append(f"{label}复核提示：" + "；".join(stage["warnings"]))
+        if warnings:
+            parts.append("【前序阶段缺项与复核提示】仅依据实际交付的结果工作，不能把缺项视为通过。\n"
+                         + "\n".join(warnings))
         stage_outs = artifacts.get("stage_outputs") or {}
         custom_paths = [path for key, path in stage_outs.items() if key.startswith("custom_task") and path]
         if custom_paths:
@@ -3197,7 +3253,7 @@ class ResearchPipelineManager:
                         item["run_ids"] = [exc.run_id]
                     if isinstance(exc, BatchFailure):
                         stage.setdefault("child_batches", {})[str(i)] = exc.checkpoint
-                        item["run_ids"] = list(exc.checkpoint["completed"].values())
+                        item["run_ids"] = exc.run_ids
                 record()
         if cancel_ev.is_set() or self._closing or any(r["status"] == "cancelled" for r in results):
             raise PipelineCancelled()
@@ -3359,7 +3415,9 @@ class ResearchPipelineManager:
                 if isinstance(exc, BatchFailure):
                     key = str(exc.checkpoint["position"])
                     stages_now[idx_now].setdefault("child_batches", {})[key] = exc.checkpoint
-                    stages_now[idx_now]["run_ids"] = list(exc.checkpoint["completed"].values())
+                    stages_now[idx_now]["run_ids"] = exc.run_ids
+                elif isinstance(exc, ChildFailure):
+                    stages_now[idx_now]["run_ids"] = [exc.run_id]
                 stages_now[idx_now]["status"] = "failed"
                 stages_now[idx_now]["finished_at"] = utc_now()
                 stages_now[idx_now]["summary"] = err

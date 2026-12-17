@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -26,7 +27,7 @@ from .gemini_cli_runner import run_gemini_cli_direct
 from .network import validate_url
 from .proxy import NoRedirect, validate_upstream
 from .research_pipeline import ResearchPipelineManager, normalize_node_models, normalize_node_order
-from .research_tasks import available_choice, normalize_node_choices
+from .research_tasks import available_choice, normalize_node_choices, remaining
 from .skill_bindings import SkillReadCheck, available_modules, normalize_skill_bindings, resolve_bindings
 from .subagent_isolation import (
     DEFAULT_VERIFY_TIMEOUT_SECONDS,
@@ -84,7 +85,7 @@ _SITE_FAILURE_RE = re.compile(
     re.I,
 )
 _TRANSPORT_FAILURE_RE = re.compile(
-    r"(?:stream disconnected|error sending request|timed? out|执行超时|连接|中断)",
+    r"(?:stream disconnected|error sending request|fetch failed|timed? out|执行超时|连接|中断)",
     re.I,
 )
 _MODEL_FALLBACK_RE = re.compile(
@@ -115,6 +116,10 @@ class UpstreamCallError(RuntimeError):
 
 class RunCancelled(RuntimeError):
     pass
+
+
+class NodeDisabled(ValueError):
+    """A disabled pool member is distinct from a user cancelling the run."""
 
 
 def _clip(text: str | None, limit: int = 300) -> str:
@@ -1210,7 +1215,9 @@ class SubagentManager:
 
     def _require_execution_node(self, expected: dict, permission_mode: str) -> dict:
         live = self._find_node(expected["node_id"])
-        if not live or not live["enabled"] or PERMISSION_RANK[live["max_permission_mode"]] < PERMISSION_RANK[permission_mode]:
+        if not live or not live["enabled"]:
+            raise NodeDisabled(f"节点「{expected['name']}」已停用或移出调度池。")
+        if PERMISSION_RANK[live["max_permission_mode"]] < PERMISSION_RANK[permission_mode]:
             raise ValueError(f"节点「{expected['name']}」已停用或权限已调低，已停止此任务。")
         if any(live[key] != expected[key] for key in ("base_url", "protocol", "api_mode")):
             raise ValueError(f"节点「{live['name']}」的地址、协议或接口模式已变更，已停止此任务。")
@@ -2102,6 +2109,7 @@ class SubagentManager:
         cancel_event: threading.Event,
         *,
         ws_key: str | None = None,
+        deadline: float | None = None,
     ):
         node_id = node["node_id"]
         queue_reason = None
@@ -2109,6 +2117,8 @@ class SubagentManager:
             while True:
                 if cancel_event.is_set() or self._closing:
                     raise RunCancelled()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("子任务等待节点时已用完执行时间，未重新派发。")
                 # Do not acquire the store lock while holding the scheduler lock.
                 live = self._require_execution_node(node, permission_mode)
                 with self._sched_cond:
@@ -2417,7 +2427,8 @@ class SubagentManager:
             self._cancel_events[run_id] = cancel_ev
             self._done_events[run_id] = done_ev
             self._active_workers.add(run_id)
-            self._wave_active.add(run_id)
+            if not pipeline_id:
+                self._wave_active.add(run_id)
 
         run_obj = self.get_run(run_id, include_steps=False)
         self._broadcast("run_updated", run_obj)
@@ -2650,7 +2661,16 @@ class SubagentManager:
         def on_action(text: str):
             self._update_run(run_id, only_if_active=True, status="running", current_action=text)
 
+        tool_result = False
+        skill_read = False
+
         def on_step(kind: str, title: str, detail: str):
+            nonlocal tool_result, skill_read
+            if kind == "tool_call":
+                if title == "CLI 读取必需 Skill":
+                    skill_read = True
+                else:
+                    tool_result = True
             self._add_step(run_id, kind, title, detail)
 
         def on_usage(usage: dict):
@@ -2670,6 +2690,11 @@ class SubagentManager:
 
         def on_side_effect():
             exec_state["side_effect"] = True
+
+        def on_progress():
+            exec_state["progress"] = True
+            if mode in ("codex_cli", "codex_app"):
+                self.pipelines.note_child_progress(run_id)
 
         def closing_or_revoked() -> bool:
             if self._closing:
@@ -2700,12 +2725,37 @@ class SubagentManager:
             # Read again after waiting for a node. Scope device visibility to this process only.
             task_id = self.pipelines.get_pipeline(exec_state["pipeline_id"])["config"].get("task_id")
             if task_id:
+                exec_state["task_id"] = task_id
                 task = self.pipelines.research.get(task_id)
                 if task["status"] == "cancelled":
                     raise RunCancelled()
+                # The pipeline may finish a previously authorized handoff after cutoff.
+                # Switching candidates and reconnecting are new attempts and must stop.
+                if task["status"] != "lead" or (exec_state["retry"] and remaining(task) <= 0):
+                    raise ValueError("任务已暂停、结束或到达截止时间，已停止派发。")
                 if task.get("cpu_only"):
                     common_kwargs["cpu_only"] = True
                     common_kwargs["prompt"] += "\n本次任务仅允许 CPU。请勿启用显卡或提交 GPU 作业。"
+
+            def can_resume():
+                # Both runners enforce their original timeout. Codex can still have
+                # time after the routing deadline if recent tools made progress.
+                if cancel_event.is_set() or self._closing:
+                    return False
+                if task_id:
+                    current = self.pipelines.research.get(task_id)
+                    if current["status"] != "lead" or remaining(current) <= 0:
+                        return False
+                    if current.get("cpu_only") and not common_kwargs.get("cpu_only"):
+                        return False
+                live = self._require_execution_node(node, permission_mode)
+                return (available_choice(live, model) and self._node_api_key(live) == api_key
+                        and not _check_node_domain_compliance(live, **exec_state["compliance"]))
+
+            if mode in ("codex_cli", "gemini_cli"):
+                common_kwargs.update(pipeline_recovery=True, on_progress=on_progress, can_resume=can_resume)
+            elif mode == "codex_app":
+                common_kwargs["on_progress"] = on_progress
         if mode != "antigravity_app":
             common_kwargs.update(base_url=node["base_url"], api_key=api_key)
         bindings = exec_state.get("skill_bindings") or []
@@ -2756,6 +2806,18 @@ class SubagentManager:
         if cli_result.get("failed"):
             http_status = cli_result.get("http_status")
             err_text = cli_result.get("error_message") or f"{cli_label} 执行失败。"
+            if exec_state.get("pipeline_id"):
+                if "工具权限被拒绝" in err_text:
+                    phase = "工具权限被拒绝"
+                elif tool_result:
+                    phase = "收到工具结果后中断"
+                elif (skill_read or check.observed) and not exec_state["side_effect"]:
+                    phase = "读取 Skill 后中断"
+                elif exec_state.get("progress") or exec_state["side_effect"]:
+                    phase = "工具调用期间中断"
+                else:
+                    phase = "未确认任务进展"
+                on_step("status", phase, _clip(err_text, 350))
             may_have_written = (bool(exec_state.get("pipeline_id")) and exec_state["side_effect"]
                                 and permission_mode in ("workspace_write", "full_access"))
             if may_have_written:
@@ -2793,8 +2855,10 @@ class SubagentManager:
     def _on_run_finished(self, run_id: str, title: str, status: str):
         batch_to_notify = None
         with self._lock:
+            # Pipeline children report once through their parent, not as standalone waves.
+            standalone = run_id in self._wave_active
             self._wave_active.discard(run_id)
-            if status in ("completed", "failed"):
+            if status in ("completed", "failed") and standalone:
                 self._wave_results.append({"run_id": run_id, "title": title, "status": status})
             if not self._wave_active and self._wave_results:
                 batch_to_notify = list(self._wave_results)
@@ -2867,13 +2931,15 @@ class SubagentManager:
 
         def mark_node_cooldown(target_node: dict, exc: UpstreamCallError):
             if (exc.http_status in COOLDOWN_HTTP_CODES or _SITE_FAILURE_RE.search(str(exc))
+                    or _TRANSPORT_FAILURE_RE.search(str(exc))
                     or _ACCOUNT_LIMIT_RE.search(str(exc))):
                 with self._sched_cond:
                     self._cooldowns[target_node["node_id"]] = time.monotonic() + target_node["cooldown_seconds"]
                 self._broadcast("pool_updated", {"node_id": target_node["node_id"]})
 
+        deadline = overall_start + timeout_seconds if pipeline_id else None
         exec_state = {"side_effect": False, "pipeline_id": pipeline_id, "required_skills": required_skills,
-                      "skill_bindings": skill_bindings}
+                      "skill_bindings": skill_bindings, "compliance": compliance_kwargs or {}}
         current_node = node
         current_model = model
         current_effort = effort
@@ -2888,8 +2954,18 @@ class SubagentManager:
         try:
             while True:
                 acquired_node_id = current_node["node_id"]
-                self._acquire_slot(run_id, current_node, permission_mode, cancel_event, ws_key=ws_key)
+                acquired = False
+                previous_effect = exec_state["side_effect"]
+                exec_state.update(progress=False, retry=bool(tried_pairs), side_effect=False)
                 try:
+                    self._acquire_slot(run_id, current_node, permission_mode, cancel_event,
+                                       ws_key=ws_key, deadline=deadline)
+                    acquired = True
+                    budget = timeout_seconds
+                    if deadline is not None:
+                        budget = min(timeout_seconds, math.ceil(deadline - time.monotonic()))
+                        if budget < 15:
+                            raise TimeoutError("子任务剩余时间不足以启动新的 CLI，已停止派发。")
                     if not snapshot_refreshed and iso_enabled and workspace_dir:
                         isolation_cfg["git_before"] = capture_git_snapshot(workspace_dir)
                         snapshot_refreshed = True
@@ -2908,7 +2984,7 @@ class SubagentManager:
                             write_quarantine_file(isolation_cfg["quarantine_dir"], "compiled_prompt.md", attempt_prompt)
                         except OSError:
                             pass
-                    if failover_source and exec_state["side_effect"]:
+                    if failover_source and previous_effect:
                         attempt_prompt = (
                             "[System Note: A previous attempt on another upstream node was interrupted by an upstream "
                             "connection/service failure. Inspect existing workspace files before repeating completed work.]\n\n"
@@ -2919,75 +2995,93 @@ class SubagentManager:
                         model=current_model,
                         current_action=f"启动 CLI 直连 · {current_node['name']} ({current_model})",
                     )
-                    try:
-                        result = self._run_on_node(
-                            run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
-                            workspace_dir, timeout_seconds, cancel_event, acc_usage, exec_state, isolation_cfg,
-                            skill_dirs=skill_dirs, model_pinned=bool(node_choices or (node_models and acquired_node_id in node_models)),
-                        )
-                        break
-                    except UpstreamCallError as exc:
-                        # Only explicitly listed alternatives can retry a model-level failure on the same node.
-                        tried_pairs.add((acquired_node_id, current_model))
-                        next_order, next_pins = node_order, node_models
-                        if node_choices:
-                            next_order, next_pins = self._remaining_choices(node_choices, tried_pairs)
-                        if not (node_choices and acquired_node_id in next_order
-                                and _can_try_next_model_on_site(exc.http_status, str(exc))):
-                            blocked_nodes.add(acquired_node_id)
-                            mark_node_cooldown(current_node, exc)
-                        if not allow_failover or not exc.retryable or cancel_event.is_set() or self._closing:
+                    result = self._run_on_node(
+                        run_id, current_node, current_model, current_effort, attempt_prompt, permission_mode,
+                        workspace_dir, budget, cancel_event, acc_usage, exec_state, isolation_cfg,
+                        skill_dirs=skill_dirs, model_pinned=bool(node_choices or (node_models and acquired_node_id in node_models)),
+                    )
+                    break
+                except (UpstreamCallError, NodeDisabled) as exc:
+                    if isinstance(exc, NodeDisabled):
+                        if not pipeline_id:
                             raise
-                        if node_choices and not next_order:
+                        if exec_state["side_effect"] and permission_mode != "workspace_read":
+                            raise NodeDisabled(f"{exc} 任务可能已修改工作区，已停止切换。请先核对文件和在途作业。") from None
+                        exc = UpstreamCallError(str(exc), retryable=current_node["api_mode"] != "codex_terminal")
+                    # Only explicitly listed alternatives can retry a model-level failure on the same node.
+                    tried_pairs.add((acquired_node_id, current_model))
+                    next_order, next_pins = node_order, node_models
+                    if node_choices:
+                        next_order, next_pins = self._remaining_choices(node_choices, tried_pairs)
+                    if not (node_choices and acquired_node_id in next_order
+                            and _can_try_next_model_on_site(exc.http_status, str(exc))):
+                        blocked_nodes.add(acquired_node_id)
+                        mark_node_cooldown(current_node, exc)
+                    if cancel_event.is_set() or self._closing:
+                        raise RunCancelled() from None
+                    if not allow_failover or not exc.retryable:
+                        raise
+                    if exec_state.get("task_id"):
+                        task = self.pipelines.research.get(exec_state["task_id"])
+                        if task["status"] == "cancelled":
+                            raise RunCancelled() from None
+                        if task["status"] != "lead" or remaining(task) <= 0:
+                            self._add_step(run_id, "status", "停止切换候选", "任务已暂停、结束或到达截止时间。")
                             raise
-                        next_node, skipped_domains = self._select_failover_node(
-                            exclude=blocked_nodes,
-                            node_order=next_order,
-                            releasing_id=acquired_node_id,
-                            tags=requested_tags,
-                            min_permission=permission_mode,
-                            api_mode=current_node["api_mode"],
-                            requires_commands=requires_commands,
-                            compliance_kwargs=compliance_kwargs,
-                        )
-                        if next_node is None:
-                            if skipped_domains:
-                                self._add_step(
-                                    run_id,
-                                    "status",
-                                    "已按域名限制策略阻止跨站切换",
-                                    "其余可用站点不符合当前任务限制策略，停止自动切站以防违规调用：\n" + "\n".join(skipped_domains[:6]),
-                                )
-                            raise
-                        prev_name = current_node["name"]
-                        failover_source = failover_source or origin_node_name
-                        next_model = self._resolve_node_model(next_node, requested_model, node_models=next_pins)
-                        next_effort = requested_effort if requested_effort else next_node.get("effort", "")
-                        self._add_step(
-                            run_id,
-                            "failover",
-                            f"切换候选：{prev_name} · {current_model} → {next_node['name']} · {next_model}",
-                            f"原因：{exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
-                        )
-                        self._update_run(
-                            run_id,
-                            only_if_active=True,
-                            status="running",
-                            node_id=next_node["node_id"],
-                            provider_id=next_node["provider_id"],
-                            provider_name=next_node["name"],
-                            protocol=next_node["protocol"],
-                            api_mode=next_node["api_mode"],
-                            model=next_model,
-                            effort=next_effort,
-                            failover_from=failover_source,
-                            current_action=f"节点 {prev_name} 失败，切换至 {next_node['name']} ({next_model})",
-                        )
-                        current_node = next_node
-                        current_model = next_model
-                        current_effort = next_effort
+                    if deadline is not None and deadline - time.monotonic() < 15:
+                        self._add_step(run_id, "status", "停止切换候选", "本次任务已无足够的剩余时间。")
+                        raise
+                    if node_choices and not next_order:
+                        raise
+                    next_node, skipped_domains = self._select_failover_node(
+                        exclude=blocked_nodes,
+                        node_order=next_order,
+                        releasing_id=acquired_node_id,
+                        tags=requested_tags,
+                        min_permission=permission_mode,
+                        api_mode=current_node["api_mode"],
+                        requires_commands=requires_commands,
+                        compliance_kwargs=compliance_kwargs,
+                    )
+                    if next_node is None:
+                        if skipped_domains:
+                            self._add_step(
+                                run_id,
+                                "status",
+                                "已按域名限制策略阻止跨站切换",
+                                "其余可用站点不符合当前任务限制策略，停止自动切站以防违规调用：\n" + "\n".join(skipped_domains[:6]),
+                            )
+                        raise
+                    prev_name = current_node["name"]
+                    failover_source = failover_source or origin_node_name
+                    next_model = self._resolve_node_model(next_node, requested_model, node_models=next_pins)
+                    next_effort = requested_effort if requested_effort else next_node.get("effort", "")
+                    self._add_step(
+                        run_id,
+                        "failover",
+                        f"切换候选：{prev_name} · {current_model} → {next_node['name']} · {next_model}",
+                        f"原因：{exc}\n新节点：{next_node['name']}（{next_node['api_mode']} · {next_model}）",
+                    )
+                    self._update_run(
+                        run_id,
+                        only_if_active=True,
+                        status="running",
+                        node_id=next_node["node_id"],
+                        provider_id=next_node["provider_id"],
+                        provider_name=next_node["name"],
+                        protocol=next_node["protocol"],
+                        api_mode=next_node["api_mode"],
+                        model=next_model,
+                        effort=next_effort,
+                        failover_from=failover_source,
+                        current_action=f"节点 {prev_name} 失败，切换至 {next_node['name']} ({next_model})",
+                    )
+                    current_node = next_node
+                    current_model = next_model
+                    current_effort = next_effort
                 finally:
-                    self._release_slot(acquired_node_id, run_id=run_id, ws_key=ws_key)
+                    if acquired:
+                        self._release_slot(acquired_node_id, run_id=run_id, ws_key=ws_key)
 
             if cancel_event.is_set() or self._closing:
                 raise RunCancelled()

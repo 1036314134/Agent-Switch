@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_switch.codex_cli_runner import (
-    CODEX_NATIVE_MAX_RETRIES, PROVIDER_KEY_ENV, build_cli_env,
+    CODEX_NATIVE_MAX_RETRIES, PROVIDER_KEY_ENV, _plain_skill_read, build_cli_env,
     build_direct_codex_config, find_codex_command, normalize_codex_cli_effort,
     prepare_windows_elevated_sandbox, run_codex_cli_direct,
 )
@@ -71,6 +71,43 @@ capture_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8"
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+if mode.startswith("pipeline_"):
+    tid = "decafbad-1234-5678-9000-123456789abc"
+    emit({"type": "thread.started", "thread_id": tid})
+    emit({"type": "turn.started"})
+    if "resume" in args:
+        first = json.loads((fixture / "initial.json").read_bytes())
+        assert args[-3:] == ["resume", tid, "-"] and args[:-3] == first["args"][:-1]
+        assert (record["cwd"], record["config"], record["codex_home"]) == (first["cwd"], first["config"], first["codex_home"])
+        assert prompt and first["prompt"] not in prompt
+        if mode != "pipeline_twice":
+            emit({"type": "item.completed", "item": {"type": "agent_message", "text": "continued"}})
+            emit({"type": "turn.completed"})
+            sys.exit(0)
+    else:
+        record["args"][args.index("-o") + 1] = str(out_file.with_name("resumed_message.md"))
+        (fixture / "initial.json").write_text(json.dumps(record))
+        out_file.write_text("unfinished")
+        folder = codex_home / "sessions" / "2026" / "01" / "23"
+        folder.mkdir(parents=True)
+        metadata = {"id": tid, "source": "exec", "model_provider": "custom", "cwd": os.getcwd()}
+        if mode == "pipeline_wrong_id":
+            metadata["id"] = "different"
+        rows = [{"type": "session_meta", "payload": metadata},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"text": prompt}]}}]
+        if mode != "pipeline_early":
+            for idx in (1, 2):
+                emit({"type": "item.completed", "item": {"type": "command_execution", "command": "dir", "exit_code": 0}})
+                rows.append({"type": "response_item", "payload": {"type": "function_call", "call_id": str(idx)}})
+                if mode != "pipeline_incomplete" or idx == 1:
+                    rows.append({"type": "response_item", "payload": {"type": "function_call_output", "call_id": str(idx), "output": "done"}})
+        if mode == "pipeline_pending":
+            emit({"type": "item.started", "item": {"type": "file_change", "id": "writing"}})
+        (folder / f"rollout-test-{tid}.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    msg = {"pipeline_http": "429 Too Many Requests", "pipeline_auth": "403 permission denied"}.get(mode, "stream disconnected")
+    emit({"type": "turn.failed", "error": {"message": msg}})
+    sys.exit(1)
 
 emit({"type": "thread.started", "thread_id": "thread-fake-001"})
 emit({"type": "turn.started"})
@@ -392,6 +429,41 @@ class CodexCliRunnerTests(unittest.TestCase):
         result = self._run_cli(on_step=lambda *vals: steps.append(vals))
         self.assertFalse(result["failed"])
         self.assertGreaterEqual(sum(1 for kind, *_ in steps if kind == "retry"), 2)
+
+    def test_pipeline_resumes_fresh_matching_session_once_after_tools(self):
+        for case in ("disconnect", "http", "twice"):
+            with self.subTest(case=case):
+                self.mode_path.write_text("pipeline_" + case, encoding="utf-8")
+                self.counter_path.write_text("0")
+                steps, progress = [], []
+                result = self._run_cli(pipeline_recovery=True, can_resume=lambda: True,
+                                       on_progress=lambda: progress.append(True),
+                                       on_step=lambda *vals: steps.append(vals))
+                self.assertEqual(self.counter_path.read_text(), "2")
+                self.assertEqual(len(progress), 2)
+                self.assertEqual(sum(s[0] == "retry" for s in steps), 1)
+                self.assertEqual(result["failed"], case == "twice", result)
+                if not result["failed"]:
+                    self.assertEqual(result["text"], "continued")
+                self.assertEqual(list((self.root / "runs").iterdir()), [])
+
+    def test_no_pipeline_resume_without_verified_progress_or_authorization(self):
+        for case in ("early", "auth", "wrong_id", "pending", "incomplete", "cutoff", "ordinary"):
+            with self.subTest(case=case):
+                self.mode_path.write_text("pipeline_" + case, encoding="utf-8")
+                self.counter_path.write_text("0")
+                result = self._run_cli(pipeline_recovery=case != "ordinary", can_resume=lambda: case != "cutoff")
+                self.assertTrue(result["failed"])
+                self.assertEqual(self.counter_path.read_text(), "1")
+                self.assertEqual(list((self.root / "runs").iterdir()), [])
+
+    def test_only_a_single_exact_staged_skill_read_is_classified_as_safe(self):
+        path = str(self.root / "required_reading" / "fixture" / "SKILL.md")
+        read = f"Get-Content -Raw -Encoding UTF8 -LiteralPath '{path}'"
+        self.assertTrue(_plain_skill_read(read, {path}))
+        for cmd in (read + "; foo", read + "\nfoo", "foo | " + read, read + " > test",
+                    read.replace("fixture", "other"), read.replace("Get-Content", "Set-Content")):
+            self.assertFalse(_plain_skill_read(cmd, {path}))
 
     def test_timeout_persists_quarantine_events_and_stderr_for_diagnostics(self):
         self.mode_path.write_text("stall_after_event", encoding="utf-8")

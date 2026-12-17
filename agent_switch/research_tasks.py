@@ -837,7 +837,11 @@ class ResearchTasks:
             raise ValueError("请提供本任务内 1 至 100 个流水线 ID。")
         task = self.get(args.get("task_id"))
         _check_owner(task, args, source)
-        return self._wait_for_pipelines(task["id"], ids, timeout, drain=args.get("drain", False))
+        wait_all = args.get("wait_all", False)
+        if type(wait_all) is not bool:
+            raise ValueError("wait_all 必须为布尔值。")
+        return self._wait_for_pipelines(task["id"], ids, timeout, drain=args.get("drain", False),
+                                       wait_all=wait_all)
 
     def wait_one(self, pipe, timeout, *, drain=False):
         """A pipeline snapshot may be read without an owner key. Never return task data here."""
@@ -856,14 +860,15 @@ class ResearchTasks:
             return current, "deadline"
         return current, "timeout" if timed_out else "interrupted"
 
-    def _wait_for_pipelines(self, task_id, ids, timeout, *, drain):
+    def _wait_for_pipelines(self, task_id, ids, timeout, *, drain, wait_all=False):
         end = time.monotonic() + timeout
+        ids = list(dict.fromkeys(ids))
         while True:
             with self.changed:
                 before = self.generation
             task = self.get(task_id)
             ready = []
-            for pid in dict.fromkeys(ids):
+            for pid in ids:
                 pipe = self.pipelines.get_pipeline(pid)
                 if pipe["config"].get("task_id") != task["id"]:
                     raise ValueError("不能等待其他科研任务的流水线。")
@@ -871,9 +876,12 @@ class ResearchTasks:
                     ready.append(pipe)
             left = end - time.monotonic()
             until = remaining(task)
-            if (ready or task["status"] != "lead" or left <= 0 or self.pipelines._closing
+            # Only coalesce normal deliveries. A handoff or interruption needs a decision.
+            deliver = bool(ready) and (not wait_all or len(ready) == len(ids) or any(
+                p["status"] not in ("completed", "completed_with_warnings") for p in ready))
+            if (deliver or task["status"] != "lead" or left <= 0 or self.pipelines._closing
                     or (until <= 0 and not drain)):
-                return ready, _view(task), not ready and left <= 0
+                return ready, _view(task), not deliver and left <= 0
             with self.changed:
                 if self.generation == before:
                     self.changed.wait(min(left, until if until > 0 else left))

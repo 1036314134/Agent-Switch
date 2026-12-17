@@ -80,8 +80,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
         " Each step takes a task_type ID (module_id defaults to custom_task). Omit step skill_bindings to follow "
         "policy, use [] to clear, or supply {name, required, modules} entries with relative Markdown paths. "
         "Parallel stages keep successful outputs if a sibling fails. Stage completion_policy defaults to all. "
-        "For read-only parallel steps choose any, minimum with integer min_success, or collect for lead review "
-        "after all settle. Prefer collect for complementary checks. One review step suffices for ordinary review."
+        "For read-only parallel steps use any or minimum with integer min_success when a known threshold suffices. "
+        "Use collect only if the lead must explicitly decide before the next stage. One review step suffices."
     )
     execution = {
         "type": "string", "enum": list(research_pipeline.EXECUTION_MODES),
@@ -224,8 +224,10 @@ def _mcp_tools(subagents=None) -> list[dict]:
         research_tool("research_update", "Lead: report meaningful changes, update constraints, record a verified revision or close the overall task. waiting_user is for actual user authorization only. Completing needs summary and no pending pipelines.", {
             **lead, **progress, "pipeline_id": text, "status": {"type": "string", "enum": ["lead", "waiting_user", "completed", "cancelled"]},
         }, lead),
-        research_tool("research_wait", "Suspend until ANY pipeline hands off, finishes, stops or reaches the deadline. Remove handled IDs. If expired, use drain=true for in-flight work. Keep the outer call blocked too.", {
+        research_tool("research_wait", "Suspend on existing IDs. Use wait_all=true to combine independent deliveries. Always return on handoff, failure, cancellation, deadline or authorization changes. If expired use drain=true for in-flight work.", {
             **lead, "pipeline_ids": {**strings, "minItems": 1}, "timeout_seconds": wait_timeout,
+            "wait_all": {"type": "boolean", "default": False,
+                         "description": "Wait for all normal completions together. Otherwise return on the first."},
             "drain": {"type": "boolean"},
         }, (*lead, "pipeline_ids")),
         {
@@ -421,7 +423,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "pipeline_run",
             "description": (
-                "Lead only after research_open. Group authorized steps into one autonomous pipeline. Choose task_type, "
+                "Lead only after research_open. Combine authorized checks, revision and verification in one autonomous "
+                "pipeline when their order and criteria are known. Worker reconnection and failover are internal. Choose task_type, "
                 "inline stages with task_type steps, or template_id. Temporary jobs prefer policy instructions. "
                 "Templates use saved instructions even when blank. Models follow current policies. "
                 "checkpoint_after returns to you. template_id=method_paper runs the editable template. "
@@ -1079,6 +1082,9 @@ class SubagentMCP:
                                 if k in pipe["artifacts"]}
             out["child_run_ids"] = pipe["child_run_ids"]
             if not active:
+                warnings = research_pipeline.pipeline_warning_summary(pipe)
+                if warnings:
+                    out["stage_warnings"] = warnings
                 idx = pipe["current_stage_idx"] - int(pipe["status"] in research_tasks.HANDOFF)
                 if 0 <= idx < len(pipe["stages"]):
                     last = pipe["stages"][idx]
@@ -1377,16 +1383,19 @@ class SubagentMCP:
                     for pipe in ready:
                         result = self._pipeline_reply(pipe)
                         event = {k: result[k] for k in ("id", "status", "execution_mode", "current_action", "handoff_id", "next_stage",
-                                                        "error_message", "all_done", "last_result") if k in result}
+                                                        "error_message", "all_done", "last_result", "stage_warnings") if k in result}
                         event["pipeline_dir"] = pipe["artifacts"].get("pipeline_dir")
                         events.append(event)
                     reply = {"task": task, "events": events, "timed_out": timeout}
+                    if args.get("wait_all"):
+                        received = {e["id"] for e in events}
+                        reply["pending_ids"] = [pid for pid in dict.fromkeys(args["pipeline_ids"]) if pid not in received]
                     if task["status"] != "lead":
                         reply["resume_hint"] = "Respect the current task status. Do not start or retry work."
                     elif task["expired"] and not args.get("drain"):
                         reply["resume_hint"] = "No new runs or retries. Wait for remaining IDs via research_wait(drain=true)."
                     elif timeout:
-                        reply["resume_hint"] = "Continue blocking on research_wait with the same pending IDs. Do not redispatch."
+                        reply["resume_hint"] = "Continue blocking on research_wait with only the pending IDs and the same wait_all setting. Do not redispatch."
                     return reply, False
 
             if name == "pipeline_list":

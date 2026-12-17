@@ -46,6 +46,10 @@ _CLI_ENV = frozenset("""
 CODEX_CLI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 _HTTP_STATUS_RE = re.compile(r"\b(400|401|403|404|405|408|409|413|422|429|500|502|503|504)\b")
 _RETRY_NOTICE_RE = re.compile(r"(?:reconnecting|retrying\s+sampling\s+request|\b[1-9]\d*/[1-9]\d*\b)", re.I)
+_DISCONNECT_RE = re.compile(
+    r"stream (?:disconnected|closed|ended|interrupted)|error sending request|connection (?:reset|closed|aborted)"
+    r"|broken pipe|unexpected eof|timed out (?:waiting|reading)|timeout waiting for", re.I,
+)
 _SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BLOCKED_SUBAGENT_SKILLS = frozenset({
     "chatgpt-app-delegate",
@@ -574,6 +578,84 @@ def _describe_file_changes(item: dict) -> str:
     return "工作区文件已更新"
 
 
+def _plain_skill_read(command: str, copies: set[str]) -> bool:
+    """Recognize a single literal read of a staged copy. Pipelines and scripts stay unclassified."""
+    if not copies:
+        return False
+    wrapper = re.fullmatch(r'"([^"]+)" -NoProfile -Command "([^"]+)"', command, re.I)
+    if wrapper:
+        shell = Path(wrapper[1])
+        if shell.name.lower() not in ("powershell.exe", "pwsh.exe") or not shell.is_absolute():
+            return False
+        if shell != Path(shutil.which(shell.name) or ""):
+            return False
+        command = wrapper[2]
+    flags = r"(?: +-(?:Raw|Encoding +UTF-?8))*"
+    match = re.fullmatch(r"Get-Content" + flags + r" +(?:-LiteralPath +)?'([^'\r\n]+)'" + flags, command, re.I)
+    # The Windows JSON renderer can double the separators inside a displayed command.
+    return bool(match and match[1].replace("\\\\", "\\") in copies)
+
+
+def _resumable_error(message: str, status: int | None, task_progress: bool) -> bool:
+    if re.search(r"permission|denied|unauthorized|invalid (?:api|request)|quota|insufficient|concurrency limit|"
+                 r"context (?:length|window)|no available (?:channel|accounts)|model not found", message, re.I):
+        return False
+    if status in (429, 500, 502, 503, 504):
+        # A busy provider before substantive work is a routing problem.
+        return task_progress
+    return status == 408 or (status is None and bool(_DISCONNECT_RE.search(message)))
+
+
+def _saved_turn(home: Path, tid: str | None, workspace: Path, prompt: str, config: str, completed: int) -> bool:
+    """Require this isolated run's UUID, request and tool output. Never use the latest session."""
+    if not tid or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", tid):
+        return False
+    try:
+        config_path = home / "config.toml"
+        if (home.resolve() != home.parent.resolve() / home.name or config_path.is_symlink()
+                or config_path.read_text(encoding="utf-8") != config):
+            return False
+        sessions = home / "sessions"
+        if sessions.resolve(strict=True) != home.resolve() / "sessions":
+            return False
+        path, = sessions.glob(f"????/??/??/rollout-*-{tid}.jsonl")
+        if path.resolve(strict=True) != sessions.resolve() / path.relative_to(sessions):
+            return False
+        with path.open("rb") as stream:
+            meta = json.loads(stream.readline(MAX_EVENT_LINE_BYTES))
+            data = meta["payload"]
+            if (meta["type"] != "session_meta" or data["id"] != tid or data["source"] != "exec"
+                    or data["model_provider"] != "custom" or Path(data["cwd"]).resolve() != workspace.resolve()):
+                return False
+            request_seen = False
+            outputs = 0
+            pending = set()
+            while line := stream.readline(MAX_EVENT_LINE_BYTES + 1):
+                if len(line) > MAX_EVENT_LINE_BYTES:
+                    return False
+                item = json.loads(line)
+                if item["type"] != "response_item":
+                    continue
+                payload = item["payload"]
+                if payload.get("role") == "user" and any(
+                    isinstance(part, dict) and part.get("text", "").strip() == prompt.strip()
+                    for part in payload.get("content", [])
+                ):
+                    request_seen = True
+                if payload["type"] in ("function_call", "custom_tool_call"):
+                    if not request_seen or not payload.get("call_id"):
+                        return False
+                    pending.add(payload["call_id"])
+                elif payload["type"] in ("function_call_output", "custom_tool_call_output"):
+                    if payload.get("output") is None:
+                        return False
+                    pending.remove(payload["call_id"])
+                    outputs += 1
+            return request_seen and outputs >= completed > 0 and not pending
+    except (OSError, KeyError, ValueError, AttributeError, TypeError, RecursionError, RuntimeError):
+        return False
+
+
 def run_codex_cli_direct(
     *,
     base_url: str,
@@ -602,6 +684,9 @@ def run_codex_cli_direct(
     on_step=None,
     on_usage=None,
     on_side_effect=None,
+    pipeline_recovery: bool = False,
+    on_progress=None,
+    can_resume=None,
 ) -> dict:
     """Execute a direct `codex exec` subprocess and monitor its JSONL event stream."""
     if permission_mode not in ("workspace_read", "workspace_write", "full_access"):
@@ -618,6 +703,7 @@ def run_codex_cli_direct(
     if use_app_login and (not host_codex_home or not Path(host_codex_home).is_dir()):
         raise ValueError("未找到 Codex App 的登录目录。")
     norm_effort = effort if use_app_login else normalize_codex_cli_effort(effort)
+    recover = pipeline_recovery and not use_app_login
 
     def _emit_action(text: str):
         if on_action:
@@ -672,12 +758,15 @@ def run_codex_cli_direct(
             )
             config_path.write_text(config_text, encoding="utf-8")
         last_msg_path = tmp_root / "last_message.md"
+        copies = {str(codex_home / "required_reading" / name) for name in skill_check.receipts} if (
+            (recover or on_progress) and skill_check and skill_check.required
+        ) else set()
 
         cmd = [
             "exec",
             "--json",
             "--color", "never",
-            "--ephemeral",
+            *([] if recover else ["--ephemeral"]),
             "--skip-git-repo-check",
             "--disable", "plugins",
             "--disable", "multi_agent",
@@ -730,41 +819,31 @@ def run_codex_cli_direct(
         started_mono = time.monotonic()
         hard_deadline = started_mono + (step_budget if step_budget < 60 else min(3600, step_budget * 3))
         deadline_box = [started_mono + step_budget]
-        for attempt in range(2):
-            if cancel_event.is_set() or closing_check():
-                return {"cancelled": True}
-            try:
-                proc = subprocess.Popen(
-                    [*cmd_prefix, *cmd],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=str(work_cwd),
-                    env=env,
-                    creationflags=creationflags,
-                    start_new_session=os.name != "nt",
-                )
-                break
-            except OSError as exc:
-                # Only retry a missing App binary before any child process has started.
-                if use_app_login and attempt == 0 and isinstance(exc, FileNotFoundError):
-                    replacement = find_codex_app_command()
-                    if replacement and replacement != cmd_prefix:
-                        cmd_prefix = replacement
-                        continue
-                raise RuntimeError(f"无法启动本机 Codex CLI：{_redact_secret(str(exc), api_key)}") from None
 
-        state = {
-            "thread_id": None,
-            "last_agent_message": "",
-            "last_error": "",
-            "turn_failed": False,
-            "usage": None,
-            "events": bytearray(),
-            "stderr": bytearray(),
-            "turn_completed": False,
-            "retry_steps": 0,
-        }
+        def _launch():
+            nonlocal cmd_prefix
+            for attempt in range(2):
+                if cancel_event.is_set() or closing_check():
+                    return None
+                try:
+                    return subprocess.Popen(
+                        [*cmd_prefix, *cmd],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        cwd=str(work_cwd),
+                        env=env,
+                        creationflags=creationflags,
+                        start_new_session=os.name != "nt",
+                    )
+                except OSError as exc:
+                    # Only retry a missing App binary before any child process has started.
+                    if use_app_login and attempt == 0 and isinstance(exc, FileNotFoundError):
+                        replacement = find_codex_app_command()
+                        if replacement and replacement != cmd_prefix:
+                            cmd_prefix = replacement
+                            continue
+                    raise RuntimeError(f"无法启动本机 Codex CLI：{_redact_secret(str(exc), api_key)}") from None
 
         def _refresh_deadline():
             deadline_box[0] = min(hard_deadline, time.monotonic() + step_budget)
@@ -789,8 +868,27 @@ def run_codex_cli_direct(
                 _refresh_deadline()
                 item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
                 item_type = str(item.get("type") or "")
+                tool = item_type in ("command_execution", "file_change", "patch_apply", "mcp_tool_call", "web_search", "tool_call")
+                reading = item_type == "command_execution" and _plain_skill_read(str(item.get("command") or ""), copies)
+                if tool and ev_type == "item.started":
+                    state["pending"].add(str(item.get("id")))
+                if tool and ev_type == "item.completed":
+                    state["pending"].discard(str(item.get("id")))
+                    state["tool_completed"] += 1
+                    command = item_type == "command_execution"
+                    ok = item.get("exit_code") == 0 if command else item.get("status") == "completed"
+                    if (command and type(item.get("exit_code")) is not int) or (not command and not ok):
+                        state["uncertain_tool"] = True
+                    if ok and not reading:
+                        state["task_progress"] = True
+                        if on_progress:
+                            try:
+                                on_progress()
+                            except Exception:
+                                pass
                 if item_type == "command_execution":
-                    _mark_side_effect()
+                    if not reading or not recover:
+                        _mark_side_effect()
                     cmd_str = _redact_secret(str(item.get("command") or ""), api_key).strip()
                     if ev_type == "item.started":
                         _emit_action(f"CLI 执行命令：{_clip(cmd_str, 70)}")
@@ -813,6 +911,8 @@ def run_codex_cli_direct(
                     else:
                         _emit_action(f"CLI 修改文件：{_clip(desc, 60)}")
                 elif item_type in ("mcp_tool_call", "web_search", "tool_call"):
+                    if recover and item_type != "web_search":
+                        _mark_side_effect()
                     tool_name = str(item.get("tool") or item.get("name") or item_type)
                     if ev_type == "item.started":
                         _emit_action(f"CLI 调用工具：{tool_name}")
@@ -827,7 +927,7 @@ def run_codex_cli_direct(
                         state["last_agent_message"] = _redact_secret(msg_text, api_key)
                     if ev_type == "item.completed":
                         _emit_action("Codex CLI 已输出回答，收尾中…")
-                elif item_type == "error":
+                elif item_type == "error" and item.get("severity") != "warning":
                     msg = _extract_error_message(item) or _extract_item_text(item)
                     if msg:
                         state["last_error"] = _redact_secret(msg, api_key)
@@ -921,33 +1021,62 @@ def run_codex_cli_direct(
             except (OSError, ValueError):
                 pass
 
-        workers = [threading.Thread(target=target, daemon=True) for target in (_read_stdout, _read_stderr, _write_stdin)]
-        for worker in workers:
-            worker.start()
-        cancelled = False
-        timed_out = False
-        try:
-            while proc.poll() is None:
-                if cancel_event.is_set() or closing_check():
-                    cancelled = True
-                    break
-                if time.monotonic() > deadline_box[0]:
-                    timed_out = True
-                    break
-                cancel_event.wait(timeout=0.2)
-        finally:
-            if proc.poll() is None:
-                _kill_process_tree(proc)
+        resume_id = None
+        events = bytearray()
+        while True:
+            state = {
+                "thread_id": None, "last_agent_message": "", "last_error": "",
+                "turn_failed": False, "usage": None, "events": events, "stderr": bytearray(),
+                "turn_completed": False, "retry_steps": 0, "tool_completed": 0,
+                "task_progress": False, "uncertain_tool": False, "pending": set(),
+            }
+            proc = _launch()
+            if proc is None:
+                return {"cancelled": True}
+            workers = [threading.Thread(target=target, daemon=True) for target in (_read_stdout, _read_stderr, _write_stdin)]
             for worker in workers:
-                worker.join(timeout=2)
+                worker.start()
+            cancelled = timed_out = False
+            try:
+                while proc.poll() is None:
+                    if cancel_event.is_set() or closing_check():
+                        cancelled = True
+                        break
+                    if time.monotonic() > deadline_box[0]:
+                        timed_out = True
+                        break
+                    cancel_event.wait(timeout=0.2)
+            finally:
+                if proc.poll() is None:
+                    _kill_process_tree(proc)
+                for worker in workers:
+                    worker.join(timeout=2)
 
-        if cancelled or cancel_event.is_set() or closing_check():
-            return {"cancelled": True}
+            if cancelled or cancel_event.is_set() or closing_check():
+                return {"cancelled": True}
+            if len(state["stderr"]) > MAX_STDERR_BYTES:
+                stderr_text = "Codex CLI 标准错误输出超过大小限制。"
+            else:
+                stderr_text = _redact_secret(state["stderr"].decode("utf-8", errors="replace"), api_key).strip()
 
-        if len(state["stderr"]) > MAX_STDERR_BYTES:
-            stderr_text = "Codex CLI 标准错误输出超过大小限制。"
-        else:
-            stderr_text = _redact_secret(state["stderr"].decode("utf-8", errors="replace"), api_key).strip()
+            if (not recover or resume_id or timed_out or state["turn_completed"] or not state["tool_completed"]
+                    or state["pending"] or state["uncertain_tool"] or any(worker.is_alive() for worker in workers)):
+                break
+            error = state["last_error"] or (stderr_text.splitlines()[-1] if stderr_text else "")
+            code = _detect_http_status(error)
+            if (not _resumable_error(error, code, state["task_progress"])
+                    or not _saved_turn(codex_home, state["thread_id"], work_cwd, prompt, config_text, state["tool_completed"])
+                    or time.monotonic() >= deadline_box[0] or (can_resume and not can_resume())):
+                break
+            resume_id = state["thread_id"]
+            last_msg_path = tmp_root / "resumed_message.md"
+            cmd[cmd.index("-o") + 1] = str(last_msg_path)
+            cmd[-1:] = ["resume", resume_id, "-"]
+            prompt = ("刚才连接中断。请在原任务的权限和范围内，从已有工具结果继续，保留已完成的工作。"
+                      "先核实文件和在途作业，不要重复执行已经完成或结果不明的写入和作业。"
+                      "若无法安全确认，请停止并说明需要核对的内容。")
+            reason = f"HTTP {code}" if code else "连接中断"
+            _emit_step("retry", "Codex CLI 续接原会话", f"{reason}。已核对工具结果，沿用原节点、模型、工作区与权限。")
 
         cli_events_path = None
         cli_stderr_path = None
@@ -980,6 +1109,8 @@ def run_codex_cli_direct(
             }
 
         rc = proc.returncode
+        if resume_id and state["thread_id"] != resume_id:
+            return {"failed": True, "error_message": "Codex CLI 未能确认原会话，已停止续接。", "usage": state["usage"]}
         if rc != 0 or state["turn_failed"] or not state["turn_completed"]:
             raw_err = state["last_error"] or (stderr_text.splitlines()[-1] if stderr_text else "")
             http_status = _detect_http_status(state["last_error"], stderr_text)

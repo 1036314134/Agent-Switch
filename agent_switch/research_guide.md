@@ -10,17 +10,18 @@
 
 ## 一次派发，静默等待
 
-1. 派工前确定目标、输入、产物、证据要求和停止条件。将已授权且顺序明确的工作合为一条流水线。默认 `execution_mode="autonomous"`，由 Agent Switch 传递前序结果并运行后续阶段。沿用已选模板的模式和显式检查点。确需逐阶段判断时选 `stage_by_stage`。整条流水线之外的下一轮由主 Agent 决定。
+1. 派工前确定目标、输入、产物、证据要求和停止条件。将已授权且顺序明确的工作合为一条 `execution_mode="autonomous"` 流水线。例如已授权审稿、返修和复核时，一次传入三个阶段，由 Agent Switch 传递结果。只在需要决策的位置设置检查点。沿用已选模板的模式和显式检查点。确需逐阶段判断时选 `stage_by_stage`。下一轮由主 Agent 决定。
 2. 单条用 `pipeline_run(wait=true)` 或 `pipeline_resume(wait=true)`。派发后立即暂停主模型，保持会话和工具连接。等待期间不并行改稿、检索、编译、查看子节点、定时汇报或另开工作。除用户新指令外，等到完成、失败、中止、明确交接、授权变化或截止事件再决策。
 3. **外层调用也必须阻塞。** 若宿主支持 `yield_time_ms`，发起等待和取回结果均选足够长的时长，例如 1200000 毫秒或宿主允许的最大值。若返回运行中的工具句柄，长等待原句柄。不要用毫秒级短等待、固定间隔轮询或独立定时唤醒。支持工具内部循环时，在同一次工具执行中续等正常超时，遇到事件、用户中止或断线即退出。
 4. 仅等待超时且仍在运行时，用原 ID 调用 `pipeline_status(pipeline_id=..., wait=true)` 续等，不重派。只有用户要求快照或断线恢复时才用 `wait=false` 查询一次。断线先核实原作业和状态，不自动重启。
-5. 并行工作优先用同一阶段的 `parallel=true`，只并行互不干扰的步骤。确需同时派发多条独立流水线时才用 `wait=false`，派完立即 `research_wait(pipeline_ids=[...])` 等任一事件，移出已处理的 ID 并继续阻塞。单独派发的子节点用 `subagent_wait(run_ids=[...])`，不用 `subagent_status` 循环检查。外部实验使用本地监督，保留作业标识。
+5. 并行工作优先用同一阶段的 `parallel=true`，只并行互不干扰的步骤。多条独立流水线用 `wait=false` 派完后立即 `research_wait(pipeline_ids=[...], wait_all=true)` 合并接收正常交付。交接、失败、中止或任务截止会提前返回。保留已收结果，仅续等 `pending_ids`。确需逐条处理时省略 `wait_all`。独立子节点用 `subagent_wait(run_ids=[...])`。外部实验使用本地监督，保留作业标识。
+6. 换站、同会话重连和满足完成条件的只读缺项由流水线内部处理。运行中不重复派发。交付时检查 `stage_warnings` 和实际产物，缺项不能作为已验证的证据。
 
 ## 选择任务
 
 - 派工、接续、取消、上报和多条等待都带 `task_id`、`lead_key`。先用 `pipeline_list` 查模板和策略，按 `research.types` 中的 ID 选择步骤。默认省略节点，按需用 `node_order` 限定允许的节点和顺序。模型默认继承类型策略。关联同一模型方案的任务自动同步候选顺序，各自保留权限和附加要求。模板或步骤已手动指定模型时，在策略允许范围内按保存的顺序尝试，同一节点的不同模型可穿插排列。不得擅自改模板、扩大候选范围或提升权限。
 - 一个问题用 `task_type` 和 `topic`。按返回的 `types` 选任务 ID。撰写或大段重写用 `writing`，保留原意的润色用 `polish`。独立审稿、审计优先用 `permission_mode="workspace_read"`。只提供授权材料，不让子节点操作 Git 或再次派工。
-- 普通审稿用一个 `review` 步骤。需要多份意见时再增加步骤。若要求不同来源，分别限定节点并核对实际执行节点。并行阶段等各项结束，默认 `completion_policy="all"`。全只读时，同类意见可用 `any` 或 `minimum` 配合 `min_success`。审稿、文献、实验核验等互补工作优先用 `collect`，至少有一项成功才交回主控，逐项核对缺口后决定是否继续。
+- 普通审稿用一个 `review` 步骤。需要多份意见时再增加步骤。若要求不同来源，分别限定节点并核对实际执行节点。并行阶段等各项结束，默认 `completion_policy="all"`。全只读且已知最低要求时，可用 `any` 或 `minimum` 配合 `min_success` 自动继续。各项都必需时保留 `all`。只有必须由主控判断结果组合时才用 `collect`，至少一项成功后交接。
 - 需要落实审稿意见时用 `revision`。已有意见时在 `topic` 中提供意见原文或文件路径、目标稿件和修改范围。需要先审后改时，将 `review`、`revision` 分成前后两个阶段，按需再接 `final`。返修一次后继续下一阶段，未解决的意见交主 Agent 判断。只要求审稿时保持只读。
 - 临时组合多步时传 `stages`。每步指定 `task_type` 即可，`module_id` 默认为 `custom_task`。例如一次派发 `[{"title":"证据核验","steps":[{"task_type":"audit","permission_mode":"workspace_read"}]},{"title":"独立复审","steps":[{"task_type":"review","permission_mode":"workspace_read"}]}]`。临时派工优先采用节点策略的当前附加要求。仅在必须由主 Agent 处理结果后才能继续时设 `checkpoint_after=true`。
 - 按模板派发时传 `template_id`，省略顶层 `task_type` 和 `stages`。步骤采用模板中保存的附加要求，清空后保持为空。`template_id="method_paper"` 运行可编辑的「方法论文自主科研」，初始按类型顺序每类一个阶段，保存后按用户设置执行。派工前核对全部阶段与授权范围。

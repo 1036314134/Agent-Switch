@@ -522,6 +522,103 @@ class ResearchTaskTests(unittest.TestCase):
         self.assertIn("先核对文件", result["error_message"])
         self.assertEqual(self.runner.call_count, 1)
 
+    def test_pipeline_connection_failure_and_recovery_stay_in_one_child(self):
+        seen = []
+        def worker(**kwargs):
+            self.assertTrue(kwargs["pipeline_recovery"])
+            self.assertTrue(kwargs["can_resume"]())
+            seen.append(kwargs["node_name"])
+            if len(seen) == 1:
+                return {"failed": True, "error_message": "TypeError: fetch failed sending request"}
+            kwargs["on_progress"]()
+            kwargs["on_step"]("retry", "续接原会话", "")
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = worker
+        self.agents._on_notify = Mock()
+        done = self.start(node_order=self.nodes)
+        self.assertEqual(seen, ["Worker0", "Worker1"])
+        self.assertEqual(len(done["child_run_ids"]), 1)
+        run = self.agents.get_run(done["child_run_ids"][0])
+        self.assertEqual(run["status"], "completed")
+        titles = [e["title"] for e in run["steps"]]
+        self.assertIn("未确认任务进展", titles)
+        self.assertIn("续接原会话", titles)
+        self.assertFalse(any("Subagent" in c.args[0] for c in self.agents._on_notify.call_args_list))
+
+    def test_disabling_a_running_read_only_node_routes_to_the_next_candidate(self):
+        def worker(**kwargs):
+            if kwargs["node_name"] == "Worker0":
+                self.agents.update_pool_node({"node_id": self.nodes[0], "enabled": False})
+                kwargs["closing_check"]()
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = worker
+        self.start(node_order=self.nodes)
+        self.assertEqual([c.kwargs["node_name"] for c in self.runner.call_args_list], ["Worker0", "Worker1"])
+
+    def test_no_new_attempt_after_live_cutoff(self):
+        responses = []
+        def worker(**kwargs):
+            responses.append(kwargs["can_resume"]())
+            self.call("research_update", {**self.lead, "deadline": "2001-01-01T03:00:00+08:00"})
+            responses.append(kwargs["can_resume"]())
+            return {"failed": True, "http_status": 503, "error_message": "upstream unavailable"}
+
+        self.runner.side_effect = worker
+        result = self.start(node_order=self.nodes, wait=False)
+        drained = self.call("research_wait", {**self.lead, "pipeline_ids": [result["id"]], "drain": True})
+        self.assertEqual(drained["events"][0]["status"], "failed")
+        self.assertEqual(responses, [True, False])
+        self.assertEqual(self.runner.call_count, 1)
+        rid, = self.pm.get_pipeline(result["id"])["child_run_ids"]
+        self.assertNotIn("failover", [s["kind"] for s in self.agents.get_run(rid)["steps"]])
+
+    def test_disabling_a_node_during_a_write_does_not_repeat_work(self):
+        def worker(**kwargs):
+            kwargs["on_side_effect"]()
+            self.agents.update_pool_node({"node_id": self.nodes[0], "enabled": False})
+            kwargs["closing_check"]()
+
+        self.runner.side_effect = worker
+        result = self.call("pipeline_run", {**self.lead, "task_type": "revision", "topic": "Revise",
+                                           "node_order": self.nodes}, fails=True)
+        self.assertIn("已停用", result["error_message"])
+        self.assertEqual(self.runner.call_count, 1)
+
+    def test_permission_denial_and_tool_results_are_separate_from_no_progress(self):
+        def worker(**kwargs):
+            if kwargs["node_name"] == "Worker0":
+                kwargs["on_step"]("tool_call", "CLI 工具：read_file", "status=success")
+                return {"failed": True, "error_message": "fetch failed"}
+            return {"failed": True, "error_message": "Antigravity 工具权限被拒绝（read_file）。"}
+
+        self.runner.side_effect = worker
+        result = self.start(node_order=self.nodes[:2], fails=True)
+        rid, = result["child_run_ids"]
+        titles = [s["title"] for s in self.agents.get_run(rid)["steps"]]
+        self.assertIn("收到工具结果后中断", titles)
+        self.assertIn("工具权限被拒绝", titles)
+        self.assertNotIn("未确认任务进展", titles)
+
+    def test_autonomous_partial_stage_warns_on_delivery_without_early_handoff(self):
+        def worker(**kwargs):
+            if kwargs["node_name"] == "Worker0":
+                return {"failed": True, "http_status": 502, "error_message": "provider failed"}
+            return self.worker(**kwargs)
+
+        self.runner.side_effect = worker
+        pipe = self.call("pipeline_run", {**self.lead, "topic": "Verify evidence", "stages": [
+            {"parallel": True, "completion_policy": "minimum", "min_success": 1, "steps": [
+                {"task_type": "review", "title": "optional-check", "node_order": self.nodes[:1]},
+                {"task_type": "audit", "node_order": self.nodes[1:2]}]},
+            {"task_type": "review", "node_order": self.nodes[2:]}]})
+        self.assertEqual(pipe["status"], "completed_with_warnings")
+        self.assertEqual(pipe["stage_warnings"][0]["missing"], ["optional-check"])
+        self.assertNotIn("handoff_id", pipe)
+        self.assertNotIn("provider failed", self.calls[-1]["prompt"])
+        self.assertIn("optional-check", self.calls[-1]["prompt"])
+
     def test_default_template_retries_a_second_pool_model_without_a_type_policy(self):
         saved = self.pm.save_template({"name": "Review", "stages": [{"task_type": "review"}]})["template"]
 
@@ -911,6 +1008,35 @@ class ResearchTaskTests(unittest.TestCase):
         gate.set()
         result = self.call("research_wait", {**wait, "drain": True})
         self.assertEqual(result["events"][0]["status"], "completed")
+
+    def test_wait_all_combines_deliveries_but_returns_at_an_explicit_checkpoint(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        def worker(**kwargs):
+            if "slow-check" in kwargs["prompt"]:
+                gate.wait(10)
+            return self.worker(**kwargs)
+        self.runner.side_effect = worker
+        slow = self.start("slow-check", wait=False, node_order=self.nodes[:1])
+        done = self.start(node_order=self.nodes[1:2])
+        args = {**self.lead, "pipeline_ids": [slow["id"], done["id"], done["id"]], "wait_all": True}
+        try:
+            self.call("research_wait", {**args, "wait_all": "yes"}, fails=True)
+            partial = self.call("research_wait", {**args, "timeout_seconds": 1})
+            self.assertTrue(partial["timed_out"])
+            self.assertEqual(partial["pending_ids"], [slow["id"]])
+            self.assertEqual([e["id"] for e in partial["events"]], [done["id"]])
+            handoff = self.call("pipeline_run", {**self.lead, "topic": "Decide", "node_order": self.nodes[2:],
+                "stages": [{"task_type": "review", "checkpoint_after": True}, {"task_type": "audit"}]})
+            event = self.call("research_wait", {**args, "pipeline_ids": [slow["id"], handoff["id"]]})
+            self.assertEqual(event["events"][0]["status"], "awaiting_agent")
+            self.assertEqual(event["pending_ids"], [slow["id"]])
+        finally:
+            gate.set()
+        combined = self.call("research_wait", args)
+        self.assertFalse(combined["timed_out"])
+        self.assertEqual(combined["pending_ids"], [])
+        self.assertEqual([e["id"] for e in combined["events"]], [slow["id"], done["id"]])
 
     def test_emergency_stop_rejects_further_work_and_wakes_waiters(self):
         pipe = self.checkpoint()

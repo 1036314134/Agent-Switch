@@ -45,6 +45,15 @@ if "【必读 Skill】" in prompt:
         receipts.clear()
     answer += "\n" + " ".join(receipts)
 Path(__file__).with_name(client + ".json").write_text(json.dumps(record), encoding="utf-8")
+if "throttle-after-read" in prompt and client == "cli":
+    command = "Get-Content -Raw -Encoding UTF8 -LiteralPath '" + str(files[0]) + "'"
+    if "mixed-command" in prompt:
+        command += "; Update-File"
+    item = {"id":"c1", "type":"command_execution", "command":command}
+    print(json.dumps({"type":"item.started", "item":item}))
+    print(json.dumps({"type":"item.completed", "item":dict(item, exit_code=0, aggregated_output=raw)}))
+    print(json.dumps({"type":"error", "message":"HTTP 429 Too Many Requests"}))
+    sys.exit(1)
 if client == "antigravity":
     print(json.dumps({"event":"result", "result":{"status":"SUCCESS", "response":answer}}))
 elif client == "gemini":
@@ -221,6 +230,25 @@ class PipelineSkillTests(unittest.TestCase):
         result = self.dispatch(self.nodes, stages=[step])
         self.assertEqual(len(result["child_run_ids"]), 1)
         self.assertNotEqual(self.capture("gemini")["files"], self.capture("cli")["files"])
+
+    def test_throttled_revision_can_switch_after_a_verified_skill_read_only(self):
+        skill = self.install("paper-workflow")
+        step = {"task_type": "revision", "skill_bindings": [{"name": skill.name, "required": True}],
+                "custom_instructions": "throttle-after-read"}
+        pipe = self.dispatch(self.nodes, stages=[step])
+        self.assertEqual(len(pipe["child_run_ids"]), 1)
+        run = self.agents.get_run(pipe["child_run_ids"][0])
+        self.assertIn("读取 Skill 后中断", [s["title"] for s in run["steps"]])
+        self.assertEqual(sum(s["kind"] == "failover" for s in run["steps"]), 1)
+        self.assertNotEqual(self.capture("gemini")["files"], self.capture("cli")["files"])
+
+    def test_mixed_skill_command_cannot_authorize_replaying_a_revision(self):
+        skill = self.install("paper-workflow")
+        step = {"task_type": "revision", "skill_bindings": [{"name": skill.name, "required": True}],
+                "custom_instructions": "throttle-after-read mixed-command"}
+        pipe = self.dispatch(self.nodes, stages=[step], status="failed")
+        self.assertIn("先核对文件", pipe["error_message"])
+        self.assertFalse((self.root / "gemini.json").exists())
 
     def test_receipts_are_attempt_specific_and_empty_answers_fail(self):
         src = self.install("tool")

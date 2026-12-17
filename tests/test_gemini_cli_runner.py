@@ -67,6 +67,56 @@ def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
+if mode.startswith("resume_"):
+    sid = "d7040e52-2bff-45df-b442-8965d01b1037"
+    if count and mode == "resume_wrong_init":
+        sid = "f7040e52-2bff-45df-b442-8965d01b1037"
+    emit({"type": "init", "session_id": sid, "model": "gemini-4-neon"})
+    chats = gemini_home / ".gemini" / "tmp" / "workspace" / "chats"
+    file = chats / ("session-date-" + sid[:8] + ".jsonl")
+    if count:
+        assert count == 1 and args[args.index("--resume") + 1] == "d7040e52-2bff-45df-b442-8965d01b1037"
+        assert "Describe the workspace" not in prompt
+        if mode != "resume_wrong_init":
+            assert file.is_file()
+        if mode != "resume_twice":
+            emit({"type": "message", "role": "assistant", "content": "Continued"})
+            emit({"type": "result", "status": "success", "stats": {"input_tokens": 5}})
+            sys.exit(0)
+    else:
+        tool = "write_file" if mode == "resume_pending" else "custom_action" if mode == "resume_unknown" else "read_file"
+        if mode != "resume_before_tool":
+            emit({"type": "tool_use", "tool_id": "r1", "tool_name": tool})
+            if mode != "resume_pending":
+                emit({"type": "tool_result", "tool_id": "r1", "status": "success"})
+        if mode != "resume_no_file":
+            chats.mkdir(parents=True)
+            result = [{"functionResponse": {"name": tool, "id": "r1", "response": {"output": "text"}}}]
+            journal = [
+                {"sessionId": "other" if mode == "resume_wrong_id" else sid},
+                {"type": "user", "content": "other" if mode == "resume_wrong_prompt" else prompt},
+                {"type": "gemini", "toolCalls": [{
+                    "name": tool, "id": "r1", "status": "success",
+                    "result": [] if mode == "resume_unsaved" else result,
+                }]},
+            ]
+            if mode in ("resume_ignored", "resume_search", "resume_failed_write", "resume_permission", "resume_mismatch"):
+                failed = {"resume_failed_write": "write_file", "resume_search": "google_web_search"}.get(mode, "read_file")
+                msg = "permission denied" if mode == "resume_permission" else "file ignored"
+                emit({"type": "tool_use", "tool_id": "t2", "tool_name": failed})
+                emit({"type": "tool_result", "tool_id": "t2", "status": "error", "error": {"message": msg}})
+                journal.append({"type": "gemini", "toolCalls": [{
+                    "id": "t2", "name": failed, "status": "success" if mode == "resume_mismatch" else "error",
+                    "result": [{"functionResponse": {"name": failed, "id": "t2", "response": {"error": msg}}}],
+                }]})
+                sys.stderr.write("HTTP 404: unrelated diagnostic\n")
+            file.write_text("\n".join(json.dumps(row) for row in journal), encoding="utf-8")
+        emit({"type": "message", "role": "assistant", "content": "Partial"})
+    error = {"resume_quota": "429 Too many requests", "resume_denied": "Permission denied",
+             "resume_limit": "token limit", "resume_tool": "Tool execution failed"}.get(mode, "fetch failed")
+    emit({"type": "result", "status": "error", "error": {"message": error}, "stats": {"input_tokens": 3}})
+    sys.exit(1)
+
 emit({"type": "init", "session_id": "gem-sess-001", "model": "gemini-4-neon"})
 
 if mode == "fail_429":
@@ -212,6 +262,59 @@ class GeminiCliRunnerTests(unittest.TestCase):
         self.assertNotIn("context", cfg)
         self.assertEqual(normalize_gemini_base_url("https://anyrouter.top/v1beta/"), "https://anyrouter.top")
         self.assertEqual(normalize_gemini_base_url("https://wududu.edu.kg/v1"), "https://wududu.edu.kg")
+
+    def test_resume_requires_progress_and_a_matching_completed_journal(self):
+        for mode in ("before_tool", "pending", "unsaved", "wrong_id", "no_file", "quota", "denied", "limit",
+                     "tool", "disabled", "revoked", "failed_write", "permission", "mismatch", "wrong_prompt"):
+            with self.subTest(mode=mode):
+                self.counter_path.write_text("0")
+                self.mode_path.write_text("resume_" + mode)
+                progress = []
+                result = self._run_cli(pipeline_recovery=mode != "disabled", can_resume=lambda: mode != "revoked",
+                                       on_progress=lambda: progress.append(True))
+                self.assertEqual(self.counter_path.read_text(), "1")
+                self.assertTrue(result["failed"])
+                self.assertEqual(progress, [] if mode == "before_tool" else [True])
+
+    def test_pipeline_resumes_once_with_same_session(self):
+        for mode in ("ok", "twice", "wrong_init", "ignored", "search", "unknown"):
+            with self.subTest(mode=mode):
+                self.counter_path.write_text("0")
+                self.mode_path.write_text("resume_" + mode)
+                steps, usage, progress, effects = [], [], [], []
+                result = self._run_cli(pipeline_recovery=True, on_progress=lambda: progress.append(True),
+                                       on_side_effect=lambda: effects.append(True),
+                                       on_step=lambda *values: steps.append(values), on_usage=usage.append)
+                self.assertEqual(self.counter_path.read_text(), "2")
+                self.assertEqual(progress, [True])
+                self.assertEqual(effects, [True] if mode == "unknown" else [])
+                self.assertEqual(sum(e[0] == "retry" for e in steps), 1)
+                self.assertEqual(result["failed"], mode in ("twice", "wrong_init"))
+                if not result["failed"]:
+                    self.assertEqual(result["text"], "Continued")
+                    self.assertEqual(result["usage"]["input_tokens"], 8)
+                    self.assertEqual(result["usage"], usage[-1])
+                    self.assertEqual(result["session_id"], "d7040e52-2bff-45df-b442-8965d01b1037")
+                self.assertFalse(list((self.root / "runs").iterdir()))
+
+    def test_resume_obeys_cancel_and_original_deadline(self):
+        self.mode_path.write_text("resume_ok")
+        for mode in ("cancel", "elapsed"):
+            self.counter_path.write_text("0")
+            cancel = threading.Event()
+            with patch("agent_switch.gemini_cli_runner.time") as clock:
+                clock.monotonic.return_value = 0
+
+                def check_budget():
+                    if mode == "cancel":
+                        cancel.set()
+                    else:
+                        clock.monotonic.return_value = 16
+                    return True
+
+                result = self._run_cli(pipeline_recovery=True, cancel_event=cancel, can_resume=check_budget)
+            self.assertTrue(result["cancelled" if mode == "cancel" else "failed"])
+            self.assertEqual(self.counter_path.read_text(), "1")
 
     def test_required_reading_includes_only_temp_copies_and_validates_tool_output(self):
         src = self.root / "sample"

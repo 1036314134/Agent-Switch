@@ -26,16 +26,23 @@ _DENIED = re.compile(
 )
 
 
-def _settings(permission_mode: str) -> dict:
+def _settings(permission_mode: str, *, copies: Path | None = None) -> dict:
     # A terminal sandbox may be unavailable on Windows. Enforce restrictions
     # in agy's native tool permissions independently of terminal isolation.
     denied = []
+    permissions = {"deny": denied}
     if permission_mode != "full_access":
         denied.extend(["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"])
         if permission_mode == "workspace_read":
             denied.append("write_file(*)")
+        if copies is not None:
+            # Only the fresh receipt copies. The sibling skills/ tree can link
+            # back to the user's installation. Never add either as a workspace.
+            if not copies.is_dir() or copies.resolve(strict=True) != copies:
+                raise ValueError("Antigravity 必需 Skill 的阅读副本目录无效。")
+            permissions["allow"] = [f"read_file({copies})"]
     return {
-        "permissions": {"deny": denied},
+        "permissions": permissions,
         "toolPermission": "request-review",
         "agentMode": "accept-edits" if permission_mode == "workspace_write" else "",
     }
@@ -114,7 +121,6 @@ def run_agy_direct(
         home = root / "gemini"
         settings = home / "antigravity-cli" / "settings.json"
         settings.parent.mkdir(parents=True)
-        settings.write_text(json.dumps(_settings(permission_mode)), encoding="utf-8")
         cmd.extend([f"--gemini_dir={home}", "--settings", str(settings),
                     "--input-format", "stream-json", "--output-format", "stream-json"])
         if model and model != "app-default":
@@ -129,6 +135,8 @@ def run_agy_direct(
         skills = home / "config" / "skills"
         try:
             staged, prompt = prepare_worker_skills(prompt, skill_dirs, required_skills, skills, skill_check)
+            copies = skills.parent / "required_reading" if skill_check and skill_check.required else None
+            settings.write_text(json.dumps(_settings(permission_mode, copies=copies)), encoding="utf-8")
             label = model if model and model != "app-default" else "默认模型"
             _notify(on_action, f"启动 Antigravity · {node_name} ({label})")
             _notify(on_step, "model_call", "启动 Antigravity CLI",
@@ -147,14 +155,14 @@ def run_agy_direct(
                 raise RuntimeError(f"无法启动 Antigravity CLI：{exc}") from None
             return _monitor(
                 proc, prompt, permission_mode, timeout_seconds, cancel_event, closing_check,
-                quarantine_dir, on_action, on_step, on_usage, on_side_effect,
+                quarantine_dir, on_action, on_step, on_usage, on_side_effect, skill_check,
             )
         finally:
             unlink_staged_skills(skills)
 
 
 def _monitor(proc, prompt, permission_mode, timeout_seconds, cancel_event, closing_check,
-             quarantine_dir, on_action, on_step, on_usage, on_side_effect):
+             quarantine_dir, on_action, on_step, on_usage, on_side_effect, skill_check):
     deadline = time.monotonic() + timeout_seconds
     result = {}
     session_id = None
@@ -183,12 +191,15 @@ def _monitor(proc, prompt, permission_mode, timeout_seconds, cancel_event, closi
                 info = data.get("tool_info") or {}
                 name = str(data.get("tool_name") or info.get("name") or "tool")[:120]
                 summary["tool_name"] = name
-                if name not in ("view_file", "list_dir", "grep_search", "find_by_name", "view_file_outline"):
+                if name not in ("read_file", "view_file", "list_dir", "grep_search", "find_by_name", "view_file_outline"):
                     _notify(on_side_effect)
                 if _DENIED.search(str(info.get("error") or "")):
                     error = f"Antigravity 工具权限被拒绝（{name}）。"
                 if state == "DONE":
-                    _notify(on_step, "tool_call", f"Antigravity 工具：{name}", "失败" if info.get("error") else "完成")
+                    read = (skill_check and name in ("read_file", "view_file") and not info.get("error")
+                            and skill_check.observe_read(info.get("output")))
+                    title = "CLI 读取必需 Skill" if read else f"Antigravity 工具：{name}"
+                    _notify(on_step, "tool_call", title, "失败" if info.get("error") else "完成")
                 else:
                     _notify(on_action, f"Antigravity 调用工具：{name}")
             elif kind == "agent_response" and state == "DONE":
