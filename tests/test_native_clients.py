@@ -95,6 +95,33 @@ class NativeClientTests(unittest.TestCase):
         self.assertEqual(self.settings.read_bytes(), original)
         self.assertNotIn("claude", self.store.read()["active"])
 
+    def test_claude_openai_forces_local_relay_without_changing_direct_preference(self):
+        self.app.post("/api/settings/save", {"claude_proxy_enabled": False})
+        direct = self.save("claude", auth_type="api_key", api_key="direct-fixture")
+        self.assertEqual(direct["protocol"], "anthropic")
+        self.assertFalse(self.switch("claude", direct)["proxy_enabled"])
+        with self.assertRaisesRegex(ValueError, "重新填写"):
+            self.save("claude", id=direct["id"], protocol="openai", api_key="")
+
+        provider = self.save("claude", id=direct["id"], protocol="openai", base_url="https://test.example/relay",
+                             model_aliases={"haiku": "model-b"})
+        self.assertEqual(provider["base_url"], "https://test.example/relay/v1")
+        self.assertEqual(provider["auth_type"], "auth_token")
+        self.assertTrue(self.app.claude.status()["stale"])
+        result = self.switch("claude", provider)
+        self.assertTrue(result["proxy_enabled"])
+        self.assertFalse(self.app.claude.status()["stale"])
+        self.assertFalse(self.store.read()["settings"]["claude_proxy_enabled"])
+        raw = self.settings.read_text(encoding="utf-8-sig")
+        env = json.loads(raw)["env"]
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], self.app.origin + "/proxy/" + provider["id"])
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], self.store.get_secret("provider:" + provider["id"])["proxy_key"])
+        self.assertEqual(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "model-b")
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("upstream-fixture", raw)
+        self.assertNotIn("direct-fixture", raw)
+        self.assertFalse(self.switch("claude", self.save("claude"))["proxy_enabled"])
+
     def test_dsh_preinstall_switch_and_restore_without_clobbering_native_data(self):
         provider = self.save("dsh")
         with patch("agent_switch.dsh_config.shutil.which", return_value=None):
@@ -294,7 +321,7 @@ class NativeClientTests(unittest.TestCase):
         for client, provider in (("claude", dsh), ("dsh", claude), ("antigravity-cli", dsh)):
             with self.assertRaises(ValueError):
                 self.switch(client, provider)
-        for args in ({"protocol": "openai"}, {"auth_type": "unknown"}, {"model_aliases": {"haiku": "bad\nid"}}):
+        for args in ({"protocol": "responses"}, {"auth_type": "unknown"}, {"model_aliases": {"haiku": "bad\nid"}}):
             with self.assertRaises(ValueError):
                 self.save("claude", **args)
         for provider in (claude, dsh, agy):
@@ -330,6 +357,15 @@ class NativeClientTests(unittest.TestCase):
             headers = fetch.call_args.kwargs["headers"]
             self.assertIn("anthropic-version", headers)
             self.assertIn("Authorization" if auth == "auth_token" else "x-api-key", headers)
+
+    def test_claude_openai_model_discovery_uses_upstream_bearer(self):
+        provider = self.save("claude", protocol="openai")
+        with patch("agent_switch.server.validate_upstream"), patch(
+                "agent_switch.server.json_request", return_value={"data": [{"id": "model-x"}]}) as fetch:
+            result = self.app.post("/api/providers/models", {"client": "claude", "id": provider["id"]})
+        self.assertEqual(result["models"], ["model-x"])
+        fetch.assert_called_once_with("https://test.example/relay/v1/models",
+                                      headers={"Authorization": "Bearer upstream-fixture"})
 
     def install_agy(self):
         manager = self.app.antigravity

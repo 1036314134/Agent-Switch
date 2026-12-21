@@ -204,7 +204,7 @@ class Application:
                     'antigravity_model': (str(data.get('antigravity_model', old.get('antigravity_model', '')))[:160]
                                           if client == 'antigravity' else '')}
             if client == 'claude':
-                auth = data.get('auth_type', old.get('auth_type', 'auth_token'))
+                auth = 'auth_token' if protocol == 'openai' else data.get('auth_type', old.get('auth_type', 'auth_token'))
                 aliases = data.get('model_aliases', old.get('model_aliases', {}))
                 if not isinstance(auth, str) or auth not in CLAUDE_AUTH:
                     raise ValueError('请选择 Claude 的密钥类型。')
@@ -347,7 +347,9 @@ class Application:
                 raise ValueError('签到时间必须为 HH:MM。')
             changes['checkin_time'] = data['checkin_time']
         settings = self.store.update(lambda s: s['settings'].update(changes))['settings']
-        if len(changes) == 1 and next(iter(changes)) in ('antigravity_cli_proxy_enabled', 'claude_proxy_enabled', 'dsh_proxy_enabled'):
+        if changes.keys() == {'claude_proxy_enabled'}:
+            return {'settings': settings, 'message': '连接方式已保存，下次启用 Anthropic 服务商时生效。OpenAI 服务商始终通过本地转发。'}
+        if len(changes) == 1 and next(iter(changes)) in ('antigravity_cli_proxy_enabled', 'dsh_proxy_enabled'):
             return {'settings': settings, 'message': '连接方式已保存，下次启用服务商时生效。'}
         if changes.keys() == {'antigravity_proxy_enabled'}:
             return {'settings': settings, 'message': '连接方式已保存，下次应用或启动 Antigravity 桌面服务商时生效。'}

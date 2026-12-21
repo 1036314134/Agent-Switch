@@ -11,11 +11,40 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_switch.proxy import Proxy, StreamMetadata, gemini_tool_pricing
+from agent_switch.claude_relay import chat_events, stream_messages
+from agent_switch.proxy import Proxy, StreamMetadata, _sse_frames, gemini_tool_pricing
 from agent_switch.telemetry import Telemetry
 
 
 class ResponseMetadataTests(unittest.TestCase):
+    def test_claude_stream_handles_fragmentation_parallel_calls_and_bad_termination(self):
+        def frame(delta, reason=None):
+            chunk = {"choices": [{"delta": delta, "finish_reason": reason}]}
+            raw = json.dumps({"data": chunk}, ensure_ascii=False).encode()
+            return b"data: " + raw + b"\r\n\r\n"
+
+        start = frame({"content": "你好"}) + frame({"tool_calls": [
+            {"index": i, "id": f"call_{i}", "function": {"name": "Read", "arguments": '{"path":'}}
+            for i in (0, 1)]})
+        finish = frame({"tool_calls": [
+            {"index": i, "function": {"arguments": '"file%d"}' % i}} for i in (1, 0)]}, "tool_calls")
+        for tail, expected in [(finish, "message_stop"), (b"", "error"), (frame({}, "tool_calls"), "error"),
+                               (finish.replace(b'"tool_calls"}', b'"error"}'), "error"),
+                               (b'data: {"error":{"message":"PRIVATE"}}\n\n', "error")]:
+            with self.subTest(expected=expected):
+                raw = b": heartbeat\r\n\r\n" + start + tail + b"data: [DONE]\n\n"
+                chunks = (raw[i:i + 1] for i in range(len(raw)))
+                observed = StreamMetadata("openai", True)
+                output = stream_messages(chat_events(_sse_frames(chunks)), observed, "m")
+                events = [json.loads(row.split(b"data: ")[1]) for row in output]
+                self.assertEqual(events[2]["delta"]["text"], "你好")
+                self.assertEqual(events[-1]["type"], expected)
+                self.assertNotIn("PRIVATE", str(events) + str(observed.values))
+                inputs = [json.loads(row["delta"]["partial_json"]) for row in events
+                          if row.get("delta", {}).get("type") == "input_json_delta"]
+                self.assertEqual(inputs, [{"path": "file0"}, {"path": "file1"}] if tail == finish else [])
+                self.assertEqual(observed.failed or observed.incomplete, expected == "error")
+
     def test_anthropic_events_keep_input_cache_and_terminal_signal(self):
         observed = StreamMetadata("anthropic", True)
         for data in [
@@ -208,7 +237,11 @@ class ProxyTests(unittest.TestCase):
                     self.wfile.flush()
                     self.close_connection = True
                     return
-                if owner.mode == "gemini":
+                if owner.mode == "chat_json":
+                    data = {"id": "chat-id", "model": "actual", "choices": [{"finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "hello"}}],
+                            "usage": {"prompt_tokens": 42, "completion_tokens": 6}}
+                elif owner.mode == "gemini":
                     data = {"modelVersion": "gemini-upstream", "responseId": "g1", "candidates": [{"finishReason": "STOP"}],
                             "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 25,
                                               "candidatesTokenCount": 20, "thoughtsTokenCount": 10}}
@@ -355,6 +388,86 @@ class ProxyTests(unittest.TestCase):
             self.finish(connection, response)
             self.assertIn(response.status, (400, 404))
         self.assertEqual(len(self.seen), 6)
+
+    def test_claude_chat_maps_messages_models_and_bearer_without_leaking_local_headers(self):
+        self.mode = "chat_json"
+        self.store.providers[0].update(client="claude", model_aliases={"haiku": "small"},
+                                       base_url=self.upstream_url + "/relay/v1")
+        payload = {"model": "claude-haiku-4-5", "messages": [{"role": "user", "content": "DO NOT LOG"}],
+                   "max_tokens": 150, "metadata": {"user_id": "PRIVATE"}}
+        headers = {"Authorization": "", "x-api-key": "LOCAL-SECRET", "anthropic-beta": "PRIVATE",
+                   "anthropic-version": "PRIVATE", "OpenAI-Beta": "PRIVATE"}
+        conn, res = self.request("/v1/messages?beta=true", payload, headers)
+        reply = json.loads(self.finish(conn, res))
+        self.assertEqual(res.status, 200)
+        self.assertEqual((reply["model"], reply["stop_reason"]), ("claude-haiku-4-5", "end_turn"))
+        self.assertEqual(reply["content"], [{"type": "text", "text": "hello"}])
+        self.assertEqual(reply["usage"]["input_tokens"], 42)
+        path, sent, chat = self.seen[-1]
+        self.assertEqual(path, "/relay/v1/chat/completions")
+        self.assertEqual(sent["Authorization"], "Bearer UPSTREAM-SECRET")
+        self.assertEqual(chat["model"], "small")
+        self.assertEqual(chat["messages"], payload["messages"])
+        self.assertNotIn("PRIVATE", str(sent) + str(chat))
+        self.assertNotIn("LOCAL-SECRET", str(sent))
+        event, = self.telemetry.list_events()
+        self.assertEqual((event["status"], event["response_model"], event["forwarded_model"]),
+                         ("success", "actual", "small"))
+        self.assertNotIn("DO NOT LOG", str(event))
+        conn, res = self.request("/v1/messages/count_tokens?beta=true", payload)
+        self.assertGreater(json.loads(self.finish(conn, res))["input_tokens"], 0)
+        self.assertEqual(len(self.seen), 1)
+        conn, res = self.request("/v1/models?limit=1", method="GET")
+        catalog = json.loads(self.finish(conn, res))
+        self.assertEqual(self.seen[-1][0], "/relay/v1/models")
+        self.assertEqual(catalog["data"][0]["type"], "model")
+        self.assertEqual(catalog["last_id"], "gemini-4-carbon")
+        self.assertEqual(len(self.telemetry.list_events()), 1)
+
+    def test_claude_chat_stream_starts_live_and_includes_trailing_usage(self):
+        self.mode = "chat_stream"
+        self.store.providers[0].update(client="claude")
+        payload = {"model": "m", "messages": [{"role": "user", "content": "read"}], "stream": True,
+                   "tools": [{"name": "read_file", "input_schema": {"type": "object"}}]}
+        conn, res = self.request("/v1/messages", payload)
+        try:
+            self.assertEqual(res.readline(), b"event: message_start\n")
+            self.assertFalse(self.stream_finished.is_set())
+        finally:
+            self.stream_release.set()
+        raw = self.finish(conn, res)
+        self.assertNotIn(b"[DONE]", raw)
+        events = [json.loads(row[6:]) for row in raw.splitlines() if row.startswith(b"data: ")]
+        self.assertEqual([ev["type"] for ev in events], ["message_start", "content_block_start",
+                         "content_block_delta", "content_block_stop", "message_delta", "message_stop"])
+        self.assertEqual(events[1]["content_block"]["id"], "call1")
+        self.assertEqual(json.loads(events[2]["delta"]["partial_json"]), {"path": "main.py"})
+        self.assertEqual(events[-2]["delta"]["stop_reason"], "tool_use")
+        self.assertEqual(events[-2]["usage"]["input_tokens"], 75)
+        self.assertEqual(events[-2]["usage"]["cache_read_input_tokens"], 25)
+        event, = self.telemetry.list_events()
+        self.assertEqual((event["status"], event["input_tokens"], event["output_tokens"],
+                          event["cached_input_tokens"], event["reasoning_tokens"]), ("success", 100, 30, 25, 10))
+        self.assertNotIn("main.py", str(event))
+
+    def test_claude_chat_scopes_routes_and_sanitizes_failures(self):
+        self.store.providers[0].update(client="claude")
+        for route in ("/v1/responses", "/v1/chat/completions", "/v1/messages?beta=false", "/v1/messages"):
+            conn, res = self.request(route)
+            self.finish(conn, res)
+            self.assertIn(res.status, (400, 404))
+        self.assertFalse(self.seen)
+        payload = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+        for self.mode, code in (("fast_429", 429), ("upstream_html", 502), ("redirect", 502)):
+            conn, res = self.request("/v1/messages", payload)
+            error = json.loads(self.finish(conn, res))
+            self.assertEqual(res.status, code)
+            self.assertEqual(error["type"], "error")
+            self.assertNotIn("PRIVATE", str(error))
+        self.mode = "chat_json"
+        conn, res = self.request("/v1/messages", payload)
+        self.assertEqual(res.getheader("Content-Type").split(";")[0], "text/event-stream")
+        self.assertIn(b"event: message_stop", self.finish(conn, res))
 
     def test_dsh_openai_protocols_are_scoped_to_their_own_endpoint(self):
         for protocol, expected, denied in (("openai", "/v1/chat/completions", "/v1/responses"),

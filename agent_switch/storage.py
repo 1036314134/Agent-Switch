@@ -19,7 +19,7 @@ import uuid
 PROVIDER_PROTOCOLS = {
     'codex': ('openai',),
     'antigravity': ('openai', 'gemini'),
-    'claude': ('anthropic',),
+    'claude': ('anthropic', 'openai'),
     'dsh': ('openai', 'responses', 'anthropic'),
 }
 

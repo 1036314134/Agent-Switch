@@ -16,7 +16,9 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from . import claude_relay
 from .aggregation import MODEL_ID, PREFIX
+from .claude_openai import to_anthropic, to_openai
 from .storage import find_legacy_antigravity_provider
 from .telemetry import count, utc_now
 
@@ -457,7 +459,7 @@ class StreamMetadata:
 _SSE_EVENT_END = re.compile(rb"(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))")
 
 
-def _gemini_sse_frames(chunks):
+def _sse_frames(chunks):
     """Yield whole framed events, passing oversized events through in bounded pieces."""
     pending = bytearray()
     offset = 0
@@ -485,6 +487,30 @@ def _gemini_sse_frames(chunks):
             yield bytes(pending), not oversized, False
 
 
+def _claude_chat_response(response, media_type, chunks, observed, request, query):
+    """Read upstream usage before translating. Some gateways return JSON even for stream=True."""
+    if observed.streaming:
+        if not request.get("stream"):
+            raise ValueError()
+        events = claude_relay.chat_events(_sse_frames(chunks))
+    else:
+        if media_type != "application/json" and not media_type.endswith("+json"):
+            raise ValueError()
+        raw = response.read(MAX_REQUEST + 1)
+        if len(raw) > MAX_REQUEST:
+            raise ValueError()
+        reply = json.loads(raw)
+        if not isinstance(reply, dict) or reply.get("error"):
+            raise ValueError()
+        if not request.get("stream"):
+            observed.observe(reply)
+            result = (to_anthropic(reply, request["model"]) if request else
+                      claude_relay.model_list(reply, int(query.get("limit", ["1000"])[0])))
+            return "application/json; charset=utf-8", (json.dumps(result, allow_nan=False).encode(),)
+        events = (reply,)
+    return "text/event-stream; charset=utf-8", claude_relay.stream_messages(events, observed, request["model"])
+
+
 def _gemini_stream_failure(observed, code):
     messages = {
         "upstream_empty_gemini_output": "上游未返回可显示的 Gemini 内容或工具调用。",
@@ -503,7 +529,7 @@ def _gemini_stream_failure(observed, code):
 def gemini_stream_chunks(chunks, observed):
     """Validate each Gemini SSE event before exposing its terminal marker to the desktop."""
     try:
-        for frame, inspectable, delimited in _gemini_sse_frames(chunks):
+        for frame, inspectable, delimited in _sse_frames(chunks):
             if not inspectable:
                 observed.metadata_truncated = True
                 yield frame
@@ -577,9 +603,11 @@ class Proxy:
         self.opener = urllib.request.build_opener(NoRedirect())
 
     @staticmethod
-    def _error(handler, code, message):
+    def _error(handler, code, message, *, messages=False):
         drain_rejected_body(handler)
-        data = json.dumps({"error": {"message": message, "type": "agent_switch_error"}}, ensure_ascii=False).encode()
+        error = (claude_relay.error_body(code, message) if messages else
+                 {"error": {"message": message, "type": "agent_switch_error"}})
+        data = json.dumps(error, ensure_ascii=False).encode()
         handler.send_response(code)
         handler.send_header("Content-Type", "application/json; charset=utf-8")
         handler.send_header("Content-Length", str(len(data)))
@@ -630,16 +658,18 @@ class Proxy:
             return
         parsed_suffix = urllib.parse.urlsplit(suffix)
         query = urllib.parse.parse_qs(parsed_suffix.query, keep_blank_values=True)
+        claude_chat = client == "claude" and protocol == "openai"
+        messages_api = protocol == "anthropic" or claude_chat
         auth = handler.headers.get("Authorization", "")
         supplied = auth[7:] if auth.startswith("Bearer ") else ""
-        if protocol == "anthropic":
+        if messages_api:
             supplied = handler.headers.get("x-api-key", "") or supplied
         elif protocol == "gemini":
             supplied = supplied or handler.headers.get("x-goog-api-key", "") or query.get("key", [""])[0]
         if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode(), str(secret[proxy_key_field]).encode()):
             self._error(handler, 401, "本地代理密钥无效。")
             return
-        permitted = ("alt", "key") if protocol == "gemini" else ("beta", "limit") if protocol == "anthropic" else ()
+        permitted = ("alt", "key") if protocol == "gemini" else ("beta", "limit") if messages_api else ()
         if parsed_suffix.scheme or parsed_suffix.netloc or parsed_suffix.fragment or any(k not in permitted for k in query):
             self._error(handler, 400, "请求路径或参数不受支持。")
             return
@@ -654,7 +684,7 @@ class Proxy:
                        or (method == "GET" and path == "/v1/models")) and not query
         elif client == "antigravity" and protocol == "gemini":
             allowed = (method == "POST" and bool(model_match)) or (method == "GET" and path in ("/v1beta/models", "/v1/models"))
-        elif client in ("claude", "dsh") and protocol == "anthropic":
+        elif client in ("claude", "dsh") and messages_api:
             allowed = ((method == "POST" and path in ("/v1/messages", "/v1/messages/count_tokens")
                         and (not query or query == {"beta": ["true"]}))
                        or (method == "GET" and path == "/v1/models" and (not query or (
@@ -699,7 +729,7 @@ class Proxy:
                 request_json = json.loads(body)
                 if not isinstance(request_json, dict):
                     raise ValueError()
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, RecursionError):
                 self._error(handler, 400, "请求必须为 JSON 对象。")
                 return
         requested_model = request_json.get("model")
@@ -731,7 +761,21 @@ class Proxy:
                 return
         elif client == "antigravity" and path == "/v1/chat/completions" and isinstance(requested_model, str):
             forwarded_model = _antigravity_chat_model(provider, requested_model, request_json.get("reasoning_effort"))
-        if forwarded_model != requested_model:
+        if claude_chat and method == "POST":
+            try:
+                forwarded_model = claude_relay.upstream_model(provider, requested_model)
+                chat = to_openai({**request_json, "model": forwarded_model})
+                if path == "/v1/messages/count_tokens":
+                    tokens = claude_relay.estimate_tokens(chat)
+                    _relay_headers(handler, 200, "application/json", uuid.uuid4().hex)
+                    handler.wfile.write(json.dumps({"input_tokens": tokens}).encode())
+                    return
+                body = json.dumps(chat, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+                path = "/v1/chat/completions"
+            except (ValueError, RecursionError, OverflowError):
+                self._error(handler, 400, "无法将此消息或工具转换为 OpenAI Chat Completions 请求。", messages=True)
+                return
+        elif forwarded_model != requested_model:
             request_json["model"] = forwarded_model
             body = json.dumps(request_json, ensure_ascii=False).encode()
         if model_match:
@@ -795,7 +839,7 @@ class Proxy:
         else:
             headers["Authorization"] = "Bearer " + secret["api_key"]
         # No incoming cookies, identity headers, Google OAuth or arbitrary headers cross this boundary.
-        if protocol in ("openai", "responses") and handler.headers.get("OpenAI-Beta"):
+        if not claude_chat and protocol in ("openai", "responses") and handler.headers.get("OpenAI-Beta"):
             headers["OpenAI-Beta"] = handler.headers["OpenAI-Beta"][:300]
         request = urllib.request.Request(target, data=body, headers=headers, method=method)
         response_started = False
@@ -816,7 +860,7 @@ class Proxy:
                 handler.wfile.write(data)
                 handler.wfile.flush()
                 return
-            self._error(handler, code, message)
+            self._error(handler, code, message, messages=claude_chat)
 
         try:
             try:
@@ -851,6 +895,18 @@ class Proxy:
                     streaming, content_type = True, "text/event-stream; charset=utf-8"
                 observed = StreamMetadata(protocol, streaming)
                 observed.observe_model_header(response.headers)
+                if claude_chat:
+                    if code >= 400:
+                        event.update(status="error", error_code="upstream_http_error")
+                        reject(code, f"OpenAI 服务商返回 HTTP {code}。请检查地址、模型、密钥和可用额度。")
+                        return
+                    try:
+                        content_type, chunks = _claude_chat_response(
+                            response, media_type, chunks, observed, request_json, query)
+                    except (ValueError, RecursionError, OverflowError):
+                        event.update(status="error", error_code="invalid_chat_response")
+                        reject(502, "服务商没有返回有效的 OpenAI Chat Completions 响应。请检查协议和模型。")
+                        return
                 if validated_gemini:
                     tools = request_json.get("tools")
                     has_functions = isinstance(tools, list) and any(
@@ -890,7 +946,7 @@ class Proxy:
                     _relay_headers(handler, code, content_type, event["request_id"], observed.values.get("response_model"))
                 response_started = True
                 for data in chunks:
-                    if not validated_gemini:
+                    if not validated_gemini and not claude_chat:
                         observed.feed(data)
                     try:
                         handler.wfile.write(data)
@@ -899,7 +955,7 @@ class Proxy:
                         event.update(observed.values)
                         event.update(status="incomplete", error_code="client_disconnected" if validated_gemini else "transport_interrupted")
                         return
-                if not validated_gemini:
+                if not validated_gemini and not claude_chat:
                     observed.finish()
                 event.update(observed.values)
                 if code >= 400 or observed.failed:

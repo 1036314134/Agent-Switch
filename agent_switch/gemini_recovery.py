@@ -4,7 +4,7 @@ import http.client
 import json
 import urllib.error
 
-from .proxy import StreamMetadata, _gemini_error_body, _gemini_sse_frames, gemini_json_events, gemini_stream_chunks
+from .proxy import StreamMetadata, _gemini_error_body, _sse_frames, gemini_json_events, gemini_stream_chunks
 
 
 MAX_PENDING_BYTES = 256 * 1024
@@ -109,7 +109,7 @@ class _RetryWindow:
                     self.open = False
                 raise
 
-        for frame, inspectable, _ in _gemini_sse_frames(pending_reads()):
+        for frame, inspectable, _ in _sse_frames(pending_reads()):
             if self.open:
                 self.open = inspectable and len(frame) <= MAX_PENDING_BYTES and _can_discard(frame)
             yield frame

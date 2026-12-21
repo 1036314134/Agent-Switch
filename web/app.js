@@ -8,7 +8,7 @@
   const providerProtocols = {
     codex: [["openai", "OpenAI Responses API"]],
     antigravity: [["openai", "OpenAI Chat Completions"], ["gemini", "Gemini 原生 API"]],
-    claude: [["anthropic", "Anthropic Messages"]],
+    claude: [["anthropic", "Anthropic Messages"], ["openai", "OpenAI Chat Completions"]],
     dsh: [["openai", "OpenAI Chat Completions"], ["responses", "OpenAI Responses API"], ["anthropic", "Anthropic Messages"]],
   };
   const state = { providers: [], codex_accounts: [], antigravity_accounts: [], sites: [], events: [], checkins: [], active: {}, settings: {}, codex: {}, codex_cli: {}, antigravity: {}, summary: {} };
@@ -410,7 +410,7 @@
     { key: "antigravity_cli", page: "antigravity-cli", title: "Antigravity CLI", logo: "/antigravity.svg", source: "antigravity", subtitle: "写入独立 CLI 目录下的 config/mcp_config.json",
       command: "agy", official: "Google 登录", help: "在新终端输入 agy 即可使用这里的连接。检测到 agy.exe 后，Agent Switch 自动将独立启动目录加入用户 PATH。CLI 与 App 共用服务商列表和 Google 登录，网关、模型和会话单独保存。" },
     { key: "claude", page: "claude", title: "Claude CLI", command: "claude", official: "官方连接",
-      help: "更新 Claude Code 用户配置中的连接和模型，保留权限、Hooks 和其他设置。切回官方后可在 Claude Code 内用 /login 登录。项目或系统环境变量可能覆盖用户配置。" },
+      help: "更新 Claude Code 用户配置中的连接和模型，保留权限、Hooks 和其他设置。OpenAI 服务商始终通过 Agent Switch 本地转发。切回官方后可在 Claude Code 内用 /login 登录。项目或系统环境变量可能覆盖用户配置。" },
     { key: "dsh", page: "dsh", title: "DeepSeek Harness", command: "dsh", official: "官方默认",
       help: "安装前即可为 Web 和 Desktop 设置服务商与默认模型。已初始化的 Headless 和 ACP 同步更新。新会话使用新默认值，已有会话可在模型菜单里重新选择。" },
   ];
@@ -1197,6 +1197,7 @@
     if (provider.protocol === "gemini" && provider.antigravity_model) facts.push(["CLI 模型显示名", provider.antigravity_model]);
     if (client === "claude") {
       facts.push(["认证方式", provider.auth_type === "api_key" ? "x-api-key" : "Bearer Token"]);
+      if (provider.protocol === "openai") facts.push(["启用方式", "仅本地转发"]);
       for (const [name, model] of Object.entries(provider.model_aliases || {})) facts.push([name, model]);
     }
     const prices = provider.prices || {};
@@ -1402,7 +1403,7 @@
     const select = el("select");
     select.id = page + "-route";
     select.append(new Option("本地转发", "proxy"), new Option("客户端直连", "direct"));
-    const route = append(el("label", "switch-route"), "启用方式", select);
+    const route = append(el("label", "switch-route"), key === "claude" ? "Anthropic 启用方式" : "启用方式", select);
     const toolbar = append(el("div", "switch-pane-toolbar"), append(el("h2", "", "API 服务商 "), count), route);
     const list = el("div", "switch-list");
     list.id = page + "-providers";
@@ -1465,9 +1466,10 @@
     const status = state[key] || {};
     const route = $("#" + page + "-route");
     if (route.disabled) throw new Error("正在保存启用方式，请稍后再试。");
-    const proxy = route.value === "proxy";
+    const convertOpenAI = key === "claude" && provider?.protocol === "openai";
+    const proxy = convertOpenAI || route.value === "proxy";
     const details = [["目标连接", provider?.name || item.official], ["配置文件", status.config_path]];
-    if (provider) details.push(["默认模型", provider.model], ["启用方式", proxy ? "本地转发" : "客户端直连"]);
+    if (provider) details.push(["默认模型", provider.model], ["启用方式", convertOpenAI ? "本地转发（转换为 OpenAI Chat Completions）" : proxy ? "本地转发" : "客户端直连"]);
     if (key === "dsh") details.push(["配置范围", arr(status.profiles).join("、") || "web、desktop"]);
     const { form, footer } = modalForm(provider ? "确认启用" : "恢复官方连接", async (_, modal) => {
       const payload = provider ? { mode: "provider", provider_id: provider.id } : { mode: "official" };
@@ -5985,6 +5987,7 @@
       Object.assign(payload, modelsEditor.values());
       delete payload.default_model_row;
       if (claude) {
+        if (values.protocol === "openai") payload.auth_type = "auth_token";
         payload.model_aliases = {};
         for (const name of aliases) {
           const model = payload["alias_" + name].trim();
@@ -6009,12 +6012,12 @@
       await refresh({ silent: true });
     });
     const addressHelp = { antigravity: "Gemini 请填写 /v1beta 之前的根地址。OpenAI 可保留 /v1。",
-      claude: "填写 Anthropic 兼容网关根地址，保留服务商要求的路径前缀。无需填写 /v1/messages。",
+      claude: "Anthropic 填写 /v1/messages 之前的根地址。OpenAI 地址可包含 /v1，无需填写 /chat/completions。",
       dsh: "OpenAI 接口填写兼容地址，Anthropic 接口填写 /v1/messages 之前的根地址。" };
     const grid = append(el("div", "form-grid"),
       field("名称", "name", { value: data.name, placeholder: agy ? "例如 AnyRouter" : "例如 工作 API", required: true }),
       field("协议", "protocol", { value: data.protocol, options: protocols }),
-      field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : claude ? "https://api.anthropic.com" : "https://example.com/v1", required: true, full: true, help: addressHelp[client] }),
+      field("API 地址", "base_url", { value: data.base_url, type: "url", placeholder: agy ? "https://anyrouter.top" : "https://example.com/v1", required: true, full: true, help: addressHelp[client] }),
       claude ? field("认证方式", "auth_type", { value: data.auth_type || "auth_token", full: true,
         options: [["auth_token", "Bearer Token · ANTHROPIC_AUTH_TOKEN"], ["api_key", "x-api-key · ANTHROPIC_API_KEY"]] }) :
         field(agy ? "调度思考强度" : "请求思考强度", "effort", { value: data.effort, placeholder: "留空使用客户端设置",
@@ -6022,6 +6025,23 @@
       field("API 密钥", "api_key", { type: "password", placeholder: provider?.has_key ? "已保存，留空保留原密钥" : "仅在本机加密保存", required: !provider?.has_key, full: true }),
       modelsEditor.section);
     if (claude) {
+      const protocol = $("[name=protocol]", grid);
+      const auth = $("[name=auth_type]", grid);
+      const apiKey = $("[name=api_key]", grid);
+      const keyHint = apiKey.placeholder;
+      const relayHint = el("p", "field-help full-width", "OpenAI 使用 Bearer Token 认证，仅支持本地转发。请保持 Agent Switch 运行以转换 Claude Code 请求。");
+      auth.parentElement.after(relayHint);
+      const updateProtocol = () => {
+        const openai = protocol.value === "openai";
+        auth.parentElement.hidden = auth.disabled = openai;
+        relayHint.hidden = !openai;
+        $("[name=base_url]", grid).placeholder = openai ? "https://example.com/v1" : "https://api.anthropic.com";
+        const changed = provider?.has_key && provider.protocol !== protocol.value;
+        apiKey.required = !provider?.has_key || changed;
+        apiKey.placeholder = changed ? "协议已改变，请重新填写密钥" : keyHint;
+      };
+      protocol.addEventListener("change", updateProtocol);
+      updateProtocol();
       const mapping = el("details", "full-width provider-options");
       mapping.open = !!Object.keys(data.model_aliases || {}).length;
       append(mapping, el("summary", "", "按模型系列指定 ID（可选）"),

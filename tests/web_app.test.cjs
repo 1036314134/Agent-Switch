@@ -358,7 +358,7 @@ test('Claude and DeepSeek Harness create, edit and switch providers before insta
     const modal = page.locator('#modal');
     assert.equal(await modal.locator('[name=aggregate_input]').count(), 0);
     const opts = await modal.locator('[name=protocol] option').evaluateAll(nodes => nodes.map(n => n.value));
-    assert.deepEqual(opts, key === 'claude' ? ['anthropic'] : ['openai', 'responses', 'anthropic']);
+    assert.deepEqual(opts, key === 'claude' ? ['anthropic', 'openai'] : ['openai', 'responses', 'anthropic']);
     if (key === 'claude') {
       await modal.locator('[name=auth_type]').selectOption('api_key');
       await modal.getByText('按模型系列指定 ID（可选）').click();
@@ -386,8 +386,60 @@ test('Claude and DeepSeek Harness create, edit and switch providers before insta
     assert.equal(config[key].mode, 'official');
   }
   assert.deepEqual(saved[0].model_aliases, { sonnet: 'sonnet-variant' });
+  assert.equal(saved[0].protocol, 'anthropic');
   assert.equal(saved[0].auth_type, 'api_key');
   assert.equal(saved[1].protocol, 'responses');
+});
+
+test('Claude OpenAI providers always use the local relay while Anthropic can stay direct', async t => {
+  const config = { settings: { claude_proxy_enabled: false }, providers: [] };
+  const page = await dashboard(t, {
+    '/api/state': () => config,
+    '/api/providers/save': req => {
+      const { api_key, ...provider } = req.postDataJSON();
+      config.providers = [{ ...provider, id: 'relay', has_key: true }];
+      return {};
+    },
+    '/api/claude/switch': req => {
+      config.claude = { ...req.postDataJSON(), configured: true, proxy_enabled: true };
+      return { message: 'switched' };
+    },
+  });
+  await page.locator('nav [data-page=claude]').click();
+  const pane = page.locator('#page-claude');
+  const modal = page.locator('#modal');
+  const protocol = modal.locator('[name=protocol]');
+  const auth = modal.locator('[name=auth_type]');
+  const key = modal.locator('[name=api_key]');
+  await pane.locator('.empty .button').click();
+  await auth.selectOption('api_key');
+  await protocol.selectOption('openai');
+  assert.ok(await auth.isHidden());
+  assert.ok(await auth.isDisabled());
+  assert.match(await modal.innerText(), /Bearer Token.*本地转发/);
+  assert.match(await modal.locator('[name=base_url]').getAttribute('placeholder'), /\/v1$/);
+  await modal.locator('[name=name]').fill('OpenAI relay');
+  await modal.locator('[name=base_url]').fill('https://relay.example/v1');
+  await key.fill('temporary-fixture');
+  await modal.locator('.provider-model-row input[type=text]').fill('relay-model');
+  await modal.locator('button[type=submit]').click();
+  await pane.locator('.switch-enable').click();
+  assert.equal(config.providers[0].protocol, 'openai');
+  assert.equal(config.providers[0].auth_type, 'auth_token');
+  assert.match(await modal.innerText(), /本地转发.*OpenAI Chat Completions/);
+  assert.doesNotMatch(await modal.innerText(), /直连/);
+  await modal.locator('button[type=submit]').click();
+  await pane.locator('.provider-card.is-active').waitFor();
+  assert.match(await pane.locator('#claude-status').innerText(), /本地转发/);
+  assert.equal(await pane.locator('#claude-route').inputValue(), 'direct');
+  await pane.locator('.switch-edit').click();
+  assert.equal(await protocol.inputValue(), 'openai');
+  assert.ok(await auth.isHidden());
+  assert.equal(await key.inputValue(), '');
+  assert.equal(await key.evaluate(node => node.required), false);
+  await protocol.selectOption('anthropic');
+  assert.ok(await auth.isVisible());
+  assert.equal(await key.evaluate(node => node.required), true);
 });
 
 test('orange provider selection only changes the inspector, night trend reads local usage', async t => {

@@ -12,7 +12,7 @@ Codex 桌面端可以保留个人账号，终端同时使用团队的 API。打�
 | --- | --- | --- |
 | Codex App / CLI | 切换官方账号，分别配置桌面端和终端，在同一个模型菜单里选择多家服务商 | OpenAI Responses |
 | Antigravity App / CLI | 切换 Google 账号，分别选择官方连接或第三方服务商 | OpenAI Chat Completions、Gemini 原生协议 |
-| Claude CLI（Claude Code） | 切换服务商和认证方式，为不同模型系列指定模型 ID | Anthropic Messages |
+| Claude CLI（Claude Code） | 切换服务商和认证方式，为不同模型系列指定模型 ID | Anthropic Messages、OpenAI Chat Completions |
 | DeepSeek Harness | 预先配置服务商和默认模型，安装后即可使用 | OpenAI Chat Completions、OpenAI Responses、Anthropic Messages |
 
 Codex 和 Antigravity 各自的桌面端与终端共享服务商列表，可以独立选择连接。Antigravity 两端都使用官方连接时，共用当前 Windows 用户的 Google 登录。Antigravity 桌面端接入第三方服务商需要 2.15.0 或更高版本。
@@ -47,6 +47,12 @@ Codex 和 Antigravity 各自的桌面端与终端共享服务商列表，可以�
 ### 在 Codex 中切换模型和服务商
 
 两家服务商都提供同一个模型时，可以在「模型聚合 → 配置聚合」勾选两家，指定默认服务商，预览并启用。重启 Codex 后，模型菜单会按「模型 · 服务商」列出不同线路。选择哪一家，请求就发给哪一家，用量也分开统计。切回官方账号或单独启用一家服务商即可退出聚合。
+
+### 在 Claude Code 中使用 OpenAI 兼容服务商
+
+在「Claude CLI → 添加服务商」中选择 **OpenAI Chat Completions**，填写 API 地址（如 `https://example.com/v1`）、密钥和模型 ID。保存后点击「启用」，新开 Claude Code 会话。Agent Switch 会自动在本地转换请求，使用期间请保持程序运行。切回 Anthropic Messages 时仍按原来的直连或转发设置连接。
+
+请选用支持工具调用的模型。图片输入取决于上游模型，Anthropic 专有的服务端工具和扩展思考选项不做转换。Claude Code 请求预估输入 Token 数时，代理在本地估算，调用明细仍使用服务商返回的实际用量。
 
 ### 按模型和服务商核对用量
 
@@ -95,7 +101,7 @@ Agent Switch 也能从 Codex 本地会话和 Antigravity 已导出的记录中�
 
 - **Codex** 的项目配置、命名配置和启动参数可能覆盖默认模型。桌面端默认使用 `~/.codex`，启用独立终端入口后，新的 `codex` 会话使用 `~/.codex-cli`。
 - **Antigravity** 切换官方账号前，先退出桌面应用和 `agy` 进程。使用第三方连接后要切回 Google 登录，请先「恢复官方连接」。管理员设置和环境变量也可能影响实际连接。
-- **Claude CLI** 使用 `~/.claude/settings.json` 或 `CLAUDE_CONFIG_DIR` 指定目录中的设置。请按服务商要求选择 Bearer Token 或 x-api-key。
+- **Claude CLI** 使用 `~/.claude/settings.json` 或 `CLAUDE_CONFIG_DIR` 指定目录中的设置。Anthropic Messages 可选择 Bearer Token 或 x-api-key，OpenAI Chat Completions 使用 Bearer Token。
 - **DeepSeek Harness** 默认使用 `~/.dsh`，也支持 `DSH_HOME`。新会话读取默认模型，已有会话可在模型菜单中重新选择。首次使用 Headless 或 ACP 后，可重新启用服务商以同步配置。
 
 </details>

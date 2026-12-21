@@ -134,6 +134,9 @@ class NativeClient:
             raise ValueError("服务商标识或协议无效，请重新保存。")
         secret = self.store.get_secret("provider:" + pid) or {}
         proxy = state.get("settings", {}).get(self.slot + "_proxy_enabled", True)
+        if self.slot == "claude" and provider["protocol"] == "openai":
+            # Claude Code speaks Messages. Only the local relay can translate to Chat Completions.
+            proxy = True
         key = secret.get("proxy_key" if proxy else "api_key")
         if not key or not secret.get("api_key"):
             raise ValueError("服务商密钥不可用，请重新保存。")
