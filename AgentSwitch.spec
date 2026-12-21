@@ -44,7 +44,6 @@ datas = [
 datas.append((str(project / 'agent_switch' / 'anyrouter_login.cjs'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'anyrouter_checkin.cjs'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'agentrouter_login.cjs'), 'agent_switch'))
-datas.append((str(project / 'agent_switch' / 'chatflows_chrome.ps1'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'research_guide.md'), 'agent_switch'))
 datas += [
     (str(project / 'assets' / name), 'assets')

@@ -179,7 +179,7 @@ class ServerTests(unittest.TestCase):
 
     def test_site_balance_route_is_authenticated_and_reads_just_the_stored_card(self):
         code, _, body = self.call('/api/sites/save', {'name': 'Local fixture', 'adapter': 'wududu',
-                                  'base_url': 'https://example.test', 'credential': 'session=fixture'})
+                                  'base_url': 'https://example.test', 'credential': 'fixture-token'})
         self.assertEqual(code, 200, body)
         card_id = json.loads(body)['site']['id']
         with patch('agent_switch.site_balance.json_request', side_effect=[
@@ -191,6 +191,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(code, 200, body)
         self.assertEqual((json.loads(body)['status'], json.loads(body)['amount']), ('ok', 3.5))
         self.assertEqual(outbound.call_args_list[0].args, ('https://example.test/api/user/self',))
+        self.assertEqual(outbound.call_args_list[0].kwargs['headers'], {'Authorization': 'Bearer fixture-token'})
 
     def test_aggregation_model_picker_dispatch_and_restore(self):
         self.app.codex.proxy_origin = self.app.origin
@@ -403,8 +404,8 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(key.exists())
 
     def test_delete_site_removes_credentials_revokes_pairs_and_preserves_history(self):
-        first = self.app.checkin.save_site({'name': 'Stale site', 'adapter': 'newapi', 'auth_mode': 'cookie',
-                                            'base_url': 'https://stale.example', 'credential': 'stale-cookie'})['site']
+        first = self.app.checkin.save_site({'name': 'Stale site', 'adapter': 'newapi', 'auth_mode': 'bearer',
+                                            'base_url': 'https://stale.example', 'credential': 'stale-token'})['site']
         second = self.app.checkin.save_site({'name': 'Active site', 'adapter': 'agentrouter', 'auth_mode': 'oauth',
                                              'login_provider': 'github', 'base_url': 'https://agentrouter.org'})['site']
         third = self.app.checkin.save_site({'name': 'Kept site', 'adapter': 'agentrouter', 'auth_mode': 'oauth',
@@ -442,7 +443,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([s['id'] for s in self.store.read()['sites']], [third['id']])
 
     def test_interrupted_site_secret_cleanup_is_retried(self):
-        site = self.app.checkin.save_site({'name': 'Pending site', 'adapter': 'newapi', 'auth_mode': 'cookie',
+        site = self.app.checkin.save_site({'name': 'Pending site', 'adapter': 'newapi', 'auth_mode': 'bearer',
                                            'base_url': 'https://pending.example', 'credential': 'delete-me'})['site']
         sid = site['id']
         secret_file = self.store._secret_path('site:' + sid)

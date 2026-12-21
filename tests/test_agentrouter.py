@@ -1,4 +1,4 @@
-"""AgentRouter OAuth integration with isolated storage and virtual browser helpers."""
+"""AgentRouter login integration with isolated storage and virtual browser helpers."""
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -159,6 +159,123 @@ class AgentRouterTests(unittest.TestCase):
             self.assertIsNone(self.store.get_secret('site:' + site['id']))
         self.assertEqual([r['status'] for r in self.checkins.run(all_sites=True)['results']],
                          ['manual_required', 'manual_required'])
+
+    def password_site(self, **extra):
+        return self.checkins.save_site({'name': 'Password fixture', 'adapter': 'agentrouter',
+                                       'auth_mode': 'password', 'username': 'fixture-10',
+                                       'password': 'test only', **extra})['site']
+
+    @staticmethod
+    def password_observation(**extra):
+        return observed(storage_state={'cookies': state()['cookies'][:1], 'origins': []}, **extra)
+
+    def test_password_auth_is_official_only_and_never_exposes_login_secrets(self):
+        for override in ({'base_url': 'https://agentrouter.org.example'}, {'password': ''},
+                         {'username': '   '}, {'password': None}, {'username': None}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.password_site(**override)
+        site = self.password_site(user_id='987', checkin_path='/api/user/checkin')
+        self.assertEqual((site['base_url'], site['checkin_path'], site['user_id']),
+                         (agentrouter.ORIGIN, '/api/user/login', ''))
+        self.assertTrue(site['has_credential'])
+        self.assertNotIn('login_provider', site)
+        with self.assertRaises(ValueError):
+            self.manager.start_login(site['id'])
+        with patch('agent_switch.site_balance.json_request') as fetch:
+            self.assertEqual(site_balance(self.store, site['id'])['status'], 'manual_required')
+            fetch.assert_not_called()
+        with patch.object(self.manager, '_run_helper', return_value=self.password_observation()) as run:
+            first, = self.checkins.run(site['id'])['results']
+            self.assertEqual((first['status'], first['claim']), ('unverified', 'accepted'))
+            run.assert_called_once_with({'mode': 'password', 'username': 'fixture-10', 'password': 'test only'})
+            saved = self.store.read()['sites'][0]
+            self.assertEqual(saved['user_id'], '10')
+            self.assertEqual(self.checkins.run(all_sites=True)['results'][0]['id'], first['id'])
+            self.instant += timedelta(days=1)
+            run.return_value = self.password_observation(balance=54, historicUsage=16)
+            second, = self.checkins.run(all_sites=True, start_if=lambda: True)['results']
+            self.assertEqual((second['status'], second['reward']), ('success', 25))
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0], {'mode': 'password', 'username': 'fixture-10',
+                                                     'password': 'test only', 'expected_user_id': '10'})
+        with patch('agent_switch.site_balance.json_request', side_effect=[
+                {'success': True, 'data': {'id': 10, 'quota': 5400}},
+                {'success': True, 'data': {'quota_per_unit': 100, 'quota_display_type': 'USD'}}]) as fetch:
+            self.assertEqual(site_balance(self.store, site['id'])['amount'], 54)
+            self.assertEqual([call.args for call in fetch.call_args_list],
+                             [(agentrouter.ORIGIN + '/api/user/self',), (agentrouter.ORIGIN + '/api/status',)])
+        for field in ('test only', 'fixture-10', 'site-fixture', 'storage_state'):
+            self.assertNotIn(field, json.dumps(self.store.read()))
+
+    def test_password_edits_invalidate_only_the_replaced_identity_or_session(self):
+        site = self.password_site()
+        key = 'site:' + site['id']
+        with patch.object(self.manager, '_run_helper', return_value=self.password_observation()):
+            self.checkins.run(site['id'])
+        before = self.store.get_secret(key)
+        renamed = self.checkins.save_site({**site, 'name': 'new name', 'username': '', 'password': ''})['site']
+        self.assertEqual(self.store.get_secret(key), before)
+        with self.assertRaises(ValueError):
+            self.checkins.save_site({**renamed, 'username': 'other'})
+        updated = self.checkins.save_site({**renamed, 'password': 'updated fixture'})['site']
+        self.assertEqual(updated['user_id'], '10')
+        self.assertNotIn('storage_state', self.store.get_secret(key))
+        with patch.object(self.manager, '_run_helper') as run:
+            record, = self.checkins.run(site['id'])['results']
+            self.assertEqual(record['account_revision'], updated['account_revision'])
+            run.assert_not_called()
+        changed = self.checkins.save_site({**updated, 'username': 'other', 'password': 'other fixture'})['site']
+        self.assertEqual(changed['user_id'], '')
+        self.assertNotEqual(changed['account_revision'], updated['account_revision'])
+        self.assertEqual(self.store.get_secret(key), {'username': 'other', 'password': 'other fixture'})
+        oauth = self.checkins.save_site({**changed, 'auth_mode': 'oauth', 'login_provider': 'linuxdo'})['site']
+        self.assertFalse(oauth['has_credential'])
+        self.assertEqual(self.store.get_secret(key), {})
+        with self.assertRaises(ValueError):
+            self.checkins.save_site({**oauth, 'auth_mode': 'password'})
+
+    def test_uncertain_first_password_attempt_is_scoped_to_one_card(self):
+        cards = [self.password_site(username=name) for name in ('one', 'two')]
+        with patch.object(self.manager, '_run_helper', return_value={
+                'status': 'unverified', 'code': 'LOGIN_RESULT_UNKNOWN', 'attempted': True}) as run:
+            first = self.checkins.run(all_sites=True)['results']
+            self.assertEqual([r['site_id'] for r in first], [site['id'] for site in cards])
+            self.assertTrue(all('agentrouter_account' not in r for r in first))
+            self.assertEqual(first, self.checkins.run(all_sites=True)['results'])
+            self.assertEqual(run.call_count, 2)
+
+    def test_password_login_rejection_allows_correction_and_never_suggests_oauth(self):
+        site = self.password_site()
+        with patch.object(self.manager, '_run_helper', return_value={
+                'status': 'manual_required', 'code': 'PASSWORD_REJECTED', 'attempted': False}) as run:
+            first, = self.checkins.run(site['id'])['results']
+            self.assertIn('密码', first['message'])
+            self.assertNotIn('agentrouter_done_for_day', first)
+            run.return_value = self.password_observation()
+            self.assertEqual(self.checkins.run(site['id'])['results'][0]['claim'], 'accepted')
+
+    def test_password_account_change_during_login_cannot_restore_old_credentials(self):
+        site = self.password_site()
+        def change(_payload):
+            self.checkins.save_site({**site, 'username': 'other', 'password': 'other fixture'})
+            return self.password_observation()
+        with patch.object(self.manager, '_run_helper', side_effect=change):
+            record, = self.checkins.run(site['id'])['results']
+        self.assertEqual(record['status'], 'error')
+        self.assertEqual(self.store.read()['sites'][0]['user_id'], '')
+        self.assertEqual(self.store.get_secret('site:' + site['id']), {'username': 'other', 'password': 'other fixture'})
+
+    def test_password_and_oauth_share_daily_account_verification(self):
+        oauth = self.linked()
+        self.baseline(oauth)
+        password = self.password_site()
+        with patch.object(self.manager, '_run_helper', return_value=self.password_observation()) as run:
+            result, = self.checkins.run(password['id'])['results']
+            duplicate, = self.checkins.run(oauth['id'])['results']
+        run.assert_called_once()
+        self.assertEqual(result['status'], 'success')
+        self.assertEqual(duplicate['agentrouter_account'], result['agentrouter_account'])
+        self.assertEqual(duplicate['reward'], 25)
 
     def test_origin_provider_and_authentication_are_fixed(self):
         for changed in ({'base_url': 'https://agentrouter.org.example'}, {'login_provider': 'other'},

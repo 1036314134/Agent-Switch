@@ -69,18 +69,20 @@ async function readJson(response) {
   } catch { return null; }
 }
 
-async function siteJson(page, pathname, origin = ORIGIN, expectedId) {
+async function siteJson(page, pathname, origin = ORIGIN, expectedId, credentials) {
   try {
-    if (!['/api/status', '/api/user/self', '/api/user/logout'].includes(pathname)
+    if ((credentials ? pathname !== '/api/user/login' : !['/api/status', '/api/user/self', '/api/user/logout'].includes(pathname))
         || new URL(page.url()).origin !== origin
         || (expectedId !== undefined && userId(expectedId) !== expectedId)) return null;
     // Use Chrome's network path, including the user's system proxy and site TLS session.
-    const response = await page.evaluate(async ({ origin, pathname, expectedId }) => {
+    const response = await page.evaluate(async ({ origin, pathname, expectedId, credentials }) => {
       if (location.origin !== origin) return null;
       const endpoint = origin + pathname;
-      const response = await fetch(endpoint, { method: 'GET', credentials: 'same-origin', redirect: 'error',
-        cache: 'no-store', signal: AbortSignal.timeout(12000),
-        headers: expectedId ? { 'New-API-User': expectedId } : {} });
+      const request = credentials
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credentials) }
+        : { method: 'GET', headers: expectedId ? { 'New-API-User': expectedId } : {} };
+      const response = await fetch(endpoint, { ...request, mode: 'same-origin', credentials: 'same-origin',
+        redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12000) });
       if (response.url !== endpoint || response.redirected) return null;
       const result = { url: response.url, status: response.status, value: null };
       const reader = response.body?.getReader();
@@ -105,7 +107,7 @@ async function siteJson(page, pathname, origin = ORIGIN, expectedId) {
         if (value && typeof value === 'object' && !Array.isArray(value)) result.value = value;
       } catch {}
       return result;
-    }, { origin, pathname, expectedId });
+    }, { origin, pathname, expectedId, credentials });
     return response?.url === origin + pathname ? response : null;
   } catch { return null; }
 }
@@ -258,6 +260,81 @@ async function providerBlocker(page, origin) {
     .filter({ visible: true }).count().catch(() => 0) ? 'PROVIDER_AUTHORIZATION_REQUIRED' : null;
 }
 
+async function verifyAccount(context, page, input, origin, account, unit, attempted, outcome) {
+  const id = userId(account?.id);
+  if (!id || (input.expected_user_id && id !== input.expected_user_id)) {
+    return outcome('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
+  }
+  const profileResponse = await siteJson(page, '/api/user/self', origin, id);
+  const profile = profileResponse?.value;
+  if (profileResponse?.status !== 200 || profile?.success !== true || !profile.data) {
+    return outcome('unverified', 'PROFILE_UNAVAILABLE', attempted);
+  }
+  if (userId(profile.data.id) !== id) return outcome('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
+  const { quota, used_quota: used, username } = profile.data;
+  if (typeof quota !== 'number' || typeof used !== 'number' || !Number.isSafeInteger(quota)
+      || !Number.isSafeInteger(used) || used < 0 || typeof username !== 'string' || !username) {
+    return outcome('unverified', 'PROFILE_UNAVAILABLE', attempted);
+  }
+  const password = input.mode === 'password';
+  if (password) {
+    const email = profile.data.email || account.email;
+    const sameEmail = input.username.includes('@') && typeof email === 'string'
+      && email.toLowerCase() === input.username.toLowerCase();
+    if ((account.username && account.username !== username) || (input.username !== username && !sameEmail)) {
+      return outcome('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
+    }
+  }
+  // Only retain first-party session cookies for read-only balance queries.
+  const state = password ? { cookies: await context.cookies(origin + '/api/user/self'), origins: [] }
+    : sanitizeState(await context.storageState(), input.provider, origin);
+  if (!state?.cookies.some(cookie => cookie.name === 'session'
+      && cookie.domain.replace(/^\./, '').toLowerCase() === new URL(origin).hostname)) {
+    return outcome('unverified', 'SESSION_UNAVAILABLE', attempted);
+  }
+  return outcome('observed', 'ACCOUNT_OBSERVED', attempted, { user_id: id, username,
+    claim: account.checked_in === true || profile.data.checked_in === true ? 'accepted' : 'unknown',
+    balance: quota / unit, historicUsage: used / unit, storage_state: state });
+}
+
+async function passwordLogin(browser, input, origin) {
+  const context = await browser.newContext({ locale: 'zh-CN', serviceWorkers: 'block' });
+  let attempted = false;
+  try {
+    const page = await context.newPage();
+    await page.goto(origin + '/login', { waitUntil: 'domcontentloaded', timeout: 35000 });
+    if (new URL(page.url()).origin !== origin) return result('error', 'UNEXPECTED_ORIGIN');
+    if (await needsHuman(page)) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
+    const status = await siteJson(page, '/api/status', origin);
+    const config = status?.value?.data;
+    const unit = config?.quota_per_unit;
+    if (status?.status !== 200 || status.value?.success !== true || !Number.isFinite(unit) || unit <= 0) {
+      return result('error', 'SITE_CONFIGURATION_UNAVAILABLE');
+    }
+    if (config.password_login === false) return result('error', 'PASSWORD_UNAVAILABLE');
+    if (config.turnstile_check === true) return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
+
+    // A single login can issue the daily credit. Never retry or POST a separate claim.
+    attempted = true;
+    const response = await siteJson(page, '/api/user/login', origin, undefined,
+      { username: input.username, password: input.password });
+    const login = response?.value;
+    if (response?.status === 403 || HUMAN_TEXT.test(String(login?.message || ''))
+        || login?.data?.require_2fa === true || login?.data?.requires_2fa === true) {
+      return result('manual_required', 'HUMAN_VERIFICATION_REQUIRED');
+    }
+    if (response?.status === 401 || (response?.status === 200 && login?.success === false)) {
+      return result('manual_required', 'PASSWORD_REJECTED');
+    }
+    if (response?.status !== 200 || login?.success !== true) {
+      return result('unverified', 'LOGIN_RESULT_UNKNOWN', true);
+    }
+    return await verifyAccount(context, page, input, origin, login.data, unit, true, result);
+  } catch {
+    return result(attempted ? 'unverified' : 'error', attempted ? 'LOGIN_RESULT_UNKNOWN' : 'LOGIN_PAGE_UNAVAILABLE', attempted);
+  } finally { await context.close().catch(() => {}); }
+}
+
 async function observeAccount(context, input, origin = ORIGIN, timeout = loginTimeout(input.mode)) {
   const interactive = input.mode !== 'checkin';
   const deadline = Date.now() + timeout;
@@ -357,32 +434,8 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = loginTi
       return outcome('manual_required', 'HUMAN_VERIFICATION_REQUIRED', attempted);
     }
     if (login.success !== true || login.message === 'bind') return outcome('error', 'LOGIN_FAILED', attempted);
-    const account = login.data;
-    const id = userId(account?.id);
-    if (!id || (input.expected_user_id && id !== input.expected_user_id)) {
-      return outcome('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
-    }
     failureCode = 'PROFILE_UNAVAILABLE';
-    const profileResponse = await siteJson(page, '/api/user/self', origin, id);
-    const profile = profileResponse?.value;
-    if (profileResponse?.status !== 200 || profile?.success !== true || !profile.data) {
-      return outcome('unverified', 'PROFILE_UNAVAILABLE', attempted);
-    }
-    if (userId(profile.data.id) !== id) return outcome('unverified', 'ACCOUNT_IDENTITY_MISMATCH', attempted);
-    const { quota, used_quota: used, username } = profile.data;
-    if (typeof quota !== 'number' || typeof used !== 'number' || !Number.isSafeInteger(quota)
-        || !Number.isSafeInteger(used) || used < 0 || typeof username !== 'string' || !username) {
-      return outcome('unverified', 'PROFILE_UNAVAILABLE', attempted);
-    }
-    failureCode = 'SESSION_UNAVAILABLE';
-    const state = sanitizeState(await context.storageState(), input.provider, origin);
-    if (!state?.cookies.some(cookie => cookie.name === 'session'
-        && cookie.domain.replace(/^\./, '').toLowerCase() === new URL(origin).hostname)) {
-      return outcome('unverified', 'SESSION_UNAVAILABLE', attempted);
-    }
-    return outcome('observed', 'ACCOUNT_OBSERVED', attempted, { user_id: id, username,
-      claim: account.checked_in === true || profile.data.checked_in === true ? 'accepted' : 'unknown',
-      balance: quota / unit, historicUsage: used / unit, storage_state: state });
+    return await verifyAccount(context, page, input, origin, login.data, unit, attempted, outcome);
   } catch {
     if (!closed) {
       for (const page of context.pages()) {
@@ -394,6 +447,7 @@ async function observeAccount(context, input, origin = ORIGIN, timeout = loginTi
 }
 
 async function runLogin(browser, input, original, origin = ORIGIN, timeout = loginTimeout(input.mode)) {
+  if (input.mode === 'password') return passwordLogin(browser, input, origin);
   const deadline = Date.now() + timeout;
   let state = original ? sanitizeState(original, input.provider, origin, true) : undefined;
   if (original?.cookies.some(cookie => cookie.name === 'session'
@@ -418,7 +472,12 @@ async function main() {
   }
   let input;
   try { input = JSON.parse(text); } catch { return result('error', 'INVALID_INPUT'); }
-  if (!input || !['login', 'checkin', 'interactive_checkin', 'connect'].includes(input.mode) || !PROVIDERS.has(input.provider)
+  const password = input?.mode === 'password';
+  const valid = password
+    ? !input.provider && !input.storage_state && typeof input.username === 'string' && input.username.trim()
+      && typeof input.password === 'string' && input.password
+    : ['login', 'checkin', 'interactive_checkin', 'connect'].includes(input?.mode) && PROVIDERS.has(input.provider);
+  if (!valid
       || (input.expected_user_id !== undefined && userId(input.expected_user_id) !== input.expected_user_id)) {
     return result('error', 'INVALID_INPUT');
   }
@@ -434,7 +493,7 @@ async function main() {
   if (!chromium) return result('error', 'PLAYWRIGHT_UNAVAILABLE');
   const executablePath = chromeExecutable();
   if (!executablePath) return result('error', 'CHROME_UNAVAILABLE');
-  const browser = await chromium.launch({ executablePath, headless: input.mode === 'checkin' }).catch(() => null);
+  const browser = await chromium.launch({ executablePath, headless: password || input.mode === 'checkin' }).catch(() => null);
   if (!browser) return result('error', 'CHROME_UNAVAILABLE');
   const terminate = () => browser.close().catch(() => {}).finally(() => process.exit(0));
   process.once('SIGTERM', terminate);

@@ -136,11 +136,13 @@ Agent Switch 检测到 `agy.exe` 后，会把独立启动脚本目录加入当�
 | 站点 | 接入方式 |
 | --- | --- |
 | AnyRouter | 在官网「个人设置 → 安全」创建个人访问令牌，授予 `profile:read`、`wallet:read` 和 `wallet:write` 权限 |
-| AgentRouter | 为 GitHub 或 Linux DO 保存账号卡片，按[浏览器连接说明](browser-extension/agentrouter/README.md)接入 Chrome 会话。登录成功后还需核对到账情况，首次缺少余额基线时可能显示「到账未确认」 |
-| ChatFlowsAI、轻享 AI | 先在 Chrome 登录官网，再选择「已登录的 Chrome」。ChatFlowsAI 使用 Linux DO 登录 |
-| wududu 等 NewAPI 站点 | 使用站点 Cookie 或账户访问令牌，按需填写用户 ID |
+| AgentRouter | 选择「账号密码」，填写官网邮箱或用户名及密码，保存后点击「签到」或等待定时签到。使用 GitHub 或 Linux DO 时选择「第三方官网登录」，保存后单独登录或[连接已有 Chrome](browser-extension/agentrouter/README.md) |
+| ChatFlowsAI、轻享 AI | 使用本站注册邮箱和密码，或填写官网登录令牌 |
+| wududu 等 NewAPI 站点 | 使用账户访问令牌，按需填写用户 ID |
 
-部分浏览器登录流程需要 Chrome、Node.js 和 Playwright，可复用 Codex 附带的运行环境。若登录过期、需要再次授权或出现验证码，请在官网完成验证后重新连接。
+AgentRouter 登录需要 Chrome、Node.js 和 Playwright，可复用 Codex 附带的运行环境。账号密码在本机加密保存，无需预先登录 Chrome 或安装扩展。若官网要求额外验证，请在官网检查登录和签到状态。首次缺少余额基线时可能显示「到账未确认」。
+
+从旧版升级时，原来选择「已登录的 Chrome」或「Cookie 会话」的站点需要重新选择认证方式并填写凭据。AgentRouter 的 GitHub 和 Linux DO 授权可继续使用。
 
 </details>
 

@@ -432,8 +432,8 @@ class CheckinTests(TemporaryStoreCase):
         super().tearDown()
 
     def site(self, **extra):
-        data = {"name": "Fixture", "base_url": self.base, "adapter": "newapi", "auth_mode": "cookie",
-                "credential": "session=test-only", "timezone": "Asia/Shanghai", **extra}
+        data = {"name": "Fixture", "base_url": self.base, "adapter": "newapi",
+                "credential": "test-only-token", "timezone": "Asia/Shanghai", **extra}
         return self.manager.save_site(data)["site"]
 
     def route(self, method, path, body, status=200, headers=None):
@@ -449,10 +449,13 @@ class CheckinTests(TemporaryStoreCase):
         second = self.manager.run(site["id"])["results"][0]
         self.assertIn("跳过", second["message"])
         self.assertEqual(len(self.calls), 2)
-        self.assertNotIn("session=test-only", json.dumps(self.store.read()))
+        for _, _, headers, _ in self.calls:
+            self.assertEqual(headers["Authorization"], "Bearer test-only-token")
+            self.assertNotIn("Cookie", headers)
+        self.assertNotIn("test-only-token", json.dumps(self.store.read()))
 
     def test_balance_queries_only_the_selected_account_and_never_posts(self):
-        self.site(adapter="wududu", credential="session=other")
+        self.site(adapter="wududu", credential="fixture-first")
         site = self.site(adapter="wududu", auth_mode="bearer", credential="fixture-second", user_id="9", enabled=False)
         self.route("GET", "/api/user/self", {"success": True, "data": {"id": 9, "quota": 0, "used_quota": 300}})
         self.route("GET", "/api/status", {"success": True, "data": {"quota_per_unit": 500000, "quota_display_type": "USD"}})
@@ -481,7 +484,7 @@ class CheckinTests(TemporaryStoreCase):
         site = self.site()
 
         def replace_account(*args):
-            self.manager.save_site({**site, "credential": "session=replacement", "user_id": "76"})
+            self.manager.save_site({**site, "credential": "replacement-token", "user_id": "76"})
             return {"status": "ok", "amount": 10, "unit": "USD", "checked_at": "2026-10-01T08:00:00Z"}
 
         with patch("agent_switch.site_balance._live", side_effect=replace_account):
@@ -498,7 +501,7 @@ class CheckinTests(TemporaryStoreCase):
         self.assertEqual(self.store.read()["sites"][0]["last_balance"], latest)
         self.assertFalse(self.store.read()["checkins"])
 
-    def test_balance_redirect_does_not_forward_cookie_or_mark_as_signed(self):
+    def test_balance_redirect_does_not_forward_token_or_mark_as_signed(self):
         site = self.site()
         self.route("GET", "/api/user/self", {}, status=307, headers={"Location": self.base + "/trap"})
         self.assertEqual(site_balance(self.store, site["id"], True)["status"], "unavailable")
@@ -613,39 +616,36 @@ class CheckinTests(TemporaryStoreCase):
                 self.manager.save_site({"id": site["id"], "name": "ChatFlows", **edit})
         self.assertEqual(self.store.get_secret("site:" + site["id"]), secret)
 
-    def test_chatflows_single_chrome_card_runs_without_reading_saved_credentials(self):
-        fields = {"adapter": "chatflows", "name": "Chrome fixture", "auth_mode": "chrome"}
-        site = self.manager.save_site(fields)["site"]
-        self.assertTrue(site["enabled"])
-        self.assertFalse(site["has_credential"])
-        self.assertIsNone(self.store.get_secret("site:" + site["id"]))
-        for bad in (fields, {**fields, "adapter": "newapi", "base_url": self.base},
-                    {**fields, "id": site["id"], "base_url": "https://example.invalid/subpage"}):
-            with self.assertRaises(ValueError):
-                self.manager.save_site(bad)
-        renamed = self.manager.save_site({**site, "name": "Renamed"})["site"]
-        self.assertEqual(renamed["id"], site["id"])
-        with patch.object(self.store, "get_secret", side_effect=AssertionError("No credential should be read")), \
-                patch("agent_switch.chatflows._chrome_action") as run:
-            run.side_effect = [{"status": "already", "message": "fixture"}, {"status": "ok", "amount": 0}]
-            self.assertEqual(self.manager.run(all_sites=True, start_if=lambda: True)["results"][0]["status"], "already")
-            self.assertEqual(site_balance(self.store, site["id"], True)["status"], "ok")
-            self.assertEqual([c.args[0] for c in run.call_args_list], ["checkin", "balance"])
+    def test_retired_browser_modes_are_rejected_on_save(self):
+        for adapter in ("chatflows", "check_in", "newapi", "wududu", "sign_in"):
+            for mode in ("chrome", "cookie"):
+                with self.subTest(adapter=adapter, mode=mode), self.assertRaises(ValueError):
+                    self.manager.save_site({"name": "Fixture", "adapter": adapter, "auth_mode": mode,
+                                            "base_url": "https://daily.example.test", "credential": "session=fixture"})
+        self.assertFalse(self.store.read()["sites"])
 
-    def test_current_chrome_is_shared_across_sites_but_only_once_per_origin(self):
-        saved = [self.manager.save_site({"name": "Daily", "adapter": adapter, "auth_mode": "chrome", **extra})["site"]
+    def test_legacy_cookie_is_never_forwarded_as_a_token(self):
+        site = self.site(credential="session=legacy-fixture")
+        self.store.update(lambda state: state["sites"][0].update(auth_mode="cookie"))
+        result, = self.manager.run(all_sites=True, start_if=lambda: True)["results"]
+        self.assertIn(result["status"], ("error", "manual_required"))
+        self.assertNotIn("amount", site_balance(self.store, site["id"], allow_local=True))
+        self.assertFalse(self.calls)
+        self.assertNotIn("session=legacy-fixture", json.dumps(self.store.read()))
+
+    def test_daily_formats_default_to_password_and_keep_site_specific_paths(self):
+        saved = [self.manager.save_site({"name": "Daily", "adapter": adapter, "username": "alice@example.test",
+                                         "password": "test-only", **extra})["site"]
                  for adapter, extra in (("chatflows", {}), ("check_in", {}),
                                         ("chatflows", {"base_url": "https://daily.example.test/"}))]
+        self.assertTrue(all(site["auth_mode"] == "password" and site["has_credential"] for site in saved))
         self.assertEqual(saved[1]["base_url"], "https://gogo.aiqingxiang.xyz")
         self.assertEqual(saved[1]["page_path"], "/check-in")
         self.assertEqual(saved[2]["page_path"], "/custom/daily-checkin")
-        with self.assertRaises(ValueError):
-            self.manager.save_site({"name": "Duplicate", "adapter": "check_in", "auth_mode": "chrome",
-                                    "base_url": "https://daily.example.test"})
-        with patch.object(self.store, "get_secret", side_effect=AssertionError("Chrome uses no stored credentials")), \
-                patch("agent_switch.chatflows._chrome_action", return_value={"status": "already"}) as run:
-            self.manager.run(all_sites=True)
-        self.assertEqual([c.args[1]["base_url"] for c in run.call_args_list], [s["base_url"] for s in saved])
+        with patch("agent_switch.chatflows.checkin", return_value={"status": "already"}) as run:
+            self.manager.run(all_sites=True, start_if=lambda: True)
+        self.assertEqual([c.args[0]["base_url"] for c in run.call_args_list], [s["base_url"] for s in saved])
+        self.assertEqual([c.args[1]["username"] for c in run.call_args_list], ["alice@example.test"] * len(saved))
 
     def test_daily_check_in_status_balance_reward_and_repeat(self):
         site = self.site(adapter="check_in", auth_mode="bearer", credential="daily-test")
@@ -706,19 +706,21 @@ class CheckinTests(TemporaryStoreCase):
         for _ in range(2):
             self.assertEqual(self.manager.run(site["id"])["results"][0]["reward"], 7)
         self.assertEqual([(m, p) for m, p, _, _ in self.calls], [("POST", "/api/user/sign_in")])
+        self.assertEqual(self.calls[0][2]["Authorization"], "Bearer test-only-token")
 
     def test_chatflows_mode_changes_never_forward_old_credentials(self):
         fields = {"adapter": "chatflows", "name": "Fixture", "auth_mode": "bearer", "credential": "old-token"}
         site = self.manager.save_site(fields)["site"]
-        changed = self.manager.save_site({**site, "auth_mode": "chrome", "credential": "fixture"})["site"]
-        self.assertFalse(changed["has_credential"])
-        self.assertFalse(self.store.get_secret("site:" + site["id"]))
+        for mode in ("chrome", "cookie"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.manager.save_site({**site, "auth_mode": mode, "credential": "fixture"})
+        self.assertEqual(self.store.get_secret("site:" + site["id"]), {"credential": "old-token"})
+        changed = self.manager.save_site({**site, "auth_mode": "password", "username": "alice@example.test",
+                                          "password": "test-password"})["site"]
+        self.assertEqual(self.store.get_secret("site:" + site["id"]),
+                         {"username": "alice@example.test", "password": "test-password"})
         with self.assertRaises(ValueError):
             self.manager.save_site({**changed, "auth_mode": "bearer"})
-        other = self.manager.save_site({**fields, "name": "Different account"})["site"]
-        with self.assertRaises(ValueError):
-            self.manager.save_site({**other, "auth_mode": "chrome"})
-        self.assertEqual(self.store.get_secret("site:" + other["id"]), {"credential": "old-token"})
 
     def test_chatflows_balance_batch_claim_and_repeat_over_http(self):
         login = "/api/v1/auth/login"

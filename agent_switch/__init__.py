@@ -1,3 +1,3 @@
 """Local account switching and observable agent usage."""
 
-__version__ = "4.2.5"
+__version__ = "4.2.6"

@@ -167,6 +167,77 @@ test('OAuth callback cannot mask the first actionable blocked request', async ()
   }
 });
 
+test('password login uses one fresh same-origin POST and verifies the returned profile', async t => {
+  const chromium = require('../agent_switch/anyrouter_login.cjs').loadChromium();
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  let scenario, posts, profiles, outsideHits = 0;
+  const outside = await listen((_req, res) => { outsideHits++; res.end('{}'); });
+  t.after(outside.close);
+  const site = await listen(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/login') {
+      assert.equal(req.headers.cookie, undefined);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.end('<button>使用 邮箱或用户名 登录</button>');
+    }
+    if (req.url === '/api/status') {
+      return res.end(JSON.stringify({ success: true, data: { quota_per_unit: 100, turnstile_check: scenario === 'challenge' } }));
+    }
+    if (req.method === 'POST') {
+      posts++;
+      assert.equal(req.url, '/api/user/login');
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      assert.deepEqual(JSON.parse(body), { username: scenario === 'email' ? 'USER@example.test' : 'fixture', password: 'virtual-only' });
+      if (scenario === 'redirect') {
+        res.writeHead(307, { Location: outside.origin + '/capture' });
+        return res.end();
+      }
+      if (scenario === 'rejected') return res.end(JSON.stringify({ success: false, message: 'virtual-only' }));
+      if (scenario === '2fa') return res.end(JSON.stringify({ success: true, data: { require_2fa: true } }));
+      res.setHeader('Set-Cookie', 'session=virtual-session; Path=/; HttpOnly');
+      return res.end(JSON.stringify({ success: true, data: { id: 7, username: 'fixture', checked_in: scenario !== 'unknown' } }));
+    }
+    if (req.url === '/api/user/self') {
+      profiles++;
+      assert.equal(req.headers['new-api-user'], '7');
+      assert.equal(req.headers.cookie, 'session=virtual-session');
+      return res.end(JSON.stringify({ success: true, data: { id: scenario === 'mismatch' ? 9 : 7,
+        username: scenario === 'other' ? 'other' : 'fixture', email: 'user@example.test', quota: 2000, used_quota: 500 } }));
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  t.after(site.close);
+  for (const [name, code, postCount, profileCount] of [
+    ['username', 'ACCOUNT_OBSERVED', 1, 1], ['email', 'ACCOUNT_OBSERVED', 1, 1],
+    ['unknown', 'ACCOUNT_OBSERVED', 1, 1], ['rejected', 'PASSWORD_REJECTED', 1, 0],
+    ['redirect', 'LOGIN_RESULT_UNKNOWN', 1, 0], ['2fa', 'HUMAN_VERIFICATION_REQUIRED', 1, 0],
+    ['challenge', 'HUMAN_VERIFICATION_REQUIRED', 0, 0], ['other', 'ACCOUNT_IDENTITY_MISMATCH', 1, 1],
+    ['mismatch', 'ACCOUNT_IDENTITY_MISMATCH', 1, 1], ['bound', 'ACCOUNT_IDENTITY_MISMATCH', 1, 0],
+  ]) {
+    await t.test(name, async () => {
+      scenario = name;
+      posts = profiles = 0;
+      const value = await runLogin(browser, { mode: 'password', password: 'virtual-only',
+        username: name === 'email' ? 'USER@example.test' : 'fixture',
+        expected_user_id: name === 'bound' ? '8' : undefined }, undefined, site.origin);
+      assert.equal(value.code, code);
+      assert.deepEqual([posts, profiles, outsideHits], [postCount, profileCount, 0]);
+      assert.ok(!JSON.stringify(value).includes('virtual-only'));
+      if (code === 'ACCOUNT_OBSERVED') {
+        assert.deepEqual([value.user_id, value.balance, value.historicUsage], ['7', 20, 5]);
+        assert.equal(value.claim, name === 'unknown' ? 'unknown' : 'accepted');
+        assert.deepEqual(value.storage_state.origins, []);
+      } else {
+        assert.equal(value.storage_state, undefined);
+        assert.equal(value.attempted, ['redirect', 'other', 'mismatch', 'bound'].includes(name));
+      }
+    });
+  }
+});
+
 test('official OAuth window.open flow on local fixtures never contacts real providers', async t => {
   let chromium;
   try { ({ chromium } = require('playwright')); } catch {

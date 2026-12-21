@@ -80,19 +80,16 @@ class CheckinManager:
         if adapter not in ('newapi', 'wududu', 'sign_in', 'anyrouter', 'anyrouter-script', 'agentrouter', *chatflows.FORMATS):
             raise ValueError('不支持此签到适配器。')
         daily = adapter in chatflows.FORMATS
-        default_mode = {'agentrouter': 'oauth', 'chatflows': 'password', 'check_in': 'chrome',
-                        'anyrouter': 'bearer'}.get(adapter, 'cookie')
+        default_mode = 'password' if daily else 'oauth' if adapter == 'agentrouter' else 'bearer'
         mode = data.get('auth_mode', old.get('auth_mode', default_mode))
-        if mode not in ('cookie', 'bearer', 'password', 'script', 'oauth', 'chrome'):
+        if mode not in ('bearer', 'password', 'script', 'oauth'):
             raise ValueError('不支持此签到认证方式。')
-        if mode == 'chrome' and not daily:
-            raise ValueError('当前 Chrome 会话仅支持查询后领取的两种页面格式。')
         if adapter == 'anyrouter-script' and old.get('adapter') != 'anyrouter-script':
             raise ValueError('添加 AnyRouter 账号时，请选择 AnyRouter 并填写该账号的登录信息。')
         if mode == 'script' and adapter != 'anyrouter-script':
             raise ValueError('此站点不支持脚本认证。')
-        if (adapter == 'agentrouter') != (mode == 'oauth'):
-            raise ValueError('AgentRouter 账号请使用 GitHub 或 Linux DO 官网授权。')
+        if (mode == 'oauth' and adapter != 'agentrouter') or (adapter == 'agentrouter' and mode not in ('oauth', 'password')):
+            raise ValueError('AgentRouter 账号请使用账号密码、GitHub 或 Linux DO 登录。')
         name = str(data.get('name', '')).strip()
         if not name or len(name) > 80:
             raise ValueError('请输入签到账号名称。')
@@ -100,22 +97,24 @@ class CheckinManager:
                           'check_in': chatflows.LIGHT_ORIGIN, 'anyrouter': anyrouter.ORIGIN,
                           'wududu': 'https://wududu.edu.kg'}.get(adapter, '')
         base_url = validate_url(data.get('base_url', old.get('base_url', default_origin)), self.allow_local)
-        provider = data.get('login_provider', old.get('login_provider', 'github')) if adapter == 'agentrouter' else None
-        if adapter == 'agentrouter' and (base_url != AGENTROUTER_ORIGIN or provider not in AGENTROUTER_PROVIDERS):
-            raise ValueError('AgentRouter 仅支持 https://agentrouter.org 的 GitHub 或 Linux DO 登录。')
-        if daily and mode not in ('chrome', 'password', 'bearer'):
-            raise ValueError('此类签到支持当前 Chrome 会话、邮箱密码或登录令牌。')
+        provider = data.get('login_provider', old.get('login_provider', 'github')) if mode == 'oauth' else None
+        if adapter == 'agentrouter' and base_url != AGENTROUTER_ORIGIN:
+            raise ValueError('AgentRouter 仅支持 https://agentrouter.org。')
+        if mode == 'oauth' and provider not in AGENTROUTER_PROVIDERS:
+            raise ValueError('请选择 GitHub 或 Linux DO 登录。')
+        if daily and mode not in ('password', 'bearer'):
+            raise ValueError('此类签到支持邮箱密码或登录令牌。')
         official_chatflows = adapter == 'chatflows' and base_url == chatflows.ORIGIN
         same_site = old.get('adapter') == adapter and old.get('base_url') == base_url
         if daily:
             config = {} if official_chatflows else {**(old if same_site else {}), **data}
             daily_settings = chatflows.settings({**config, 'adapter': adapter, 'base_url': base_url},
-                                               allow_local=self.allow_local and mode != 'chrome')
+                                               allow_local=self.allow_local)
             path = daily_settings['checkin_path']
         elif adapter == 'anyrouter' and base_url == anyrouter.ORIGIN:
             path = '/api/user/checkin'
         elif adapter == 'agentrouter':
-            path = '/api/oauth/' + provider
+            path = '/api/oauth/' + provider if mode == 'oauth' else '/api/user/login'
         else:
             path = (data.get('checkin_path') or (old.get('checkin_path') if same_site else None)
                     or ('/api/user/sign_in' if adapter in ('anyrouter', 'sign_in') else '/api/user/checkin'))
@@ -124,13 +123,7 @@ class CheckinManager:
         tz = 'Asia/Shanghai' if official_chatflows else str(data.get('timezone') or old.get('timezone') or 'Asia/Shanghai')
         zoned_now(tz)
         sid = old.get('id', uuid.uuid4().hex)
-        if mode == 'chrome':
-            if any(v['id'] != sid and chatflows.uses_current_chrome(v) and v['base_url'].lower() == base_url.lower()
-                   for v in self.store.read()['sites']):
-                raise ValueError('当前 Chrome 会话已关联此站点，请编辑已有卡片或选择其他认证方式。')
-            secret = {}
-        else:
-            secret = self.store.get_secret('site:' + sid) or {}
+        secret = self.store.get_secret('site:' + sid) or {}
         # Changing a destination must never silently send old credentials to a new host.
         sensitive_change = old and (old.get('base_url') != base_url or old.get('auth_mode') != mode
                                    or old.get('adapter') != adapter
@@ -151,11 +144,24 @@ class CheckinManager:
                 and ((data.get('username') and data['username'] != secret.get('username'))
                      or (password and password != secret.get('password')))):
             secret.pop('balance_session', None)
-        if credential and mode in ('cookie', 'bearer'):
+        if adapter == 'agentrouter' and mode == 'password':
+            username = data.get('username', '')
+            if not isinstance(username, str) or not isinstance(data.get('password', ''), str):
+                raise ValueError('请输入 AgentRouter 用户名或邮箱和密码。')
+            username = username.strip()
+            if username and username != secret.get('username'):
+                if not password:
+                    raise ValueError('更换 AgentRouter 登录账号时，请重新填写该账号的密码。')
+                secret = {'username': username}
+                sensitive_change = bool(old)
+            if password and password != secret.get('password'):
+                secret.pop('storage_state', None)
+                sensitive_change = bool(old)
+        if credential and mode == 'bearer':
             secret['credential'] = credential
         if password and mode == 'password':
             secret['password'] = password
-        if data.get('username') and mode == 'password':
+        if data.get('username') and mode == 'password' and adapter != 'agentrouter':
             username = str(data['username'])
             if daily:
                 username = username.strip()
@@ -164,7 +170,7 @@ class CheckinManager:
                 if secret.get('username') != username and not password:
                     raise ValueError('更换登录邮箱时，请重新填写该账号的密码。')
             secret['username'] = username
-        if adapter == 'agentrouter':
+        if mode == 'oauth':
             has_credential = (secret.get('provider') == provider and isinstance(secret.get('storage_state'), dict)
                               and isinstance(secret.get('user_id'), str) and secret['user_id'].isdigit())
         elif adapter == 'anyrouter-script':
@@ -177,23 +183,25 @@ class CheckinManager:
                 raise ValueError('文件不是受支持的 AnyRouter 签到脚本。')
             secret = {'script_sha256': hashlib.sha256(source).hexdigest()}
         elif mode == 'password':
-            if adapter not in ('anyrouter', 'sign_in', *chatflows.FORMATS) or not secret.get('username') or not secret.get('password'):
+            if adapter not in ('anyrouter', 'agentrouter', 'sign_in', *chatflows.FORMATS) or not secret.get('username') or not secret.get('password'):
                 raise ValueError('密码登录需要填写本站账号和密码。')
-        elif mode != 'chrome' and not secret.get('credential'):
+        elif not secret.get('credential'):
             raise ValueError('请输入站点登录凭据；模型 API key 通常不能用于签到。')
         item = {'id': sid, 'name': name, 'base_url': base_url, 'adapter': adapter, 'auth_mode': mode, 'updated_at': now_iso(),
                 'user_id': '' if daily else str(data.get('user_id', old.get('user_id', ''))).strip(), 'checkin_path': path,
                 'timezone': tz, 'enabled': data.get('enabled', old.get('enabled', True)) is True,
-                'has_credential': has_credential if adapter == 'agentrouter' else mode != 'chrome'}
+                'has_credential': has_credential if mode == 'oauth' else True}
         if daily:
             item.update(daily_settings)
-            if mode != 'chrome' and not official_chatflows:
+            if not official_chatflows:
                 secret['origin'] = base_url
         if sensitive_change:
             item['account_revision'] = uuid.uuid4().hex
         elif old.get('account_revision'):
             item['account_revision'] = old['account_revision']
-        if adapter == 'agentrouter':
+        if adapter == 'agentrouter' and mode == 'password':
+            item['user_id'] = secret.get('user_id', '')
+        if mode == 'oauth':
             item['login_provider'] = provider
             item['user_id'] = secret['user_id'] if has_credential else ''
             if (not sensitive_change and provider == 'linuxdo' and old.get('chrome_profile_verified_at')
@@ -306,10 +314,10 @@ class CheckinManager:
                 if result['status'] == 'success':
                     result = self._result('unverified', '登录结果无法核实。')
                 return result
-        elif site['auth_mode'] == 'cookie':
-            headers['Cookie'] = secret['credential']
-        else:
+        elif site['auth_mode'] == 'bearer':
             headers['Authorization'] = 'Bearer ' + secret['credential'].removeprefix('Bearer ')
+        else:
+            return self._result('manual_required', '请编辑站点并重新选择认证方式。')
         endpoint = site['base_url'] + site['checkin_path']
         if site['adapter'] not in ('anyrouter', 'sign_in'):
             status_url = endpoint + '?month=' + zoned_now(site['timezone']).strftime('%Y-%m')
@@ -389,7 +397,7 @@ class CheckinManager:
                         raise ValueError('所选站点已移除，请刷新后重试。')
                     history = current['checkins']
                     official_anyrouter = site['adapter'] == 'anyrouter' and site['base_url'].rstrip('/') == anyrouter.ORIGIN
-                    agentrouter_login = site['adapter'] == 'agentrouter' and site['auth_mode'] == 'oauth'
+                    agentrouter_login = site['adapter'] == 'agentrouter'
                     local_day = site['adapter'] == 'anyrouter-script'
                     stamp = local_now() if local_day else zoned_now(site['timezone'])
                     if site['adapter'] in chatflows.FORMATS:
@@ -405,14 +413,15 @@ class CheckinManager:
                             results.append({**recent, 'message': '本地记录今日已完成，已跳过。'})
                             continue
                     try:
-                        chrome_session = chatflows.uses_current_chrome(site)
-                        secret = None if chrome_session else self.store.get_secret('site:' + site['id'])
+                        secret = self.store.get_secret('site:' + site['id'])
                     except SecretError:
                         secret = None
                         result = self._result('error', '无法读取此账号的本机加密凭据，请在保存凭据的 Windows 账户中重新连接。')
                     else:
                         result = None
-                if result is None and not secret and not (agentrouter_login or chrome_session):
+                if site['auth_mode'] in ('chrome', 'cookie'):
+                    result = self._result('manual_required', '此认证方式已停用，请编辑站点并重新选择认证方式。')
+                if result is None and not secret and not agentrouter_login:
                     result = self._result('manual_required', '尚未保存站点凭据。')
                 if result is None:
                     try:

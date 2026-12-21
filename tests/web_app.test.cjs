@@ -685,9 +685,13 @@ test('site presets allow an editable address, isolate credentials, and recognize
   const input = name => dialog.locator('[name=' + name + ']');
   const preset = name => dialog.locator('[data-preset=' + name + ']');
   await page.locator('#site-add-button').click();
+  assert.equal(await input('auth_mode').inputValue(), 'bearer');
+  assert.equal(await dialog.locator('option[value=chrome], option[value=cookie]').count(), 0);
+  await preset('wududu').click();
+  assert.equal(await input('auth_mode').inputValue(), 'bearer');
   await preset('chatflows').click();
   assert.equal(await input('base_url').isEditable(), true);
-  assert.equal(await input('auth_mode').inputValue(), 'chrome');
+  assert.equal(await input('auth_mode').inputValue(), 'password');
   await input('auth_mode').selectOption('bearer');
   await input('credential').fill('fixture-only');
   await input('base_url').fill('https://example.test');
@@ -700,7 +704,7 @@ test('site presets allow an editable address, isolate credentials, and recognize
   assert.equal(await input('name').inputValue(), '轻享 · 账号一');
   assert.equal(await input('adapter').inputValue(), 'check_in');
   assert.equal(await preset('check_in').getAttribute('aria-pressed'), 'true');
-  assert.equal(await input('auth_mode').inputValue(), 'chrome');
+  assert.equal(await input('auth_mode').inputValue(), 'password');
   assert.equal(await input('page_path').inputValue(), '/check-in');
   assert.equal(await input('reset_time').inputValue(), '00:00');
   await input('auth_mode').selectOption('bearer');
@@ -721,18 +725,105 @@ test('site presets allow an editable address, isolate credentials, and recognize
   await preset('custom').click();
   await input('base_url').fill('https://example.test');
   await input('adapter').selectOption('sign_in');
+  assert.equal(await input('auth_mode').inputValue(), 'bearer');
   assert.equal(await input('base_url').inputValue(), 'https://example.test');
   assert.equal(await input('checkin_path').inputValue(), '/api/user/sign_in');
   assert.equal(await input('status_path').isDisabled(), true);
   await preset('agentrouter').click();
   assert.equal(await input('base_url').isEditable(), false);
   assert.equal(await input('auth_mode').inputValue(), 'oauth');
+  assert.equal(await input('login_provider').isVisible(), true);
+  assert.equal(await input('auth_mode').locator('option[value=bearer][disabled][hidden]').count(), 1);
+  await input('auth_mode').selectOption('password');
+  for (const name of ['credential', 'login_provider', 'user_id', 'checkin_path']) {
+    assert.equal(await input(name).isDisabled(), true);
+  }
+  assert.equal(await input('base_url').isEditable(), false);
+  assert.equal(await dialog.getByLabel('邮箱或用户名').isVisible(), true);
+  for (const name of ['username', 'password']) assert.equal(await input(name).getAttribute('required'), '');
+  await input('username').fill('test-user');
+  await input('password').fill('test-password');
+  await dialog.getByRole('button', { name: '保存站点账号' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(saved[1], { name: 'AgentRouter', adapter: 'agentrouter', auth_mode: 'password',
+    base_url: 'https://agentrouter.org', timezone: 'Asia/Shanghai', username: 'test-user', password: 'test-password' });
+});
+
+test('AgentRouter password cards show only matching results and never submit blank credentials on edit', async t => {
+  const base = { adapter: 'agentrouter', auth_mode: 'password', base_url: 'https://agentrouter.org',
+    timezone: 'UTC', account_revision: 'current', has_credential: true };
+  const sites = [{ ...base, id: 'first', name: 'First' }, { ...base, id: 'bound', name: 'Bound', user_id: '11' },
+    { ...base, id: 'oauth', name: 'OAuth', auth_mode: 'oauth', login_provider: 'github' }];
+  const now = new Date().toISOString();
+  const record = { timestamp: now, day: now.slice(0, 10), account_revision: 'current', status: 'success', reward: 30 };
+  const checkins = [
+    { ...record, site_id: 'first', status: 'error', message: 'Old failure', account_revision: 'old' },
+    { ...record, site_id: 'first', agentrouter_user_id: '22' },
+    { ...record, site_id: 'first', status: 'manual_required', reward: null, message: '请在官网完成验证。' },
+    { ...record, site_id: 'bound', agentrouter_user_id: '22' },
+    { ...record, site_id: 'bound', agentrouter_user_id: '11', reward: 7 },
+  ];
+  const saved = [];
+  const page = await dashboard(t, {
+    '/api/state': () => ({ sites, checkins }),
+    '/api/sites/save': req => { saved.push(req.postDataJSON()); return {}; },
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('checkin'));
+  const first = page.locator('[data-site-id=first]');
+  const bound = page.locator('[data-site-id=bound]');
+  assert.match(await first.innerText(), /需要手动处理/);
+  assert.match(await first.innerText(), /请在官网完成验证/);
+  assert.equal(await first.locator('.site-checkin-button').isEnabled(), true);
+  assert.equal(await first.locator('.site-browser-login-button, .site-independent-login-button').count(), 0);
+  assert.equal(await page.locator('[data-site-id=oauth] .site-browser-login-button').count(), 1);
+  assert.match(await bound.locator('.site-reward').innerText(), /上次奖励 7/);
+  await bound.locator('.site-manage').click();
+  assert.match(await bound.innerText(), /账号密码/);
+  assert.match(await bound.innerText(), /用户 11/);
+  await bound.locator('.site-edit').click();
+  const modal = page.locator('#modal');
+  assert.equal(await modal.locator('[name=auth_mode]').inputValue(), 'password');
+  await modal.locator('[name=name]').fill('Renamed');
+  await modal.getByRole('button', { name: '保存站点账号' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(saved[0], { id: 'bound', name: 'Renamed', adapter: 'agentrouter', auth_mode: 'password',
+    base_url: 'https://agentrouter.org', timezone: 'UTC' });
+  await bound.locator('.site-edit').click();
+  await modal.locator('[name=username]').fill('fixture@example.test');
+  await modal.locator('[name=password]').fill('unused-password');
+  await modal.locator('[name=auth_mode]').selectOption('oauth');
+  for (const field of ['username', 'password']) assert.equal(await modal.locator('[name=' + field + ']').inputValue(), '');
+  await modal.locator('[name=login_provider]').selectOption('linuxdo');
+  await modal.getByRole('button', { name: '保存站点账号' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(saved[1], { id: 'bound', name: 'Bound', adapter: 'agentrouter', auth_mode: 'oauth',
+    base_url: 'https://agentrouter.org', timezone: 'UTC', login_provider: 'linuxdo' });
+});
+
+test('retired site authentication requires replacement credentials', async t => {
+  const sites = [
+    { id: 'daily', name: 'Daily', adapter: 'chatflows', base_url: 'https://ai.chatflowsai.com', auth_mode: 'chrome' },
+    { id: 'custom', name: 'Custom', adapter: 'newapi', base_url: 'https://example.test', auth_mode: 'cookie' },
+  ];
+  const page = await dashboard(t, { '/api/state': () => ({ sites }) });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('checkin'));
+  const modal = page.locator('#modal');
+  for (const [id, mode, fields] of [['daily', 'password', ['username', 'password']], ['custom', 'bearer', ['credential']]]) {
+    await page.locator('[data-site-id=' + id + '] .site-checkin-button').click();
+    assert.equal(await modal.locator('[name=auth_mode]').inputValue(), mode);
+    for (const field of fields) {
+      const input = modal.locator('[name=' + field + ']');
+      assert.equal(await input.inputValue(), '');
+      assert.equal(await input.getAttribute('required'), '');
+    }
+    await page.locator('#modal-close').click();
+  }
 });
 
 test('site balances restore dated readings, query enabled accounts serially and never claim rewards', async t => {
   const checked_at = '2026-04-20T01:02:03Z';
   const sites = ['one', 'two', 'three', 'four'].map(id => ({
-    id, name: id, base_url: 'https://example.test', adapter: 'newapi', auth_mode: 'cookie', enabled: id !== 'four',
+    id, name: id, base_url: 'https://example.test', adapter: 'newapi', auth_mode: 'bearer', enabled: id !== 'four',
   }));
   sites[0].last_balance = { amount: 41, unit: 'USD', checked_at };
   sites[1].last_balance = { amount: 3.5, unit: 'CNY', checked_at };

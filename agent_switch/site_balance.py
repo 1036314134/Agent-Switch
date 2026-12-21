@@ -74,14 +74,16 @@ def _live(site, secret, base):
         expected_id = headers['New-API-User']
     elif adapter == 'agentrouter' or mode == 'password':
         if adapter == 'agentrouter':
-            if not agentrouter._site_valid(site):
+            if not (agentrouter._site_valid(site) or agentrouter._password_site(site)):
                 return _failure('此 AgentRouter 卡片的站点或登录方式无效。')
-            if not expected_id or secret.get('user_id') != expected_id or secret.get('provider') != site['login_provider']:
+            if not expected_id or secret.get('user_id') != expected_id or secret.get('provider') != site.get('login_provider'):
+                if mode == 'password':
+                    return _failure('请先完成一次 AgentRouter 登录签到，再查询该账号余额。', 'manual_required')
                 return _failure('请先在此卡片完成官网授权，以读取该账号的余额。', 'manual_required')
             session = secret.get('storage_state') or {}
         else:
             if base != anyrouter.ORIGIN or adapter != 'anyrouter':
-                return _failure('该站点的账号密码未绑定可复用的查询会话。可通过本站 Cookie 查询。', 'manual_required')
+                return _failure('该站点的账号密码未绑定可复用的查询会话。', 'manual_required')
             session = secret.get('balance_session') or {}
             username = secret.get('username')
             if not username or not isinstance(session, dict) or session.get('username') != username:
@@ -100,9 +102,7 @@ def _live(site, secret, base):
         credential = secret.get('credential')
         if not isinstance(credential, str) or not credential or '\r' in credential or '\n' in credential:
             return _failure('请在站点卡片中更新登录凭据。', 'manual_required')
-        if mode == 'cookie':
-            headers['Cookie'] = credential
-        elif mode == 'bearer':
+        if mode == 'bearer':
             headers['Authorization'] = 'Bearer ' + credential.removeprefix('Bearer ')
         else:
             return _failure('此账号的认证方式不支持余额查询。')
@@ -131,7 +131,7 @@ def _live(site, secret, base):
 
 
 def _previous(site, secret, history, ledger):
-    if site['adapter'] == 'agentrouter' and agentrouter._site_valid(site) and agentrouter._user_id(site.get('user_id')):
+    if (agentrouter._site_valid(site) or agentrouter._password_site(site)) and agentrouter._user_id(site.get('user_id')):
         key, account = 'agentrouter_account', agentrouter._account(site['user_id'])
     elif (site['adapter'] == 'anyrouter' and site['auth_mode'] in ('bearer', 'password') and site['base_url'] == anyrouter.ORIGIN
           and isinstance(secret.get('username'), str) and secret['username']):
@@ -191,7 +191,9 @@ def site_balance(store, site_id, allow_local=False, *, cancel_event=None):
         site = find_item(store, 'sites', site_id)
         history = store.read()['checkins']
         try:
-            secret = {} if chatflows.uses_current_chrome(site) else store.get_secret('site:' + site['id']) or {}
+            if site['auth_mode'] in ('chrome', 'cookie'):
+                return _failure('此认证方式已停用，请编辑站点并重新选择认证方式。', 'manual_required')
+            secret = store.get_secret('site:' + site['id']) or {}
             if not isinstance(secret, dict):
                 raise SecretError()
         except SecretError:

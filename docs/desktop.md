@@ -20,12 +20,12 @@ Agent Switch 使用 pywebview 的 Windows 原生窗口和 WebView2 渲染中文�
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-desktop.txt
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.5"
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.6"
 # 同时生成可分发的 ZIP
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.5" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.2.6" -Zip
 ```
 
-依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含用于保留 DeepSeek Harness 配置注释的 ruamel.yaml 0.19.1 和供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，按上例构建后程序位于 `dist\Agent Switch 4.2.5\Agent Switch.exe`。ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 4.2.5.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
+依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含用于保留 DeepSeek Harness 配置注释的 ruamel.yaml 0.19.1 和供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，按上例构建后程序位于 `dist\Agent Switch 4.2.6\Agent Switch.exe`。ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 4.2.6.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
 
 PyInstaller 按 `AgentSwitch.spec` 的清单收集 Python 解释器、界面与浏览器连接页、客户端图标和本地主题资源，不扫描仓库中的运行数据。主题和筛选样式位于 `web/appearance.css` 与 `web/filters.css`，总览插画位于 `web/scenery.svg` 与 `web/courier.svg`。三套界面均可离线加载，在「设置与恢复」里切换主题和选择显示的客户端。
 
@@ -41,11 +41,11 @@ pywebview 的 `start()` 必须在主线程。Windows 上 pystray 的 `Icon.run()
 
 原生桥通过 `window.expose()` 提供桌面状态、文件选择、CSV 导出、打开数据目录和打开签到站点。每次调用都检查当前窗口来源。`open_checkin_site` 仅接受已保存的站点 ID，由后端校验 HTTPS 地址后交给系统浏览器。账号凭据只在后端读取。
 
-桌面后台签到使用单独的本机会话。需要此功能时，可在 GitHub 卡片或 Linux DO 卡片的「管理」中选择「连接已有 Chrome」，再在独立窗口完成授权。首次使用两种方式均需安装程序附带的扩展，步骤见[连接组件说明](../browser-extension/agentrouter/README.md)。
+AgentRouter 的「账号密码」使用官网邮箱或用户名和密码。保存后，手动签到和定时签到都通过独立的临时 Chrome 会话登录官网，无需浏览器扩展。首次核对账号后自动绑定用户 ID。查询余额只复用已保存的查询会话，失效时可显示最近一次余额和读取时间。若需验证码或二次验证，请在官网核对签到状态。
 
-每日签到先请求 AgentRouter 官网退出，再通过所选提供商重新完成 OAuth 登录。正常签到由保存的会话自动完成，不需要每天打开 Chrome 连接页面。提供商会话失效、新增授权或出现验证码时，需要在 Chrome 完成当次验证后重新连接，或使用「单独登录」或「单独重新登录」；成功后仍会自动保存。
+使用「第三方官网登录」时，在 GitHub 或 Linux DO 卡片上选择「单独登录」，也可通过「连接已有 Chrome」导入授权会话。后者需要安装随附的扩展，步骤见[连接组件说明](../browser-extension/agentrouter/README.md)。每日签到先请求 AgentRouter 官网退出，再通过所选提供商重新完成 OAuth 登录。会话失效或需要额外验证时，请重新连接或单独登录。
 
-会话接收和官网登录成功仅表示认证流程完成。额度到账需要同时核对官网签到结果，以及余额与累计使用量之和相对此前基线的变化；没有基线时显示「到账未确认」。同一官网账号当天只处理一次。
+两种登录方式都要核对官网签到结果，以及余额与累计使用量之和相对此前基线的变化。没有基线时显示「到账未确认」。已绑定同一官网账号的卡片共用当日签到结果。
 
 管理页面保留 `script-src 'self'`，不添加 `unsafe-eval`。pywebview 6.2.1 的桥代码经 `run_js` 注入，Windows 后端最终调用 WebView2 `ExecuteScriptAsync`；`evaluate_js` 也使用这条原生执行路径。[pywebview 注入逻辑](https://github.com/r0x0r/pywebview/blob/6.2.1/webview/util.py)、[求值实现](https://github.com/r0x0r/pywebview/blob/6.2.1/webview/window.py)、[Microsoft 脚本执行说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/howto/js)。本机隔离验证中，网页自身调用 `eval` 和 `new Function` 均被 CSP 拒绝，而原生注入中的同类操作、`evaluate_js` 以及 `window.expose` 的往返调用成功。这是当前 pywebview / WebView2 组合的实测结果，升级运行库后应继续验证，不能推广为所有浏览器环境下的行为。
 
