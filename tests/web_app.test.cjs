@@ -33,7 +33,7 @@ async function dashboard(t, handlers = {}) {
     const pathname = new URL(route.request().url()).pathname;
     if (Object.hasOwn(handlers, pathname)) {
       await route.fulfill({ json: await handlers[pathname](route.request()) });
-    } else if (['/', '/app.js', '/style.css', '/appearance.css', '/filters.css', '/scenery.svg', '/courier.svg',
+    } else if (['/', '/app.js', '/model-checks.js', '/model-checks.css', '/style.css', '/appearance.css', '/filters.css', '/scenery.svg', '/courier.svg',
       '/codex.png', '/antigravity.svg'].includes(pathname)) {
       await route.fulfill({ path: path.join(web, pathname === '/' ? 'index.html' : pathname.slice(1)) });
     } else {
@@ -2513,4 +2513,73 @@ test('changing a template task copies policy notes once and inherits unpinned mo
   await task.selectOption('literature');
   await task.selectOption('custom_fig');
   assert.equal(await text.inputValue(), '新策略要求');
+});
+
+test('model checks use the selected pool node, reserve the full budget and require explicit confirmation', async t => {
+  const record = { id: 'prev', target: 'node:endpoint:x', identity: 'node-x', state: 'completed',
+    suite: 1, name: '独立公益站 A', model: 'gpt-5.5', effort: 'high', mode: 'both', protocol: 'responses',
+    timestamp: '2026-12-21T15:00:00Z', planned: 15, done: 15, input_tokens: 2600, output_tokens: 12000,
+    routes: [{model: 'gpt-5.5', effort: 'high', reported: 'medium', step: '数字指纹 1', reasoning: 48}],
+    fingerprint: { status: 'inconclusive', candidates: [{model: 'gpt-5.5', score: .37}, {model: 'gpt-5.4', score: .33}],
+      detail: '相似度偏低或多个候选接近，无法区分。', valid: 3, bank: 'Dubias · Agent Switch v1' },
+    capability: { correct: 4, total: 6, low_total: 6, low_correct: 3, items: [], main_median: 653, low_median: 618,
+      pairs: 6, status: 'similar', detail: '高低档推理用量相近，请结合多轮对照判断。' } };
+  const config = { model: 'gpt-5.5', models: ['gpt-5.5', 'gpt-5.4'], efforts: ['low', 'high'], effort: 'high',
+    protocol: 'responses', disabled: '' };
+  const targets = [{ ...config, name: '服务商 B', kind: 'provider', id: 'provider:b', identity: 'b' },
+    { ...config, name: '独立公益站 A', kind: 'node', id: 'node:endpoint:x', identity: 'node-x' }];
+  const pool = [{ node_id: 'endpoint:x', name: '独立公益站 A', source_kind: 'endpoint', enabled: true,
+    healthy: true, api_mode: 'codex_cli', model: 'gpt-5.5', protocol: 'openai', max_concurrency: 1 }];
+  const routes = {total: 30, unknown: 4, different: 1, rows: [
+    {status:'different', name:'独立公益站 A', fields:['型号'], requested:'gpt-5.5', sent:'gpt-5.5', model:'gpt-5.4'}]};
+  const submitted = [];
+  const active = { id: 'one', target: targets[1].id, name: '独立公益站 A', model: 'gpt-5.5',
+    round: 1, rounds: 3, done: 0, planned: 15, step: '准备检测' };
+  let stopped = false;
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool, runs: [] }),
+    '/api/model-checks': () => ({ targets, history: [record], routes }),
+    '/api/model-checks/start': req => { submitted.push(req.postDataJSON()); return { active }; },
+    '/api/model-checks/progress': () => ({active: stopped ? null : active, latest:'prev'}),
+    '/api/model-checks/cancel': req => { stopped = req.postDataJSON().id === 'one'; return {active: null}; },
+  });
+  await page.locator('nav [data-page=subagents]').click();
+  await page.locator('#sa-pool-tab').click();
+  await page.locator('#sa-pool-list').getByRole('button', {name:'模型检测'}).click();
+  await page.locator('#mc-fields:enabled').waitFor();
+  assert.equal(await page.locator('#mc-target').inputValue(), 'node:endpoint:x');
+  assert.match(await page.locator('#mc-plan').textContent(), /3 次请求/);
+  assert.match(await page.locator('#mc-report').textContent(), /证据不足/);
+  assert.equal(await page.locator('#mc-report meter').count(), 2);
+  assert.doesNotMatch(await page.locator('#mc-report').textContent(), /\[object/);
+  await page.locator('#mc-route-summary').click();
+  assert.match(await page.locator('#mc-routes').innerText(), /型号有差异/);
+  await page.locator('#mc-route-summary').click();
+  await page.locator('#mc-mode').selectOption('both');
+  await page.locator('#mc-compare').check();
+  await page.locator('#mc-repeat').check();
+  assert.equal(await page.locator('#mc-anchor').inputValue(), 'prev');
+  assert.match(await page.locator('#mc-plan').textContent(), /45 次请求/);
+  await page.locator('#mc-start').click();
+  assert.equal(submitted.length, 0);
+  await page.getByRole('dialog').getByText('确认并开始').click();
+  await page.locator('#mc-progress button').waitFor();
+  assert.deepEqual(submitted, [{target:'node:endpoint:x', identity:'node-x', model:'gpt-5.5', effort:'high',
+    mode:'both', compare:true, repeat:true, requests:45, anchor:'prev'}]);
+  await page.locator('#mc-progress button').click();
+  await page.locator('#mc-fields:enabled').waitFor();
+  assert.ok(stopped);
+  await page.locator('#mc-effort').selectOption('low');
+  assert.equal(await page.locator('#mc-compare').isChecked(), false);
+  assert.equal(await page.locator('#mc-anchor').inputValue(), '');
+});
+
+test('model checks without configured targets cannot issue requests', async t => {
+  const page = await dashboard(t, { '/api/model-checks': () => ({
+    targets: [], history: [], routes: {total:0, different:0, unknown:0, rows:[]}
+  }) });
+  await page.locator('nav [data-page=model-checks]').click();
+  await page.locator('#mc-fields:enabled').waitFor();
+  assert.equal(await page.locator('#mc-start').isDisabled(), true);
+  assert.match(await page.locator('#mc-plan').textContent(), /暂无 API 线路/);
 });

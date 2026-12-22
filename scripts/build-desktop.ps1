@@ -79,6 +79,12 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $bundle '_internal\agent_switch\research_guide.md') -PathType Leaf)) {
         throw 'Missing embedded MCP research guide.'
     }
+    foreach ($resource in @('agent_switch\fingerprint_data\dubias.json', 'agent_switch\fingerprint_data\LICENSE.txt',
+                            'web\model-checks.js', 'web\model-checks.css')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $bundle ('_internal\' + $resource)) -PathType Leaf)) {
+            throw "Missing model check resource: $resource"
+        }
+    }
     $bundleDocs = Assert-WorkspacePath (Join-Path $bundle 'docs')
     New-Item -ItemType Directory -Path $bundleDocs -Force | Out-Null
     foreach ($document in @('desktop.md', 'research.md', 'version-control.md', 'method-paper.md', 'research-iteration.md')) {
@@ -90,7 +96,7 @@ try {
     $reparse = $allItems | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
     if ($reparse) { throw 'Symlink or junction found in the bundle; publication stopped.' }
     $unexpected = $allItems | Where-Object { -not $_.PSIsContainer } | Where-Object {
-        $_.Name -in @('state.json', 'research-tasks.json', 'auth.json', 'usage.sqlite3', 'subagents.sqlite3', 'mcp_config.json', 'config.toml') -or
+        $_.Name -in @('state.json', 'research-tasks.json', 'model-checks.json', 'auth.json', 'usage.sqlite3', 'subagents.sqlite3', 'mcp_config.json', 'config.toml') -or
         $_.Extension -in @('.dpapi', '.sqlite3', '.db', '.bak', '.key', '.pem') -or
         $_.Name -like '.env*' -or
         $_.FullName -match '[\\/](?:\.runtime|backups)[\\/]'

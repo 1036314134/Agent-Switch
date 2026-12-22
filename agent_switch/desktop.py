@@ -16,7 +16,7 @@ from .storage import atomic_write, find_item
 
 
 PAGES = frozenset(('overview', 'codex', 'codex-cli', 'antigravity', 'antigravity-cli', 'claude', 'dsh',
-                   'subagents', 'checkin', 'checkin-auto', 'usage', 'settings'))
+                   'subagents', 'checkin', 'checkin-auto', 'usage', 'model-checks', 'settings'))
 
 
 def webview2_available():
@@ -279,6 +279,7 @@ class DesktopHost:
             tray_module.MenuItem('Subagent 调度', lambda icon, item: self.show('subagents')),
             tray_module.MenuItem('公益签到', lambda icon, item: self.show('checkin')),
             tray_module.MenuItem('调用明细', lambda icon, item: self.show('usage')),
+            tray_module.MenuItem('模型检测', lambda icon, item: self.show('model-checks')),
             tray_module.Menu.SEPARATOR,
             tray_module.MenuItem('退出', lambda icon, item: self.request_exit()),
         )

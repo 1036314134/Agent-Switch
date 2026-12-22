@@ -26,6 +26,8 @@ from .codex_cli_shim import CodexCliShimManager
 from .dsh_config import DshClient
 from .history_sync import HistorySync
 from .mcp_server import SubagentMCP
+from .model_checks import ModelChecks
+from .model_probe import ProbeClient
 from .network import json_request, validate_url
 from .network_monitor import NetworkMonitor, validate_settings as validate_network_settings
 from .network_recovery import list_broadband_entries
@@ -78,6 +80,7 @@ class Application:
             gemini_home=resolved_gemini_home,
             desktop_accounts=codex_home is None and gemini_home is None,
         )
+        self.model_checks = ModelChecks(store.root, ProbeClient(store, self.subagents), self.telemetry)
         self.mcp = SubagentMCP(store, self.subagents, origin, codex_home=self.codex.home,
                                codex_cli_home=self.codex_cli.home,
                                gemini_home=resolved_gemini_home,
@@ -397,6 +400,10 @@ class Application:
         raise ValueError('未知的 Codex 目标客户端。')
 
     def post(self, path, data):
+        if path == '/api/model-checks/start':
+            return self.model_checks.start(data)
+        if path == '/api/model-checks/cancel':
+            return self.model_checks.cancel(data.get('id'))
         if path == '/api/network-monitor/probe':
             return self.network_monitor.probe_once()
         if path == '/api/network-monitor/settings':
@@ -762,6 +769,7 @@ class Application:
     def close(self):
         with self.store.lock:
             self.stop.set()
+        self.model_checks.close()
         try:
             self.network_monitor.close()
             self.browser_sessions.close()
@@ -853,6 +861,12 @@ def handler_class(app):
                 if self.command == 'GET':
                     if path == '/api/state':
                         self.json(200, app.state())
+                    elif path == '/api/model-checks':
+                        self.json(200, app.model_checks.snapshot())
+                    elif path == '/api/model-checks/progress':
+                        self.json(200, app.model_checks.progress())
+                    elif path == '/api/model-checks/routes':
+                        self.json(200, app.model_checks.routes())
                     elif path == '/api/network-monitor':
                         self.json(200, app.network_status())
                     elif path == '/api/usage/events':
@@ -899,7 +913,7 @@ def handler_class(app):
                     self.json(200, app.post(path, data))
                     return
             if self.command == 'GET' and path in (
-                '/', '/index.html', '/app.js', '/style.css', '/appearance.css', '/filters.css',
+                '/', '/index.html', '/app.js', '/model-checks.js', '/model-checks.css', '/style.css', '/appearance.css', '/filters.css',
                 '/scenery.svg', '/courier.svg', '/codex.png', '/antigravity.svg', '/devin.svg',
                 '/browser-connect', '/browser-connect.js',
             ):

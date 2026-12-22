@@ -38,13 +38,15 @@ version_info = VSVersionInfo(
 )
 datas = [
     (str(project / 'web' / name), 'web')
-    for name in ('index.html', 'app.js', 'style.css', 'appearance.css', 'filters.css', 'scenery.svg', 'courier.svg',
+    for name in ('index.html', 'app.js', 'model-checks.js', 'model-checks.css', 'style.css', 'appearance.css', 'filters.css', 'scenery.svg', 'courier.svg',
                  'browser-connect.html', 'browser-connect.js', 'codex.png', 'antigravity.svg', 'devin.svg')
 ]
 datas.append((str(project / 'agent_switch' / 'anyrouter_login.cjs'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'anyrouter_checkin.cjs'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'agentrouter_login.cjs'), 'agent_switch'))
 datas.append((str(project / 'agent_switch' / 'research_guide.md'), 'agent_switch'))
+for name in ('dubias.json', 'LICENSE.txt'):
+    datas.append((str(project / 'agent_switch' / 'fingerprint_data' / name), 'agent_switch/fingerprint_data'))
 datas += [
     (str(project / 'assets' / name), 'assets')
     for name in ('app.ico', 'app.svg')

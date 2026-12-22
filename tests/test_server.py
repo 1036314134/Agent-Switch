@@ -23,7 +23,7 @@ from agent_switch.storage import Store
 
 
 @contextmanager
-def responses_upstream():
+def responses_upstream(*, answer=None):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -36,7 +36,11 @@ def responses_upstream():
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
-            self.wfile.write(b'data: {"type":"response.completed"}\n\n')
+            event = {'type': 'response.completed'}
+            if answer is not None:
+                event['response'] = {'model': body['model'], 'output_text': answer,
+                                     'usage': {'input_tokens': 20, 'output_tokens': 4}}
+            self.wfile.write(b'data: ' + json.dumps(event).encode() + b'\n\n')
 
         def do_GET(self):
             if self.path != '/v1/models' or self.headers.get('Authorization') != 'Bearer test-key-0':
@@ -192,6 +196,38 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((json.loads(body)['status'], json.loads(body)['amount']), ('ok', 3.5))
         self.assertEqual(outbound.call_args_list[0].args, ('https://example.test/api/user/self',))
         self.assertEqual(outbound.call_args_list[0].kwargs['headers'], {'Authorization': 'Bearer fixture-token'})
+
+    def test_model_checks_use_local_auth_and_public_node_without_a_run(self):
+        path = '/api/model-checks'
+        for suffix in ('', '/progress', '/start', '/cancel'):
+            self.assertEqual(self.call(path + suffix, {} if suffix in ('/start', '/cancel') else None,
+                                       authorized=False)[0], 401)
+        with responses_upstream(answer='private-mock-answer') as (url, calls):
+            status, _, body = self.call('/api/subagents/endpoints/save', dict(
+                name='Public', base_url=url, api_key='mock-probe-key', model='gpt-5.5', protocol='openai'))
+            self.assertEqual(status, 200, body)
+            status, _, body = self.call(path)
+            self.assertEqual(status, 200, body)
+            target = json.loads(body)['targets'][0]
+            self.assertTrue(target['id'].startswith('node:endpoint:'))
+            self.assertNotIn(b'mock-probe-key', body)
+            self.assertFalse(calls)
+            data = dict(target=target['id'], identity=target['identity'], model=target['model'],
+                        mode='both', effort='high', requests=9)
+            status, _, body = self.call(path + '/start', data)
+            self.assertEqual(status, 200, body)
+            deadline = time.monotonic() + 8
+            while json.loads(self.call(path + '/progress')[2])['active'] and time.monotonic() < deadline:
+                time.sleep(.03)
+            body = self.call(path)[2]
+            self.assertNotIn(b'private-mock-answer', body)
+            self.assertNotIn(b'mock-probe-key', body)
+            report = json.loads(body)['history'][0]
+            self.assertEqual(report['state'], 'completed', report)
+            self.assertEqual(report['capability']['total'], 6)
+            self.assertEqual(report['fingerprint']['status'], 'inconclusive')
+            self.assertEqual(calls, [('/v1/responses', 'Bearer mock-probe-key', 'gpt-5.5')] * 9)
+            self.assertFalse(self.app.subagents.list_runs()['runs'])
 
     def test_aggregation_model_picker_dispatch_and_restore(self):
         self.app.codex.proxy_origin = self.app.origin

@@ -1,0 +1,134 @@
+"""Isolation, cost controls and comparability for active and passive checks."""
+
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from agent_switch import model_capability
+from agent_switch.model_checks import ModelChecks, route_summary
+
+
+class ModelChecksTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1] / '.test-tmp'
+        root.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=root)
+        self.addCleanup(tmp.cleanup)
+        self.client = Mock()
+        self.target = dict(id='node:endpoint:x', name='test', protocol='responses', disabled='',
+                           efforts=['low', 'high'], models=['test'], model='test', identity='route')
+        self.client.targets.return_value = [self.target]
+        self.client.identity.return_value = 'route'
+        self.client.ask.return_value = dict(text='private model output', model='test', input_tokens=15, output_tokens=2)
+        self.checks = ModelChecks(Path(tmp.name), self.client, Mock(list_events=lambda _: []))
+        self.addCleanup(self.checks.close)
+        self.data = dict(target=self.target['id'], identity='route', model='test', mode='capability', effort='high',
+                         requests=6)
+
+    def finish(self):
+        until = time.monotonic() + 5
+        while self.checks.progress()['active'] and time.monotonic() < until:
+            time.sleep(.01)
+        self.assertIsNone(self.checks.progress()['active'])
+        return self.checks.snapshot()['history'][0]
+
+    def test_route_comparison_uses_forwarded_and_keeps_missing_unknown(self):
+        event = dict(source='proxy', status='success', request_model='alias', forwarded_model='xyz',
+                     requested_effort='high', response_effort='high', response_model='xyz-2026-12-01')
+        summary = route_summary([event, dict(event, response_model=''), dict(event, source='codex_session'),
+                                 dict(event, response_effort='low'), dict(event, status='error'),
+                                 dict(event, source='subagent', response_model='abc')])
+        self.assertEqual((summary['total'], summary['different'], summary['unknown']), (4, 2, 1))
+        self.assertEqual(summary['rows'][0]['fields'], ['强度'])
+
+    def test_no_calls_for_bad_parameters_no_auto_repeat_on_restart(self):
+        for overrides in (dict(target='url'), dict(identity='stale'), dict(requests=3), dict(model='wrong'),
+                          dict(mode='abc'), dict(effort='unknown'), dict(compare=True), dict(repeat='true'),
+                          dict(compare=True, effort='low', requests=12), dict(anchor='missing'), dict(repeat=True)):
+            with self.assertRaises(ValueError):
+                self.checks.start({**self.data, **overrides})
+        self.target['disabled'] = '冷却'
+        with self.assertRaisesRegex(ValueError, '冷却'):
+            self.checks.start(self.data)
+        self.client.ask.assert_not_called()
+
+    def test_both_and_low_comparison_only_store_aggregate(self):
+        self.checks.start(dict(self.data, mode='both', compare=True, requests=15))
+        r = self.finish()
+        self.assertEqual(r['state'], 'completed')
+        self.assertEqual(r['done'], 15)
+        self.assertEqual(r['input_tokens'], 225)
+        self.assertEqual(r['fingerprint']['status'], 'inconclusive')
+        self.assertEqual(r['capability']['total'], 6)
+        self.assertEqual(r['capability']['low_total'], 6)
+        for index in range(3, 15, 2):
+            a, b = self.client.ask.call_args_list[index:index + 2]
+            self.assertEqual(a.args[3], b.args[3])
+            self.assertEqual({a.args[2], b.args[2]}, {'low', 'high'})
+            self.assertEqual(a.kwargs['expected_identity'], 'route')
+        raw = self.checks.path.read_text(encoding='utf-8')
+        self.assertNotIn('private model output', raw)
+        self.assertNotIn('十进制整数', raw)
+        other = ModelChecks(self.checks.path.parent, self.client, self.checks.telemetry)
+        self.assertEqual(other.history, [r])
+        self.assertIsNone(other.progress()['active'])
+
+    @patch('agent_switch.model_checks.INTERVAL', 0)
+    def test_bounded_monitor_uses_same_tasks_and_reports_decline(self):
+        with patch('agent_switch.model_checks.secrets.randbits', return_value=7):
+            self.client.ask.side_effect = ([dict(text=t['answer']) for t in model_capability.tasks(7)]
+                                           + [dict(text='wrong')] * 18)
+            self.checks.start(dict(self.data, repeat=True, requests=18))
+            self.finish()
+            last, second, first = self.checks.history
+            self.assertEqual(self.client.ask.call_count, 18)
+            for report in (second, last):
+                self.assertTrue(report['comparison']['review'])
+                self.assertEqual(report['comparison']['delta'], -6)
+                self.assertEqual(report['comparison']['id'], first['id'])
+            with self.assertRaises(ValueError):
+                self.checks.start(dict(self.data, effort='low', anchor=first['id']))
+            self.checks.start(dict(self.data, anchor=first['id']))
+            self.assertEqual(self.finish()['comparison']['delta'], -6)
+
+    def test_mixed_route_stops_early(self):
+        self.client.ask.side_effect = [dict(text='1', model='x'), dict(text='1', model='y')]
+        self.checks.start(dict(self.data, repeat=True, requests=18))
+        r = self.finish()
+        self.assertEqual(r['state'], 'failed')
+        self.assertIn('不同型号', r['message'])
+        self.assertNotIn('capability', r)
+        self.assertEqual(self.client.ask.call_count, 2)
+
+    def test_cancel_does_not_start_next_call(self):
+        ready, release = threading.Event(), threading.Event()
+
+        def wait(*args, **kwargs):
+            ready.set()
+            release.wait(3)
+            return dict(text='123')
+        self.client.ask.side_effect = wait
+        job = self.checks.start(self.data)['active']
+        try:
+            self.assertTrue(ready.wait(2))
+            with self.assertRaises(ValueError):
+                self.checks.start(self.data)
+            with self.assertRaises(ValueError):
+                self.checks.cancel('stale')
+            self.checks.cancel(job['id'])
+        finally:
+            release.set()
+        self.assertEqual(self.finish()['state'], 'cancelled')
+        self.assertEqual(self.client.ask.call_count, 1)
+
+    def test_malformed_history_kept_intact(self):
+        path = self.checks.path
+        path.write_bytes(b'invalid')
+        self.checks = ModelChecks(path.parent, self.client, self.checks.telemetry)
+        self.checks.start(self.data)
+        self.finish()
+        self.assertEqual(path.read_bytes(), b'invalid')
+        self.assertTrue(self.checks.snapshot()['warning'])

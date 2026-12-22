@@ -3,7 +3,7 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const pageNames = { overview: "总览", codex: "Codex / Codex App", "codex-cli": "Codex / Codex CLI", antigravity: "Antigravity / App", "antigravity-cli": "Antigravity / CLI", claude: "Claude CLI", dsh: "DeepSeek Harness", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", settings: "设置与恢复" };
+  const pageNames = { overview: "总览", codex: "Codex / Codex App", "codex-cli": "Codex / Codex CLI", antigravity: "Antigravity / App", "antigravity-cli": "Antigravity / CLI", claude: "Claude CLI", dsh: "DeepSeek Harness", subagents: "Subagent 调度", checkin: "公益签到 / 站点管理", "checkin-auto": "公益签到 / 自动签到", usage: "调用明细", "model-checks": "模型检测", settings: "设置与恢复" };
   const clientLabels = { codex: "Codex", antigravity: "Antigravity", claude: "Claude CLI", dsh: "DeepSeek Harness" };
   const providerProtocols = {
     codex: [["openai", "OpenAI Responses API"]],
@@ -383,6 +383,7 @@
       connection(true);
       lastError = "";
       render();
+      if (currentPage === "model-checks") modelChecks.refreshRoutes();
       $("#last-update").textContent = "最近同步 " + date(Date.now(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
       $("#sidebar-version").textContent = state.version ? "v" + state.version : "本地服务";
       $("#settings-version").textContent = state.version ? "Agent Switch v" + state.version : "";
@@ -416,6 +417,7 @@
   const nativeClients = clients.filter(item => item.command);
   const mcpClients = clients.filter(item => item.subtitle);
   const iconPaths = {
+    "model-checks": "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h5l2-5 4 10 2-5h5",
     overview: "M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z",
     subagents: "M9 2h6v6H9zM2 16h6v6H2zM16 16h6v6h-6zM5 16v-4h14v4M12 8v4",
     usage: "M3 3v18h18M7 15l5-6 4 3 5-7",
@@ -491,6 +493,7 @@
     link(nav, "overview", "总览");
     link(nav, "subagents", "Subagent 调度", "调度");
     link(nav, "usage", "调用明细", "调用");
+    link(nav, "model-checks", "模型检测", "检测");
     const clientMenu = group("clients", "客户端");
     for (const item of clients) {
       link(clientMenu, item.page, item.title, ({codex: "App", codex_cli: "CLI", antigravity: "AGY", antigravity_cli: "AGY CLI", claude: "Claude", dsh: "DSH"})[item.key], item);
@@ -565,7 +568,10 @@
       renderAgy();
     }
   }
-  function navigate(page) {
+  const modelChecks = window.createModelChecks({ $, el, append, replace, tag, button, date, number, notice,
+    api, openModal, modalForm, navigate });
+
+  function navigate(page, checkTarget) {
     const client = clients.find(item => item.page === page);
     if (client && !visibleClient(client)) return false;
     const target = page === "pipeline" ? "pipeline" : "";
@@ -587,6 +593,8 @@
       loadNetworkMonitor();
     }
     if (page === "usage") renderUsage();
+    if (page === "model-checks") modelChecks.open(checkTarget);
+    else modelChecks.leave();
     if (page === "subagents") {
       loadSubagents().catch(showError);
       connectSubagentStream();
@@ -1242,6 +1250,7 @@
     }
     append(actions, button("编辑", () => providerDialog(client, provider), "button switch-edit"), more);
     const merged = providerGroups().find(g => g.node_ids.includes("provider:" + provider.id));
+    if (provider.has_key) extra.append(button("模型检测", () => navigate("model-checks", "provider:" + provider.id)));
     if (siblingSlots[slot]) extra.append(button(merged ? "管理合并 · " + merged.name : "合并服务商",
       () => providerGroupDialog(merged?.id, "provider:" + provider.id)));
     extra.append(button("删除服务商", () => deleteProviderDialog(provider), "button danger"));
@@ -3339,6 +3348,12 @@
             renderSubagents();
             toast(res.message);
           }, "重置中"), "button"));
+        }
+        if (!isApp) {
+          const check = button("模型检测", () => navigate("model-checks", "node:" + node.node_id));
+          check.disabled = !node.enabled;
+          if (check.disabled) check.title = "请先允许调用该节点";
+          actions.append(check);
         }
         if (node.source_kind === "endpoint") {
           actions.append(button("编辑", () => subagentEndpointDialog(node), "button"));

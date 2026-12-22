@@ -13,6 +13,7 @@ user-data/
 auth.json
 state.json
 research-tasks.json
+model-checks.json
 credentials.json
 accounts.json
 .instance.lock

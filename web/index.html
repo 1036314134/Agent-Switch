@@ -10,6 +10,8 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/filters.css">
   <link rel="stylesheet" href="/appearance.css">
+  <link rel="stylesheet" href="/model-checks.css">
+  <script src="/model-checks.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -238,6 +240,51 @@
             <div class="form-grid"><label>每日签到时间（本机时间）<input name="checkin_time" type="time" value="08:00" required></label></div>
             <div class="form-footer"><button class="button primary" type="submit">保存设置</button></div>
           </form></div>
+        </section>
+        <section id="page-model-checks" class="page" aria-labelledby="title-model-checks" hidden>
+          <header class="page-heading">
+            <h1 id="title-model-checks">模型检测</h1>
+            <button id="mc-refresh" class="button compact">刷新线路与记录</button>
+          </header>
+          <div id="mc-alert" role="alert"></div>
+          <details class="panel mc-passive">
+            <summary id="mc-route-summary">近期路由核对</summary>
+            <div id="mc-routes"></div>
+          </details>
+          <div class="mc-workbench">
+            <section class="panel mc-config">
+              <div class="panel-heading"><h2>主动检测</h2><span id="mc-protocol" class="tag neutral"></span></div>
+              <fieldset id="mc-fields" disabled>
+                <label>服务商或节点<select id="mc-target"></select></label>
+                <label>检测模型<select id="mc-model"></select></label>
+                <div class="mc-pair">
+                  <label>检测内容<select id="mc-mode">
+                    <option value="fingerprint">模型指纹</option>
+                    <option value="capability">推理能力</option>
+                    <option value="both">指纹与能力</option>
+                  </select></label>
+                  <label>推理强度<select id="mc-effort"></select></label>
+                </div>
+                <div id="mc-cap-options">
+                  <label>能力对照记录<select id="mc-anchor"></select></label>
+                  <label class="mc-check"><input type="checkbox" id="mc-compare">加测 low 档，比较同题表现</label>
+                  <p id="mc-compare-hint" class="mc-note"></p>
+                </div>
+                <label class="mc-check"><input type="checkbox" id="mc-repeat">连续测 3 轮，每轮结束 30 分钟后复测</label>
+                <div class="mc-budget"><p id="mc-plan"></p><p id="mc-limit" class="mc-note"></p></div>
+                <button type="button" id="mc-start" class="button primary">开始检测</button>
+              </fieldset>
+              <div id="mc-progress" role="status" aria-live="polite"></div>
+            </section>
+            <section class="panel mc-results">
+              <div class="panel-heading"><h2>检测报告</h2><span id="mc-badge"></span></div>
+              <div id="mc-report"></div>
+            </section>
+          </div>
+          <section class="panel mc-log">
+            <div class="panel-heading"><h2>检测历史</h2><span id="mc-count" class="mc-note"></span></div>
+            <div id="mc-history"></div>
+          </section>
         </section>
         <section id="page-usage" class="page" aria-labelledby="title-usage" hidden>
           <div class="page-heading">

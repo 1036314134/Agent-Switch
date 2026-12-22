@@ -1,0 +1,51 @@
+#page-model-checks { display:grid; gap:18px; align-content:start; min-width:0; grid-template-columns:minmax(0,1fr) }
+#page-model-checks :is(.page-heading,.panel) { margin:0 }
+#page-model-checks .panel { min-width:0; padding:0 }
+#page-model-checks .panel-heading { padding:16px 20px; border-bottom:1px solid var(--line); margin:0; flex-wrap:wrap; gap:8px }
+#page-model-checks h3 { font-size:15px; font-weight:650 }
+#mc-alert:empty,#mc-progress:empty { display:none }
+.mc-workbench { display:grid; grid-template-columns:minmax(340px, 2fr) minmax(0, 3fr); align-items:start; gap:18px }
+.mc-note { color:var(--sub); font-size:13px; line-height:1.65; overflow-wrap:anywhere }
+#mc-fields, #mc-cap-options { display:grid; gap:15px; padding:20px; min-width:0; border:0; margin:0 }
+#mc-cap-options { padding:0; gap:9px }
+#mc-fields label { display:grid; gap:6px; font-size:14px; font-weight:550; color:var(--ink); min-width:0 }
+#mc-fields select { min-width:0; width:100%; max-width:100%; text-overflow:ellipsis; font-weight:400 }
+#mc-fields label.mc-check { display:flex; flex-direction:row; gap:8px; align-items:center; font-weight:400; line-height:1.5 }
+#mc-fields input[type=checkbox] { margin:0; width:16px; height:16px; flex:none; accent-color:var(--purple) }
+#mc-fields button:disabled { cursor:not-allowed }
+.mc-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
+.mc-budget { padding:12px 14px; background:var(--bg); border-radius:9px; display:grid; gap:4px }
+#mc-plan { color:var(--ink); font-weight:650; font-size:14px }
+#mc-progress, .mc-section { display:grid; gap:9px; padding:17px 20px; overflow-wrap:anywhere }
+#mc-progress, .mc-section+.mc-section, .mc-history-row+.mc-history-row { border-top:1px solid var(--line) }
+#mc-progress progress { width:100%; height:10px; accent-color:var(--purple) }
+.mc-row, #mc-route-summary { display:flex; align-items:center; gap:9px; flex-wrap:wrap; font-size:14px }
+.mc-row>:first-child { margin-right:auto }
+#mc-route-summary { padding:16px 20px; cursor:pointer }
+#mc-route-summary .mc-note { margin-left:auto }
+#mc-route-summary::after { content:"⌄"; color:var(--sub); font-size:17px }
+details[open]>#mc-route-summary::after { transform:rotate(180deg) }
+#mc-routes { padding:0 20px 16px; max-height:360px; overflow:auto }
+#mc-routes .mc-section { padding:12px 0; gap:5px }
+.mc-fold summary { cursor:pointer; color:var(--purple); font-size:14px }
+.mc-fold .mc-row { margin-top:8px; font-size:13px }
+.mc-candidate { display:grid; grid-template-columns:minmax(0,1fr) 30% 44px; gap:10px; align-items:center; font-size:14px; font-variant-numeric:tabular-nums }
+.mc-candidate meter { width:100%; height:13px }
+.mc-candidate meter::-webkit-meter-bar { background:var(--bg); border:0 }
+.mc-candidate meter::-webkit-meter-optimum-value { background:var(--purple); border-radius:6px }
+#mc-history { max-height:340px; overflow:auto }
+#mc-history>.mc-note { padding:17px 20px }
+.mc-history-row { display:grid; grid-template-columns:128px 1fr 1.5fr 95px 1fr 78px; width:100%; gap:12px; align-items:center; padding:14px 20px; text-align:left; background:none; border:0; color:var(--ink); font-size:14px; overflow-wrap:anywhere }
+.mc-history-row:hover { background:var(--bg) }
+.mc-history-row>:last-child { justify-self:end }
+.mc-history-row>:first-child { color:var(--sub); font-size:13px }
+@media (min-width:931px) and (max-width:1200px) {
+  html[data-theme=orange] .sidebar :is(.nav-trigger,nav>.nav-item) { padding-inline:8px }
+}
+@media (max-width:1100px) {
+  .mc-history-row { grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px }
+}
+@media (max-width:860px) {
+  .mc-workbench { grid-template-columns:minmax(0,1fr) }
+  #mc-route-summary .mc-note { margin-left:0 }
+}
