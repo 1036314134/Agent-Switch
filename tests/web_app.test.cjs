@@ -1373,6 +1373,51 @@ test('research Skill picker saves required and optional skills, filters modules 
   assert.equal(r.policies.review.skill_bindings, null);
 });
 
+test('recommended Skill modules are selected in policies and inherited by template steps', async t => {
+  const state = researchFixture(), r = state.rp.research;
+  const file = '07-literature/MODULE.md';
+  state.skills = [{ name: 'paper-workflow', modules: ['01-writing/MODULE.md', file] }];
+  const type = r.types.find(t => t.id === 'literature');
+  type.recommended_skills = ['paper-workflow'];
+  type.recommended_skill_bindings = [{ name: 'paper-workflow', required: false, modules: [file] }];
+  const page = await researchPage(t, state, {
+    '/api/subagents/research/settings': req => {
+      r.policies.literature = req.postDataJSON().policy;
+      return { research: r };
+    },
+  });
+  const modal = page.locator('#modal');
+  const toggle = modal.locator('.rs-skill-toggle');
+  const mode = modal.getByLabel('paper-workflow 使用方式');
+  const modules = modal.getByRole('button', { name: 'paper-workflow 子模块' });
+  const check = modal.getByRole('checkbox', { name: file });
+  await page.locator('[data-research-view=policies]').click();
+  await page.getByRole('button', { name: '配置文献调研' }).click();
+  await toggle.click();
+  assert.equal(await mode.inputValue(), 'optional');
+  assert.equal(await modules.innerText(), '子模块 · 1');
+  await modules.click();
+  assert.ok(await check.isChecked());
+  await check.uncheck();
+  assert.equal(await modules.innerText(), '子模块 · 0');
+  await modal.getByRole('button', { name: '恢复自动推荐' }).click();
+  assert.equal(await modules.getAttribute('title'), file);
+  await modal.getByRole('button', { name: '保存设置' }).click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(r.policies.literature.skill_bindings, null);
+
+  await page.locator('[data-research-view=templates]').click();
+  await page.locator('#sa-pipeline-new-tpl-button').click();
+  assert.match(await toggle.innerText(), /跟随节点策略.*paper-workflow（可选）/);
+  await toggle.click();
+  assert.equal(await modules.getAttribute('title'), file);
+  await modal.getByRole('button', { name: '清空 Skill' }).click();
+  assert.equal(await mode.inputValue(), 'off');
+  await modal.getByRole('button', { name: '恢复跟随节点策略' }).click();
+  await modules.click();
+  assert.ok(await check.isChecked());
+});
+
 test('template Skill settings inherit, override and reset without changing the task policy', async t => {
   const state = researchFixture(), r = state.rp.research;
   const file = 'submodule/' + 'very-long-'.repeat(10) + 'MODULE.md';

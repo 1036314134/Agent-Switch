@@ -76,7 +76,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "full_access",
         "preferred_protocol": "any",
         "auto_exclude_domains": ["agentrouter.org"],
-        "recommended_skills": ["academic-research-suite"],
         "uses_code_workspace": False,
         "artifact_file": "01_literature_survey.md",
         "description": "检索高水平顶会/顶刊正式发表文献（优先目标会议自身论文，非必要不引 arXiv），提炼研究空白、方法对比矩阵与候选 BibTeX。",
@@ -89,7 +88,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "workspace_read",
         "preferred_protocol": "openai",
         "auto_exclude_domains": ["agentrouter.org"],
-        "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": False,
         "artifact_file": "02_blueprint.md",
         "description": "围绕核心科学问题确立方法创新点、全局统一数学符号表（Notation Table）、章节篇幅预算、图表与实验清单。",
@@ -102,7 +100,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "full_access",
         "preferred_protocol": "openai",
         "auto_exclude_domains": [],
-        "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": True,
         "artifact_file": "03_experiment_report.md",
         "description": "在内层代码仓库实现核心算法、复现对比基线、运行评测与消融实验（优先路由至 AgentRouter 等编程站点），汇总实测指标。",
@@ -115,7 +112,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "workspace_read",
         "preferred_protocol": "any",
         "auto_exclude_domains": [],
-        "recommended_skills": [],
         "uses_code_workspace": True,
         "artifact_file": "04_data_audit.md",
         "description": "强制优先切换至另一公益站节点并以原生只读沙盒核查数据泄漏、随机种子、指标计算脚本与实验真值一致性；发现实质硬伤可自动打回返修。",
@@ -128,7 +124,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "workspace_write",
         "preferred_protocol": "any",
         "auto_exclude_domains": ["agentrouter.org"],
-        "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": False,
         "artifact_file": "05_manuscript_draft.md",
         "description": "真正的论文主笔模块：支持「串行逐章精写」（单节点友好，默认）、「骨架先行+并发撰稿」或「单次整稿」，写完自动过本地术语红黑榜门禁。",
@@ -141,7 +136,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "full_access",
         "preferred_protocol": "gemini",
         "auto_exclude_domains": ["agentrouter.org"],
-        "recommended_skills": ["paper-workflow", "scientific-visualization"],
         "uses_code_workspace": False,
         "artifact_file": "06_figures_manifest.md",
         "description": "支持实验统计图（纯矢量 .eps）与方法架构图（成对 .pptx + .eps），可执行「构图规范 → 脚本生图 → 视觉复检精修」三步跨模型接力。",
@@ -154,7 +148,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "workspace_read",
         "preferred_protocol": "any",
         "auto_exclude_domains": ["agentrouter.org"],
-        "recommended_skills": ["academic-research-suite"],
         "uses_code_workspace": False,
         "artifact_file": "07_cross_review.md",
         "description": "以原生只读沙盒启动「数理推导与反例防御官」+「顶会叙事与一致性审稿官」双盲挑刺，按实质硬伤 / 审稿攻击面 / 保守建议三级附行号输出。",
@@ -167,7 +160,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "full_access",
         "preferred_protocol": "any",
         "auto_exclude_domains": ["agentrouter.org"],
-        "recommended_skills": ["paper-workflow"],
         "uses_code_workspace": False,
         "artifact_file": "08_final_delivery.md",
         "description": "逐条闭环修复双盲审稿硬伤，编译并核验版面饱满度（每段末行≥50%行宽、写满规定页数），按当日递增版本归档旧稿。",
@@ -180,7 +172,6 @@ ATOMIC_MODULES: dict[str, dict] = {
         "default_permission": "workspace_write",
         "preferred_protocol": "any",
         "auto_exclude_domains": ["agentrouter.org"],
-        "recommended_skills": [],
         "uses_code_workspace": False,
         "artifact_file": "09_custom_output.md",
         "description": "自定义任务说明、分类、沙盒权限和节点顺序，可插入任意阶段。",
@@ -1547,7 +1538,7 @@ class ResearchPipelineManager:
                 self._child_progress[run_id] = time.monotonic()
 
     def _spawn_and_wait_one(self, pipeline_id, cancel_ev, *, task_type="custom", custom_instructions="",
-                            skill_bindings=None, parallel_index=0, **options):
+                            skill_bindings=None, extra_skill_types=(), parallel_index=0, **options):
         with self.research.slot(task_type, cancel_ev) as policy:
             pipe = self.get_pipeline(pipeline_id)
             task_id = pipe["config"].get("task_id")
@@ -1582,17 +1573,18 @@ class ResearchPipelineManager:
                 notes = [self.research.data["preferences"], project.get("conventions"), project.get("experiment_protocol"),
                          task.get("resources"), task.get("focus")]
                 options["prompt"] += "\n\n你是本次科研子任务的执行者。仅完成指定范围，不再派发任务，不操作 Git。\n" + "\n".join(filter(None, notes))
-            recommended = self.research.skills(task_type) + (options.get("skills") or [])
             # Inherited steps follow policy changes even while queued. Keep explicit overrides on the step.
             bindings = normalize_skill_bindings(policy.get("skill_bindings") if skill_bindings is None else skill_bindings)
+            recommended = self.research.recommended_bindings(task_type, *extra_skill_types)
             options["skills"], options["required_skills"] = self._pipeline_skills(
-                recommended, purpose + "\n" + custom_instructions, bindings)
-            if bindings:
-                selected = {b["name"].lower(): b for b in bindings}
-                active = [{**selected[name.lower()], "name": name, "required": name in options["required_skills"]}
-                          for name in options["skills"] if name.lower() in selected]
-                if active:
-                    options["skill_bindings"] = active
+                [b["name"] for b in recommended], purpose + "\n" + custom_instructions, bindings)
+            selected = {b["name"].lower(): b for b in (recommended if bindings is None else bindings)}
+            # Naming a skill in prose requires its availability, not receipts for auto-suggested modules.
+            active = [{**selected[name.lower()], "name": name,
+                       "required": bindings is not None and name in options["required_skills"]}
+                      for name in options["skills"] if name.lower() in selected]
+            if active:
+                options["skill_bindings"] = active
             return self._run_child(pipeline_id, cancel_ev, task_id=task_id, **options)
 
     def _run_child(
@@ -2065,7 +2057,6 @@ class ResearchPipelineManager:
                     workspace_dir=str(ws_dir),
                     preferred_protocol=step["preferred_protocol"],
                     exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
                     timeout_seconds=timeout_sec,
                     parent_id=parent_anchor_id,
                     client_source=client_source,
@@ -2105,7 +2096,6 @@ class ResearchPipelineManager:
                         workspace_dir=str(ws_dir),
                         preferred_protocol=step["preferred_protocol"],
                         exclude_domains=meta["auto_exclude_domains"],
-                        skills=meta["recommended_skills"],
                         timeout_seconds=timeout_sec,
                         parent_id=parent_anchor_id,
                         client_source=client_source,
@@ -2143,7 +2133,6 @@ class ResearchPipelineManager:
                         workspace_dir=str(ws_dir),
                         preferred_protocol=step["preferred_protocol"],
                         exclude_domains=meta["auto_exclude_domains"],
-                        skills=meta["recommended_skills"],
                         timeout_seconds=timeout_sec,
                         parent_id=parent_anchor_id,
                         client_source=client_source,
@@ -2177,7 +2166,6 @@ class ResearchPipelineManager:
                             "workspace_dir": str(ws_dir),
                             "preferred_protocol": step["preferred_protocol"],
                             "exclude_domains": meta["auto_exclude_domains"],
-                            "skills": meta["recommended_skills"],
                             "parent_id": parent_anchor_id,
                             "client_source": client_source,
                         })
@@ -2206,7 +2194,6 @@ class ResearchPipelineManager:
                         workspace_dir=str(ws_dir),
                         preferred_protocol=step["preferred_protocol"],
                         exclude_domains=meta["auto_exclude_domains"],
-                        skills=meta["recommended_skills"],
                         timeout_seconds=timeout_sec,
                         parent_id=parent_anchor_id,
                         client_source=client_source,
@@ -2240,7 +2227,6 @@ class ResearchPipelineManager:
                         workspace_dir=str(ws_dir),
                         preferred_protocol=step["preferred_protocol"],
                         exclude_domains=meta["auto_exclude_domains"],
-                        skills=meta["recommended_skills"],
                         timeout_seconds=timeout_sec,
                         parent_id=parent_anchor_id,
                         client_source=client_source,
@@ -2291,7 +2277,6 @@ class ResearchPipelineManager:
                     workspace_dir=str(ws_dir),
                     preferred_protocol=step["preferred_protocol"],
                     exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
                     timeout_seconds=timeout_sec,
                     parent_id=parent_anchor_id,
                     client_source=client_source,
@@ -2316,7 +2301,6 @@ class ResearchPipelineManager:
                     workspace_dir=str(ws_dir),
                     preferred_protocol="gemini",
                     exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
                     timeout_seconds=timeout_sec,
                     parent_id=parent_anchor_id,
                     client_source=client_source,
@@ -2338,7 +2322,6 @@ class ResearchPipelineManager:
                     workspace_dir=str(ws_dir),
                     preferred_protocol="openai",
                     exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
                     timeout_seconds=timeout_sec,
                     parent_id=parent_anchor_id,
                     client_source=client_source,
@@ -2360,7 +2343,6 @@ class ResearchPipelineManager:
                     workspace_dir=str(ws_dir),
                     preferred_protocol="gemini",
                     exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
                     timeout_seconds=timeout_sec,
                     parent_id=parent_anchor_id,
                     client_source=client_source,
@@ -2409,7 +2391,6 @@ class ResearchPipelineManager:
                     workspace_dir=str(ws_dir),
                     preferred_protocol=step["preferred_protocol"],
                     exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
                     timeout_seconds=timeout_sec,
                     parent_id=parent_anchor_id,
                     client_source=client_source,
@@ -2435,7 +2416,7 @@ class ResearchPipelineManager:
                 common = {
                     "task_category": "research", "permission_mode": "workspace_read",
                     "workspace_dir": str(ws_dir), "exclude_domains": meta["auto_exclude_domains"],
-                    "skills": meta["recommended_skills"], "parent_id": parent_anchor_id,
+                    "parent_id": parent_anchor_id,
                     "client_source": client_source,
                 }
                 batch["signature"] = self._step_signature(pipe, stage_idx, step_index)
@@ -2515,7 +2496,6 @@ class ResearchPipelineManager:
                     preferred_protocol=step["preferred_protocol"],
                     prefer_exclude_nodes=avoid_nodes,
                     exclude_domains=meta["auto_exclude_domains"],
-                    skills=meta["recommended_skills"],
                     timeout_seconds=timeout_sec,
                     parent_id=parent_anchor_id,
                     client_source=client_source,
@@ -2590,7 +2570,6 @@ class ResearchPipelineManager:
                 workspace_dir=str(ws_dir),
                 preferred_protocol=step["preferred_protocol"],
                 exclude_domains=meta["auto_exclude_domains"],
-                skills=meta["recommended_skills"],
                 timeout_seconds=timeout_sec,
                 parent_id=parent_anchor_id,
                 client_source=client_source,
@@ -2625,7 +2604,6 @@ class ResearchPipelineManager:
                         workspace_dir=str(ws_dir),
                         preferred_protocol=step["preferred_protocol"],
                         exclude_domains=meta["auto_exclude_domains"],
-                        skills=meta["recommended_skills"],
                         timeout_seconds=timeout_sec,
                         parent_id=parent_anchor_id,
                         client_source=client_source,
@@ -2687,7 +2665,6 @@ class ResearchPipelineManager:
             requires_commands=step.get("task_type") in ("coding", "experiment"),
             preferred_protocol=step["preferred_protocol"],
             exclude_domains=meta["auto_exclude_domains"],
-            skills=meta["recommended_skills"],
             timeout_seconds=timeout_sec,
             parent_id=parent_anchor_id,
             client_source=client_source,
@@ -2965,11 +2942,11 @@ class ResearchPipelineManager:
         if idx in (5, 6) or (existing and idx == 3):
             state["writing_stage"] = idx
             self._save_pipeline_state(pid, artifacts_json=artifacts)
-        skills = ["paper-workflow"]
-        if idx in (0, 4):
-            skills.append("academic-research-suite")
-        if idx in (3, 5, 6):
-            skills.append("scientific-visualization")
+        # The legacy seven-stage workflow combines several tasks in one assignment.
+        extra_skill_types = {
+            "plan": ("theory",), "draft": ("figures",), "review": ("literature",),
+            "revise": ("revision", "figures"), "final": ("figures",),
+        }
         order = cfg["node_order"] if step.get("inherit_plan_order") else step["node_order"] or cfg["node_order"]
         avoid = []
         if not order and not step["node_order"] and idx in (2, 4):
@@ -2985,7 +2962,7 @@ class ResearchPipelineManager:
             requires_commands=idx in (1, 3, 5, 6),
             exclude_domains=ATOMIC_MODULES[step["module_id"]]["auto_exclude_domains"],
             node_models={} if step.get("inherit_plan_order") else step["node_models"],
-            skills=skills, timeout_seconds=cfg["step_timeout_seconds"],
+            extra_skill_types=extra_skill_types.get(stage["stage_id"], ()), timeout_seconds=cfg["step_timeout_seconds"],
             **({"node_choices": step["node_choices"]} if step.get("node_choices") else {}),
             client_source=pipe["client_source"],
         )
@@ -3163,10 +3140,13 @@ class ResearchPipelineManager:
         instructions = step["custom_instructions"]
         if not pipe.get("template_id"):
             instructions = policy.get("instructions") or instructions
+        bindings = step.get("skill_bindings", policy.get("skill_bindings"))
+        if bindings is None:
+            bindings = self.research.recommended_bindings(key) or None
         signature = [
             pipe["topic"], key, step["title"], step["module_id"], step["permission_mode"],
             step["writing_mode"], step["review_mode"], self.research.purpose(key), instructions,
-            self.research.skills(key), step.get("skill_bindings", policy.get("skill_bindings")),
+            self.research.skills(key), bindings,
             self.research.data["preferences"],
             project.get("conventions"), project.get("experiment_protocol"), task.get("resources"), task.get("focus"),
         ]

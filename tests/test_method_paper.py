@@ -116,6 +116,26 @@ class MethodPaperTests(unittest.TestCase):
         self.agents.update_pool_node({"node_id": AGY, "enabled": True, "max_permission_mode": limit})
         return self.enterContext(patch("agent_switch.subagents.run_agy_direct", side_effect=self._worker))
 
+    def test_legacy_stages_combine_current_recommendations_without_retired_skills(self):
+        root = self.agents.codex_home / "skills"
+        for name in ("paper-workflow", "academic-research-suite", "scientific-visualization"):
+            (root / name).mkdir(parents=True)
+            (root / name / "SKILL.md").write_text("test skill")
+        for file in ("07-literature/MODULE.md", "00-planning/MODULE.md", "01-writing/MODULE.md",
+                     "02-figures/MODULE.md", "06-review/rebuttal.md"):
+            path = root / "paper-workflow" / file
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("test module")
+        self.decisions = ["feasible", "ready", "first", "draft", "accept", "revised", "final"]
+        pipe = self.execute()
+        self.assertEqual(pipe["status"], "completed", pipe["error_message"])
+        runs = [self.agents.get_run(stage["run_ids"][0]) for stage in pipe["stages"]]
+        self.assertEqual([r["skills"] for r in runs], [["paper-workflow"]] * 7)
+        modules = [r["skill_bindings"][0]["modules"] for r in runs]
+        self.assertEqual(modules[0], ["07-literature/MODULE.md", "00-planning/MODULE.md"])
+        self.assertEqual(modules[3], ["01-writing/MODULE.md", "02-figures/MODULE.md"])
+        self.assertIn("06-review/rebuttal.md", modules[5])
+
     def test_explicit_antigravity_permissions_and_policy_models_in_legacy_workflow(self):
         agy = self._enable_antigravity()
         tpl = self.pm.get_template("method_paper", legacy_method=True)

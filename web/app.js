@@ -4453,7 +4453,8 @@
 
   function researchSkillPicker(type, target, { policy, expanded } = {}) {
     const inTemplate = !!expanded;
-    const recommended = arr(type?.recommended_skills).map(name => ({ name, required: false, modules: [] }));
+    const recommended = type?.recommended_skill_bindings ??
+      arr(type?.recommended_skills).map(name => ({ name, required: false, modules: [] }));
     const defaults = policy?.skill_bindings ?? recommended;
     const available = new Map(subagentsState.availableSkills.map(skill => [skill.name.toLowerCase(), skill]));
     const box = el("div", "rs-skills full-width");

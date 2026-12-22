@@ -130,6 +130,10 @@ class PipelineSkillTests(unittest.TestCase):
 
     def test_template_skills_reach_parallel_cli_homes_and_omit_missing_skills(self):
         root = self.install("paper-workflow")
+        for folder in ("00-planning", "06-review"):
+            (root / folder).mkdir()
+            (root / folder / "MODULE.md").write_text("private fixture module")
+        self.install("academic-research-suite")
         self.install("extra-tool", gemini=True)
         self.install("research-iteration")
         self.install("unrelated")
@@ -141,14 +145,32 @@ class PipelineSkillTests(unittest.TestCase):
         first, second = self.capture("cli"), self.capture("gemini")
         self.assertEqual(first["skills"], ["extra-tool", "paper-workflow"])
         self.assertIn(self.pm.research.purpose("review"), first["prompt"])
-        self.assertIn("paper-workflow", first["prompt"])
+        self.assertIn("paper-workflow/06-review/MODULE.md", first["prompt"])
+        self.assertNotIn("00-planning", first["prompt"])
         self.assertEqual(first["prompt"].count("extra-tool"), 1)
         self.assertEqual(second["skills"], ["paper-workflow"])
+        self.assertIn("paper-workflow/00-planning/MODULE.md", second["prompt"])
+        self.assertNotIn("experiment-design.md", second["prompt"])
         self.assertNotIn("academic-research-suite", second["prompt"])
         self.assertTrue((root / "SKILL.md").is_file())
 
+    def test_explicit_skill_name_does_not_make_recommended_modules_required(self):
+        root = self.install("paper-workflow")
+        (root / "07-literature").mkdir()
+        (root / "07-literature/MODULE.md").write_text("private fixture module")
+        self.install("academic-research-suite")
+        self.dispatch(self.nodes[:1], stages=[{"module_id": "lit_survey", "permission_mode": "workspace_read",
+                                               "custom_instructions": "调用 paper-workflow 技能。"}])
+        record = self.capture("cli")
+        self.assertEqual(record["skills"], ["paper-workflow"])
+        self.assertIn("paper-workflow/07-literature/MODULE.md", record["prompt"])
+        self.assertNotIn("【必读 Skill】", record["prompt"])
+
     def test_temporary_steps_use_policy_and_desktop_native_directories(self):
-        self.install("scientific-visualization")
+        root = self.install("paper-workflow")
+        (root / "02-figures").mkdir()
+        (root / "02-figures/MODULE.md").write_text("private fixture module")
+        self.install("scientific-visualization", gemini=True)
         self.install("extra-tool", gemini=True)
         nodes = ["app:codex", "app:antigravity"]
         for node in nodes:
@@ -157,14 +179,15 @@ class PipelineSkillTests(unittest.TestCase):
         self.dispatch(nodes, stages=[{"parallel": True, "steps": [{"task_type": "figure_design"}, {"task_type": "review"}]}])
         codex, agy = self.capture("codex"), self.capture("antigravity")
         self.assertEqual(Path(codex["home"]), self.home)
-        self.assertIn("scientific-visualization", codex["prompt"])
-        self.assertEqual(agy["skills"], ["extra-tool"])
+        self.assertIn("paper-workflow/02-figures/MODULE.md", codex["prompt"])
+        self.assertNotIn("scientific-visualization", codex["prompt"])
+        self.assertEqual(agy["skills"], ["extra-tool", "paper-workflow"])
         self.assertIn("使用 $extra-tool", agy["prompt"])
         blocked = self.dispatch(nodes[:1], stages=[{"task_type": "review"}], status="failed")
         self.assertIn("extra-tool", blocked["error_message"])
         routed = self.dispatch(nodes, stages=[{"task_type": "review"}])
         self.assertEqual(self.agents.get_run(routed["child_run_ids"][0])["node_id"], "app:antigravity")
-        self.assertEqual([p.name for p in (self.home / "skills").iterdir()], ["scientific-visualization"])
+        self.assertEqual([p.name for p in (self.home / "skills").iterdir()], ["paper-workflow"])
 
     def test_negative_instructions_exclude_auto_suggestions(self):
         self.install("paper-workflow")

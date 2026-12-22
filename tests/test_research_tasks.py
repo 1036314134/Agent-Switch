@@ -66,6 +66,24 @@ class ResearchTaskTests(unittest.TestCase):
     def check(self, **kwargs):
         return self.call("research_status", {"task_id": self.lead["task_id"], **kwargs})
 
+    def test_recommendations_use_task_specific_paper_workflow_modules(self):
+        types = {t["id"]: t for t in self.pm.list_modules()}
+        for key, task in types.items():
+            bindings = task["recommended_skill_bindings"]
+            self.assertEqual(task["recommended_skills"], [b["name"] for b in bindings])
+            if key in ("coding", "custom"):
+                self.assertEqual(bindings, [])
+                continue
+            self.assertEqual(task["recommended_skills"], ["paper-workflow"])
+            self.assertFalse(bindings[0]["required"])
+            self.assertTrue(bindings[0]["modules"])
+        for key, path in (("literature", "07-literature/MODULE.md"), ("theory", "00-planning/MODULE.md"),
+                          ("audit", "05-experiments/references/result-checks.md"),
+                          ("figure_design", "02-figures/MODULE.md"), ("figures", "02-figures/verification.md"),
+                          ("review", "06-review/MODULE.md"), ("revision", "06-review/rebuttal.md"),
+                          ("final", "04-typesetting/MODULE.md")):
+            self.assertIn(path, types[key]["recommended_skill_bindings"][0]["modules"])
+
     def test_skill_policy_round_trip_is_independent_of_routes_permissions_and_plan_changes(self):
         research = self.pm.research
         types = {t["id"]: t["recommended_skills"] for t in research.type_list()}
@@ -178,7 +196,8 @@ class ResearchTaskTests(unittest.TestCase):
         self.assertNotIn("figure_design", loaded.types())
         self.assertEqual(loaded.purpose("theory"), "保持我的要求")
         self.assertEqual(loaded.purpose("task_demo"), research.purpose("figure_design"))
-        self.assertEqual(loaded.skills("task_demo"), ["scientific-visualization"])
+        self.assertEqual(loaded.skills("task_demo"), ["paper-workflow"])
+        self.assertEqual(loaded.recommended_bindings("task_demo"), research.recommended_bindings("figure_design"))
         self.assertEqual(loaded.data["policies"], before["policies"])
         self.assertEqual(json.loads(research.path.read_text(encoding="utf-8")), before)
         loaded.configure({"type_definition": {"id": "task_demo", "name": "新图设计", "purpose": ""}})

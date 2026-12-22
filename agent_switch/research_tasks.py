@@ -62,19 +62,22 @@ TYPE_PURPOSES = {
     "final": "依照目标投稿规范检查版式、页数、匿名要求、图表、公式、引用和附件。编译并逐页查看最终文件，修复授权范围内的问题，再次核对输出，列出交付文件和仍需作者确认的事项。",
     "custom": "根据本次委派明确目标、可用材料、操作边界和验收条件。在授权范围内完成指定工作，交付可核对的结果和依据。遇到缺失输入或需要额外授权的操作，说明影响并交回主代理决定。",
 }
-TYPE_SKILLS = {
-    "literature": ("academic-research-suite",),
-    "theory": ("academic-research-suite",),
-    "experiment": ("paper-workflow",),
-    "audit": ("paper-workflow",),
-    "writing": ("paper-workflow",),
-    "theory_extension": ("paper-workflow",),
-    "polish": ("paper-workflow",),
-    "figure_design": ("scientific-visualization",),
-    "figures": ("scientific-visualization",),
-    "review": ("paper-workflow",),
-    "revision": ("paper-workflow",),
-    "final": ("paper-workflow",),
+# Use paths relative to the skill, leaving personal style selection to paper-workflow.
+PAPER_WORKFLOW_MODULES = {
+    "literature": ("07-literature/MODULE.md",),
+    "theory": ("00-planning/MODULE.md", "05-experiments/references/experiment-design.md"),
+    "experiment": ("05-experiments/MODULE.md", "05-experiments/references/setup.md",
+                   "05-experiments/references/finalize.md"),
+    "audit": ("05-experiments/MODULE.md", "05-experiments/references/result-checks.md"),
+    "writing": ("01-writing/MODULE.md", "01-writing/references/terminology-banlist.md"),
+    "theory_extension": ("01-writing/MODULE.md", "01-writing/sections/03-problem-method-theory.md"),
+    "polish": ("01-writing/MODULE.md", "01-writing/references/verification.md"),
+    "figure_design": ("02-figures/MODULE.md", "02-figures/style-selection.md"),
+    "figures": ("02-figures/MODULE.md", "02-figures/verification.md"),
+    "review": ("06-review/MODULE.md", "06-review/judgment.md"),
+    "revision": ("06-review/MODULE.md", "06-review/rebuttal.md", "01-writing/MODULE.md",
+                 "01-writing/references/verification.md"),
+    "final": ("04-typesetting/MODULE.md", "04-typesetting/references/venue-check.md"),
 }
 MODULE_TYPES = {
     "lit_survey": "literature", "blueprint_spec": "theory", "code_experiment": "experiment",
@@ -349,9 +352,15 @@ class ResearchTasks:
         entry = self.data["type_overrides"].get(key, {})
         return entry.get("purpose", TYPE_PURPOSES.get(entry.get("preset", key), ""))
 
-    def skills(self, key):
+    def recommended_bindings(self, key, *extra_types):
         preset = self.data["type_overrides"].get(key, {}).get("preset", key)
-        return list(TYPE_SKILLS.get(preset, ()))
+        modules = list(dict.fromkeys(
+            path for task in (preset, *extra_types) for path in PAPER_WORKFLOW_MODULES.get(task, ())
+        ))
+        return [{"name": "paper-workflow", "required": False, "modules": modules}] if modules else []
+
+    def skills(self, key):
+        return [item["name"] for item in self.recommended_bindings(key)]
 
     def group_id(self, key):
         entry = self.data["type_overrides"].get(key, {})
@@ -364,7 +373,7 @@ class ResearchTasks:
         with self.lock:
             return [{"id": key, "name": name, "category": category, "permission_mode": permission,
                      "purpose": self.purpose(key), "builtin": key in TYPES, "group_id": self.group_id(key),
-                     "recommended_skills": self.skills(key)}
+                     "recommended_skills": self.skills(key), "recommended_skill_bindings": self.recommended_bindings(key)}
                     for key, (name, category, permission) in self.types().items()]
 
     def _edit_type(self, data, entry):
