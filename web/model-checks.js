@@ -5,13 +5,24 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
   api, openModal, modalForm, navigate }) {
   const endpoint = "/api/model-checks";
   const target = $("#mc-target"), model = $("#mc-model"), effort = $("#mc-effort");
+  const platform = $("#mc-platform"), fetchButton = $("#mc-fetch"), fetchStatus = $("#mc-fetch-status");
   const mode = $("#mc-mode"), anchor = $("#mc-anchor"), compare = $("#mc-compare"), repeat = $("#mc-repeat");
   const protocolNames = { responses: "Responses", chat: "Chat Completions", gemini: "Gemini", anthropic: "Messages" };
   const modes = { fingerprint: "模型指纹", capability: "推理能力", both: "指纹与能力" };
-  const clients = { codex: "Codex", antigravity: "Antigravity", claude: "Claude", dsh: "DeepSeek Harness" };
-  const routeName = t => [t.kind === "node" ? "节点池" : "服务商", clients[t.client], t.name].filter(Boolean).join(" · ");
+  const clients = { codex: "Codex", antigravity: "Antigravity", claude: "Claude CLI", dsh: "DeepSeek Harness" };
+  const platforms = { codex_cli: "Codex Exec CLI", codex_terminal: "Codex CLI（可见终端）", gemini_cli: "Gemini CLI", api: "API 直连" };
+  const cliWarning = "请确认服务商允许检测，使用 CLI 仍可能触发风控。";
+  const terminalHint = "每题会打开独立终端。若提示访问临时目录，选 Open restricted。若提示更换模型，选 Use existing model。每题限时 2 分钟。";
+  const limit = "每次最多请求 4,096 个输出 Token。";
+  const routeName = t => [clients[t.client], t.name].filter(Boolean).join(" · ");
+  const platformName = r => platforms[r.platform || "api"];
   let targets = [], records = [], timer, generation = 0;
+  let catalog = [], fetching = false, fetchVersion = 0;
   const current = () => targets.find(t => t.id === target.value);
+  const selectedPlatform = () => current()?.platforms.find(p => p.id === platform.value);
+  const matches = r => (r.platform || "api") === platform.value && r.protocol === selectedPlatform()?.protocol
+    && r.model === model.value && r.effort === effort.value;
+  const showSelected = () => report(records.find(r => r.identity === current()?.identity && matches(r)));
   const note = message => el("p", "mc-note", message);
   const title = text => el("h3", "", text);
   const row = (...nodes) => append(el("div", "mc-row"), nodes);
@@ -44,48 +55,112 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     const seq = generation;
     try {
       const data = await api(endpoint + "/routes", undefined, 10000);
-      if (seq === generation && Array.isArray(data.rows)) routes(data);
+      if (seq !== generation) return;
+      if (Array.isArray(data.rows)) routes(data);
+      if (data.targets && !$("#mc-fields").disabled) updateProviders(data.targets);
     } catch {
       if (seq === generation) replace("#mc-route-summary", "近期路由核对 · 刷新失败，保留上次记录");
     }
   }
 
   function updatePlan() {
-    const t = current();
+    const t = current(), p = selectedPlatform();
     const capability = mode.value !== "fingerprint";
     const canCompare = capability && ["medium", "high", "xhigh", "max"].includes(effort.value)
-      && t?.efforts.includes("low");
+      && p?.efforts.includes("low");
     $("#mc-cap-options").hidden = !capability;
     compare.disabled = !canCompare;
     if (!canCompare) compare.checked = false;
     $("#mc-compare-hint").textContent = canCompare ? "随机排列同题的两档请求，比较正确数与推理用量。" : "选择 medium 或更高强度可加测 low 档。";
     const count = ((mode.value !== "capability" ? 3 : 0) + (capability ? (compare.checked ? 12 : 6) : 0)) * (repeat.checked ? 3 : 1);
-    $("#mc-start").disabled = !t || !!t.disabled || !model.value;
-    $("#mc-plan").textContent = !targets.length ? "暂无 API 线路" : !t ? "请选择有效线路" :
-      t.disabled || ("最多 " + count + " 次请求 · 消耗站点额度");
-    $("#mc-limit").textContent = !targets.length ? "请先添加 API 服务商或独立公益站节点。" :
-      "每次输出上限 4,096 Token。强度支持以接口为准，检测不会更改当前配置。";
+    fetchButton.disabled = !t || !!t.disabled || fetching;
+    fetchButton.textContent = fetching ? "获取中…" : "获取模型";
+    $("#mc-start").disabled = !p || !!t?.disabled || !model.value || fetching;
+    $("#mc-plan").textContent = !targets.length ? "暂无客户端服务商" : !t ? "请选择服务商" :
+      t.disabled || (!p ? "请选择测试平台" : "最多 " + count + " 次请求 · 消耗服务商额度");
+    $("#mc-limit").textContent = !targets.length ? "请先在客户端页面添加服务商并配置 API 密钥。" :
+      !p ? "" : limit + (p.id === "api" ? "仅测试允许直连接口的服务商。" : cliWarning);
     return count;
   }
 
-  function updateAnchors() {
+  function updateAnchors(keep = false) {
     const t = current();
     const compatible = records.filter(r => r.state === "completed" && r.suite === 1 && r.capability?.total === 6
-      && r.protocol === t?.protocol && r.model === model.value && r.effort === effort.value);
+      && matches(r));
     const last = compatible.find(r => r.identity === t?.identity);
     options(anchor, [["", "生成新题 · 不引用历史"], ...compatible.map(r => [r.id,
-      date(r.timestamp) + " · " + r.name + " · " + score(r.capability)])], last?.id || "");
+      date(r.timestamp) + " · " + r.name + " · " + score(r.capability)])], keep ? anchor.value : last?.id || "");
     updatePlan();
   }
 
-  function updateTarget(keep) {
-    const t = current();
-    $("#mc-protocol").textContent = protocolNames[t?.protocol] || "—";
-    options(model, (t?.models || []).map(m => [m, m]), keep ? model.value : t?.model);
-    options(effort, [["", "接口默认"], ...(t?.efforts || []).map(e => [e, e])], keep ? effort.value : t?.effort);
-    updateAnchors();
-    if (!keep) report(records.find(r => r.identity === t?.identity && r.model === model.value && r.effort === effort.value));
+  function updatePlatform(level, keep = false) {
+    const p = selectedPlatform();
+    $("#mc-protocol").textContent = protocolNames[p?.protocol] || "—";
+    $("#mc-platform-hint").textContent = !p ? "" : p.id === "api" ? "直接请求服务商接口，不启动客户端。" :
+      (p.id === "codex_terminal" ? terminalHint : "优先沿用节点池设置。") +
+      "Agent Switch 过滤本机 CLI 的上下文后转发，失败后不会切换到 API 直连。「获取模型」会单独直查服务商目录。";
+    options(effort, [["", "平台默认"], ...(p?.efforts || []).map(e => [e, e])], level);
+    updateAnchors(keep);
   }
+
+  function updateModels(selected) {
+    const t = current();
+    const saved = catalog.length && t?.configured_models || t?.models || [];
+    const ids = new Set([...saved, ...catalog]);
+    options(model, [...ids].map(m => [m, m]), selected);
+  }
+
+  function updateTarget(keep, active, previous) {
+    const t = current();
+    if (!keep) {
+      ++fetchVersion;
+      fetching = false;
+      catalog = [];
+      fetchStatus.textContent = "";
+    }
+    const running = active && active.target === t?.id ? active : null;
+    const choices = Object.keys(platforms).filter(id => t?.platforms.some(p => p.id === id));
+    const followDefault = keep && previous.platform === platform.value && t.platform !== "api";
+    const selected = running?.platform || (keep && !followDefault ? platform.value : t?.platform);
+    options(platform, choices.map(id => [id, platforms[id] + (id === t.platform ? " · 默认" : "")]),
+      selected);
+    if (keep && platform.value !== selected) platform.selectedIndex = -1;
+    updateModels(running?.model || (keep ? model.value : t?.model));
+    updatePlatform(running?.effort ?? (keep ? effort.value : t?.effort), keep);
+    showSelected();
+  }
+
+  fetchButton.addEventListener("click", async () => {
+    const t = current();
+    if (!t || t.disabled || fetching) return;
+    const version = ++fetchVersion;
+    fetching = true;
+    fetchStatus.textContent = "";
+    updatePlan();
+    try {
+      const data = await api(endpoint + "/models", { target: t.id, identity: t.identity }, 30000);
+      if (version !== fetchVersion) return;
+      if (!data.models?.length) {
+        fetchStatus.textContent = "服务商未返回模型，已保留原列表。";
+        return;
+      }
+      catalog = [...new Set(data.models)];
+      const previous = model.value;
+      updateModels(previous);
+      if (model.value !== previous) {
+        updateAnchors();
+        showSelected();
+      }
+      fetchStatus.textContent = "已获取 " + catalog.length + " 个模型，仅供检测，不修改服务商配置。";
+    } catch (error) {
+      if (version === fetchVersion) fetchStatus.textContent = error.message;
+    } finally {
+      if (version === fetchVersion) {
+        fetching = false;
+        updatePlan();
+      }
+    }
+  });
 
   function fingerprint(f) {
     const status = { match: "接近声明型号", different: "其他候选更接近", inconclusive: "证据不足" };
@@ -129,7 +204,7 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
       overview.replaceChildren(
         section(title("模型指纹"), note("通过三组数字序列，与本地 Dubias 参考库比对，查看最相近的型号。")),
         section(title("推理能力与降智监测"), note("用六道可核对答案的题目测试表现。选取历史记录可复用同一组题，也可加测低档，观察不同推理强度下的差异。")),
-        section(title("判断依据"), note("型号、参数和答题表现分别展示。检测仅覆盖所选 API 线路，无法验证每次客户端请求的实际后端。")));
+        section(title("判断依据"), note("型号、参数和答题表现分别展示。结果仅反映所选服务商和测试平台的本次表现，无法验证每次客户端请求的实际后端。")));
       return;
     }
     const ok = r.state === "completed";
@@ -140,7 +215,7 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
       note("返回 " + (e.model || "未报告") + " · 强度 " + (e.reported || "未报告") + " · 推理 Token " + number(e.reasoning))));
     replace("#mc-report",
       section(row(el("strong", "", r.name), note(date(r.timestamp))),
-        note([r.model, r.effort || "接口默认", protocolNames[r.protocol], modes[r.mode]].join(" · ")),
+        note([r.model, r.effort || "平台默认", platformName(r), protocolNames[r.protocol], modes[r.mode]].join(" · ")),
         r.message && notice(r.message, "warning")),
       r.fingerprint && fingerprint(r.fingerprint),
       r.capability && capability(r.capability, r.comparison),
@@ -159,7 +234,7 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
         $(".mc-results").scrollIntoView({ block: "nearest" });
       }, "mc-history-row");
       return append(view, el("span", "", date(r.timestamp)), el("strong", "", r.name),
-        el("span", "", r.model + " · " + (r.effort || "默认")),
+        el("span", "", [r.model, r.effort || "默认", platformName(r)].join(" · ")),
         el("span", "", modes[r.mode]), el("span", "", r.capability ? score(r.capability) :
           r.fingerprint?.status === "inconclusive" ? "证据不足" : r.fingerprint?.candidates[0]?.model || "—"),
         r.state !== "completed" ? tag(r.state === "failed" ? "未完成" : "已停止", "warn") :
@@ -180,13 +255,15 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     meter.max = active.planned;
     meter.value = active.done;
     meter.setAttribute("aria-label", "本轮检测进度");
-    replace("#mc-progress", title(active.name + " · " + active.model),
+    replace("#mc-progress", title([active.name, active.model, platformName(active)].join(" · ")),
       note("第 " + active.round + "/" + active.rounds + " 轮 · " + active.step +
         (active.due ? " · " + date(active.due) : " · " + active.done + "/" + active.planned)), meter, cancel);
   }
 
   function leave() {
     ++generation;
+    ++fetchVersion;
+    fetching = false;
     clearTimeout(timer);
   }
 
@@ -209,6 +286,25 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     }, active.due ? 10000 : 1500);
   }
 
+  function updateProviders(items, id, active, force = false) {
+    const providers = [...new Map(items.filter(t => t.id.startsWith("provider:")).map(t => [t.id, t])).values()];
+    const order = Object.keys(clients);
+    providers.sort((a, b) => order.indexOf(a.client) - order.indexOf(b.client));
+    if (!force && JSON.stringify(targets) === JSON.stringify(providers)) return;
+    const previous = current();
+    targets = providers;
+    const preferred = id || active?.target || previous?.id || targets.find(t => !t.disabled)?.id;
+    options(target, targets.map(t => [t.id, routeName(t) + (t.disabled ? "（不可用）" : "")]), preferred);
+    $(".mc-removed")?.remove();
+    if (preferred && target.value !== preferred) {
+      target.selectedIndex = -1;
+      $("#mc-alert").append(notice("所选服务商已移除，请重新选择。", "warning mc-removed"));
+    }
+    const keep = !id && previous && previous.id === target.value && previous.identity === current()?.identity;
+    if (!force && keep && JSON.stringify(previous) === JSON.stringify(current())) return;
+    updateTarget(keep, active, previous);
+  }
+
   async function open(id, latest = false) {
     leave();
     const seq = generation;
@@ -216,20 +312,12 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     try {
       const data = await api(endpoint);
       if (seq !== generation) return;
-      const previous = target.value;
-      targets = data.targets;
       records = data.history;
-      const preferred = id || data.active?.target || previous || targets.find(t => !t.disabled)?.id;
-      options(target, targets.map(t => [t.id, routeName(t) +
-        (t.disabled ? "（不可用）" : "")]), preferred);
-      if (preferred && target.value !== preferred) target.selectedIndex = -1;
-      replace("#mc-alert", data.warning && notice(data.warning, "warning"),
-        preferred && !current() && notice("所选线路已移除或停用，请重新选择。", "warning"));
-      updateTarget(!id && previous && previous === target.value);
+      replace("#mc-alert", data.warning && notice(data.warning, "warning"));
+      updateProviders(data.targets, id, data.active, true);
       routes(data.routes);
       history();
       if (latest) report(records[0]);
-      else if (!id) report(records.find(r => r.identity === current()?.identity && r.model === model.value && r.effort === effort.value));
       progress(data.active);
       poll(seq, data.active);
     } catch (error) {
@@ -237,17 +325,24 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     }
   }
 
-  target.addEventListener("change", () => updateTarget(false));
+  target.addEventListener("change", () => {
+    $(".mc-removed")?.remove();
+    updateTarget(false);
+  });
+  platform.addEventListener("change", () => {
+    updatePlatform(effort.value);
+    showSelected();
+  });
   for (const input of [model, effort]) input.addEventListener("change", () => {
     updateAnchors();
-    report(records.find(r => r.identity === current()?.identity && r.model === model.value && r.effort === effort.value));
+    showSelected();
   });
   for (const input of [mode, compare, repeat]) input.addEventListener("change", updatePlan);
   $("#mc-refresh").addEventListener("click", () => open());
   $("#mc-start").addEventListener("click", () => {
     const t = current();
-    if (!t || t.disabled) return;
-    const body = { target: t.id, identity: t.identity, model: model.value, effort: effort.value,
+    if (!t || t.disabled || !selectedPlatform() || fetching || !model.value) return;
+    const body = { target: t.id, identity: t.identity, platform: platform.value, model: model.value, effort: effort.value,
       mode: mode.value, compare: compare.checked, repeat: repeat.checked, requests: updatePlan(),
       anchor: mode.value === "fingerprint" ? "" : anchor.value };
     const { form, footer } = modalForm("确认并开始", async (_, modal) => {
@@ -259,11 +354,13 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
         poll(generation, res.active);
       }
     });
-    form.append(note([routeName(t), body.model, body.effort || "接口默认", modes[body.mode]].join(" · ")),
+    form.append(note([routeName(t), platformName(body), body.model, body.effort || "平台默认", modes[body.mode]].join(" · ")),
+      ...(body.platform === "codex_terminal" ? [note(terminalHint)] : []),
       note(body.compare ? "每轮用相同的六道题加测 low 档。" : "本次不加测 low 档。"),
       note(body.repeat ? "共 3 轮，每轮结束 30 分钟后复测。最小化后仍会运行，退出软件即停止。" : "仅运行一轮。"),
-      note("只向所选 API 发送测试题。每次最多请求 4,096 个输出 Token，按该线路实际计费。"), footer);
-    openModal("确认模型检测", "最多发送 " + body.requests + " 次请求，可能产生费用或消耗公益站额度。", form, { warning: true });
+      note((body.platform === "api" ? "仅测试允许直连接口的服务商。" :
+        cliWarning + "失败后不会改用 API 直连。") + limit), footer);
+    openModal("确认模型检测", "最多发送 " + body.requests + " 次请求，可能产生费用或消耗服务商额度。", form, { warning: true });
   });
   return { open, leave, refreshRoutes };
 };

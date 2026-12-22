@@ -18,7 +18,9 @@ class ModelChecksTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir=root)
         self.addCleanup(tmp.cleanup)
         self.client = Mock()
-        self.target = dict(id='node:endpoint:x', name='test', protocol='responses', disabled='',
+        self.target = dict(id='provider:x', name='test', protocol='responses', disabled='',
+                           platforms=[dict(id=p, protocol='responses', efforts=['low', 'high'])
+                                      for p in ('api', 'codex_cli')],
                            efforts=['low', 'high'], models=['test'], model='test', identity='route')
         self.client.targets.return_value = [self.target]
         self.client.identity.return_value = 'route'
@@ -26,7 +28,7 @@ class ModelChecksTests(unittest.TestCase):
         self.checks = ModelChecks(Path(tmp.name), self.client, Mock(list_events=lambda _: []))
         self.addCleanup(self.checks.close)
         self.data = dict(target=self.target['id'], identity='route', model='test', mode='capability', effort='high',
-                         requests=6)
+                         requests=6, platform='codex_cli')
 
     def finish(self):
         until = time.monotonic() + 5
@@ -46,6 +48,7 @@ class ModelChecksTests(unittest.TestCase):
 
     def test_no_calls_for_bad_parameters_no_auto_repeat_on_restart(self):
         for overrides in (dict(target='url'), dict(identity='stale'), dict(requests=3), dict(model='wrong'),
+                          dict(platform='gemini_cli'), dict(platform=None),
                           dict(mode='abc'), dict(effort='unknown'), dict(compare=True), dict(repeat='true'),
                           dict(compare=True, effort='low', requests=12), dict(anchor='missing'), dict(repeat=True)):
             with self.assertRaises(ValueError):
@@ -54,6 +57,18 @@ class ModelChecksTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '冷却'):
             self.checks.start(self.data)
         self.client.ask.assert_not_called()
+
+    def test_old_reports_only_comparable_with_direct_api(self):
+        active = self.checks.start(self.data)['active']
+        self.assertEqual(active['platform'], 'codex_cli')
+        first = self.finish()
+        self.assertEqual(first.pop('platform'), 'codex_cli')
+        self.assertEqual(self.client.ask.call_args.kwargs['platform'], 'codex_cli')
+        self.assertIs(self.client.ask.call_args.kwargs['cancel_event'], self.checks.stopping)
+        with self.assertRaisesRegex(ValueError, '条件不同'):
+            self.checks.start(dict(self.data, anchor=first['id']))
+        self.checks.start(dict(self.data, platform='api', anchor=first['id']))
+        self.assertEqual(self.finish()['comparison']['id'], first['id'])
 
     def test_both_and_low_comparison_only_store_aggregate(self):
         self.checks.start(dict(self.data, mode='both', compare=True, requests=15))

@@ -301,6 +301,7 @@ def run_gemini_cli_direct(
     quarantine_dir: Path | None = None,
     runtime_root: Path | None = None,
     cpu_only: bool = False,
+    probe_mode: bool = False,
     gemini_command: list[str] | str | None = None,
     skill_dirs: list[Path] | None = None,
     required_skills: list[str] | None = None,
@@ -395,7 +396,7 @@ def run_gemini_cli_direct(
             "-p", "",
         ]
 
-        env = build_cli_env(cpu_only=cpu_only)
+        env = build_cli_env(cpu_only=cpu_only, probe_home=tmp_root if probe_mode else None)
         env["GEMINI_API_KEY"] = api_key
         env["GOOGLE_GEMINI_BASE_URL"] = normalized_url
         env["GEMINI_CLI_HOME"] = str(gemini_home)

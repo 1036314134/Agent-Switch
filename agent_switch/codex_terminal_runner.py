@@ -109,6 +109,7 @@ def run_codex_terminal_direct(
     required_skills: list[str] | None = None,
     skill_check=None,
     on_action=None, on_step=None, on_usage=None, on_side_effect=None,
+    probe_mode: bool = False,
 ) -> dict:
     """Run an interactive CLI in a fresh Windows console, without shell or stdio redirection."""
     if os.name != "nt":
@@ -145,13 +146,13 @@ def run_codex_terminal_direct(
         )
         config = build_direct_codex_config(
             base_url, model, effort, workspace=workspace, windows_elevated_sandbox=elevated_sb,
-            read_only=permission_mode == "workspace_read",
+            read_only=permission_mode == "workspace_read", probe_mode=probe_mode,
         )
         # This one-task CLI must use its own session store and must not launch an updater.
         config = "check_for_update_on_startup = false\n" + config
         config += "\n[features]\ndaemon_auto_start = false\ndaemon_updates = false\n"
         (home / "config.toml").write_text(config, encoding="utf-8")
-        env = build_cli_env(cpu_only=cpu_only)
+        env = build_cli_env(cpu_only=cpu_only, probe_home=task_dir if probe_mode else None)
         env["CODEX_HOME"] = str(home)
         no_daemon = _supports_no_daemon(prefix, home, env)
         env[PROVIDER_KEY_ENV] = api_key
@@ -199,7 +200,7 @@ def run_codex_terminal_direct(
                     text = _redact_secret(monitor.final_text, api_key)
                     if not text.strip():
                         return {"failed": True, "usage": last_usage, "error_message": "任务已结束，未记录最终回答。"}
-                    if _native_launcher(prefix) and proc.poll() is None:
+                    if not probe_mode and _native_launcher(prefix) and proc.poll() is None:
                         finish_visible_console(proc)
                     return {"cancelled": False, "failed": False, "text": text, "usage": last_usage,
                             "thread_id": monitor.session_id, "http_status": None}

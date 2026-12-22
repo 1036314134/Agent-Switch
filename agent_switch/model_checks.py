@@ -56,6 +56,7 @@ def route_summary(events):
 def _comparable(report, request):
     return (report.get('suite') == SUITE and report.get('capability', {}).get('total') == 6
             and report.get('state') == 'completed'
+            and report.get('platform', 'api') == request['platform']
             and all(report[k] == request[k] for k in ('protocol', 'model', 'effort')))
 
 
@@ -111,12 +112,15 @@ class ModelChecks:
         if not target or target.get('disabled'):
             raise ValueError((target or {}).get('disabled') or '所选线路不可用，请刷新后重新选择。')
         mode, model, effort = data.get('mode'), data.get('model'), data.get('effort', '')
-        if mode not in MODES or not model or model not in target['models'] or effort not in ['', *target['efforts']]:
+        platform = next((p for p in target['platforms'] if p['id'] == data.get('platform')), None)
+        if not platform:
+            raise ValueError('请选择可用的检测平台。')
+        if mode not in MODES or not model or model not in target['models'] or effort not in ['', *platform['efforts']]:
             raise ValueError('请检查检测方式、模型和推理强度。')
         compare, repeat = data.get('compare', False), data.get('repeat', False)
         if (type(compare) is not bool or type(repeat) is not bool or
                 (compare and (mode == 'fingerprint' or effort not in ('medium', 'high', 'xhigh', 'max')
-                              or 'low' not in target['efforts']))):
+                              or 'low' not in platform['efforts']))):
             raise ValueError('请选择支持低档对照的推理强度。')
         identity = self.client.identity(target['id'])
         if data.get('identity') != identity:
@@ -126,7 +130,7 @@ class ModelChecks:
         if data.get('requests') != planned * rounds:
             raise ValueError('请核对检测请求次数。')
         request = dict(target=target['id'], identity=identity, name=target['name'], model=model,
-                       protocol=target['protocol'], effort=effort, mode=mode, compare=compare,
+                       protocol=platform['protocol'], platform=platform['id'], effort=effort, mode=mode, compare=compare,
                        suite=SUITE, planned=planned)
         with self.lock:
             if self.closed or self.active:
@@ -139,6 +143,7 @@ class ModelChecks:
             request['seed'] = anchor['seed'] if anchor else secrets.randbits(32)
             self.stopping.clear()
             self.active = dict(id=secrets.token_hex(12), target=target['id'], name=target['name'], model=model,
+                               platform=platform['id'], effort=effort,
                                round=1, rounds=rounds, done=0, planned=planned, step='准备检测', cancelling=False)
             worker = threading.Thread(target=self._run, args=(request, anchor), daemon=True, name='model-check')
             try:
@@ -206,7 +211,8 @@ class ModelChecks:
                     raise ValueError('已停止检测。')
                 self.active['step'] = step
             response = self.client.ask(report['target'], report['model'], effort, prompt, limit,
-                                       expected_identity=report['identity'])
+                                       expected_identity=report['identity'], platform=report['platform'],
+                                       cancel_event=self.stopping)
             report['done'] += 1
             with self.lock:
                 self.active['done'] = report['done']

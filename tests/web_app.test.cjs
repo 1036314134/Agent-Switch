@@ -2515,9 +2515,9 @@ test('changing a template task copies policy notes once and inherits unpinned mo
   assert.equal(await text.inputValue(), '新策略要求');
 });
 
-test('model checks use the selected pool node, reserve the full budget and require explicit confirmation', async t => {
-  const record = { id: 'prev', target: 'node:endpoint:x', identity: 'node-x', state: 'completed',
-    suite: 1, name: '独立公益站 A', model: 'gpt-5.5', effort: 'high', mode: 'both', protocol: 'responses',
+test('model checks use client providers and the configured CLI, reserve the full budget and require confirmation', async t => {
+  const record = { id: 'prev', target: 'provider:x', identity: 'provider-x', state: 'completed',
+    suite: 1, name: '服务商 A', model: 'gpt-5.5', effort: 'high', mode: 'both', protocol: 'responses', platform: 'codex_terminal',
     timestamp: '2026-12-21T15:00:00Z', planned: 15, done: 15, input_tokens: 2600, output_tokens: 12000,
     routes: [{model: 'gpt-5.5', effort: 'high', reported: 'medium', step: '数字指纹 1', reasoning: 48}],
     fingerprint: { status: 'inconclusive', candidates: [{model: 'gpt-5.5', score: .37}, {model: 'gpt-5.4', score: .33}],
@@ -2525,29 +2525,45 @@ test('model checks use the selected pool node, reserve the full budget and requi
     capability: { correct: 4, total: 6, low_total: 6, low_correct: 3, items: [], main_median: 653, low_median: 618,
       pairs: 6, status: 'similar', detail: '高低档推理用量相近，请结合多轮对照判断。' } };
   const config = { model: 'gpt-5.5', models: ['gpt-5.5', 'gpt-5.4'], efforts: ['low', 'high'], effort: 'high',
-    protocol: 'responses', disabled: '' };
+    protocol: 'responses', disabled: '', platform: 'codex_terminal', client: 'codex',
+    platforms: ['api', 'codex_cli', 'codex_terminal'].map(id => ({id, protocol: 'responses', efforts: ['low', 'high']})) };
   const targets = [{ ...config, name: '服务商 B', kind: 'provider', id: 'provider:b', identity: 'b' },
-    { ...config, name: '独立公益站 A', kind: 'node', id: 'node:endpoint:x', identity: 'node-x' }];
+    { ...config, name: '服务商 A', kind: 'provider', id: 'provider:x', identity: 'provider-x' }];
+  const provider = { id:'x', name:'服务商 A', client:'codex', model:'gpt-5.5', protocol:'openai',
+    base_url:'https://example.test/v1', has_key:true };
+  const legacy = {...record, id:'legacy', platform:undefined};
   const pool = [{ node_id: 'endpoint:x', name: '独立公益站 A', source_kind: 'endpoint', enabled: true,
     healthy: true, api_mode: 'codex_cli', model: 'gpt-5.5', protocol: 'openai', max_concurrency: 1 }];
   const routes = {total: 30, unknown: 4, different: 1, rows: [
     {status:'different', name:'独立公益站 A', fields:['型号'], requested:'gpt-5.5', sent:'gpt-5.5', model:'gpt-5.4'}]};
   const submitted = [];
-  const active = { id: 'one', target: targets[1].id, name: '独立公益站 A', model: 'gpt-5.5',
+  const active = { id: 'one', target: targets[1].id, name: '服务商 A', model: 'gpt-5.5', platform: 'codex_terminal',
     round: 1, rounds: 3, done: 0, planned: 15, step: '准备检测' };
   let stopped = false;
   const page = await dashboard(t, {
+    '/api/state': () => ({ providers: [provider] }),
     '/api/subagents/state': () => ({ pool, runs: [] }),
-    '/api/model-checks': () => ({ targets, history: [record], routes }),
+    '/api/model-checks': () => ({ targets: [...targets, targets[1], {id:'node:endpoint:x'}],
+      history: [legacy, record, {...record, id:'other', protocol:'chat'}], routes }),
     '/api/model-checks/start': req => { submitted.push(req.postDataJSON()); return { active }; },
     '/api/model-checks/progress': () => ({active: stopped ? null : active, latest:'prev'}),
     '/api/model-checks/cancel': req => { stopped = req.postDataJSON().id === 'one'; return {active: null}; },
   });
   await page.locator('nav [data-page=subagents]').click();
   await page.locator('#sa-pool-tab').click();
-  await page.locator('#sa-pool-list').getByRole('button', {name:'模型检测'}).click();
+  await page.locator('#sa-pool-list').getByText('独立公益站 A', {exact:true}).waitFor();
+  assert.equal(await page.locator('#sa-pool-list').getByRole('button', {name:'模型检测'}).count(), 0);
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('codex'));
+  await page.locator('#codex-providers .switch-more').click();
+  await page.locator('#codex-providers').getByRole('button', {name:'模型检测'}).click();
   await page.locator('#mc-fields:enabled').waitFor();
-  assert.equal(await page.locator('#mc-target').inputValue(), 'node:endpoint:x');
+  assert.equal(await page.locator('#mc-target').inputValue(), 'provider:x');
+  assert.deepEqual(await page.locator('#mc-target option').allTextContents(), ['Codex · 服务商 B', 'Codex · 服务商 A']);
+  assert.equal(await page.locator('#mc-platform').inputValue(), 'codex_terminal');
+  assert.deepEqual(await page.locator('#mc-platform option').allTextContents(),
+    ['Codex Exec CLI', 'Codex CLI（可见终端） · 默认', 'API 直连']);
+  assert.match(await page.locator('#mc-platform-hint').textContent(), /失败后不会切换/);
+  assert.match(await page.locator('#mc-report').textContent(), /可见终端/);
   assert.match(await page.locator('#mc-plan').textContent(), /3 次请求/);
   assert.match(await page.locator('#mc-report').textContent(), /证据不足/);
   assert.equal(await page.locator('#mc-report meter').count(), 2);
@@ -2556,15 +2572,23 @@ test('model checks use the selected pool node, reserve the full budget and requi
   assert.match(await page.locator('#mc-routes').innerText(), /型号有差异/);
   await page.locator('#mc-route-summary').click();
   await page.locator('#mc-mode').selectOption('both');
+  assert.equal(await page.locator('#mc-anchor option').count(), 2);
+  await page.locator('#mc-platform').selectOption('api');
+  assert.equal(await page.locator('#mc-anchor').inputValue(), 'legacy');
+  assert.match(await page.locator('#mc-report').textContent(), /API 直连/);
+  await page.locator('#mc-platform').selectOption('codex_cli');
+  assert.equal(await page.locator('#mc-anchor').inputValue(), '');
+  await page.locator('#mc-platform').selectOption('codex_terminal');
   await page.locator('#mc-compare').check();
   await page.locator('#mc-repeat').check();
   assert.equal(await page.locator('#mc-anchor').inputValue(), 'prev');
   assert.match(await page.locator('#mc-plan').textContent(), /45 次请求/);
   await page.locator('#mc-start').click();
   assert.equal(submitted.length, 0);
+  assert.match(await page.getByRole('dialog').innerText(), /可见终端.*Open restricted.*Use existing model.*仍可能触发风控.*不会改用 API 直连/s);
   await page.getByRole('dialog').getByText('确认并开始').click();
   await page.locator('#mc-progress button').waitFor();
-  assert.deepEqual(submitted, [{target:'node:endpoint:x', identity:'node-x', model:'gpt-5.5', effort:'high',
+  assert.deepEqual(submitted, [{target:'provider:x', identity:'provider-x', platform:'codex_terminal', model:'gpt-5.5', effort:'high',
     mode:'both', compare:true, repeat:true, requests:45, anchor:'prev'}]);
   await page.locator('#mc-progress button').click();
   await page.locator('#mc-fields:enabled').waitFor();
@@ -2574,6 +2598,71 @@ test('model checks use the selected pool node, reserve the full budget and requi
   assert.equal(await page.locator('#mc-anchor').inputValue(), '');
 });
 
+test('model checks refresh local providers, isolate pending model fetches and never change saved defaults', async t => {
+  const routes = {total:0, different:0, unknown:0, rows:[]};
+  const common = { model:'base', models:['base', 'other'], efforts:['high', 'low'], effort:'high', disabled:'' };
+  const gemini = { ...common, name:'Gemini A', id:'provider:a', identity:'a', client:'antigravity',
+    protocol:'gemini', platform:'gemini_cli', platforms:[{id:'gemini_cli', protocol:'gemini', efforts:common.efforts}] };
+  const chat = { ...common, name:'Chat B', id:'provider:b', identity:'b', client:'antigravity',
+    protocol:'responses', platform:'codex_cli', platforms:[
+      {id:'codex_cli', protocol:'responses', efforts:common.efforts}, {id:'api', protocol:'chat', efforts:['high']}] };
+  let targets = [gemini, chat];
+  const seen = [], starts = [], waiting = deferred(), requested = deferred();
+  t.after(waiting.resolve);
+  const page = await dashboard(t, {
+    '/api/model-checks': () => ({targets, routes, history:[]}),
+    '/api/model-checks/routes': () => ({...routes, targets}),
+    '/api/model-checks/models': async req => {
+      seen.push(req.postDataJSON());
+      if (seen.length === 1) { requested.resolve(); return waiting.promise; }
+      if (seen.length === 2) return {models:['new', 'base', 'new']};
+      return {error:'获取目录失败'};
+    },
+    '/api/providers/save': () => { throw new Error('unexpected provider save'); },
+    '/api/model-checks/start': req => { starts.push(req.postDataJSON()); return {active:null}; },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await page.locator('#mc-fields:enabled').waitFor();
+  assert.match(await page.locator('#mc-platform').textContent(), /Gemini CLI/);
+  assert.deepEqual(seen, []);
+  await page.locator('#mc-fetch').click();
+  await requested.promise;
+  assert.equal(await page.locator('#mc-start').isDisabled(), true);
+  await page.locator('#mc-target').selectOption(chat.id);
+  assert.equal(await page.locator('#mc-platform').inputValue(), 'codex_cli');
+  assert.equal(await page.locator('#mc-protocol').textContent(), 'Responses');
+  await page.locator('#mc-fetch').click();
+  await page.locator('#mc-model option[value=new]').waitFor({state:'attached'});
+  await page.locator('#mc-model').selectOption('new');
+  const delayed = page.waitForResponse(origin + '/api/model-checks/models');
+  waiting.resolve({models:['stale']});
+  await delayed;
+  await page.locator('#mc-mode').selectOption('capability');
+  await page.locator('#mc-compare').check();
+  await page.locator('#mc-platform').selectOption('api');
+  assert.equal(await page.locator('#mc-protocol').textContent(), 'Chat Completions');
+  assert.equal(await page.locator('#mc-compare').isChecked(), false);
+  assert.equal(await page.locator('#mc-compare').isDisabled(), true);
+  assert.deepEqual(await page.locator('#mc-model option').allTextContents(), ['base', 'other', 'new']);
+  targets = [chat, {...gemini, name:'Updated'}];
+  await page.locator('#refresh-button').click();
+  await page.locator('#mc-target option', {hasText:'Updated'}).waitFor({state:'attached'});
+  assert.equal(await page.locator('#mc-target').inputValue(), chat.id);
+  assert.equal(await page.locator('#mc-model').inputValue(), 'new');
+  assert.equal(await page.locator('#mc-platform').inputValue(), 'api');
+  assert.deepEqual(seen, [{target:gemini.id,identity:'a'}, {target:chat.id,identity:'b'}]);
+  await page.locator('#mc-fetch').click();
+  await page.locator('#mc-fetch-status', {hasText:'获取目录失败'}).waitFor();
+  assert.equal(await page.locator('#mc-model').inputValue(), 'new');
+  await page.locator('#mc-start').click();
+  await page.getByRole('dialog').getByText('确认并开始').click();
+  await page.locator('#modal').waitFor({state:'hidden'});
+  assert.deepEqual(starts, [{target:chat.id, identity:'b', platform:'api', model:'new', effort:'high',
+    mode:'capability', compare:false, repeat:false, requests:6, anchor:''}]);
+  await page.locator('#mc-target').selectOption(gemini.id);
+  assert.deepEqual(await page.locator('#mc-model option').allTextContents(), gemini.models);
+});
+
 test('model checks without configured targets cannot issue requests', async t => {
   const page = await dashboard(t, { '/api/model-checks': () => ({
     targets: [], history: [], routes: {total:0, different:0, unknown:0, rows:[]}
@@ -2581,5 +2670,27 @@ test('model checks without configured targets cannot issue requests', async t =>
   await page.locator('nav [data-page=model-checks]').click();
   await page.locator('#mc-fields:enabled').waitFor();
   assert.equal(await page.locator('#mc-start').isDisabled(), true);
-  assert.match(await page.locator('#mc-plan').textContent(), /暂无 API 线路/);
+  assert.equal(await page.locator('#mc-fetch').isDisabled(), true);
+  assert.match(await page.locator('#mc-plan').textContent(), /暂无客户端服务商/);
+});
+
+test('model checks do not silently fall back to a direct request when the CLI option disappears', async t => {
+  const routes = {total:0, different:0, unknown:0, rows:[]};
+  const cli = { id:'codex_cli', protocol:'responses', efforts:['low'] };
+  const direct = { ...cli, id:'api' };
+  const provider = { name:'服务商', client:'codex', id:'provider:x', identity:'original', model:'base',
+    models:['base'], platform:cli.id, platforms:[cli, direct], efforts:cli.efforts, protocol:cli.protocol };
+  const page = await dashboard(t, {
+    '/api/model-checks': () => ({targets:[provider], routes, history:[]}),
+    '/api/model-checks/routes': () => ({ ...routes, targets:[{...provider, platform:'api', platforms:[direct]}] }),
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await page.locator('#mc-fields:enabled').waitFor();
+  assert.equal(await page.locator('#mc-platform').inputValue(), cli.id);
+  await page.locator('#refresh-button').click();
+  await page.locator('#mc-platform option[value=codex_cli]').waitFor({state:'detached'});
+  assert.equal(await page.locator('#mc-platform').inputValue(), '');
+  assert.equal(await page.locator('#mc-start').isDisabled(), true);
+  await page.locator('#mc-platform').selectOption('api');
+  assert.equal(await page.locator('#mc-start').isEnabled(), true);
 });

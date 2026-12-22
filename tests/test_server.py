@@ -197,22 +197,34 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(outbound.call_args_list[0].args, ('https://example.test/api/user/self',))
         self.assertEqual(outbound.call_args_list[0].kwargs['headers'], {'Authorization': 'Bearer fixture-token'})
 
-    def test_model_checks_use_local_auth_and_public_node_without_a_run(self):
+    def test_model_checks_only_list_providers_and_use_temporary_model_catalog(self):
         path = '/api/model-checks'
-        for suffix in ('', '/progress', '/start', '/cancel'):
-            self.assertEqual(self.call(path + suffix, {} if suffix in ('/start', '/cancel') else None,
+        for suffix in ('', '/progress', '/routes', '/start', '/cancel', '/models'):
+            self.assertEqual(self.call(path + suffix, {} if suffix in ('/start', '/cancel', '/models') else None,
                                        authorized=False)[0], 401)
         with responses_upstream(answer='private-mock-answer') as (url, calls):
             status, _, body = self.call('/api/subagents/endpoints/save', dict(
                 name='Public', base_url=url, api_key='mock-probe-key', model='gpt-5.5', protocol='openai'))
             self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(self.call(path)[2])['targets'], [])
+            status, _, body = self.call('/api/providers/save', dict(
+                client='codex', name='Saved', base_url=url, api_key='test-key-0', model='gpt-5.5'))
+            self.assertEqual(status, 200, body)
             status, _, body = self.call(path)
             self.assertEqual(status, 200, body)
-            target = json.loads(body)['targets'][0]
-            self.assertTrue(target['id'].startswith('node:endpoint:'))
-            self.assertNotIn(b'mock-probe-key', body)
+            target, = json.loads(body)['targets']
+            self.assertTrue(target['id'].startswith('provider:'))
+            self.assertEqual(target['platform'], 'codex_cli')
+            self.assertEqual(target['models'], ['gpt-5.5'])
+            self.assertNotIn(b'test-key-0', body)
             self.assertFalse(calls)
-            data = dict(target=target['id'], identity=target['identity'], model=target['model'],
+            query = dict(target=target['id'], identity=target['identity'])
+            self.assertEqual(self.call(path + '/models', dict(query, identity='stale'))[0], 400)
+            self.assertEqual(json.loads(self.call(path + '/models', query)[2])['models'], ['extra', 'same-model'])
+            refreshed, = json.loads(self.call(path + '/routes')[2])['targets']
+            self.assertIn('extra', refreshed['models'])
+            self.assertNotIn('extra', self.app.store.read()['providers'][0].get('extra_models', []))
+            data = dict(query, model='extra', platform='api',
                         mode='both', effort='high', requests=9)
             status, _, body = self.call(path + '/start', data)
             self.assertEqual(status, 200, body)
@@ -221,12 +233,13 @@ class ServerTests(unittest.TestCase):
                 time.sleep(.03)
             body = self.call(path)[2]
             self.assertNotIn(b'private-mock-answer', body)
-            self.assertNotIn(b'mock-probe-key', body)
+            self.assertNotIn(b'test-key-0', body)
             report = json.loads(body)['history'][0]
             self.assertEqual(report['state'], 'completed', report)
             self.assertEqual(report['capability']['total'], 6)
             self.assertEqual(report['fingerprint']['status'], 'inconclusive')
-            self.assertEqual(calls, [('/v1/responses', 'Bearer mock-probe-key', 'gpt-5.5')] * 9)
+            self.assertEqual(report['platform'], 'api')
+            self.assertEqual(calls, [('/v1/responses', 'Bearer test-key-0', 'extra')] * 9)
             self.assertFalse(self.app.subagents.list_runs()['runs'])
 
     def test_aggregation_model_picker_dispatch_and_restore(self):

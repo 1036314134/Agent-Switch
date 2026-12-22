@@ -4,9 +4,10 @@ from __future__ import annotations
 from io import BytesIO
 import json
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import urllib.error
 
 from agent_switch.model_probe import ProbeClient
@@ -38,6 +39,8 @@ class ModelProbeTests(unittest.TestCase):
         return response
 
     def ask(self, target="provider:a", model="model-a", effort="", **kwargs):
+        kwargs.setdefault("platform", "api")
+        kwargs.setdefault("expected_identity", self.client.identity(target))
         return self.client.ask(target, model, effort, "sample", 1024, **kwargs)
 
     def endpoint(self, **kwargs):
@@ -83,14 +86,75 @@ class ModelProbeTests(unittest.TestCase):
                          ("alias", "high", 1024))
         self.assertFalse(body["store"])
 
-    def test_replacing_public_node_key_stops_pending_retests(self):
-        nid = self.endpoint()
-        target = "node:" + nid
+    def test_replacing_provider_key_stops_pending_retests_and_invalidates_catalog(self):
+        target = "provider:a"
         identity = self.client.identity(target)
+        self.client.cache_models(target, identity, ["alias", "new-model"])
+        self.assertEqual(self.client.targets()[0]["models"], ["model-a", "alias", "new-model"])
         time.sleep(.015)
-        self.store.put_secret("subagent_endpoint:" + nid.split(":")[1], {"api_key": "new-key"})
+        self.store.put_secret(target, {"api_key": "new-key"})
         with self.assertRaisesRegex(ValueError, "已变更"):
             self.ask(target, expected_identity=identity)
+        with self.assertRaisesRegex(ValueError, "已变更"):
+            self.client.cache_models(target, identity, ["new-model"])
+        self.assertNotIn("new-model", self.client.targets()[0]["models"])
+        self.pool.opener.open.assert_not_called()
+
+    def test_only_client_providers_and_dynamic_platform_defaults(self):
+        nid = self.endpoint()
+        self.pool.update_pool_node({"node_id": "provider:a", "enabled": True, "api_mode": "codex_terminal",
+                                    "max_permission_mode": "workspace_read"})
+        target, = self.client.targets()
+        self.assertEqual((target["id"], target["platform"]), ("provider:a", "codex_terminal"))
+        self.assertEqual([p["id"] for p in target["platforms"]], ["codex_cli", "codex_terminal", "api"])
+        for rejected in ("node:provider:a", "node:" + nid):
+            with self.assertRaises(ValueError):
+                self.ask(target=rejected)
+        for client, protocol, expected in [
+                ("antigravity", "gemini", "gemini_cli"), ("claude", "anthropic", "api"),
+                ("dsh", "openai", "api"), ("dsh", "responses", "codex_cli")]:
+            self.store.update(lambda s: s["providers"][0].update(client=client, protocol=protocol))
+            self.assertEqual(self.client.targets()[0]["platform"], expected)
+        with self.assertRaisesRegex(ValueError, "平台"):
+            self.ask(platform="gemini_cli")
+        self.pool.opener.open.assert_not_called()
+
+    @patch("agent_switch.model_probe.run_cli_probe")
+    def test_cli_sends_single_validated_request_and_never_falls_back(self, runner):
+        self.store.update(lambda s: s["providers"][0].update(client="antigravity"))
+        self.reply({"output_text": "answer", "model": "model-a"})
+        payload = {"input": [{"content": "sample"}], "model": "model-a", "stream": True}
+        def local_cli(**kwargs):
+            self.assertEqual(kwargs["platform"], "codex_cli")
+            return kwargs["send"](payload, {"originator": "codex_exec", "Authorization": "local"})
+        runner.side_effect = local_cli
+        self.assertEqual(self.ask(platform="codex_cli")["text"], "answer")
+        req = self.pool.opener.open.call_args.args[0]
+        self.assertEqual(req.full_url, "https://private.invalid/v1/responses")
+        self.assertEqual(json.loads(req.data), payload)
+        self.assertEqual(req.headers["Authorization"], "Bearer test-secret-a")
+        self.assertEqual(req.headers["Originator"], "codex_exec")
+        runner.side_effect = ValueError("CLI 启动失败")
+        with self.assertRaisesRegex(ValueError, "CLI"):
+            self.ask(platform="codex_terminal")
+        self.pool.opener.open.assert_called_once()
+        self.assertEqual(self.pool._active_slots["provider:a"], 0)
+
+    @patch("agent_switch.model_probe.run_cli_probe")
+    def test_cli_startup_revalidates_identity_and_cancellation(self, runner):
+        stop = threading.Event()
+        def cancel(**kwargs):
+            stop.set()
+            return kwargs["send"]({}, {})
+        runner.side_effect = cancel
+        with self.assertRaisesRegex(ValueError, "已停止"):
+            self.ask(platform="codex_cli", cancel_event=stop)
+        def change(**kwargs):
+            self.store.update(lambda s: s["providers"][0].update(base_url="https://new.invalid"))
+            return kwargs["send"]({}, {})
+        runner.side_effect = change
+        with self.assertRaisesRegex(ValueError, "已变更"):
+            self.ask(platform="codex_cli")
         self.pool.opener.open.assert_not_called()
 
     def test_chat_and_anthropic_credentials_and_metadata(self):
@@ -112,24 +176,25 @@ class ModelProbeTests(unittest.TestCase):
             self.assertEqual("X-api-key" in req.headers, auth == "api_key")
             self.assertEqual("Authorization" in req.headers, auth == "auth_token")
 
-    def test_gemini_public_endpoint(self):
-        nid = self.endpoint(protocol="gemini")
+    def test_gemini_provider(self):
+        self.store.update(lambda s: s["providers"][0].update(client="antigravity", protocol="gemini"))
         self.reply({"modelVersion": "gemini-version",
                     "candidates": [{"content": {"parts": [{"thought": True, "text": "hidden"}, {"text": "ok"}]}}],
                     "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 2}})
-        result = self.ask("node:" + nid, effort="high")
+        result = self.ask(effort="high")
         self.assertEqual(result, dict(text="ok", model="gemini-version", effort="",
                                      input_tokens=9, output_tokens=2, reasoning_tokens=None))
         req = self.pool.opener.open.call_args.args[0]
-        self.assertEqual(req.full_url, "https://public.invalid/v1beta/models/model-a:generateContent")
-        self.assertEqual(req.headers["X-goog-api-key"], "test-secret-b")
+        self.assertEqual(req.full_url, "https://private.invalid/v1beta/models/model-a:generateContent")
+        self.assertEqual(req.headers["X-goog-api-key"], "test-secret-a")
         self.assertEqual(json.loads(req.data)["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
-        self.assertEqual(self.pool._active_slots[nid], 0)
+        self.assertEqual(self.pool._active_slots["provider:a"], 0)
         self.assertFalse(self.pool.list_runs()["runs"])
 
-    def test_pool_guards_on_public_endpoint(self):
-        nid = self.endpoint(reserve_quota_usd=3)
-        target = "node:" + nid
+    def test_pool_guards_on_provider(self):
+        nid = target = "provider:a"
+        self.pool.update_pool_node({"node_id": nid, "enabled": True, "max_permission_mode": "workspace_read",
+                                    "reserve_quota_usd": 3})
         self.pool._active_slots[nid] = 1
         with self.assertRaisesRegex(ValueError, "繁忙"):
             self.ask(target)
@@ -139,14 +204,11 @@ class ModelProbeTests(unittest.TestCase):
             self.ask(target)
         self.pool._cooldowns.clear()
         self.store.update(lambda s: s["settings"].update(
-            subagent_domain_policies={"public.invalid": {"blocked_keywords": ["sample"]}}))
+            subagent_domain_policies={"private.invalid": {"blocked_keywords": ["sample"]}}))
         with self.assertRaisesRegex(ValueError, "域名策略"):
             self.ask(target)
-        self.store.update(lambda s: s["sites"].append({"name": "Public", "last_balance": {"amount": 1}}))
+        self.store.update(lambda s: s["sites"].append({"name": "A", "last_balance": {"amount": 1}}))
         with self.assertRaisesRegex(ValueError, "保底"):
-            self.ask(target)
-        self.pool.update_pool_node({"node_id": nid, "enabled": False})
-        with self.assertRaisesRegex(ValueError, "未启用"):
             self.ask(target)
         self.pool.opener.open.assert_not_called()
 
@@ -160,7 +222,7 @@ class ModelProbeTests(unittest.TestCase):
         self.pool.opener.open.side_effect = urllib.error.HTTPError(
             self.provider["base_url"], 429, "test-secret-a", {}, BytesIO(b"test-secret-a"))
         with self.assertRaisesRegex(ValueError, "HTTP 429") as err:
-            self.ask("node:" + pid)
+            self.ask(pid)
         self.assertNotIn("secret", str(err.exception))
         self.assertEqual(self.pool._active_slots[pid], 0)
         with self.assertRaisesRegex(ValueError, "冷却"):

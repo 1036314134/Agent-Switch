@@ -430,9 +430,15 @@ class Application:
                       else self.delete_provider(data.get('id'), data.get('client')))
             self.subagents.provider_changed()
             return result
-        if path == '/api/providers/models':
+        if path in ('/api/providers/models', '/api/model-checks/models'):
+            checking = path == '/api/model-checks/models'
             with self.store.lock:
-                row = find_provider(self.store.read(), data.get('id'), data.get('client'))
+                if checking:
+                    target, identity = data.get('target'), data.get('identity')
+                    route = self.model_checks.client.checked_target(target, identity)
+                    row = find_provider(self.store.read(), target.removeprefix('provider:'), route['target']['client'])
+                else:
+                    row = find_provider(self.store.read(), data.get('id'), data.get('client'))
                 secret = self.store.get_secret('provider:' + row['id']) or {}
                 if not secret.get('api_key'):
                     raise ValueError('请先保存服务商及其密钥。')
@@ -464,8 +470,10 @@ class Application:
                         model = model.removeprefix('models/')
                         if not re.fullmatch(r'[A-Za-z0-9_.-]+', model):
                             continue
-                    if MODEL_ID.fullmatch(model):
+                    if MODEL_ID.fullmatch(model) and (not checking or secret['api_key'] not in model):
                         models.add(model)
+                        if checking and len(models) > 4096:
+                            raise ValueError('服务商返回的模型目录过大，请使用已保存的模型。')
                 token = reply.get('nextPageToken') if gemini else None
                 if not token:
                     break
@@ -473,7 +481,10 @@ class Application:
                     raise ValueError('模型目录分页异常；可手动填写模型 ID。')
                 tokens.add(token)
                 url = endpoint + '?' + urlencode({'pageToken': token})
-            return {'models': sorted(models)}
+            result = sorted(models)
+            if checking and result:
+                self.model_checks.client.cache_models(target, identity, result)
+            return {'models': result}
         if path in ('/api/codex/save', '/api/codex-cli/save'):
             mgr, _ = self._codex_target(data, force_cli=path.startswith('/api/codex-cli/'))
             return mgr.save_account(data.get('name', ''))
@@ -866,7 +877,7 @@ def handler_class(app):
                     elif path == '/api/model-checks/progress':
                         self.json(200, app.model_checks.progress())
                     elif path == '/api/model-checks/routes':
-                        self.json(200, app.model_checks.routes())
+                        self.json(200, dict(app.model_checks.routes(), targets=app.model_checks.client.targets()))
                     elif path == '/api/network-monitor':
                         self.json(200, app.network_status())
                     elif path == '/api/usage/events':

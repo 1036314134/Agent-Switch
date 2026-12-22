@@ -42,7 +42,7 @@
   // These POST endpoints do not change the state returned by /api/state.
   const readOnlyPosts = new Set([
     "/api/network-monitor/probe",
-    "/api/providers/models", "/api/antigravity/last-request",
+    "/api/providers/models", "/api/model-checks/models", "/api/antigravity/last-request",
     "/api/codex/plan", "/api/codex-cli/plan",
   ]);
   let currentPage = "overview";
@@ -3348,12 +3348,6 @@
             renderSubagents();
             toast(res.message);
           }, "重置中"), "button"));
-        }
-        if (!isApp) {
-          const check = button("模型检测", () => navigate("model-checks", "node:" + node.node_id));
-          check.disabled = !node.enabled;
-          if (check.disabled) check.title = "请先允许调用该节点";
-          actions.append(check);
         }
         if (node.source_kind === "endpoint") {
           actions.append(button("编辑", () => subagentEndpointDialog(node), "button"));

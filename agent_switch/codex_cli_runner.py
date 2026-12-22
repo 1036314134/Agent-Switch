@@ -298,11 +298,24 @@ def find_codex_command(explicit: list[str] | str | None = None) -> list[str]:
     raise ValueError("未找到本机 Codex CLI（codex）。请先安装官方 Codex CLI 并加入 PATH。")
 
 
-def build_cli_env(*, cpu_only: bool = False) -> dict[str, str]:
+def build_cli_env(*, cpu_only: bool = False, probe_home: Path | None = None) -> dict[str, str]:
     """Build sanitized child environment with Windows system proxy fallback and loopback bypass."""
     env = {k: v for k, v in os.environ.items() if k.upper() in _CLI_ENV}
     if cpu_only:
         env.update(CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1", ROCR_VISIBLE_DEVICES="-1")
+    if probe_home is not None:
+        # Only the parent contacts the provider. Keep CLI state, credentials and proxy settings isolated.
+        root = probe_home.resolve()
+        for name in list(env):
+            if name.upper().endswith("_PROXY") or name.upper() in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+                env.pop(name)
+        for name in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR"):
+            env[name] = str(root)
+        if os.name == "nt":
+            env.update(HOMEDRIVE=root.drive, HOMEPATH=str(root)[len(root.drive):])
+        env.update(HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+                   ALL_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost,::1")
+        return env
     upper_keys = {k.upper() for k in env}
     if not (upper_keys & {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}):
         try:
@@ -424,6 +437,7 @@ def build_direct_codex_config(
     workspace: Path | None = None,
     windows_elevated_sandbox: bool = False,
     read_only: bool = False,
+    probe_mode: bool = False,
 ) -> str:
     """Build a minimal direct-connection config.toml with no model_catalog_json."""
     norm_effort = normalize_codex_cli_effort(effort)
@@ -449,8 +463,8 @@ def build_direct_codex_config(
     custom["base_url"] = base_url
     custom["wire_api"] = "responses"
     custom["env_key"] = PROVIDER_KEY_ENV
-    custom["request_max_retries"] = CODEX_NATIVE_MAX_RETRIES
-    custom["stream_max_retries"] = CODEX_NATIVE_MAX_RETRIES
+    custom["request_max_retries"] = 0 if probe_mode else CODEX_NATIVE_MAX_RETRIES
+    custom["stream_max_retries"] = 0 if probe_mode else CODEX_NATIVE_MAX_RETRIES
     custom["supports_websockets"] = False
     custom["requires_openai_auth"] = False
     providers["custom"] = custom
@@ -672,6 +686,7 @@ def run_codex_cli_direct(
     quarantine_dir: Path | None = None,
     runtime_root: Path | None = None,
     cpu_only: bool = False,
+    probe_mode: bool = False,
     codex_command: list[str] | str | None = None,
     host_codex_home: Path | None = None,
     use_app_login: bool = False,
@@ -754,7 +769,7 @@ def run_codex_cli_direct(
             )
             config_text = build_direct_codex_config(
                 base_url, model, norm_effort, workspace=work_cwd, windows_elevated_sandbox=elevated_sb,
-                read_only=permission_mode == "workspace_read",
+                read_only=permission_mode == "workspace_read", probe_mode=probe_mode,
             )
             config_path.write_text(config_text, encoding="utf-8")
         last_msg_path = tmp_root / "last_message.md"
@@ -793,7 +808,7 @@ def run_codex_cli_direct(
             cmd.extend(["-s", "workspace-write"])
         cmd.append("-")
 
-        env = build_cli_env(cpu_only=cpu_only)
+        env = build_cli_env(cpu_only=cpu_only, probe_home=tmp_root if probe_mode else None)
         if not use_app_login:
             env[PROVIDER_KEY_ENV] = api_key
         env["CODEX_HOME"] = str(host_codex_home if use_app_login else codex_home)

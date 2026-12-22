@@ -244,7 +244,7 @@
         <section id="page-model-checks" class="page" aria-labelledby="title-model-checks" hidden>
           <header class="page-heading">
             <h1 id="title-model-checks">模型检测</h1>
-            <button id="mc-refresh" class="button compact">刷新线路与记录</button>
+            <button id="mc-refresh" class="button compact">刷新服务商与记录</button>
           </header>
           <div id="mc-alert" role="alert"></div>
           <details class="panel mc-passive">
@@ -255,8 +255,14 @@
             <section class="panel mc-config">
               <div class="panel-heading"><h2>主动检测</h2><span id="mc-protocol" class="tag neutral"></span></div>
               <fieldset id="mc-fields" disabled>
-                <label>服务商或节点<select id="mc-target"></select></label>
-                <label>检测模型<select id="mc-model"></select></label>
+                <label>客户端服务商<select id="mc-target"></select></label>
+                <label>测试平台<select id="mc-platform" aria-describedby="mc-platform-hint"></select></label>
+                <p id="mc-platform-hint" class="mc-note"></p>
+                <div class="mc-model-row">
+                  <label>检测模型<select id="mc-model"></select></label>
+                  <button id="mc-fetch" type="button" class="button compact" title="直接查询服务商的模型目录，不修改已保存的模型">获取模型</button>
+                </div>
+                <p id="mc-fetch-status" class="mc-note" role="status"></p>
                 <div class="mc-pair">
                   <label>检测内容<select id="mc-mode">
                     <option value="fingerprint">模型指纹</option>
