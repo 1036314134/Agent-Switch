@@ -38,6 +38,146 @@ class ModelChecksTests(unittest.TestCase):
         self.assertIsNone(self.checks.progress()['active'])
         return self.checks.snapshot()['history'][0]
 
+    def batch_data(self, *models, mode='availability', count=1):
+        items = [dict(target=self.target['id'], identity=self.target['identity'], platform='codex_cli',
+                      model=model, effort='high') for model in models]
+        self.target['models'] = list(models)
+        return dict(mode=mode, items=items, requests=count * len(items))
+
+    def test_batch_validates_every_row_before_starting_any_request(self):
+        data = self.batch_data('test', 'other')
+        first, second = data['items']
+        bad_rows = [None, [], {}, dict(second, target=[]), dict(second, model=['bad']),
+                    dict(second, model='unknown'), dict(second, effort='off'), dict(second, identity='old'),
+                    dict(second, platform='gemini_cli'), dict(second, target='node:endpoint:unknown'),
+                    dict(second, url='https://invalid'), dict(second, compare=True), dict(second, mode='both'),
+                    dict(first, platform='api', effort='low')]
+        for bad in bad_rows:
+            with self.subTest(row=bad), self.assertRaisesRegex(ValueError, '第 2 项'):
+                self.checks.start_batch(dict(data, items=[first, bad]))
+        for override in [dict(items=[]), dict(items='abc'), dict(mode=[]), dict(mode='anything'),
+                         dict(items=[first], requests=True), dict(requests=2.0), dict(requests=3),
+                         dict(repeat=True), dict(compare=True), dict(anchor='other')]:
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.checks.start_batch(dict(data, **override))
+        self.target['disabled'] = '本地策略限制'
+        with self.assertRaisesRegex(ValueError, '本地策略限制'):
+            self.checks.start_batch(data)
+        self.assertEqual(self.checks.progress(), dict(active=None, latest=None, batch=None))
+        self.client.ask.assert_not_called()
+
+    def test_batch_preserves_selection_order_and_shares_questions_not_scores(self):
+        data = self.batch_data('test', 'other', 'test', mode='capability', count=6)
+        third = dict(self.target, id='provider:y', identity='route-y', name='second')
+        self.client.targets.return_value.append(third)
+        data['items'][2].update(target=third['id'], identity=third['identity'], effort='low', platform='api')
+        self.client.ask.side_effect = ([dict(text='private')] * 6
+                                       + [ProbeError('限流', stage='http', http_status=429)]
+                                       + [dict(text='private')] * 6)
+        started = self.checks.start_batch(data)
+        self.finish()
+        batch = self.checks.snapshot()['batch']
+        self.assertEqual(batch, self.checks.progress()['batch'])
+        self.assertEqual(batch['id'], started['active']['id'])
+        self.assertEqual((batch['state'], batch['mode'], batch['planned']), ('completed', 'capability', 18))
+        self.assertEqual([i['state'] for i in batch['items']], ['completed', 'failed', 'completed'])
+        self.assertEqual([i['state'] for i in started['batch']['items']], ['running', 'queued', 'queued'])
+        self.assertEqual([i['report'] for i in batch['items']], self.checks.history[::-1])
+        self.assertEqual(batch['items'][1]['report']['failure'], dict(stage='http', http_status=429))
+        self.assertTrue(all(r['batch_id'] == batch['id'] and 'comparison' not in r for r in self.checks.history))
+        calls = self.client.ask.call_args_list
+        self.assertEqual([c.args[:3] for c in calls], [('provider:x', 'test', 'high')] * 6
+                         + [('provider:x', 'other', 'high')] + [('provider:y', 'test', 'low')] * 6)
+        self.assertEqual([c.args[3] for c in calls[:6]], [c.args[3] for c in calls[7:]])
+        self.assertTrue(all(c.kwargs['expected_identity'] == 'route-y' and c.kwargs['platform'] == 'api'
+                            for c in calls[-6:]))
+        self.assertNotIn('private', self.checks.path.read_text(encoding='utf-8'))
+        self.assertNotIn('private', str(batch))
+        self.client.ask.side_effect = None
+        self.checks.start(self.data)
+        self.finish()
+        self.assertEqual(self.checks.progress()['batch'], batch)
+
+    def test_batch_cancellation_keeps_finished_rows_and_skips_remaining_requests(self):
+        ready, release = threading.Event(), threading.Event()
+
+        def wait(_target, model, *args, **kwargs):
+            if model == 'second':
+                ready.set()
+                release.wait(3)
+            return dict(text='42')
+
+        data = self.batch_data('test', 'second', 'third')
+        self.client.ask.side_effect = wait
+        started = self.checks.start_batch(data)
+        try:
+            self.assertTrue(ready.wait(2))
+            progress = self.checks.progress()
+            active = progress['active']
+            self.assertTrue(active['batch'])
+            self.assertEqual((active['id'], active['index'], active['model'], active['planned']),
+                             (started['batch']['id'], 1, 'second', 1))
+            self.assertEqual([i['state'] for i in progress['batch']['items']], ['completed', 'running', 'queued'])
+            with self.assertRaisesRegex(ValueError, '当前检测'):
+                self.checks.start(self.data)
+            with self.assertRaisesRegex(ValueError, '当前检测'):
+                self.checks.start_batch(data)
+            with self.assertRaises(ValueError):
+                self.checks.cancel('other')
+            cancelling = self.checks.cancel(active['id'])
+            self.assertTrue(cancelling['active']['cancelling'])
+            self.assertEqual(cancelling['batch'], progress['batch'])
+        finally:
+            release.set()
+        self.assertEqual(self.finish()['state'], 'cancelled')
+        batch = self.checks.progress()['batch']
+        self.assertEqual(batch['state'], 'cancelled')
+        self.assertEqual([i['state'] for i in batch['items']], ['completed', 'cancelled', 'skipped'])
+        self.assertNotIn('report', batch['items'][2])
+        self.assertEqual(len(self.checks.history), 2)
+        self.assertEqual(self.client.ask.call_count, 2)
+        self.assertEqual(progress['batch']['items'][1]['state'], 'running')
+        restarted = ModelChecks(self.checks.path.parent, self.client, self.checks.telemetry)
+        self.assertEqual(restarted.history, self.checks.history)
+        self.assertIsNone(restarted.progress()['batch'])
+        self.assertIsNone(restarted.progress()['active'])
+
+    def test_batch_fingerprint_and_both_enforce_full_budget_without_continuations(self):
+        for mode, count in [('fingerprint', 3), ('both', 9)]:
+            data = self.batch_data('test', 'other', mode=mode, count=count)
+            with self.assertRaisesRegex(ValueError, '请求次数'):
+                self.checks.start_batch(dict(data, requests=count))
+            self.client.ask.reset_mock()
+            self.client.ask.return_value = dict(text='42')
+            started = self.checks.start_batch(data)
+            self.finish()
+            self.assertEqual(started['batch']['planned'], count * 2)
+            self.assertEqual(self.client.ask.call_count, count * 2)
+            for row in self.checks.progress()['batch']['items']:
+                self.assertEqual(row['report']['done'], count)
+                self.assertIn('fingerprint', row['report'])
+                self.assertEqual('capability' in row['report'], mode == 'both')
+
+    def test_batch_results_can_outlive_history_limit_and_failed_replacement(self):
+        data = self.batch_data(*(f'test-{i}' for i in range(102)))
+        self.client.ask.return_value = dict(text='42')
+        with patch('agent_switch.model_checks.atomic_write', new=lambda *_: None):
+            self.checks.start_batch(data)
+            self.finish()
+        batch = self.checks.progress()['batch']
+        self.assertEqual(len(batch['items']), 102)
+        self.assertTrue(all(i['report']['state'] == 'completed' for i in batch['items']))
+        self.assertEqual(len(self.checks.history), 100)
+        self.assertEqual(self.client.ask.call_count, 102)
+        with patch('agent_switch.model_checks.threading.Thread.start', side_effect=RuntimeError('failed')):
+            with self.assertRaises(RuntimeError):
+                self.checks.start_batch(data)
+        self.assertIsNone(self.checks.progress()['active'])
+        self.assertEqual(self.checks.progress()['batch'], batch)
+        self.checks.close()
+        with self.assertRaises(ValueError):
+            self.checks.start_batch(data)
+
     def test_route_comparison_uses_forwarded_and_keeps_missing_unknown(self):
         event = dict(source='proxy', status='success', request_model='alias', forwarded_model='xyz',
                      requested_effort='high', response_effort='high', response_model='xyz-2026-12-01')

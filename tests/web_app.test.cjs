@@ -33,7 +33,7 @@ async function dashboard(t, handlers = {}) {
     const pathname = new URL(route.request().url()).pathname;
     if (Object.hasOwn(handlers, pathname)) {
       await route.fulfill({ json: await handlers[pathname](route.request()) });
-    } else if (['/', '/app.js', '/model-checks.js', '/model-checks.css', '/style.css', '/appearance.css', '/filters.css', '/scenery.svg', '/courier.svg',
+    } else if (['/', '/app.js', '/model-checks.js', '/model-batch.js', '/model-checks.css', '/style.css', '/appearance.css', '/filters.css', '/scenery.svg', '/courier.svg',
       '/codex.png', '/antigravity.svg'].includes(pathname)) {
       await route.fulfill({ path: path.join(web, pathname === '/' ? 'index.html' : pathname.slice(1)) });
     } else {
@@ -2560,6 +2560,238 @@ test('changing a template task copies policy notes once and inherits unpinned mo
   assert.equal(await text.inputValue(), '新策略要求');
 });
 
+async function openSingleCheck(page) {
+  await page.locator('nav [data-page=model-checks]').click();
+  await page.locator('#mc-single-tab').click();
+  await page.locator('#mc-fields:enabled').waitFor();
+}
+
+function batchFixtures() {
+  const codex = {id:'codex_cli', protocol:'responses', efforts:['low','high']};
+  const gemini = {id:'gemini_cli', protocol:'gemini', efforts:['low','medium']};
+  const a = {id:'provider:a', identity:'version-a', name:'Alpha', client:'codex', model:'common',
+    models:['common','alpha-only','common'], platform:'codex_terminal', protocol:'responses', effort:'high',
+    platforms:[codex, {...codex,id:'codex_terminal'}, {...codex,id:'api'}], efforts:codex.efforts};
+  const b = {id:'provider:b', identity:'version-b', name:'Beta', client:'antigravity', model:'common',
+    models:['common','beta-only'], platform:'gemini_cli', protocol:'gemini', effort:'medium',
+    platforms:[gemini, {...gemini,id:'api'}], efforts:gemini.efforts};
+  const blocked = {...a, id:'provider:c', identity:'version-c', name:'Gamma', models:['common'], disabled:'节点冷却中'};
+  const targets = [a, b, blocked, a, {...a, id:'node:endpoint:x', name:'独立节点'}];
+  return {targets, routes:{rows:[], total:0, different:0, unknown:0}, history:[], active:null, batch:null};
+}
+
+function batchChoice(page, target, model) {
+  return page.locator('#mb-rows tr[data-target="provider:' + target + '"][data-model="' + model + '"] input[type=checkbox]');
+}
+
+test('model checks batch lists unique client models, respects compatibility, and revalidates selections after refresh', async t => {
+  const data = batchFixtures();
+  const page = await dashboard(t, {
+    '/api/model-checks': () => data,
+    '/api/model-checks/routes': () => ({...data.routes, targets:data.targets}),
+    '/api/model-checks/models': () => { throw new Error('unexpected catalog request'); },
+    '/api/model-checks/batch': () => { throw new Error('unexpected batch'); },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  const a = batchChoice(page,'a','common'), b = batchChoice(page,'b','common');
+  const blocked = batchChoice(page,'c','common');
+  await a.waitFor();
+  assert.equal(await page.locator('#mc-fields').isVisible(), false);
+  assert.equal(await page.locator('#mb-mode').inputValue(), 'availability');
+  assert.equal(await page.locator('#mb-effort').inputValue(), '');
+  assert.equal(await page.locator('#mb-rows tr[data-target]').count(), 5);
+  assert.equal(await page.locator('#mb-rows input:checked').count(), 0);
+  assert.equal(await page.locator('#mb-start').isDisabled(), true);
+  assert.equal(await blocked.isDisabled(), true);
+  const platform = page.locator('#mb-platform');
+  const initial = await platform.inputValue();
+  await platform.selectOption('codex_cli');
+  assert.ok(await a.isEnabled());
+  assert.ok(await b.isDisabled());
+  await platform.selectOption(initial);
+  await page.locator('#mb-effort').selectOption('high');
+  assert.ok(await b.isDisabled());
+  await page.locator('#mb-effort').selectOption('');
+  await page.locator('#mb-search').fill('common');
+  await page.locator('#mb-all').click();
+  assert.ok(await a.isChecked());
+  assert.ok(await b.isChecked());
+  assert.equal(await blocked.isChecked(), false);
+  await page.locator('#mb-search').fill('');
+  assert.equal(await page.locator('#mb-rows input:checked').count(), 2);
+  data.targets = [data.targets[0], {...data.targets[1], identity:'rotated-key', models:['common','new-model']}];
+  await page.locator('#mc-refresh').click();
+  await batchChoice(page,'b','new-model').waitFor();
+  assert.ok(await a.isChecked());
+  assert.equal(await b.isChecked(), false);
+  await page.locator('#mb-clear').click();
+  assert.equal(await page.locator('#mb-rows input:checked').count(), 0);
+  assert.ok(await page.locator('#mb-start').isDisabled());
+});
+
+test('model checks batch includes hidden selections in every budget, submits once after confirmation and can cancel', async t => {
+  const data = batchFixtures();
+  const starts = [], cancels = [];
+  const items = [
+    {target:'provider:a', identity:'version-a', model:'alpha-only', platform:'codex_terminal', effort:''},
+    {target:'provider:b', identity:'version-b', model:'beta-only', platform:'gemini_cli', effort:''},
+  ];
+  const rows = items.map((item, i) => ({...item, name:data.targets[i].name, protocol:data.targets[i].protocol}));
+  const page = await dashboard(t, {
+    '/api/model-checks': () => data,
+    '/api/model-checks/batch': req => {
+      starts.push(req.postDataJSON());
+      data.active = {...rows[0], id:'job', mode:'both', batch:true, index:0, planned:9, cancelling:false,
+        round:1, rounds:1, done:0, step:'准备检测'};
+      data.batch = {id:'job', mode:'both', planned:18, state:'running',
+        items:[{...rows[0], state:'running'}, {...rows[1], state:'queued'}]};
+      return {active:data.active, batch:data.batch};
+    },
+    '/api/model-checks/progress': () => {
+      if (data.active?.cancelling) {
+        data.active = null;
+        data.batch = {...data.batch, state:'cancelled', items:[{...rows[0],state:'cancelled'}, {...rows[1],state:'skipped'}]};
+      }
+      return {active:data.active, batch:data.batch, latest:null};
+    },
+    '/api/model-checks/cancel': req => {
+      cancels.push(req.postDataJSON());
+      data.active.cancelling = true;
+      return {active:data.active};
+    },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await batchChoice(page,'a','alpha-only').check();
+  await page.locator('#mb-search').fill('beta-only');
+  await page.locator('#mb-all').click();
+  const dialog = page.getByRole('dialog');
+  for (const [mode, count] of [['availability',2], ['fingerprint',6], ['capability',12], ['both',18]]) {
+    await page.locator('#mb-mode').selectOption(mode);
+    await page.locator('#mb-start').click();
+    const text = await dialog.innerText();
+    assert.match(text, new RegExp(count + '\\s*次'));
+    for (const name of ['Alpha','alpha-only','Beta','beta-only']) assert.ok(text.includes(name), name);
+    assert.doesNotMatch(text, /Gamma|独立节点/);
+    assert.equal(starts.length, 0);
+    if (mode !== 'both') await dialog.getByRole('button', {name:'取消',exact:true}).click();
+  }
+  await dialog.getByRole('button', {name:'确认并测试'}).click();
+  await page.locator('#mb-cancel').waitFor();
+  assert.deepEqual(starts, [{mode:'both', items, requests:18}]);
+  assert.ok(await page.locator('#mb-start').isDisabled());
+  await page.waitForResponse(origin + '/api/model-checks/progress');
+  const stopped = page.waitForResponse(response => response.url() === origin + '/api/model-checks/progress'
+    && data.batch.state === 'cancelled');
+  await page.locator('#mb-cancel').click();
+  await stopped;
+  await page.locator('#mb-cancel').waitFor({state:'hidden'});
+  assert.deepEqual(cancels, [{id:'job'}]);
+  assert.equal(starts.length, 1);
+  assert.equal(await page.locator('#mb-filter').inputValue(), 'batch');
+  assert.match(await page.locator('#mb-rows').innerText(), /已停止/);
+  assert.match(await page.locator('#mb-rows').innerText(), /未执行/);
+});
+
+test('model checks batch keeps the default platform and shows failed rows even if a site becomes unavailable', async t => {
+  const data = batchFixtures(), provider = data.targets[0];
+  const item = {target:provider.id, identity:provider.identity, name:provider.name, platform:provider.platform,
+    effort:'', model:'common', protocol:provider.protocol};
+  const page = await dashboard(t, {
+    '/api/model-checks': () => data,
+    '/api/model-checks/batch': () => {
+      data.active = {...item, id:'job', batch:true, planned:1, done:0, step:'准备检测'};
+      data.batch = {id:'job', mode:'availability', planned:1, state:'running', items:[{...item, state:'running'}]};
+      return {active:data.active, batch:data.batch};
+    },
+    '/api/model-checks/progress': () => {
+      const report = {...item, id:'r1', batch_id:'job', mode:'availability', timestamp:'2026-12-22T09:01:02Z',
+        state:'failed', routes:[], done:0, planned:1, failure:{stage:'http',http_status:429}};
+      data.active = null;
+      data.batch = {...data.batch, state:'completed', items:[{...item, state:'failed', report}]};
+      provider.disabled = '节点冷却中';
+      data.history = [report];
+      return {active:null, batch:data.batch, latest:report.id};
+    },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await batchChoice(page,'a','common').check();
+  await page.locator('#mb-start').click();
+  await page.getByRole('dialog').getByRole('button', {name:'确认并测试'}).click();
+  await page.locator('#mb-summary').waitFor();
+  assert.equal(await page.locator('#mb-platform').inputValue(), 'default');
+  assert.equal(await page.locator('#mb-rows tr').count(), 1);
+  assert.match(await page.locator('#mb-rows').innerText(), /HTTP 429/);
+  assert.ok(await batchChoice(page,'a','common').isDisabled());
+  assert.ok(await page.locator('#mb-start').isDisabled());
+  await page.locator('#mb-filter').selectOption('');
+  assert.ok(await batchChoice(page,'b','common').isEnabled());
+});
+
+test('model checks batch fetches one catalog only on demand and selects filtered models across pages without testing', async t => {
+  const data = batchFixtures(), reads = [];
+  const models = Array.from({length:205}, (_, i) => 'catalog-' + String(i).padStart(3, '0'));
+  const page = await dashboard(t, {
+    '/api/model-checks': () => data,
+    '/api/model-checks/models': req => {
+      reads.push(req.postDataJSON());
+      const provider = data.targets[0];
+      provider.configured_models = ['common','alpha-only'];
+      provider.models = [...provider.configured_models, ...models];
+      return {models:[...models, 'common', models[0]]};
+    },
+    '/api/providers/save': () => { throw new Error('unexpected provider change'); },
+    '/api/model-checks/batch': () => { throw new Error('unexpected batch'); },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await batchChoice(page,'a','common').waitFor();
+  assert.ok(await page.locator('#mb-fetch').isDisabled());
+  await page.locator('#mb-site').selectOption('provider:a');
+  assert.deepEqual(reads, []);
+  await page.locator('#mb-fetch').click();
+  await page.locator('#mb-pages').waitFor();
+  assert.deepEqual(reads, [{target:'provider:a',identity:'version-a'}]);
+  await page.locator('#mb-filter').selectOption('untested');
+  await page.locator('#mb-search').fill('catalog-');
+  await page.locator('#mb-all').check();
+  await page.locator('#mb-next').click();
+  assert.ok(await page.locator('#mb-rows input:checked').count() > 0);
+  assert.equal(await page.locator('#mb-rows input:not(:checked)').count(), 0);
+  await page.locator('#mb-clear').click();
+  assert.ok(await page.locator('#mb-start').isDisabled());
+  await page.locator('#mb-site').selectOption('provider:b');
+  assert.equal(await page.locator('#mb-rows tr[data-model]').count(), 0);
+  assert.equal(reads.length, 1);
+});
+
+test('model checks batch restores completed reports, filters passed and failed rows, and opens evidence without a retest', async t => {
+  const data = batchFixtures();
+  const provider = data.targets[0];
+  const item = {target:provider.id, identity:provider.identity, platform:provider.platform, effort:'',
+    name:provider.name, protocol:provider.protocol};
+  const record = {...item, id:'success', batch_id:'previous', state:'completed', model:'common', mode:'availability',
+    timestamp:'2026-12-22T09:01:02Z', done:1, planned:1, elapsed_ms:2345, routes:[{step:'路径优化',model:'common'}],
+    availability:{label:'路径优化',correct:true}};
+  const failure = {...record, id:'failure', state:'failed', model:'alpha-only', routes:[], done:0, availability:undefined,
+    failure:{stage:'http',http_status:429}, message:'上游返回 HTTP 429。请稍后再试。'};
+  data.history = [failure, record];
+  data.batch = {id:'previous', mode:'availability', state:'completed', planned:2,
+    items:[record, failure].map(report => ({...item, model:report.model, state:report.state, report}))};
+  const page = await dashboard(t, {
+    '/api/model-checks': () => data,
+    '/api/model-checks/batch': () => { throw new Error('unexpected retest'); },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await batchChoice(page,'a','common').waitFor();
+  await page.locator('#mb-filter').selectOption('passed');
+  assert.equal(await page.locator('#mb-rows tr[data-target]').count(), 1);
+  assert.match(await page.locator('#mb-rows').innerText(), /本次可用/);
+  await page.locator('#mb-filter').selectOption('failed');
+  assert.equal(await page.locator('#mb-rows tr[data-target]').count(), 1);
+  assert.match(await page.locator('#mb-rows').innerText(), /alpha-only/);
+  await page.locator('#mb-rows tr[data-model="alpha-only"] button').click();
+  await page.getByText('上游返回 HTTP 429。请稍后再试。', {exact:true}).waitFor();
+});
+
 test('model checks use client providers and the configured CLI, reserve the full budget and require confirmation', async t => {
   const record = { id: 'prev', target: 'provider:x', identity: 'provider-x', state: 'completed',
     suite: 1, name: '服务商 A', model: 'gpt-5.5', effort: 'high', mode: 'both', protocol: 'responses', platform: 'codex_terminal',
@@ -2658,8 +2890,7 @@ test('model checks run a single availability task only after consent and clear o
     '/api/model-checks': () => ({targets:[t1], history:[previous], routes:{rows:[], total:0, different:0, unknown:0}}),
     '/api/model-checks/start': req => { calls.push(req.postDataJSON()); return {active:null}; },
   });
-  await page.locator('nav [data-page=model-checks]').click();
-  await page.locator('#mc-fields:enabled').waitFor();
+  await openSingleCheck(page);
   await page.locator('#mc-mode').selectOption('both');
   await page.locator('#mc-compare').check();
   await page.locator('#mc-repeat').check();
@@ -2713,8 +2944,7 @@ test('model checks summarize only current, non-cancelled availability results an
       routes:{rows:[], total:0, different:0, unknown:0}}),
     '/api/model-checks/start': () => { throw new Error('unexpected probe'); },
   });
-  await page.locator('nav [data-page=model-checks]').click();
-  await page.locator('#mc-fields:enabled').waitFor();
+  await openSingleCheck(page);
   assert.match(await page.locator('#mc-target').textContent(), /本地受限/);
   assert.match(await page.locator('#mc-badge').innerText(), /已停止/);
   const list = page.locator('#mc-recent-list');
@@ -2781,8 +3011,7 @@ test('model checks refresh local providers, isolate pending model fetches and ne
     '/api/providers/save': () => { throw new Error('unexpected provider save'); },
     '/api/model-checks/start': req => { starts.push(req.postDataJSON()); return {active:null}; },
   });
-  await page.locator('nav [data-page=model-checks]').click();
-  await page.locator('#mc-fields:enabled').waitFor();
+  await openSingleCheck(page);
   assert.match(await page.locator('#mc-platform').textContent(), /Gemini CLI/);
   assert.deepEqual(seen, []);
   await page.locator('#mc-fetch').click();
@@ -2827,8 +3056,7 @@ test('model checks without configured targets cannot issue requests', async t =>
   const page = await dashboard(t, { '/api/model-checks': () => ({
     targets: [], history: [], routes: {total:0, different:0, unknown:0, rows:[]}
   }) });
-  await page.locator('nav [data-page=model-checks]').click();
-  await page.locator('#mc-fields:enabled').waitFor();
+  await openSingleCheck(page);
   assert.equal(await page.locator('#mc-start').isDisabled(), true);
   assert.equal(await page.locator('#mc-fetch').isDisabled(), true);
   assert.match(await page.locator('#mc-plan').textContent(), /暂无客户端服务商/);
@@ -2844,8 +3072,7 @@ test('model checks do not silently fall back to a direct request when the CLI op
     '/api/model-checks': () => ({targets:[provider], routes, history:[]}),
     '/api/model-checks/routes': () => ({ ...routes, targets:[{...provider, platform:'api', platforms:[direct]}] }),
   });
-  await page.locator('nav [data-page=model-checks]').click();
-  await page.locator('#mc-fields:enabled').waitFor();
+  await openSingleCheck(page);
   assert.equal(await page.locator('#mc-platform').inputValue(), cli.id);
   await page.locator('#refresh-button').click();
   await page.locator('#mc-platform option[value=codex_cli]').waitFor({state:'detached'});

@@ -79,6 +79,7 @@ class ModelChecks:
         self.telemetry = telemetry
         self.lock = threading.Lock()
         self.active = None
+        self.batch = None
         self.stopping = threading.Event()
         self.closed = False
         self.warning = ''
@@ -94,69 +95,136 @@ class ModelChecks:
             self.history = []
             self.warning = '无法读取检测历史，已保留原文件。本次运行的结果仅在内存中显示。'
 
+    def _batch_snapshot(self):
+        # Rows and their reports are replaced, never edited after publication.
+        return dict(self.batch, items=self.batch['items'][:]) if self.batch else None
+
     def progress(self):
         with self.lock:
-            return dict(active=dict(self.active) if self.active else None,
+            return dict(active=dict(self.active) if self.active else None, batch=self._batch_snapshot(),
                         latest=self.history[0]['id'] if self.history else None)
 
     def snapshot(self):
         targets = self.client.targets()
         routes = self.routes()
         with self.lock:
-            return dict(targets=targets, routes=routes, history=self.history[:],
+            return dict(targets=targets, routes=routes, history=self.history[:], batch=self._batch_snapshot(),
                         active=dict(self.active) if self.active else None, warning=self.warning)
 
     def routes(self):
         return route_summary(self.telemetry.list_events(200))
 
-    def start(self, data):
-        target = next((t for t in self.client.targets() if t['id'] == data.get('target')), None)
+    @staticmethod
+    def _request(target, data, mode, compare=False):
         if not target or target.get('disabled'):
             raise ValueError((target or {}).get('disabled') or '所选线路不可用，请刷新后重新选择。')
-        mode, model, effort = data.get('mode'), data.get('model'), data.get('effort', '')
+        model, effort = data.get('model'), data.get('effort', '')
         platform = next((p for p in target['platforms'] if p['id'] == data.get('platform')), None)
         if not platform:
             raise ValueError('请选择可用的检测平台。')
-        if (not isinstance(mode, str) or mode not in REQUESTS_PER_ROUND or not model
+        if (not isinstance(mode, str) or mode not in REQUESTS_PER_ROUND or not isinstance(model, str) or not model
                 or model not in target['models'] or effort not in ['', *platform['efforts']]):
             raise ValueError('请检查检测方式、模型和推理强度。')
+        if compare and (mode not in ('capability', 'both') or effort not in ('medium', 'high', 'xhigh', 'max')
+                        or 'low' not in platform['efforts']):
+            raise ValueError('请选择支持低档对照的推理强度。')
+        if data.get('identity') != target['identity']:
+            raise ValueError('线路配置已变更，请刷新检测页面。')
+        return dict(target=target['id'], identity=target['identity'], name=target['name'], model=model,
+                    protocol=platform['protocol'], platform=platform['id'], effort=effort, mode=mode, compare=compare,
+                    suite=SUITE, planned=REQUESTS_PER_ROUND[mode] + (6 if compare else 0))
+
+    def start(self, data):
+        target = next((t for t in self.client.targets() if t['id'] == data.get('target')), None)
+        mode = data.get('mode')
         compare, repeat = data.get('compare', False), data.get('repeat', False)
         if mode == 'availability' and (compare or repeat or data.get('anchor')):
             raise ValueError('可用性检查只发送一道题，不支持对照或连续复测。')
-        if (type(compare) is not bool or type(repeat) is not bool or
-                (compare and (mode == 'fingerprint' or effort not in ('medium', 'high', 'xhigh', 'max')
-                              or 'low' not in platform['efforts']))):
-            raise ValueError('请选择支持低档对照的推理强度。')
-        identity = self.client.identity(target['id'])
-        if data.get('identity') != identity:
-            raise ValueError('线路配置已变更，请刷新检测页面。')
+        if type(compare) is not bool or type(repeat) is not bool:
+            raise ValueError('请检查对照和连续复测设置。')
+        request = self._request(target, data, mode, compare)
         rounds = 3 if repeat else 1
-        planned = REQUESTS_PER_ROUND[mode] + (6 if compare else 0)
-        if type(data.get('requests')) is not int or data['requests'] != planned * rounds:
+        if type(data.get('requests')) is not int or data['requests'] != request['planned'] * rounds:
             raise ValueError('请核对检测请求次数。')
-        request = dict(target=target['id'], identity=identity, name=target['name'], model=model,
-                       protocol=platform['protocol'], platform=platform['id'], effort=effort, mode=mode, compare=compare,
-                       suite=SUITE, planned=planned)
+        return self._launch([request] * rounds, batch=False, anchor_id=data.get('anchor'))
+
+    def start_batch(self, data):
+        items, mode = data.get('items'), data.get('mode')
+        if not isinstance(items, list) or not items:
+            raise ValueError('请至少勾选一个服务商和模型组合。')
+        if set(data) - {'mode', 'items', 'requests'}:
+            raise ValueError('批量检测不支持附加参数、对照或连续复测。')
+        if not isinstance(mode, str) or mode not in REQUESTS_PER_ROUND:
+            raise ValueError('请检查检测方式。')
+        if type(data.get('requests')) is not int or data['requests'] != len(items) * REQUESTS_PER_ROUND[mode]:
+            raise ValueError('请核对批量检测请求次数。')
+        # Validate the entire selection against one snapshot before launching any work.
+        # ProbeClient.ask checks the live provider and credential revision again for every question.
+        targets = {t['id']: dict(t, models=set(t['models'])) for t in self.client.targets()}
+        requests, seen = [], set()
+        for index, item in enumerate(items, 1):
+            if (not isinstance(item, dict) or not isinstance(item.get('target'), str)
+                    or set(item) - {'target', 'identity', 'platform', 'model', 'effort'}):
+                raise ValueError(f'第 {index} 项包含无效的检测参数。')
+            try:
+                request = self._request(targets.get(item['target']), item, mode)
+            except ValueError as error:
+                raise ValueError(f'第 {index} 项无法检测。{error}') from None
+            pair = request['target'], request['model']
+            if pair in seen:
+                raise ValueError(f'第 {index} 项的服务商和模型组合重复。')
+            seen.add(pair)
+            requests.append(request)
+        return self._launch(requests, batch=True)
+
+    def _activate(self, request, index):
+        self.active.update(target=request['target'], name=request['name'], model=request['model'],
+                           platform=request['platform'], effort=request['effort'], mode=request['mode'],
+                           done=0, planned=request['planned'], due=None, step='准备检测')
+        if self.active.get('batch'):
+            self.active.update(index=index)
+            items = self.batch['items']
+            items[index] = dict(items[index], state='running')
+        else:
+            self.active.update(round=index + 1)
+
+    def _launch(self, requests, *, batch, anchor_id=None):
         with self.lock:
             if self.closed or self.active:
                 raise ValueError('请等待当前检测结束。')
             anchor = None
-            if data.get('anchor'):
-                anchor = next((r for r in self.history if r['id'] == data['anchor'] and _comparable(r, request)), None)
-                if not anchor or mode == 'fingerprint':
+            if anchor_id:
+                anchor = next((r for r in self.history if r['id'] == anchor_id and _comparable(r, requests[0])), None)
+                if not anchor or requests[0]['mode'] == 'fingerprint':
                     raise ValueError('对照记录已过期或检测条件不同，请重新选择。')
-            request['seed'] = anchor['seed'] if anchor else secrets.randbits(32)
+            job_id = secrets.token_hex(12)
+            seed = anchor['seed'] if anchor else secrets.randbits(32)
+            for request in requests:
+                request['seed'] = seed
+            previous = self.batch
             self.stopping.clear()
-            self.active = dict(id=secrets.token_hex(12), target=target['id'], name=target['name'], model=model,
-                               platform=platform['id'], effort=effort, mode=mode,
-                               round=1, rounds=rounds, done=0, planned=planned, step='准备检测', cancelling=False)
-            worker = threading.Thread(target=self._run, args=(request, anchor), daemon=True, name='model-check')
+            self.active = dict(id=job_id, round=1, rounds=1 if batch else len(requests), cancelling=False)
+            if batch:
+                self.active['batch'] = True
+                fields = ('target', 'identity', 'name', 'model', 'platform', 'effort', 'protocol')
+                items = [dict({k: r[k] for k in fields}, state='queued') for r in requests]
+                self.batch = dict(id=job_id, mode=requests[0]['mode'], state='running', items=items,
+                                  planned=sum(r['planned'] for r in requests))
+            self._activate(requests[0], 0)
             try:
-                worker.start()
+                threading.Thread(target=self._run, args=(requests, anchor, batch),
+                                 daemon=True, name='model-check').start()
             except Exception:
                 self.active = None
+                self.batch = previous
                 raise
-            return dict(active=dict(self.active))
+            return self._job_snapshot()
+
+    def _job_snapshot(self):
+        result = dict(active=dict(self.active))
+        if self.active.get('batch'):
+            result['batch'] = self._batch_snapshot()
+        return result
 
     def cancel(self, job_id):
         with self.lock:
@@ -164,32 +232,37 @@ class ModelChecks:
                 raise ValueError('该检测已结束。')
             self.stopping.set()
             self.active.update(cancelling=True)
-            return dict(active=dict(self.active))
+            return self._job_snapshot()
 
     def close(self):
         with self.lock:
             self.closed = True
             self.stopping.set()
 
-    def _run(self, request, anchor):
+    def _run(self, requests, anchor, batch):
         try:
-            for index in range(self.active['rounds']):
-                if index:
+            for index, request in enumerate(requests):
+                if index and not batch:
                     due = datetime.now(timezone.utc) + timedelta(seconds=INTERVAL)
                     with self.lock:
                         self.active.update(step='等待复测', due=due.isoformat())
                     if self.stopping.wait(INTERVAL):
                         break
-                with self.lock:
-                    self.active.update(round=index + 1, done=0, due=None, step='准备检测')
+                if index:
+                    with self.lock:
+                        if self.stopping.is_set():
+                            break
+                        self._activate(request, index)
                 report = dict(request, id=secrets.token_hex(12), timestamp=now_iso(), state='completed',
                               done=0, input_tokens=None, output_tokens=None, routes=[])
+                if batch:
+                    report['batch_id'] = self.batch['id']
                 started = time.monotonic()
                 try:
                     self._collect(report)
                     if anchor and _comparable(report, request):
                         report['comparison'] = _comparison(anchor, report)
-                    if not anchor and _comparable(report, request):
+                    if not batch and not anchor and _comparable(report, request):
                         anchor = report
                 except ProbeError as error:
                     report.update(state='failed', message=str(error), failure=error.failure)
@@ -197,20 +270,29 @@ class ModelChecks:
                     report.update(state='failed', failure={'stage': 'internal'},
                                   message='未能完成检测，请检查线路配置和本地指纹库。')
                 report['elapsed_ms'] = round((time.monotonic() - started) * 1000)
-                if self.stopping.is_set():
-                    report.pop('failure', None)
-                    report.update(state='cancelled', message='已停止，未再发送请求。')
                 with self.lock:
+                    if self.stopping.is_set():
+                        report.pop('failure', None)
+                        report.update(state='cancelled', message='已停止，未再发送请求。')
+                    if batch:
+                        items = self.batch['items']
+                        items[index] = dict(items[index], state=report['state'], report=report)
                     self.history = [report, *self.history[:HISTORY_LIMIT - 1]]
                     if not self.warning:
                         try:
                             atomic_write(self.path, json.dumps(self.history, ensure_ascii=False).encode('utf-8'))
                         except OSError:
                             self.warning = '检测记录写入失败，本次运行的结果仅在内存中显示。'
-                if report['state'] != 'completed':
+                if not batch and report['state'] != 'completed':
                     break
         finally:
             with self.lock:
+                if batch:
+                    self.batch['state'] = 'cancelled' if self.stopping.is_set() else 'completed'
+                    items = self.batch['items']
+                    for index, item in enumerate(items):
+                        if item['state'] in ('queued', 'running'):
+                            items[index] = dict(item, state='skipped')
                 self.active = None
 
     def _collect(self, report):

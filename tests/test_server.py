@@ -199,8 +199,8 @@ class ServerTests(unittest.TestCase):
 
     def test_model_checks_only_list_providers_and_use_temporary_model_catalog(self):
         path = '/api/model-checks'
-        for suffix in ('', '/progress', '/routes', '/start', '/cancel', '/models'):
-            self.assertEqual(self.call(path + suffix, {} if suffix in ('/start', '/cancel', '/models') else None,
+        for suffix in ('', '/progress', '/routes', '/start', '/batch', '/cancel', '/models'):
+            self.assertEqual(self.call(path + suffix, {} if suffix in ('/start', '/batch', '/cancel', '/models') else None,
                                        authorized=False)[0], 401)
         with responses_upstream(answer='private-mock-answer') as (url, calls):
             status, _, body = self.call('/api/subagents/endpoints/save', dict(
@@ -241,6 +241,62 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(report['platform'], 'api')
             self.assertEqual(calls, [('/v1/responses', 'Bearer test-key-0', 'extra')] * 9)
             self.assertFalse(self.app.subagents.list_runs()['runs'])
+
+    def test_model_check_batch_only_calls_selected_pairs_and_revalidates_each_provider(self):
+        path = '/api/model-checks'
+
+        def post(url, data):
+            status, _, raw = self.call(url, data)
+            self.assertEqual(status, 200, raw)
+            return json.loads(raw)
+
+        with responses_upstream(answer='private-a') as (a, first), responses_upstream(answer='private-b') as (b, second):
+            for name, url in (('first', a), ('second', b)):
+                post('/api/providers/save', dict(client='codex', name=name, base_url=url, api_key='key-' + name,
+                                                 model='shared', extra_models=['next', 'unselected']))
+            targets = {t['name']: t for t in json.loads(self.call(path)[2])['targets']}
+            items = [dict(target=targets[name]['id'], identity=targets[name]['identity'],
+                          platform='api', model=model, effort='high')
+                     for name, model in [('first', 'shared'), ('first', 'next'), ('second', 'shared')]]
+            data = dict(items=items, mode='availability', requests=3)
+            self.assertEqual(self.call(path + '/batch', dict(data, requests=2))[0], 400)
+            bad = [*items[:2], dict(items[2], identity='changed')]
+            self.assertEqual(self.call(path + '/batch', dict(data, items=bad))[0], 400)
+            self.assertFalse(first or second)
+            client = self.app.model_checks.client
+            ask = client.ask
+
+            def change_after_first(*args, **kwargs):
+                result = ask(*args, **kwargs)
+                if args[:2] == (items[0]['target'], 'shared'):
+                    def change(state):
+                        row = next(p for p in state['providers'] if p['name'] == 'first')
+                        row['base_url'] = a + '/changed'
+                    self.store.update(change)
+                return result
+
+            with patch.object(client, 'ask', side_effect=change_after_first):
+                started = post(path + '/batch', data)
+                self.assertTrue(started['active']['batch'])
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    progress = json.loads(self.call(path + '/progress')[2])
+                    if not progress['active']:
+                        break
+                    time.sleep(.03)
+            self.assertIsNone(progress['active'])
+            snapshot = json.loads(self.call(path)[2])
+            self.assertEqual(progress['batch'], snapshot['batch'])
+            self.assertEqual(snapshot['batch']['id'], started['active']['id'])
+            results = snapshot['batch']['items']
+            self.assertEqual([r['state'] for r in results], ['completed', 'failed', 'completed'])
+            self.assertEqual(results[1]['report']['failure']['stage'], 'local')
+            self.assertIn('变更', results[1]['report']['message'])
+            self.assertEqual(first, [('/v1/responses', 'Bearer key-first', 'shared')])
+            self.assertEqual(second, [('/v1/responses', 'Bearer key-second', 'shared')])
+            self.assertFalse(self.app.subagents.list_runs()['runs'])
+            self.assertNotIn('private-', str(snapshot))
+            self.assertNotIn('key-first', str(snapshot))
 
     def test_aggregation_model_picker_dispatch_and_restore(self):
         self.app.codex.proxy_origin = self.app.origin
@@ -1282,6 +1338,10 @@ class ServerTests(unittest.TestCase):
         status, headers, _ = self.call("/")
         self.assertEqual(status, 200)
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        status, headers, batch = self.call("/model-batch.js")
+        self.assertEqual(status, 200)
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertIn(b"/api/model-checks/batch", batch)
         self.assertEqual(self.call("/../agent_switch/storage.py")[0], 404)
         self.assertEqual(self.call("/state.json")[0], 404)
 

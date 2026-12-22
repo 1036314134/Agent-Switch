@@ -402,6 +402,8 @@ class Application:
     def post(self, path, data):
         if path == '/api/model-checks/start':
             return self.model_checks.start(data)
+        if path == '/api/model-checks/batch':
+            return self.model_checks.start_batch(data)
         if path == '/api/model-checks/cancel':
             return self.model_checks.cancel(data.get('id'))
         if path == '/api/network-monitor/probe':
@@ -908,7 +910,8 @@ def handler_class(app):
                         length = int(self.headers.get('Content-Length', '0'))
                     except ValueError:
                         length = -1
-                    if not 0 < length <= 1024 * 1024:
+                    limit = 8 * 1024 * 1024 if path == '/api/model-checks/batch' else 1024 * 1024
+                    if not 0 < length <= limit:
                         self.json(413, {'error': '请求体大小无效。'})
                         return
                     if self.headers.get_content_type() != 'application/json':
@@ -924,7 +927,8 @@ def handler_class(app):
                     self.json(200, app.post(path, data))
                     return
             if self.command == 'GET' and path in (
-                '/', '/index.html', '/app.js', '/model-checks.js', '/model-checks.css', '/style.css', '/appearance.css', '/filters.css',
+                '/', '/index.html', '/app.js', '/model-checks.js', '/model-batch.js', '/model-checks.css',
+                '/style.css', '/appearance.css', '/filters.css',
                 '/scenery.svg', '/courier.svg', '/codex.png', '/antigravity.svg', '/devin.svg',
                 '/browser-connect', '/browser-connect.js',
             ):

@@ -80,7 +80,7 @@ try {
         throw 'Missing embedded MCP research guide.'
     }
     foreach ($resource in @('agent_switch\fingerprint_data\dubias.json', 'agent_switch\fingerprint_data\LICENSE.txt',
-                            'web\model-checks.js', 'web\model-checks.css')) {
+                            'web\model-checks.js', 'web\model-batch.js', 'web\model-checks.css')) {
         if (-not (Test-Path -LiteralPath (Join-Path $bundle ('_internal\' + $resource)) -PathType Leaf)) {
             throw "Missing model check resource: $resource"
         }

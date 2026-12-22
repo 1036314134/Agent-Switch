@@ -232,6 +232,7 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
 
   function viewRecord(r, className) {
     return button(null, () => {
+      if (!$("#mb-pane").hidden) return report(r, true);
       report(r);
       $(".mc-results").scrollIntoView({ block: "nearest" });
     }, className);
@@ -262,8 +263,8 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
       "当前服务商配置暂无单题实测记录。获取模型目录不会验证可用性。"));
   }
 
-  function report(r) {
-    const overview = $("#mc-report");
+  function report(r, dialog = false) {
+    const overview = dialog ? el("div", "mb-detail") : $("#mc-report");
     if (!r) {
       replace("#mc-badge");
       if (single()) {
@@ -279,12 +280,14 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
       return;
     }
     const ok = r.state === "completed";
-    replace("#mc-badge", tag(...outcome(r)));
+    const badge = tag(...outcome(r));
+    if (!dialog) replace("#mc-badge", badge);
     const observed = [...new Set(r.routes.map(e => e.model).filter(Boolean))];
     const mismatches = r.routes.filter(e => e.effort && e.reported && e.effort !== e.reported).length;
     const details = r.routes.map(e => row(el("span", "", e.step),
       note("返回 " + (e.model || "未报告") + " · 强度 " + (e.reported || "未报告") + " · 推理 Token " + number(e.reasoning))));
-    replace("#mc-report",
+    overview.replaceChildren();
+    append(overview,
       section(row(el("strong", "", r.name), note([date(r.timestamp), elapsed(r)].filter(Boolean).join(" · "))),
         note([r.model, r.effort || "平台默认", platformName(r), protocolNames[r.protocol], modes[r.mode]].join(" · ")),
         ok && r.availability && row(title(r.availability.label), r.availability.correct ? tag("答对", "good") : tag("未通过", "warn")),
@@ -304,6 +307,7 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
         mismatches ? notice(mismatches + " 次返回强度与请求不同，请核对线路配置。", "warning") : null,
         note("已应答 " + r.done + "/" + r.planned + " · 已报告输入 " + number(r.input_tokens) + " / 输出 " + number(r.output_tokens) + " Token"),
         details.length && fold("逐次返回信息", ...details)));
+    if (dialog) openModal("检测报告", "", [badge, overview]);
   }
 
   function history() {
@@ -319,15 +323,34 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     }) : note("还没有检测记录。"));
   }
 
-  function progress(active) {
+  const batch = window.createModelBatch({ $, el, append, button, tag, note, date, options, api, modalForm,
+    openModal, modes, platforms, clients, routeName, outcome, elapsed, limit, terminalHint,
+    view: r => report(r, true), refresh: () => open(), started(res) {
+      if ($("#page-model-checks").hidden) return;
+      leave();
+      progress(res.active, res.batch);
+      poll(generation, res.active);
+    }
+  });
+
+  function progress(active, currentBatch) {
+    batch.progress(active, currentBatch);
     $("#mc-fields").disabled = !!active;
     if (!active) return replace("#mc-progress");
     const cancel = button(active.cancelling ? "等待当前请求结束" : "停止检测", async (_, b) => {
       b.disabled = true;
-      try { progress((await api(endpoint + "/cancel", { id: active.id })).active); }
+      try {
+        const res = await api(endpoint + "/cancel", { id: active.id });
+        progress(res.active, res.batch);
+      }
       finally { b.disabled = false; }
     }, "button compact");
     cancel.disabled = active.cancelling;
+    if (active.batch) {
+      cancel.id = "mb-cancel";
+      replace("#mc-progress", batch.progressLine(active, cancel));
+      return;
+    }
     const meter = el("progress");
     meter.max = active.planned;
     meter.value = active.done;
@@ -351,8 +374,8 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
       try {
         const res = await api(endpoint + "/progress");
         if (seq !== generation) return;
-        if (!res.active || res.latest !== (records[0]?.id || null)) return open(null, true);
-        progress(res.active);
+        if (!res.active || (!res.active.batch && res.latest !== (records[0]?.id || null))) return open(null, true);
+        progress(res.active, res.batch);
         poll(seq, res.active);
       } catch (error) {
         if (seq === generation) {
@@ -370,6 +393,7 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     if (!force && JSON.stringify(targets) === JSON.stringify(providers)) return;
     const previous = current();
     targets = providers;
+    batch.sources(targets, records);
     const preferred = id || active?.target || previous?.id || targets.find(t => !t.disabled)?.id;
     options(target, targets.map(t => [t.id, routeName(t) + (t.disabled ? "（本地受限）" : "")]), preferred);
     $(".mc-removed")?.remove();
@@ -386,16 +410,19 @@ window.createModelChecks = function ({ $, el, append, replace, tag, button, date
     leave();
     const seq = generation;
     $("#mc-fields").disabled = true;
+    batch.loading();
+    if (id) $("#mc-single-tab").click();
     try {
       const data = await api(endpoint);
       if (seq !== generation) return;
       records = data.history;
+      if (data.active && !latest) $(data.active.batch ? "#mb-tab" : "#mc-single-tab").click();
       replace("#mc-alert", data.warning && notice(data.warning, "warning"));
       updateProviders(data.targets, id, data.active, true);
       routes(data.routes);
       history();
       if (latest && records[0] && records[0].identity === current()?.identity && matches(records[0])) report(records[0]);
-      progress(data.active);
+      progress(data.active, data.batch || null);
       poll(seq, data.active);
     } catch (error) {
       if (seq === generation) replace("#mc-alert", notice(error.message, "danger"));

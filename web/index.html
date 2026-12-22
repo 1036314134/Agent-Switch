@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/filters.css">
   <link rel="stylesheet" href="/appearance.css">
   <link rel="stylesheet" href="/model-checks.css">
+  <script src="/model-batch.js" defer></script>
   <script src="/model-checks.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -244,14 +245,72 @@
         <section id="page-model-checks" class="page" aria-labelledby="title-model-checks" hidden>
           <header class="page-heading">
             <h1 id="title-model-checks">模型检测</h1>
+            <div class="switch-tabs" role="tablist" aria-label="检测方式">
+              <button id="mb-tab" role="tab" aria-controls="mb-pane" aria-selected="true">批量测试</button>
+              <button id="mc-single-tab" role="tab" aria-controls="mc-single" aria-selected="false" tabindex="-1">单项检测</button>
+            </div>
             <button id="mc-refresh" class="button compact">刷新服务商与记录</button>
           </header>
           <div id="mc-alert" role="alert"></div>
-          <details class="panel mc-passive">
-            <summary id="mc-route-summary">近期路由核对</summary>
-            <div id="mc-routes"></div>
-          </details>
-          <div class="mc-workbench">
+          <div id="mc-progress" class="panel" role="status" aria-live="polite"></div>
+          <div id="mb-pane" role="tabpanel" aria-labelledby="mb-tab">
+            <section class="panel mb-settings" aria-label="统一测试设置">
+              <fieldset id="mb-settings" disabled>
+                <label>检测内容<select id="mb-mode"></select></label>
+                <label>测试平台<select id="mb-platform"></select></label>
+                <label>推理强度<select id="mb-effort"></select></label>
+                <button type="button" id="mb-start" class="button primary" disabled>测试选中项</button>
+              </fieldset>
+              <div class="mb-plan">
+                <span id="mb-hint" class="mc-note"></span>
+                <strong id="mb-count" aria-live="polite"></strong>
+              </div>
+            </section>
+            <section class="panel mb-list" aria-label="站点与模型">
+              <div id="mb-summary" role="status" hidden></div>
+              <div class="mb-toolbar">
+                <input type="search" id="mb-search" aria-label="搜索站点或模型" placeholder="搜索站点或模型" maxlength="160">
+                <select id="mb-site" aria-label="按服务商筛选"><option value="">全部服务商</option></select>
+                <select id="mb-filter" aria-label="筛选测试结果">
+                  <option value="">全部状态</option>
+                  <option value="batch" disabled>最近一批</option>
+                  <option value="selected">仅看已选</option>
+                  <option value="passed">本次可用</option>
+                  <option value="answered">有完整应答</option>
+                  <option value="failed">检测失败</option>
+                  <option value="untested">尚未测试</option>
+                  <option value="blocked">本地受限</option>
+                </select>
+                <button type="button" id="mb-fetch" class="button compact" disabled title="先筛选一家服务商，再直查其模型目录">获取模型</button>
+                <button type="button" id="mb-clear" class="button subtle compact" disabled>清空选择</button>
+              </div>
+              <div class="mb-overview">
+                <span id="mb-total"></span>
+                <span class="mc-note" id="mb-selection">表头勾选当前筛选范围内的可选项</span>
+              </div>
+              <p class="mc-note" id="mb-message" role="status"></p>
+              <div class="mb-scroll" tabindex="0" aria-label="测试组合列表">
+                <table aria-label="站点与模型测试结果">
+                  <thead><tr>
+                    <th class="mb-pick"><input type="checkbox" id="mb-all" aria-label="全选当前筛选范围内的可选项" disabled></th>
+                    <th class="mb-provider">站点 / 客户端</th>
+                    <th>模型</th>
+                    <th class="mb-method">测试平台</th>
+                    <th class="mb-result">检测结果</th>
+                    <th class="mb-duration">耗时</th>
+                  </tr></thead>
+                  <tbody id="mb-rows"></tbody>
+                </table>
+                <p class="mc-note" id="mb-empty" hidden></p>
+              </div>
+              <div id="mb-pages" hidden>
+                <button id="mb-prev" class="button compact" type="button">上一页</button>
+                <span id="mb-page"></span>
+                <button id="mb-next" class="button compact" type="button">下一页</button>
+              </div>
+            </section>
+          </div>
+          <div class="mc-workbench" id="mc-single" role="tabpanel" aria-labelledby="mc-single-tab" hidden>
             <section class="panel mc-config">
               <div class="panel-heading"><h2>主动检测</h2><span id="mc-protocol" class="tag neutral"></span></div>
               <fieldset id="mc-fields" disabled>
@@ -281,7 +340,6 @@
                 <div class="mc-budget"><p id="mc-plan"></p><p id="mc-limit" class="mc-note"></p></div>
                 <button type="button" id="mc-start" class="button primary">开始检测</button>
               </fieldset>
-              <div id="mc-progress" role="status" aria-live="polite"></div>
             </section>
             <div class="mc-side">
               <section class="panel mc-results">
@@ -298,6 +356,10 @@
               </section>
             </div>
           </div>
+          <details class="panel mc-passive">
+            <summary id="mc-route-summary">近期路由核对</summary>
+            <div id="mc-routes"></div>
+          </details>
           <section class="panel mc-log">
             <div class="panel-heading"><h2>检测历史</h2><span id="mc-count" class="mc-note"></span></div>
             <div id="mc-history"></div>

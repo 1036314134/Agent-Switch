@@ -4,6 +4,61 @@
 #page-model-checks .panel-heading { padding:16px 20px; border-bottom:1px solid var(--line); margin:0; flex-wrap:wrap; gap:8px }
 #page-model-checks h3 { font-size:15px; font-weight:650 }
 #mc-alert:empty,#mc-progress:empty { display:none }
+#page-model-checks .page-heading { gap:16px; flex-wrap:wrap }
+#page-model-checks .switch-tabs { margin-right:auto }
+#mb-pane { display:grid; min-width:0; gap:16px; grid-template-columns:minmax(0,1fr) }
+#mb-settings { display:grid; grid-template-columns:1fr 1.35fr .95fr auto; align-items:end; gap:16px; margin:0; padding:17px 20px 12px; min-width:0; border:0 }
+#mb-settings label { display:grid; gap:7px; color:var(--ink); font-size:14px; font-weight:550; min-width:0 }
+#mb-settings select,.mb-toolbar :is(input,select) { min-width:0; width:100%; height:38px; font-size:14px; font-weight:400; text-overflow:ellipsis }
+#mb-start { height:38px; padding-inline:22px; white-space:nowrap }
+#mb-pane :disabled { cursor:not-allowed }
+.mb-plan,.mb-overview,#mb-summary,#mb-pages { display:flex; align-items:center; flex-wrap:wrap; gap:5px 15px; font-size:13px }
+.mb-plan,.mb-overview { justify-content:space-between; padding:0 20px 14px }
+#mb-count { color:var(--purple); font-variant-numeric:tabular-nums }
+#mb-summary { padding:13px 20px; border-bottom:1px solid var(--line); gap:10px }
+.mb-toolbar { display:grid; grid-template-columns:minmax(110px,1fr) minmax(115px,.92fr) minmax(104px,.65fr) auto auto; gap:10px; padding:16px 20px 10px; align-items:center }
+.mb-toolbar button { white-space:nowrap; min-height:36px }
+#mb-message { padding:0 20px 10px; margin:0 }
+#mb-message:empty { display:none }
+#mb-total { font-weight:600; font-size:14px }
+#mb-rows small { display:block; font-size:12px; color:var(--sub); line-height:1.5; margin-top:2px }
+#mb-rows .mb-blocked { color:var(--sub); font-size:13px }
+.mb-scroll { max-height:clamp(320px, calc(100vh - 412px), 750px); overflow:auto; border-top:1px solid var(--line); border-radius:0 0 12px 12px }
+.mb-scroll table { table-layout:fixed; width:100%; min-width:664px; border-spacing:0; border-collapse:separate; text-align:left; color:var(--ink); font-size:14px }
+.mb-scroll th,.mb-scroll td { padding:10px 9px; vertical-align:middle; line-height:1.4; overflow-wrap:anywhere; white-space:normal; text-align:left }
+.mb-scroll th { position:sticky; top:0; z-index:1; background:var(--bg); color:var(--sub); font-weight:550; font-size:13px; border-bottom:1px solid var(--line) }
+.mb-scroll td { border-bottom:1px solid var(--line) }
+.mb-scroll tr:last-child td { border-bottom:0 }
+.mb-scroll .mb-pick { text-align:center; width:46px; padding-left:14px }
+.mb-scroll .mb-provider { width:23% }
+.mb-scroll .mb-method { width:19% }
+.mb-scroll .mb-result { width:21% }
+.mb-scroll .mb-duration { width:85px; text-align:right; padding-right:18px; font-size:13px; font-variant-numeric:tabular-nums }
+.mb-model { font-weight:550 }
+.mb-scroll input[type=checkbox] { margin:0; width:16px; height:16px; vertical-align:middle; accent-color:var(--purple); cursor:pointer }
+#mb-rows tr:has(input:enabled) { cursor:pointer }
+#mb-rows tr:hover { background:var(--bg) }
+#mb-rows tr.is-selected { background:color-mix(in srgb, var(--purple) 7%, transparent) }
+.mb-report { border:none; background:none; color:inherit; padding:0; text-align:left }
+.mb-report .tag { white-space:normal; overflow-wrap:anywhere }
+.mb-report:hover .tag { text-decoration:underline }
+#mb-empty { text-align:center; margin:0; padding:36px 16px }
+#mb-pages { justify-content:flex-end; padding:10px 20px; border-top:1px solid var(--line) }
+.mb-live { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:20px }
+.mb-live p { margin:4px 0 }
+.mb-confirm { max-height:30vh; overflow:auto; margin:0; padding:0 0 0 28px; font-size:14px }
+.mb-confirm li { padding:7px 0; overflow-wrap:anywhere }
+.mb-confirm li+li { border-top:1px solid var(--line) }
+.mb-detail .mc-section { padding-inline:0 }
+@media(max-width:1030px) {
+  #mb-settings,.mb-toolbar { gap:8px; padding-inline:13px }
+  #mb-start { padding-inline:13px }
+  .mb-scroll td,.mb-scroll th { padding-inline:6px }
+}
+@media(max-width:860px) {
+  #mb-settings,.mb-toolbar { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .mb-toolbar input { grid-column:1/-1 }
+}
 .mc-workbench { display:grid; grid-template-columns:minmax(340px, 2fr) minmax(0, 3fr); align-items:start; gap:18px }
 .mc-side { min-width:0; display:grid; grid-template-columns:minmax(0,1fr); gap:18px }
 #mc-recent .mc-same { display:inline-flex; flex-direction:row; gap:6px; align-items:center; font-size:13px; color:var(--sub); cursor:pointer }
