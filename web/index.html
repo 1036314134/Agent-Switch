@@ -265,6 +265,7 @@
                 <p id="mc-fetch-status" class="mc-note" role="status"></p>
                 <div class="mc-pair">
                   <label>检测内容<select id="mc-mode">
+                    <option value="availability">模型可用性</option>
                     <option value="fingerprint">模型指纹</option>
                     <option value="capability">推理能力</option>
                     <option value="both">指纹与能力</option>
@@ -282,10 +283,20 @@
               </fieldset>
               <div id="mc-progress" role="status" aria-live="polite"></div>
             </section>
-            <section class="panel mc-results">
-              <div class="panel-heading"><h2>检测报告</h2><span id="mc-badge"></span></div>
-              <div id="mc-report"></div>
-            </section>
+            <div class="mc-side">
+              <section class="panel mc-results">
+                <div class="panel-heading"><h2>检测报告</h2><span id="mc-badge"></span></div>
+                <div id="mc-report" aria-live="polite"></div>
+              </section>
+              <section class="panel" id="mc-recent">
+                <div class="panel-heading">
+                  <h2>最近可用性实测</h2>
+                  <label class="mc-same"><input type="checkbox" id="mc-same-model">只看同名模型</label>
+                </div>
+                <p class="mc-note">每组配置只显示最近一次单题结果，跳过已停止的检测。点击查看报告，不会切换服务商。</p>
+                <div id="mc-recent-list"></div>
+              </section>
+            </div>
           </div>
           <section class="panel mc-log">
             <div class="panel-heading"><h2>检测历史</h2><span id="mc-count" class="mc-note"></span></div>

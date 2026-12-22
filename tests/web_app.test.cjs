@@ -2608,6 +2608,10 @@ test('model checks use client providers and the configured CLI, reserve the full
   assert.deepEqual(await page.locator('#mc-platform option').allTextContents(),
     ['Codex Exec CLI', 'Codex CLI（可见终端） · 默认', 'API 直连']);
   assert.match(await page.locator('#mc-platform-hint').textContent(), /失败后不会切换/);
+  assert.equal(await page.locator('#mc-mode').inputValue(), 'availability');
+  assert.match(await page.locator('#mc-plan').textContent(), /1 次请求/);
+  assert.match(await page.locator('#mc-report').textContent(), /尚无本配置的单题结果/);
+  await page.locator('#mc-mode').selectOption('fingerprint');
   assert.match(await page.locator('#mc-report').textContent(), /可见终端/);
   assert.match(await page.locator('#mc-plan').textContent(), /3 次请求/);
   assert.match(await page.locator('#mc-report').textContent(), /证据不足/);
@@ -2641,6 +2645,117 @@ test('model checks use client providers and the configured CLI, reserve the full
   await page.locator('#mc-effort').selectOption('low');
   assert.equal(await page.locator('#mc-compare').isChecked(), false);
   assert.equal(await page.locator('#mc-anchor').inputValue(), '');
+});
+
+test('model checks run a single availability task only after consent and clear other mode settings', async t => {
+  const api = {id:'api', protocol:'chat', efforts:['high', 'low']};
+  const t1 = { name:'服务商 A', client:'claude', id:'provider:a', identity:'a', model:'m', models:['m'],
+    platform:'api', platforms:[api], effort:'high', protocol:'chat' };
+  const previous = { id:'history', target:t1.id, identity:t1.identity, name:t1.name, protocol:'chat', model:'m', effort:'high',
+    suite:1, mode:'capability', capability:{correct:5, total:6, items:[]}, timestamp:'2026-12-20T09:01:02Z', routes:[], state:'completed' };
+  const calls = [];
+  const page = await dashboard(t, {
+    '/api/model-checks': () => ({targets:[t1], history:[previous], routes:{rows:[], total:0, different:0, unknown:0}}),
+    '/api/model-checks/start': req => { calls.push(req.postDataJSON()); return {active:null}; },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await page.locator('#mc-fields:enabled').waitFor();
+  await page.locator('#mc-mode').selectOption('both');
+  await page.locator('#mc-compare').check();
+  await page.locator('#mc-repeat').check();
+  assert.equal(await page.locator('#mc-anchor').inputValue(), previous.id);
+  await page.locator('#mc-mode').selectOption('availability');
+  assert.match(await page.locator('#mc-plan').textContent(), /1 次请求.*额度/);
+  assert.match(await page.locator('#mc-limit').textContent(), /路径优化.*风控/);
+  for (const id of ['mc-anchor','mc-compare','mc-repeat']) {
+    assert.equal(await page.locator('#'+id).isDisabled(), true);
+    assert.equal(await page.locator('#'+id).isVisible(), false);
+  }
+  assert.equal(await page.locator('#mc-anchor').inputValue(), '');
+  assert.equal(await page.locator('#mc-repeat').isChecked(), false);
+  assert.equal(await page.locator('#mc-compare').isChecked(), false);
+  await page.locator('#mc-start').click();
+  assert.equal(calls.length, 0);
+  assert.match(await page.getByRole('dialog').innerText(), /1 次请求.*路径优化.*不自动复测.*风控/s);
+  await page.getByRole('dialog').getByText('确认并开始').click();
+  await page.locator('#modal').waitFor({state:'hidden'});
+  assert.deepEqual(calls, [{target:'provider:a',identity:'a',model:'m',effort:'high',platform:'api',
+    mode:'availability',compare:false,repeat:false,requests:1,anchor:''}]);
+});
+
+test('model checks summarize only current, non-cancelled availability results and separate answer, route and failure evidence', async t => {
+  const api = {id:'api', protocol:'responses', efforts:['low','high']};
+  const cli = {...api, id:'codex_cli'};
+  const provider = { name:'服务商 A', client:'codex', id:'provider:a', identity:'key-a', model:'m1',
+    models:['m1','m2','untested'], platform:cli.id, platforms:[cli,api], effort:'high', protocol:api.protocol };
+  const second = {...provider, name:'服务商 B', id:'provider:b', identity:'key-b', disabled:'余额已达保底保留线'};
+  const base = { target:provider.id, identity:provider.identity, name:provider.name, protocol:api.protocol, model:'m1', effort:'high',
+    mode:'availability', platform:cli.id, availability:{label:'路径优化', correct:true}, timestamp:'2026-12-20T09:01:02Z',
+    routes:[{model:'m1',step:'路径优化'}], done:1, planned:1, elapsed_ms:3210, state:'completed' };
+  const rows = [
+    {...base, state:'cancelled', availability:undefined},
+    {...base, identity:'old-key', model:'old-secret'},
+    {...base, platform:'api', protocol:'chat', model:'old-protocol'},
+    {...base, target:'provider:removed', model:'removed'},
+    base,
+    {...base, state:'failed', failure:{stage:'http',http_status:404}, availability:undefined},
+    {...base, effort:'low', routes:[{model:'other'}], model_difference:true},
+    {...base, platform:'api', routes:[{}]},
+    {...base, target:second.id, identity:second.identity, name:second.name, availability:{label:'路径优化',correct:false}},
+    ...['local','network','http','response','client','internal',null].map((stage,i) => ({
+      ...base, model:'error-'+i, state:'failed', availability:undefined, routes:[], done:0, elapsed_ms:123,
+      failure:stage ? {stage, http_status:stage === 'http' ? 403 : ['response','client'].includes(stage) ? 200 : undefined} : undefined,
+      message:'安全提示 '+i,
+    })),
+  ];
+  const page = await dashboard(t, {
+    '/api/model-checks': () => ({targets:[provider,second], history:rows.map((r,i)=>({...r,id:String(i)})),
+      routes:{rows:[], total:0, different:0, unknown:0}}),
+    '/api/model-checks/start': () => { throw new Error('unexpected probe'); },
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await page.locator('#mc-fields:enabled').waitFor();
+  assert.match(await page.locator('#mc-target').textContent(), /本地受限/);
+  assert.match(await page.locator('#mc-badge').innerText(), /已停止/);
+  const list = page.locator('#mc-recent-list');
+  assert.equal(await list.locator('button').count(), 11);
+  assert.doesNotMatch(await list.innerText(), /old-secret|old-protocol|removed|untested|已停止|404/);
+  assert.match(await list.innerText(), /本次可用.*型号不符.*型号未报告.*未通过.*当前本地受限/s);
+  await list.getByText('本次可用').click();
+  assert.match(await page.locator('#mc-report').innerText(), /3.2 秒.*路径优化.*答对/s);
+  await list.getByText(/未通过/).click();
+  assert.match(await page.locator('#mc-report').innerText(), /格式不符.*不能据此判断站点不可用/);
+  assert.equal(await page.locator('#mc-target').inputValue(), provider.id);
+  const labels = ['本题未发出','连接异常','HTTP 403 请求被拒','响应不完整','客户端未完成','检测异常','未完成'];
+  for (const [i,label] of labels.entries()) {
+    await list.getByText('error-'+i, {exact:true}).click();
+    assert.equal(await page.locator('#mc-badge').innerText(), label);
+    assert.match(await page.locator('#mc-report').innerText(), new RegExp('123 毫秒.*安全提示 '+i,'s'));
+    if (i === 3 || i === 4) assert.match(await page.locator('#mc-report').innerText(), /HTTP 200/);
+  }
+  await page.locator('#mc-same-model').check();
+  assert.equal(await list.locator('button').count(), 4);
+  await page.locator('#mc-model').selectOption('untested');
+  assert.equal(await list.locator('button').count(), 0);
+  assert.match(await list.innerText(), /暂无单题实测/);
+});
+
+test('model checks restore an active mode on re-entry and mark only the failed task as unsent', async t => {
+  const api = {id:'api', protocol:'chat', efforts:[]};
+  const target = {name:'Example', client:'claude', id:'provider:x', identity:'x', model:'test', models:['test'],
+    platform:'api', platforms:[api], protocol:'chat', effort:''};
+  const active = { id:'job', target:target.id, name:target.name, platform:'api', model:'test', mode:'both',
+    round:1, rounds:1, planned:9, done:2, step:'指纹 3' };
+  const record = {...active, id:'prev', state:'failed', identity:'x', protocol:'chat', effort:'',
+    failure:{stage:'local'}, routes:[{step:'指纹 1',model:'test'},{step:'指纹 2',model:'test'}]};
+  const page = await dashboard(t, {
+    '/api/model-checks': () => ({active, targets:[target], history:[record], routes:{rows:[],total:0,different:0,unknown:0}}),
+    '/api/model-checks/progress': () => ({active,latest:'prev'}),
+  });
+  await page.locator('nav [data-page=model-checks]').click();
+  await page.locator('#mc-progress button').waitFor();
+  assert.equal(await page.locator('#mc-mode').inputValue(), 'both');
+  assert.match(await page.locator('#mc-report').innerText(), /本题在本地停止.*已应答 2\/9/s);
 });
 
 test('model checks refresh local providers, isolate pending model fetches and never change saved defaults', async t => {

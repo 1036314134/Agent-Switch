@@ -5,6 +5,17 @@
 #page-model-checks h3 { font-size:15px; font-weight:650 }
 #mc-alert:empty,#mc-progress:empty { display:none }
 .mc-workbench { display:grid; grid-template-columns:minmax(340px, 2fr) minmax(0, 3fr); align-items:start; gap:18px }
+.mc-side { min-width:0; display:grid; grid-template-columns:minmax(0,1fr); gap:18px }
+#mc-recent .mc-same { display:inline-flex; flex-direction:row; gap:6px; align-items:center; font-size:13px; color:var(--sub); cursor:pointer }
+#mc-recent .mc-same input { margin:0; width:16px; height:16px; accent-color:var(--purple) }
+#mc-recent>.mc-note { margin:0; padding:12px 20px }
+#mc-recent-list { max-height:320px; overflow:auto }
+#mc-recent-list>.mc-note { margin:0; padding:0 20px 16px }
+.mc-recent-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px 12px; width:100%; text-align:left; background:none; border:0; border-top:1px solid var(--line); padding:12px 20px; color:var(--ink); font-size:14px; overflow-wrap:anywhere }
+.mc-recent-row:hover { background:var(--bg) }
+.mc-recent-row>:nth-child(even) { justify-self:end }
+.mc-recent-row:focus-visible { outline:2px solid var(--purple); outline-offset:-2px }
+.mc-recent-row .tag, .mc-history-row .tag { white-space:normal }
 .mc-note { color:var(--sub); font-size:13px; line-height:1.65; overflow-wrap:anywhere }
 #mc-fields, #mc-cap-options { display:grid; gap:15px; padding:20px; min-width:0; border:0; margin:0 }
 #mc-cap-options { padding:0; gap:9px }
@@ -52,4 +63,9 @@ details[open]>#mc-route-summary::after { transform:rotate(180deg) }
 @media (max-width:860px) {
   .mc-workbench { grid-template-columns:minmax(0,1fr) }
   #mc-route-summary .mc-note { margin-left:0 }
+}
+@media (max-width:510px) {
+  .mc-recent-row { grid-template-columns:minmax(0,1fr) }
+  .mc-recent-row>:nth-child(even) { justify-self:start }
+  .mc-pair { grid-template-columns:minmax(0,1fr) }
 }

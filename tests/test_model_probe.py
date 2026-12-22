@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 import urllib.error
 
-from agent_switch.model_probe import ProbeClient
+from agent_switch.model_probe import ProbeClient, ProbeError
 from agent_switch.proxy import NoRedirect
 from agent_switch.storage import Store
 from agent_switch.subagents import SubagentManager
@@ -190,6 +190,58 @@ class ModelProbeTests(unittest.TestCase):
         self.assertEqual(json.loads(req.data)["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
         self.assertEqual(self.pool._active_slots["provider:a"], 0)
         self.assertFalse(self.pool.list_runs()["runs"])
+
+    def test_gemini_end_reasons_are_redacted_and_do_not_turn_into_success(self):
+        self.store.update(lambda s: s["providers"][0].update(client="antigravity", protocol="gemini"))
+        for reason in ("MAX_TOKENS", "SAFETY", "RECITATION", "OTHER", "test-secret-a"):
+            body = {"candidates": [{"finishReason": reason, "content": {"parts": [{"text": "partial"}]}}]}
+            for stream in (False, True):
+                self.reply(("data: " + json.dumps(body) + "\n\n").encode() if stream else body, stream=stream)
+                with self.assertRaises(ProbeError) as caught:
+                    self.ask()
+                err = caught.exception
+                self.assertEqual((err.failure["stage"], err.failure["http_status"]), ("response", 200))
+                if reason == "test-secret-a":
+                    self.assertNotIn("reason", err.failure)
+                    self.assertNotIn("secret", str(err))
+                else:
+                    self.assertEqual(err.failure["reason"], reason)
+                    self.assertIn(reason, str(err))
+                self.assertNotIn("partial", str(err))
+        self.assertEqual(self.pool.opener.open.call_count, 10)
+
+    def test_probe_distinguishes_http_errors_network_and_truncation(self):
+        for code in (401, 403, 404, 429, 503):
+            self.pool._cooldowns.clear()
+            self.reply({"error": "private"}, code=code)
+            with self.assertRaises(ProbeError) as caught:
+                self.ask()
+            self.assertEqual(caught.exception.failure, {"stage": "http", "http_status": code})
+            self.assertNotIn("private", str(caught.exception))
+        self.pool._cooldowns.clear()
+        self.reply({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}})
+        with self.assertRaises(ProbeError) as caught:
+            self.ask()
+        self.assertEqual(caught.exception.failure,
+                         {"stage": "response", "http_status": 200, "reason": "max_output_tokens"})
+        self.pool.opener.open.side_effect = TimeoutError("private")
+        with self.assertRaises(ProbeError) as caught:
+            self.ask()
+        self.assertEqual(caught.exception.failure, {"stage": "network"})
+        self.assertNotIn("private", str(caught.exception))
+
+    @patch("agent_switch.model_probe.run_cli_probe")
+    def test_cli_failure_after_real_response_is_not_a_local_rejection(self, runner):
+        def after_reply(**kwargs):
+            kwargs["send"]({}, {})
+            raise ValueError("CLI 未完成本题。")
+
+        self.reply({"output_text": "answer", "model": "model-a"})
+        runner.side_effect = after_reply
+        with self.assertRaises(ProbeError) as caught:
+            self.ask(platform="codex_cli")
+        self.assertEqual(caught.exception.failure, {"stage": "client", "http_status": 200})
+        self.pool.opener.open.assert_called_once()
 
     def test_pool_guards_on_provider(self):
         nid = target = "provider:a"

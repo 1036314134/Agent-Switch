@@ -32,8 +32,51 @@ _EFFORTS = {
 }
 
 
-class _ProbeError(ValueError):
+class ProbeError(ValueError):
     """Only fixed, locally composed messages can cross the UI boundary."""
+
+    def __init__(self, message, *, stage="local", http_status=None, reason=None):
+        super().__init__(message)
+        self.failure = {"stage": stage}
+        if http_status is not None:
+            self.failure["http_status"] = http_status
+        if reason:
+            self.failure["reason"] = reason
+
+
+def _http_error(code):
+    if 300 <= code < 400:
+        detail = "已阻止上游重定向。"
+    elif code == 401:
+        detail = "请检查服务商密钥是否有效。"
+    elif code == 403:
+        detail = "服务商拒绝访问，请核对模型权限和站点规则。"
+    elif code == 404:
+        detail = "请核对接口地址、协议和模型名称。"
+    elif code == 429:
+        detail = "请检查调用频率和剩余额度，稍后再试。"
+    elif 500 <= code < 600:
+        detail = "服务商或其上游处理请求失败。"
+    else:
+        detail = "请检查线路、模型与推理参数。"
+    return ProbeError(f"上游返回 HTTP {code}。{detail}", stage="http", http_status=code)
+
+
+def _finish_error(reason):
+    # Never persist arbitrary text from the provider, even in a field named finishReason.
+    if reason in ("MAX_TOKENS", "length", "max_tokens", "max_output_tokens", "model_context_window_exceeded"):
+        detail = "已达到输出或上下文上限，回答被截断"
+    elif reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "content_filter"):
+        detail = "上游报告内容限制，未完成回答"
+    elif reason in ("MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "tool_calls", "tool_use"):
+        detail = "上游尝试调用工具，检测只接受文本回答"
+    elif reason == "CONTINUATION":
+        detail = "上游要求续写，检测未追加请求"
+    elif reason in ("OTHER", "FINISH_REASON_UNSPECIFIED"):
+        detail = "上游未给出明确的结束原因"
+    else:
+        return ProbeError("上游未正常完成回答，未报告可识别的结束原因。")
+    return ProbeError(f"{detail}（{reason}）。", reason=reason)
 
 
 def _request(route, key, model, effort, prompt, limit, *, cli_payload=None, cli_headers=None):
@@ -43,7 +86,7 @@ def _request(route, key, model, effort, prompt, limit, *, cli_payload=None, cli_
     message = {"role": "user", "content": prompt}
     if protocol == "gemini":
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", model):
-            raise _ProbeError("Gemini 模型名称无效。")
+            raise ProbeError("Gemini 模型名称无效。")
         url = re.sub(r"/v1(?:beta)?$", "", base) + f"/v1beta/models/{model}:generateContent"
         headers["x-goog-api-key"] = key
         config = {"maxOutputTokens": limit}
@@ -90,7 +133,7 @@ def _chunks(response, deadline):
             return
         remaining -= len(chunk)
         if remaining < 0:
-            raise _ProbeError("探测响应过大，已停止读取。")
+            raise ProbeError("探测响应过大，已停止读取。")
         yield chunk
 
 
@@ -108,20 +151,19 @@ def _answer(item, protocol):
             return ""
         choice = choices[0]
         if choice.get("finish_reason") not in (None, "stop"):
-            raise _ProbeError("上游未正常完成回答，请检查输出上限或内容限制。")
+            raise _finish_error(choice["finish_reason"])
         return (choice.get("message") or choice.get("delta") or {}).get("content") or ""
     if protocol == "anthropic":
         delta = item.get("delta") or {}
-        if (item.get("stop_reason") or delta.get("stop_reason")) in ("max_tokens", "model_context_window_exceeded"):
-            raise _ProbeError("上游输出被截断，请检查输出上限。")
+        reason = item.get("stop_reason") or delta.get("stop_reason")
+        if reason not in (None, "end_turn", "stop_sequence"):
+            raise _finish_error(reason)
         if delta.get("type") == "text_delta":
             return delta["text"]
         return "".join(p["text"] for p in item.get("content", []) if p.get("type") == "text")
     candidates = item.get("candidates") or []
     if not candidates:
         return ""
-    if candidates[0].get("finishReason") not in (None, "STOP"):
-        raise _ProbeError("上游未正常完成回答，请检查输出上限或内容限制。")
     return "".join(p.get("text", "") for p in candidates[0]["content"]["parts"] if not p.get("thought"))
 
 
@@ -136,6 +178,11 @@ def _parse(response, protocol, deadline, key):
     for event in events:
         observed.observe(event)
         if protocol == "gemini":
+            if observed.values.get("error_code") == "upstream_prompt_blocked":
+                raise ProbeError("上游报告输入或输出受到内容限制。", reason="content_filter")
+            candidates = event.get("candidates") or []
+            if candidates and candidates[0].get("finishReason") not in (None, "STOP"):
+                raise _finish_error(candidates[0]["finishReason"])
             if "thoughtsTokenCount" in (event.get("usageMetadata") or {}):
                 gemini_thoughts = True
             effort = (event.get("generationConfig") or {}).get("thinkingConfig", {}).get("thinkingLevel")
@@ -146,7 +193,11 @@ def _parse(response, protocol, deadline, key):
             if isinstance(effort, str):
                 observed.values["response_effort"] = effort
         if observed.failed or observed.incomplete:
-            raise _ProbeError("上游报告失败或回答不完整，请检查输出上限和模型设置。")
+            if protocol == "responses" and observed.incomplete:
+                reason = (event.get("response", event).get("incomplete_details") or {}).get("reason")
+                if reason:
+                    raise _finish_error(reason)
+            raise ProbeError("上游报告失败或回答不完整，请检查输出上限和模型设置。")
         part = _answer(event, protocol)
         if part:
             # Responses may send both deltas and the entire answer at completion.
@@ -156,16 +207,16 @@ def _parse(response, protocol, deadline, key):
         if streaming and protocol != "chat" and observed.terminal:
             break
     if streaming and not observed.terminal:
-        raise _ProbeError("上游流式响应中断，未收到完成事件。")
+        raise ProbeError("上游流式响应中断，未收到完成事件。")
     text = "".join(pieces).strip()
     if not text:
-        raise _ProbeError("上游没有返回可评分的文本。")
+        raise ProbeError("上游没有返回可评分的文本。")
     values = observed.values
     if protocol == "gemini" and not gemini_thoughts:
         values.pop("reasoning_tokens", None)
     model, effort = values.get("response_model", ""), values.get("response_effort", "")
     if any(key in field for field in (text, model, effort)):
-        raise _ProbeError("上游响应包含敏感内容，已丢弃。")
+        raise ProbeError("上游响应包含敏感内容，已丢弃。")
     return {"text": text, "model": model if MODEL_ID.fullmatch(model) else "",
             "effort": effort if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", effort) else "",
             **{k: values.get(k) for k in ("reasoning_tokens", "input_tokens", "output_tokens")}}
@@ -241,7 +292,7 @@ class ProbeClient:
         for route in self._routes():
             if route["target"]["id"] == target_id:
                 return route
-        raise _ProbeError("检测线路不存在或已停用，请刷新列表。")
+        raise ProbeError("检测线路不存在或已停用，请刷新列表。")
 
     def _identity(self, route):
         # A saved credential replacement also invalidates a pending series. Avoid
@@ -263,9 +314,9 @@ class ProbeClient:
             route = self._resolve(target_id)
             target = route["target"]
             if target["identity"] != identity:
-                raise _ProbeError("检测线路已变更，请重新开始检测。")
+                raise ProbeError("检测线路已变更，请重新开始检测。")
             if target["disabled"]:
-                raise _ProbeError(target["disabled"])
+                raise ProbeError(target["disabled"])
             return route
 
     def cache_models(self, target_id, identity, models):
@@ -279,15 +330,15 @@ class ProbeClient:
         with self.pool._sched_cond:
             active = self.pool._active_slots.get(nid, 0)
             if self.pool._closing or self.pool._cooldowns.get(nid, 0) > time.monotonic():
-                raise _ProbeError("节点正在冷却或服务正在关闭。")
+                raise ProbeError("节点正在冷却或服务正在关闭。")
             if active >= node.get("max_concurrency", 1) or self.pool._queued_counts.get(nid, 0):
-                raise _ProbeError("节点繁忙，请稍后重试。")
+                raise ProbeError("节点繁忙，请稍后重试。")
             self.pool._active_slots[nid] = active + 1
 
     def ask(self, target_id, model, effort, prompt, max_tokens, *, platform, expected_identity, cancel_event=None):
         if (not isinstance(prompt, str) or not 0 < len(prompt) <= MAX_PROMPT_TEXT
                 or type(max_tokens) is not int or not 1 <= max_tokens <= 16384):
-            raise _ProbeError("检测输入或输出上限无效。")
+            raise ProbeError("检测输入或输出上限无效。")
         stop = cancel_event or threading.Event()
 
         def validated_route():
@@ -295,18 +346,21 @@ class ProbeClient:
             target, node = route["target"], route["constraints"]
             choice = next((p for p in target["platforms"] if p["id"] == platform), None)
             if not choice:
-                raise _ProbeError("所选检测平台不可用。")
+                raise ProbeError("所选检测平台不可用。")
             if model not in target["models"] or not MODEL_ID.fullmatch(model):
-                raise _ProbeError("模型不在该线路已配置的列表中。")
+                raise ProbeError("模型不在该线路已配置的列表中。")
             if effort != "" and effort not in choice["efforts"]:
-                raise _ProbeError("推理强度无效。")
+                raise ProbeError("推理强度无效。")
             if _check_node_domain_compliance(node, task_category="general", title="模型检测", prompt=prompt):
-                raise _ProbeError("域名策略不允许该探测。")
+                raise ProbeError("域名策略不允许该探测。")
             if stop.is_set() or self.pool._closing:
-                raise _ProbeError("已停止检测。")
+                raise ProbeError("已停止检测。")
             return dict(route, protocol=choice["protocol"])
 
+        received = False
+
         def send(payload=None, headers=None):
+            nonlocal received
             # The provider or its credential may have changed while the CLI was starting.
             with self.store.lock:
                 route = validated_route()
@@ -315,8 +369,10 @@ class ProbeClient:
                     if not isinstance(key, str) or not key or re.search(r"[\x00-\x20\x7f]", key):
                         raise ValueError()
                 except Exception:
-                    raise _ProbeError("无法读取该线路的 API 密钥。") from None
-            return self._send(route, key, model, effort, prompt, max_tokens, payload, headers)
+                    raise ProbeError("无法读取该线路的 API 密钥。") from None
+            reply = self._send(route, key, model, effort, prompt, max_tokens, payload, headers)
+            received = True
+            return reply
 
         with self.store.lock:
             node = validated_route()["constraints"]
@@ -325,8 +381,15 @@ class ProbeClient:
             self.pool._broadcast("pool_updated", {"node_id": node["node_id"]})
             if platform == "api":
                 return send()
-            return run_cli_probe(pool=self.pool, platform=platform, model=model, effort=effort,
-                                 prompt=prompt, limit=max_tokens, cancel_event=stop, send=send)
+            try:
+                return run_cli_probe(pool=self.pool, platform=platform, model=model, effort=effort,
+                                     prompt=prompt, limit=max_tokens, cancel_event=stop, send=send)
+            except ProbeError:
+                raise
+            except ValueError as exc:
+                if received:
+                    raise ProbeError(str(exc), stage="client", http_status=200) from None
+                raise ProbeError(str(exc)) from None
         finally:
             self.pool._release_slot(node["node_id"])
 
@@ -335,7 +398,8 @@ class ProbeClient:
         try:
             validate_upstream(route["base_url"], self.pool.allow_local)
         except (ValueError, OSError):
-            raise _ProbeError("上游地址无效或无法安全解析。") from None
+            raise ProbeError("上游地址无效或无法安全解析。") from None
+        code = None
         try:
             request = _request(route, key, model, effort, prompt, limit, cli_payload=payload, cli_headers=headers)
             deadline = time.monotonic() + _TIMEOUT
@@ -345,20 +409,22 @@ class ProbeClient:
                 response = exc
             with response:
                 code = response.status
-                if 300 <= code < 400:
-                    raise _ProbeError("已阻止上游重定向。")
                 if code != 200:
                     if code in COOLDOWN_HTTP_CODES:
                         self._cooldown(node)
-                    raise _ProbeError(f"上游返回 HTTP {code}，请检查线路、模型与推理参数。")
+                    raise _http_error(code)
                 return _parse(response, route["protocol"], deadline, key)
-        except _ProbeError:
+        except ProbeError as exc:
+            if code == 200:
+                exc.failure.update(stage="response", http_status=code)
             raise
         except (OSError, http.client.HTTPException):
             self._cooldown(node)
-            raise _ProbeError("上游连接失败、超时或中断。") from None
+            raise ProbeError("上游连接失败、超时或中断。", stage="network", http_status=code) from None
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, OverflowError):
-            raise _ProbeError("上游返回了无法解析的响应。") from None
+            if code is None:
+                raise ProbeError("无法构造检测请求，请检查服务商配置。") from None
+            raise ProbeError("上游返回了无法解析的响应。", stage="response", http_status=code) from None
 
     def _cooldown(self, node):
         with self.pool._sched_cond:

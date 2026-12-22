@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from agent_switch import model_capability
 from agent_switch.model_checks import ModelChecks, route_summary
+from agent_switch.model_probe import ProbeError
 
 
 class ModelChecksTests(unittest.TestCase):
@@ -69,6 +70,52 @@ class ModelChecksTests(unittest.TestCase):
             self.checks.start(dict(self.data, anchor=first['id']))
         self.checks.start(dict(self.data, platform='api', anchor=first['id']))
         self.assertEqual(self.finish()['comparison']['id'], first['id'])
+
+    def test_availability_never_expands_to_more_than_one_question(self):
+        data = dict(self.data, mode='availability', requests=1)
+        for override in (dict(repeat=True, requests=3), dict(compare=True), dict(anchor='previous'),
+                         dict(requests=True), dict(requests=3)):
+            with self.assertRaises(ValueError):
+                self.checks.start(dict(data, **override))
+        self.client.ask.assert_not_called()
+        task = next(t for t in model_capability.tasks(41) if t['id'] == 'path')
+        self.client.ask.return_value = dict(text=task['answer'], model='test', output_tokens=5)
+        with patch('agent_switch.model_checks.secrets.randbits', return_value=41):
+            self.checks.start(data)
+            report = self.finish()
+        self.client.ask.assert_called_once_with('provider:x', 'test', 'high', task['prompt'], 4096,
+                                                expected_identity='route', platform='codex_cli',
+                                                cancel_event=self.checks.stopping)
+        self.assertEqual(report['availability'], {'correct': True, 'label': task['label']})
+        self.assertEqual((report['state'], report['done'], report['planned']), ('completed', 1, 1))
+        self.assertGreaterEqual(report['elapsed_ms'], 0)
+        self.assertNotIn('capability', report)
+        self.assertNotIn('fingerprint', report)
+        with self.assertRaisesRegex(ValueError, '条件不同'):
+            self.checks.start(dict(self.data, anchor=report['id']))
+
+    def test_availability_distinguishes_answer_quality_model_and_failed_response(self):
+        data = dict(self.data, mode='availability', requests=1)
+        self.client.ask.side_effect = [
+            dict(text='wrong private answer', model='another-model'),
+            ProbeError('上游回答被截断。', stage='response', http_status=200, reason='MAX_TOKENS'),
+            ProbeError('本机未收到请求。'),
+            ValueError('unexpected private error'),
+        ]
+        self.checks.start(data)
+        r = self.finish()
+        self.assertEqual(r['state'], 'completed')
+        self.assertFalse(r['availability']['correct'])
+        self.assertTrue(r['model_difference'])
+        for expected in [dict(stage='response', http_status=200, reason='MAX_TOKENS'),
+                         dict(stage='local'), dict(stage='internal')]:
+            self.checks.start(data)
+            report = self.finish()
+            self.assertEqual(report['failure'], expected)
+            self.assertEqual(report['state'], 'failed')
+            self.assertNotIn('availability', report)
+        self.assertEqual(self.client.ask.call_count, 4)
+        self.assertNotIn('private', self.checks.path.read_text(encoding='utf-8'))
 
     def test_both_and_low_comparison_only_store_aggregate(self):
         self.checks.start(dict(self.data, mode='both', compare=True, requests=15))

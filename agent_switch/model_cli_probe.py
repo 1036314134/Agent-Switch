@@ -54,14 +54,39 @@ def _same_text(actual, expected):
     return isinstance(actual, str) and actual.replace("\r\n", "\n").strip() == expected.replace("\r\n", "\n").strip()
 
 
+def _codex_declaration(item):
+    tools = item.get("tools")
+    return (item.get("role") == "developer" and item.keys() <= {"type", "id", "role", "tools"}
+            and isinstance(item.get("id"), str) and bool(item["id"])
+            and isinstance(tools, list) and all(
+                isinstance(tool, dict) and tool.get("type") in ("namespace", "function", "custom")
+                for tool in tools))
+
+
 def _codex_payload(body, model, effort, prompt, limit):
     if body.get("model") != model or body.get("stream") is not True or body.get("previous_response_id"):
         raise ValueError()
     # The CLI normally adds developer instructions, local paths, and workspace context.
     # Only admit the exact final user question, never a continuation or a tool result.
     messages = body["input"]
-    if not messages or any(m.get("role") not in ("user", "developer", "system")
-                           or m.get("type", "message") != "message" for m in messages):
+    if not isinstance(messages, list) or not messages:
+        raise ValueError()
+    # Newer Codex clients prepend developer tool declarations. Validate and discard
+    # only that prefix. A tool invocation or result must never count as an initial turn.
+    seen_message = False
+    for item in messages:
+        if item.get("type") == "additional_tools":
+            if seen_message or not _codex_declaration(item):
+                raise ValueError()
+            continue
+        seen_message = True
+        content = item.get("content")
+        if (item.get("role") not in ("user", "developer", "system")
+                or item.get("type", "message") != "message"
+                or item.keys() & {"tool_calls", "function_call", "tool_call_id", "call_id"}
+                or (isinstance(content, list) and any(p.get("type") != "input_text" for p in content))):
+            raise ValueError()
+    if not seen_message:
         raise ValueError()
     final = messages[-1]
     parts = final["content"]
@@ -137,8 +162,9 @@ def run_cli_probe(*, pool, platform, model, effort, prompt, limit, cancel_event,
     lock = threading.Lock()
     abort = threading.Event()
     tool_used = threading.Event()
+    rejected = threading.Event()
     result = None
-    error = ""
+    error = None
 
     def stopping():
         return pool._closing or abort.is_set() or tool_used.is_set() or cancel_event.is_set()
@@ -156,6 +182,7 @@ def run_cli_probe(*, pool, platform, model, effort, prompt, limit, cancel_event,
         def do_POST(self):
             nonlocal consumed, result, error
             if self.headers.get("Host") != address or self.headers.get("Origin"):
+                rejected.set()
                 self.send_error(403)
                 return
             try:
@@ -173,6 +200,7 @@ def run_cli_probe(*, pool, platform, model, effort, prompt, limit, cancel_event,
                         raise ValueError()
                     payload = _codex_payload(_read_request(self), model, effort, prompt, limit)
             except (ValueError, AttributeError, KeyError, TypeError, IndexError, RecursionError, zstandard.ZstdError):
+                rejected.set()
                 self.send_error(400)
                 return
             with lock:
@@ -183,9 +211,10 @@ def run_cli_probe(*, pool, platform, model, effort, prompt, limit, cancel_event,
             try:
                 result = send(payload, _safe_headers(self.headers))
             except ValueError as exc:
-                error = str(exc)
+                # The parent supplies sanitized failures with structured diagnostics.
+                error = exc
             except Exception:
-                error = "检测请求失败。"
+                error = ValueError("检测请求失败。")
             if not result or not result.get("text"):
                 abort.set()
                 self.send_error(400)
@@ -225,15 +254,21 @@ def run_cli_probe(*, pool, platform, model, effort, prompt, limit, cancel_event,
                 server.shutdown()
                 thread.join()
     except Exception:
-        raise ValueError(error or "CLI 启动失败，请检查客户端安装和可执行路径。") from None
-    if error:
-        raise ValueError(error)
+        if error is not None:
+            raise error from None
+        raise ValueError("CLI 启动失败，请检查客户端安装和可执行路径。") from None
+    if error is not None:
+        raise error from None
     if cancel_event.is_set() or pool._closing:
         raise ValueError("已停止检测。")
     if tool_used.is_set():
         raise ValueError("检测期间出现工具调用，已停止本次检测。")
     if not result:
-        raise ValueError("CLI 未发出符合要求的检测请求，请检查客户端、模型与推理强度。")
+        if consumed:
+            raise ValueError("检测请求没有返回可用的结果。")
+        if rejected.is_set():
+            raise ValueError("CLI 请求未通过本地校验，未转发给服务商。请检查客户端版本、模型与推理强度。")
+        raise ValueError("本机未收到 CLI 的检测请求，请检查客户端启动状态。")
     if outcome.get("failed") or outcome.get("cancelled") or not _same_text(outcome.get("text"), result["text"]):
         raise ValueError("CLI 未完成本题或最终回答不一致，已停止检测。")
     return result

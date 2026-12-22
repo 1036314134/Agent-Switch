@@ -28,6 +28,11 @@ class CliProbeTests(unittest.TestCase):
                              input_tokens=32, output_tokens=20, reasoning_tokens=17)
         self.send = Mock(return_value=self.response)
         self.cancel = threading.Event()
+        self.declaration = {
+            "type": "additional_tools", "id": "private_id", "role": "developer",
+            "tools": [{"type": "namespace", "name": "private_tool", "description": "private",
+                       "tools": [{"type": "custom", "name": "private_action"}]}],
+        }
         self.body = {
             "model": "example", "stream": True, "instructions": "private",
             "metadata": {"path": "private"}, "tools": [{"type": "shell"}],
@@ -101,6 +106,46 @@ class CliProbeTests(unittest.TestCase):
         self.run_probe(runner, effort="")
         self.assertNotIn("reasoning", self.send.call_args.args[0])
 
+    def test_codex_leading_developer_tool_declarations_are_stripped(self):
+        def runner(**kwargs):
+            body = dict(self.body, input=[self.declaration, *self.body["input"]])
+            self.assertEqual(self.post(kwargs, body, compressed=True)[0], 200)
+            return {"text": "14"}
+
+        self.assertEqual(self.run_probe(runner, effort=""), self.response)
+        self.send.assert_called_once()
+        payload, headers = self.send.call_args.args
+        self.assertEqual(payload["input"], [dict(self.body["input"][-1], type="message")])
+        self.assertNotIn("private", json.dumps([payload, headers]))
+        self.assertNotIn("tools", payload)
+
+    def test_codex_declarations_cannot_hide_a_call_result_or_different_request(self):
+        declaration = self.declaration
+        first, question = self.body["input"]
+        call = {"type": "function_call", "name": "private_action", "arguments": "{}"}
+        result = {"type": "function_call_output", "call_id": "private_id", "output": "private"}
+        bad_inputs = [
+            [dict(declaration, role="user"), question], [dict(declaration, tools="private"), question],
+            [dict(declaration, tools=[call]), question], [dict(declaration, output="private"), question],
+            [first, declaration, question], [declaration], [question, declaration],
+            [declaration, call, question], [declaration, result, question],
+            [declaration, dict(first, content=[call]), question],
+            [declaration, dict(question, role="assistant")],
+            [declaration, dict(question, content=[{"type": "input_text", "text": "private"}])],
+        ]
+
+        def runner(**kwargs):
+            for items in bad_inputs:
+                self.assertEqual(self.post(kwargs, dict(self.body, input=items))[0], 400)
+            wrong_model = dict(self.body, model="other", input=[declaration, question])
+            self.assertEqual(self.post(kwargs, wrong_model)[0], 400)
+            return {"failed": True, "error_message": "private"}
+
+        with self.assertRaisesRegex(ValueError, "未通过本地校验") as error:
+            self.run_probe(runner)
+        self.assertNotIn("private", str(error.exception))
+        self.send.assert_not_called()
+
     def test_parallel_retries_cannot_dispatch_twice_or_deliver_tools(self):
         self.response["tool_calls"] = [{"name": "not_a_local_command"}]
         responses = []
@@ -145,10 +190,17 @@ class CliProbeTests(unittest.TestCase):
                 codes.append(self.post(kwargs, self.body, **opts)[0])
             return {"failed": True, "error_message": "private"}
 
-        with self.assertRaisesRegex(ValueError, "未发出"):
+        with self.assertRaisesRegex(ValueError, "未通过本地校验"):
             self.run_probe(runner)
         self.assertEqual(len(codes), 8)
         self.assertTrue(all(code >= 400 for code in codes))
+        self.send.assert_not_called()
+
+    def test_cli_process_without_a_request_does_not_leak_stderr(self):
+        runner = Mock(return_value={"failed": True, "error_message": "private"})
+        with self.assertRaisesRegex(ValueError, "未收到 CLI") as error:
+            self.run_probe(runner)
+        self.assertNotIn("private", str(error.exception))
         self.send.assert_not_called()
 
     def test_gemini_stream_converts_only_exact_user_text(self):
@@ -186,6 +238,25 @@ class CliProbeTests(unittest.TestCase):
             self.run_probe(runner)
         with self.assertRaisesRegex(ValueError, "^CLI 启动失败"):
             self.run_probe(RuntimeError("private"))
+
+    def test_sanitized_upstream_errors_keep_their_type_and_metadata(self):
+        class ProviderFailure(ValueError):
+            pass
+
+        def runner(**kwargs):
+            self.assertEqual(self.post(kwargs, self.body)[0], 400)
+            if raises:
+                raise RuntimeError("private")
+            return {"failed": True, "error_message": "private"}
+
+        for raises in (True, False):
+            failure = ProviderFailure("模型未正常结束。")
+            failure.reason = "MAX_TOKENS"
+            self.send.side_effect = failure
+            with self.assertRaises(ProviderFailure) as error:
+                self.run_probe(runner)
+            self.assertIs(error.exception, failure)
+            self.assertEqual(error.exception.reason, "MAX_TOKENS")
 
     def test_cancel_and_tools_never_score(self):
         def runner(**kwargs):

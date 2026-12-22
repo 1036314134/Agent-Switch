@@ -7,15 +7,17 @@ import random
 import re
 import secrets
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 from . import model_capability, model_fingerprint
+from .model_probe import ProbeError
 from .storage import atomic_write, now_iso
 
 
 INTERVAL = 1800
 HISTORY_LIMIT = 100
-MODES = ('fingerprint', 'capability', 'both')
+REQUESTS_PER_ROUND = {'availability': 1, 'fingerprint': 3, 'capability': 6, 'both': 9}
 SUITE = 1
 
 
@@ -115,9 +117,12 @@ class ModelChecks:
         platform = next((p for p in target['platforms'] if p['id'] == data.get('platform')), None)
         if not platform:
             raise ValueError('请选择可用的检测平台。')
-        if mode not in MODES or not model or model not in target['models'] or effort not in ['', *platform['efforts']]:
+        if (not isinstance(mode, str) or mode not in REQUESTS_PER_ROUND or not model
+                or model not in target['models'] or effort not in ['', *platform['efforts']]):
             raise ValueError('请检查检测方式、模型和推理强度。')
         compare, repeat = data.get('compare', False), data.get('repeat', False)
+        if mode == 'availability' and (compare or repeat or data.get('anchor')):
+            raise ValueError('可用性检查只发送一道题，不支持对照或连续复测。')
         if (type(compare) is not bool or type(repeat) is not bool or
                 (compare and (mode == 'fingerprint' or effort not in ('medium', 'high', 'xhigh', 'max')
                               or 'low' not in platform['efforts']))):
@@ -126,8 +131,8 @@ class ModelChecks:
         if data.get('identity') != identity:
             raise ValueError('线路配置已变更，请刷新检测页面。')
         rounds = 3 if repeat else 1
-        planned = (0 if mode == 'capability' else 3) + (0 if mode == 'fingerprint' else 12 if compare else 6)
-        if data.get('requests') != planned * rounds:
+        planned = REQUESTS_PER_ROUND[mode] + (6 if compare else 0)
+        if type(data.get('requests')) is not int or data['requests'] != planned * rounds:
             raise ValueError('请核对检测请求次数。')
         request = dict(target=target['id'], identity=identity, name=target['name'], model=model,
                        protocol=platform['protocol'], platform=platform['id'], effort=effort, mode=mode, compare=compare,
@@ -143,7 +148,7 @@ class ModelChecks:
             request['seed'] = anchor['seed'] if anchor else secrets.randbits(32)
             self.stopping.clear()
             self.active = dict(id=secrets.token_hex(12), target=target['id'], name=target['name'], model=model,
-                               platform=platform['id'], effort=effort,
+                               platform=platform['id'], effort=effort, mode=mode,
                                round=1, rounds=rounds, done=0, planned=planned, step='准备检测', cancelling=False)
             worker = threading.Thread(target=self._run, args=(request, anchor), daemon=True, name='model-check')
             try:
@@ -179,17 +184,21 @@ class ModelChecks:
                     self.active.update(round=index + 1, done=0, due=None, step='准备检测')
                 report = dict(request, id=secrets.token_hex(12), timestamp=now_iso(), state='completed',
                               done=0, input_tokens=None, output_tokens=None, routes=[])
+                started = time.monotonic()
                 try:
                     self._collect(report)
                     if anchor and _comparable(report, request):
                         report['comparison'] = _comparison(anchor, report)
                     if not anchor and _comparable(report, request):
                         anchor = report
-                except ValueError as error:
-                    report.update(state='failed', message=str(error))
+                except ProbeError as error:
+                    report.update(state='failed', message=str(error), failure=error.failure)
                 except Exception:
-                    report.update(state='failed', message='未能完成检测，请检查线路配置和本地指纹库。')
+                    report.update(state='failed', failure={'stage': 'internal'},
+                                  message='未能完成检测，请检查线路配置和本地指纹库。')
+                report['elapsed_ms'] = round((time.monotonic() - started) * 1000)
                 if self.stopping.is_set():
+                    report.pop('failure', None)
                     report.update(state='cancelled', message='已停止，未再发送请求。')
                 with self.lock:
                     self.history = [report, *self.history[:HISTORY_LIMIT - 1]]
@@ -225,12 +234,19 @@ class ModelChecks:
                 report['model_difference'] = True
             if len({r['model'] for r in report['routes'] if r['model']}) > 1:
                 report.pop('fingerprint', None)
-                raise ValueError('同一轮中上游返回了不同型号，已停止合并评分。请检查路由或模型别名。')
+                raise ProbeError('同一轮中上游返回了不同型号，已停止合并评分。请检查路由或模型别名。',
+                                 stage='response', http_status=200, reason='mixed_models')
             if not response.get('text', '').strip():
-                raise ValueError('没有收到可评分的正文，请检查模型输出上限或推理档位。')
+                raise ProbeError('没有收到可评分的正文，请检查模型输出上限或推理档位。',
+                                 stage='response', http_status=200)
             return response
 
         effort = report['effort']
+        if report['mode'] == 'availability':
+            task = next(t for t in model_capability.tasks(report['seed']) if t['id'] == 'path')
+            reply = ask(task['prompt'], effort, 4096, task['label'])
+            report['availability'] = dict(label=task['label'], correct=model_capability.grade(task, reply['text']))
+            return
         if report['mode'] != 'capability':
             replies = [ask(prompt, effort, 4096, f'数字指纹 {i}')['text']
                        for i, prompt in enumerate(model_fingerprint.challenges(), 1)]

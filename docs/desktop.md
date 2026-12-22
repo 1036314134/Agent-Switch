@@ -20,12 +20,12 @@ Agent Switch 使用 pywebview 的 Windows 原生窗口和 WebView2 渲染中文�
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-desktop.txt
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.3.2"
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.3.3"
 # 同时生成可分发的 ZIP
-powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.3.2" -Zip
+powershell -NoProfile -File scripts\build-desktop.ps1 -BundleName "Agent Switch 4.3.3" -Zip
 ```
 
-依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含用于保留 DeepSeek Harness 配置注释的 ruamel.yaml 0.19.1 和供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，按上例构建后程序位于 `dist\Agent Switch 4.3.2\Agent Switch.exe`。ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 4.3.2.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
+依赖版本从本项目虚拟环境的实际安装结果固定，主依赖为 pywebview 6.2.1、pythonnet 3.2.1、pystray 0.19.5、Pillow 13.0.0、PyInstaller 6.22.3，并包含用于保留 DeepSeek Harness 配置注释的 ruamel.yaml 0.19.1 和供 Windows 使用 IANA 时区的 tzdata 2026.6。构建脚本仅使用 `.venv`，不安装全局包。`AgentSwitch.spec` 生成无控制台窗口的目录版，按上例构建后程序位于 `dist\Agent Switch 4.3.3\Agent Switch.exe`。ZIP 文件名包含构建时间。已有同名输出会保留为 `Agent Switch 4.3.3.previous-时间`，依赖分析报告和中间文件保留在 `.scratch\desktop-build`。
 
 PyInstaller 按 `AgentSwitch.spec` 的清单收集 Python 解释器、界面与浏览器连接页、客户端图标和本地主题资源，不扫描仓库中的运行数据。主题和筛选样式位于 `web/appearance.css` 与 `web/filters.css`，总览插画位于 `web/scenery.svg` 与 `web/courier.svg`。三套界面均可离线加载，在「设置与恢复」里切换主题和选择显示的客户端。
 
