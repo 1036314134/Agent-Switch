@@ -347,6 +347,8 @@ def _mcp_tools(subagents=None) -> list[dict]:
             "name": "subagent_status",
             "description": (
                 "Inspect one-shot status/summary of one run (run_id), a list (run_ids), or a task tree (root_id). "
+                "With no IDs, list the 25 most recent runs across clients, including manual dispatches, without results. "
+                "Use the matching run_id to read a retained task's result. "
                 "DO NOT call this tool repeatedly in a polling loop to wait for running tasks — use `subagent_wait` instead "
                 "so the main agent waits silently until all subagents complete."
             ),
@@ -366,14 +368,15 @@ def _mcp_tools(subagents=None) -> list[dict]:
         {
             "name": "subagent_wait",
             "description": (
-                "Silently suspend until ALL specified run_ids finish. Omit run_ids to wait for all active subagents. "
+                "Silently suspend until ALL specified run_ids finish. Without IDs, wait only for this client's active runs. "
+                "For manually dispatched tasks, specify the run IDs. "
                 "Keep the outer call blocked too. On timeout wait again on the same IDs."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of run IDs to wait for. Omit to wait for all active subagents."},
-                    "wait_all_active": {"type": "boolean", "description": "Wait until every currently active/queued subagent finishes (default true when run_ids is omitted)."},
+                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Run IDs to wait for, required for manual dispatches."},
+                    "wait_all_active": {"type": "boolean", "description": "Wait for this client's active and queued runs (default true when run_ids is omitted)."},
                     "timeout_seconds": {"type": "integer", "description": "Maximum seconds to wait for all subagents (default 1800, max 3600)."},
                 },
                 "required": [],

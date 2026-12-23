@@ -628,6 +628,79 @@ test('A rejected management session prompts for a fresh page without attempting 
   assert.equal(reads, 1);
 });
 
+test('manual dispatch and rerun pick a workspace, retain settings and expose the task ID', { timeout: 20000 }, async t => {
+  const pool = [{ node_id: 'app:codex', name: 'Codex App', source_kind: 'app', source_client: 'codex',
+    protocol: 'openai', api_mode: 'codex_app', model: 'test-model', enabled: true, healthy: true,
+    max_permission_mode: 'workspace_write', domain: 'example.test', domain_policy: { require_workspace: true } }];
+  const runs = [], sent = [];
+  const page = await dashboard(t, {
+    '/api/subagents/state': () => ({ pool, runs, available_skills: [{ name: 'review' }] }),
+    '/api/subagents/spawn': req => {
+      const body = req.postDataJSON();
+      sent.push(body);
+      const run = { ...body, id: 'manual-1', client_source: 'ui', status: 'completed',
+        exclude_domains: [], isolation: { enabled: true, delivery_summary: { summary: '完成审查' },
+          allowed_paths: [body.allowed_paths] } };
+      runs.push(run);
+      return { run, message: '已派发' };
+    },
+    '/api/subagents/run': () => ({ run: runs[0] }),
+  });
+  await page.evaluate(() => window.AgentSwitchDesktop.navigate('subagents'));
+  await page.locator('#sa-dispatch-button').click();
+  const modal = page.locator('#modal');
+  const workspace = modal.locator('[name=workspace_dir]');
+  const picker = modal.getByRole('button', { name: '选择文件夹…', includeHidden: true });
+  const submit = modal.getByRole('button', { name: '立即派发' });
+  assert.equal(await workspace.evaluate(el => el.required && !el.checkValidity()), true);
+  assert.equal(await picker.isVisible(), false);
+  await workspace.fill('D:\\old');
+  await workspace.clear();
+  await modal.locator('[name=permission_mode]').selectOption('workspace_read');
+  await modal.locator('[name=node_id]').selectOption('app:codex');
+  assert.equal(await submit.isDisabled(), true);
+  await page.evaluate(() => {
+    window.picks = [];
+    window.pywebview = { api: {
+      desktop_info: async () => ({ desktop: true, close_to_tray: true }),
+      choose_path: async kind => { window.picks.push(kind); return window.picks.length === 1 ? 'D:\\中文项目 demo' : null; },
+    } };
+    window.dispatchEvent(new Event('pywebviewready'));
+  });
+  await modal.locator('[name=title]').fill('检查变更');
+  await modal.locator('[name=prompt]').fill('审查代码');
+  await modal.locator('[name=allowed_paths]').fill('tests/');
+  await modal.getByRole('checkbox', { name: 'review' }).check();
+  await picker.click();
+  assert.equal(await workspace.inputValue(), 'D:\\中文项目 demo');
+  assert.equal(await workspace.getAttribute('title'), await workspace.inputValue());
+  assert.equal(await submit.isEnabled(), true);
+  assert.equal(sent.length, 0);
+  await submit.click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.deepEqual(sent, [{ title: '检查变更', role: 'Researcher', node_id: 'app:codex', model: null, effort: null,
+    task_category: 'coding', exclude_domains: '', skills: ['review'], permission_mode: 'workspace_read',
+    workspace_dir: 'D:\\中文项目 demo', prompt: '审查代码', output_isolation: true,
+    baseline_assumptions: '', allowed_paths: 'tests/', verification_commands: '' }]);
+  const detail = page.locator('#sa-detail-content');
+  await detail.getByText(/主 Agent 可查询/).waitFor();
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async value => { window.copiedId = value; } },
+  }));
+  await detail.getByRole('button', { name: '复制任务 ID' }).click();
+  assert.equal(await page.evaluate(() => window.copiedId), 'manual-1');
+  await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw new Error('denied'); }; });
+  await detail.getByRole('button', { name: '复制任务 ID' }).click();
+  assert.equal(await detail.locator('.sa-run-id').textContent(), 'manual-1');
+  await detail.getByRole('button', { name: '编辑重跑' }).click();
+  await picker.click();
+  assert.deepEqual(await page.evaluate(() => window.picks), ['subagent_workspace', 'subagent_workspace']);
+  assert.equal(await workspace.inputValue(), 'D:\\中文项目 demo');
+  assert.equal(await modal.locator('[name=allowed_paths]').inputValue(), 'tests/');
+  assert.equal(await modal.getByRole('checkbox', { name: 'review' }).isChecked(), true);
+  assert.equal(sent.length, 1);
+});
+
 test('App nodes require individual opt-in and retain editable model and effort settings', async t => {
   const pool = [
     { node_id: 'app:antigravity', name: 'Antigravity App', source_kind: 'app', source_client: 'antigravity',

@@ -597,6 +597,38 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(poll_data["completed_count"], 2)
         self.assertNotIn("steps", poll_data["runs"][0])
 
+    def test_mcp_can_find_and_read_a_manually_dispatched_task(self):
+        self.app.subagents.save_endpoint({
+            "name": "Manual", "protocol": "openai", "api_mode": "codex_cli",
+            "base_url": self.upstream.origin, "model": "gpt-6.2-sol", "api_key": "sk-manual",
+            "max_permission_mode": "workspace_write", "enabled": True,
+        })
+        workspace = self.workspace / "示例项目 demo"
+        workspace.mkdir()
+        _, response = self._api("/api/subagents/spawn", {
+            "title": "审查测试用例", "prompt": "Review tests.", "workspace_dir": str(workspace),
+            "permission_mode": "workspace_read", "output_isolation": True,
+        })
+        run = response["run"]
+        self.assertEqual(run["client_source"], "ui")
+        self.assertEqual(Path(run["workspace_dir"]), workspace)
+
+        def query(name, **args):
+            _, data = self._mcp("tools/call", {"name": name, "arguments": args})
+            return json.loads(data["result"]["content"][0]["text"])
+
+        recent = query("subagent_status")["runs"]
+        self.assertEqual([(r["title"], r["run_id"]) for r in recent], [(run["title"], run["id"])])
+        self.assertNotIn("result", recent[0])
+        waited = query("subagent_wait", run_ids=[run["id"]], timeout_seconds=10)
+        self.assertTrue(waited["all_done"])
+        status = query("subagent_status", run_id=run["id"])
+        self.assertEqual(status["status"], "completed")
+        self.assertTrue(status["delivery_summary"]["summary"])
+        self.assertNotIn("result", status)
+        raw = query("subagent_status", run_id=run["id"], allow_raw=True)
+        self.assertIn("SECRET_RAW_DERIVATION_LINE_12345", raw["result"])
+
     def test_delete_retry_auto_retention_and_desktop_notify(self):
         notices = []
         self.app.desktop_notify = lambda title, msg: notices.append((title, msg))

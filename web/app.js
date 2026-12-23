@@ -79,7 +79,7 @@
   let usageDebounce = null;
   const usageFilterNames = { model: "模型", provider: "供应商", source: "来源", status: "状态" };
   const usageSelections = { model: new Map(), provider: new Map(), source: new Map(), status: new Map() };
-  const nativePathKinds = new Set(["codex_log", "antigravity_log", "anyrouter_script", "antigravity_executable"]);
+  const nativePathKinds = new Set(["codex_log", "antigravity_log", "subagent_workspace", "anyrouter_script", "antigravity_executable"]);
 
   // The bridge is usable only after the host announces that its API is ready.
   window.addEventListener("pywebviewready", async () => {
@@ -3146,6 +3146,15 @@
           tag(statusLabelText, statusKind),
           el("span", "", `来源：${({ antigravity: "Antigravity MCP", codex: "Codex MCP", devin: "Devin MCP", ui: "手动派发", mcp: "MCP 客户端" })[run.client_source] || run.client_source}`),
           el("span", "", `创建于 ${date(run.created_at)}`),
+          run.client_source === "ui" && button("复制任务 ID", async (_, b) => {
+            try {
+              await navigator.clipboard.writeText(targetRunId);
+              toast("任务 ID 已复制，可发给主 Agent 查询结果。");
+            } catch {
+              b.replaceWith(el("code", "sa-run-id", targetRunId));
+              toast("无法访问剪贴板，请手动复制任务 ID。", "warning");
+            }
+          }, "button subtle compact"),
         ),
       ),
       actions,
@@ -3181,7 +3190,7 @@
       const card = el("div", "sa-iso-card");
       card.append(append(
         el("div", "sa-iso-head"),
-        el("strong", "", "输出隔离与审计摘要（已同步给主 Agent）"),
+        el("strong", "", "输出隔离与审计摘要（主 Agent 可查询）"),
         tag(fmtEntry[0], fmtEntry[1]),
       ));
       const ds = iso.delivery_summary;
@@ -3197,10 +3206,10 @@
           card.append(el("div", "sa-iso-meta", "遗留风险：" + risks.join("；")));
         }
       } else if (iso.native_excerpt) {
-        card.append(el("div", "sa-iso-meta", "已归档原文，主 Agent 收到以下摘录"));
+        card.append(el("div", "sa-iso-meta", "原文已归档，主 Agent 查询时默认获取以下摘录"));
         card.append(el("p", "sa-iso-summary", iso.native_excerpt));
       } else if (iso.unstructured_notice) {
-        card.append(notice("模型未输出 <DELIVERY_SUMMARY_JSON>，原始回复已隔离存盘，未透传给主 Agent。", "warning"));
+        card.append(notice("模型未提供结构化摘要，原始回复已在本地保存。主 Agent 可按需读取原文。", "warning"));
       }
 
       const sa = iso.scope_audit;
@@ -4013,12 +4022,15 @@
       }
       skillsBox = append(
         el("div", "sa-cat-box full-width"),
-        el("strong", "sa-cat-head", "挂载本机 Skill（可选）"),
+        append(el("strong", "sa-cat-head", "挂载本机 Skill（可选）"), el("span", "muted", `共 ${availSkills.length} 项`)),
         skGrid,
       );
     }
     const permField = field("工具权限（免审批直通）", "permission_mode", { value: defaultPerm, options: saPermOptions, required: true, full: true });
-    const wsField = field("工作目录（工作区修改时必填）", "workspace_dir", { value: prefill.workspace_dir || "", placeholder: "例如 D:\\projects\\demo", full: true, help: saWorkspaceHelp });
+    const wsField = pathField("工作目录（工作区修改时必填）", "workspace_dir", "subagent_workspace", {
+      value: prefill.workspace_dir, placeholder: "例如 D:\\projects\\demo", browseLabel: "选择文件夹…", full: true, help: saWorkspaceHelp,
+    });
+    const wsInput = $("input", wsField);
     const compatHint = el("div", "full-width");
     const submitBtn = $("button[type=submit]", footer);
     const checkNodeClientCompat = (n, mode, cat, hasWs, exDomains, hasSkills) => {
@@ -4048,10 +4060,11 @@
       const mode = $("select", permField).value;
       const chosenId = $("select", nodeField).value;
       const cat = $("select", categoryField).value || "coding";
-      const hasWs = Boolean($("input", wsField).value.trim()) || mode === "workspace_write";
+      wsInput.required = mode === "workspace_write";
+      wsInput.title = wsInput.value.trim();
+      const hasWs = Boolean(wsInput.value.trim()) || wsInput.required;
       const exDomains = $("input", excludeDomainsField).value.split(/[,，;；\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
       const hasSkills = [...skillChecks.values()].some((cb) => cb.checked);
-      $("input", wsField).required = mode === "workspace_write";
       let blockReason = "";
       if (!mode) {
         blockReason = "原任务的权限已停用，请为新任务选择权限。";
@@ -4081,42 +4094,43 @@
     $("select", permField).addEventListener("change", syncPermAndNode);
     $("select", nodeField).addEventListener("change", syncPermAndNode);
     $("select", categoryField).addEventListener("change", syncPermAndNode);
-    $("input", wsField).addEventListener("input", syncPermAndNode);
+    wsInput.addEventListener("input", syncPermAndNode);
     $("input", excludeDomainsField).addEventListener("input", syncPermAndNode);
     for (const cb of skillChecks.values()) cb.addEventListener("change", syncPermAndNode);
     syncPermAndNode();
     const isoDefault = prefill.output_isolation !== undefined ? Boolean(prefill.output_isolation) : (subagentsState.settings?.output_isolation !== false);
-    const isoDetails = el("details", "sa-dispatch-iso full-width");
-    if (prefill.baseline_assumptions || prefill.allowed_paths || prefill.verification_commands) isoDetails.open = true;
-    isoDetails.append(
-      el("summary", "", `输出隔离与审计（${isoDefault ? "默认开启" : "默认关闭"}）`),
+    form.classList.add("sa-dispatch-form");
+    const grid = append(
+      el("div", "form-grid sa-dispatch-grid"),
       append(
         el("div", "form-grid"),
+        field("任务标题", "title", { value: prefill.title || "", placeholder: "例如 审查 proxy.py 异常处理" }),
+        field("成员角色", "role", { value: prefill.role || "Researcher", placeholder: "Researcher / Reviewer / Analyst" }),
+        wsField,
+        field("任务提示词（Prompt）", "prompt", { type: "textarea", value: prefill.prompt || "", placeholder: "写明需要该 Subagent 完成的具体任务和输出格式…", required: true, full: true }),
+        skillsBox,
+      ),
+      append(
+        el("div", "form-grid"),
+        categoryField,
+        nodeField,
+        permField,
+        field("模型覆盖（可选）", "model", { value: prefill.model || "", placeholder: "留空使用节点默认模型" }),
+        field("思考强度（可选）", "effort", { value: prefill.effort || "", placeholder: "留空使用节点默认" }),
+        excludeDomainsField,
+        compatHint,
+      ),
+      append(
+        el("div", "form-grid sa-dispatch-audit full-width"),
         append(
           el("label", "field-inline full-width"),
           Object.assign(el("input"), { type: "checkbox", name: "output_isolation", checked: isoDefault }),
-          el("span", "", "本地保存原始回复，只向主 Agent 返回摘要。工作区文件不隔离。"),
+          el("span", "", "启用输出隔离。主 Agent 查询时默认获取摘要或摘录，可按需读取原文。工作区文件不隔离。"),
         ),
-        field("基线假设与约束（每行一条，可选）", "baseline_assumptions", { type: "textarea", value: prefill.baseline_assumptions || "", placeholder: "例如：保持公开接口签名不变", full: true }),
-        field("预期改动路径（每行一条，可选）", "allowed_paths", { type: "textarea", value: prefill.allowed_paths || "", placeholder: "例如：agent_switch/\ntests/", full: true, help: "用于核对指定工作目录中的 Git 变更。" }),
-        field("本地验证命令（每行一条，可选）", "verification_commands", { type: "textarea", value: prefill.verification_commands || "", placeholder: "例如：python -m unittest discover -s tests", full: true, help: "任务权限和节点权限上限均为「完全访问」时才可使用。命令由当前 Windows 用户执行。" }),
+        field("基线假设与约束（每行一条，可选）", "baseline_assumptions", { type: "textarea", value: prefill.baseline_assumptions || "", placeholder: "例如：保持公开接口签名不变" }),
+        field("预期改动路径（每行一条，可选）", "allowed_paths", { type: "textarea", value: prefill.allowed_paths || "", placeholder: "例如：agent_switch/\ntests/", help: "用于核对指定工作目录中的 Git 变更。" }),
+        field("本地验证命令（每行一条，可选）", "verification_commands", { type: "textarea", value: prefill.verification_commands || "", placeholder: "例如：python -m unittest discover -s tests", help: "任务权限和节点权限上限均为「完全访问」时才可使用。命令由当前 Windows 用户执行。" }),
       ),
-    );
-    const grid = append(
-      el("div", "form-grid"),
-      field("任务标题", "title", { value: prefill.title || "", placeholder: "例如 审查 proxy.py 异常处理" }),
-      field("成员角色", "role", { value: prefill.role || "Researcher", placeholder: "Researcher / Reviewer / Analyst" }),
-      categoryField,
-      nodeField,
-      excludeDomainsField,
-      skillsBox,
-      field("模型覆盖（可选）", "model", { value: prefill.model || "", placeholder: "留空使用节点默认模型" }),
-      field("思考强度（可选）", "effort", { value: prefill.effort || "", placeholder: "留空使用节点默认" }),
-      permField,
-      compatHint,
-      wsField,
-      field("任务提示词（Prompt）", "prompt", { type: "textarea", value: prefill.prompt || "", placeholder: "写明需要该 Subagent 完成的具体任务和输出格式…", required: true, full: true }),
-      isoDetails,
     );
     append(form, grid, footer);
     openModal("手动派发 Subagent 任务", "", form);
@@ -5889,7 +5903,7 @@
     input.value = options.value || "";
     input.placeholder = options.placeholder || "";
     input.required = !!options.required;
-    const browse = button("浏览…", (_, b) => busy(b, () => chooseNativePath(input, typeof kind === "function" ? kind() : kind), "选择中"), "button native-control");
+    const browse = button(options.browseLabel || "浏览…", (_, b) => busy(b, () => chooseNativePath(input, typeof kind === "function" ? kind() : kind), "选择中"), "button native-control");
     browse.hidden = !desktopReady;
     const heading = options.help ? append(el("div", "help-heading"), label, helpButton(options.help, labelText + "说明")) : label;
     append(wrapper, heading, append(el("div", "path-input-row"), input, browse));

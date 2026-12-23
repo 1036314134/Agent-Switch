@@ -221,6 +221,16 @@ class DesktopTests(unittest.TestCase):
                     self.host.bridge.choose_path('codex_log')
         self.assertFalse(self.host.bridge._dialog_lock.locked())
 
+    def test_subagent_workspace_dialog_selects_one_folder_or_cancels(self):
+        self.assertIsNone(self.host.bridge.choose_path('subagent_workspace'))
+        folder = str(self.root / '中文项目 demo')
+        self.window.dialog_result = (folder,)
+        self.assertEqual(self.host.bridge.choose_path('subagent_workspace'), folder)
+        args, options = self.window.dialog_calls[-1]
+        self.assertEqual(args, (self.webview.FileDialog.FOLDER,))
+        self.assertFalse(options['allow_multiple'])
+        self.assertEqual(options['file_types'], ())
+
     def test_csv_export_cancel_validation_and_utf8_bom(self):
         self.assertFalse(self.host.bridge.export_csv('a,b', 'usage.csv'))
         path = self.root / 'usage.csv'

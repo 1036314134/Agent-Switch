@@ -101,6 +101,7 @@ class DesktopBridge:
         choices = {
             'codex_log': ('OPEN', ('Codex 日志 (*.jsonl;*.jsonl.zst)',)),
             'antigravity_log': ('FOLDER', ()),
+            'subagent_workspace': ('FOLDER', ()),
             'anyrouter_script': ('OPEN', ('AnyRouter 脚本 (*.cjs)',)),
             'antigravity_executable': ('OPEN', ('Antigravity 程序 (*.exe)',)),
         }
